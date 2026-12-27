@@ -116,10 +116,11 @@ pub struct ClusterCondition {
 /// Desired state specification for a Kubernetes-managed RelayX cluster (`RelayXCluster.spec`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayXClusterSpec {
-    /// Cluster resource name (RFC 1123 DNS label, e.g. `"prod-mqtt"`).
+    /// Optional DNS label that must match `metadata.name` when supplied.
+    #[serde(default)]
     pub name: String,
-    /// Target Kubernetes namespace (default `"default"`).
-    #[serde(default = "default_namespace")]
+    /// Optional namespace that must match `metadata.namespace` when supplied.
+    #[serde(default)]
     pub namespace: String,
     /// Container image reference (e.g. `"relayx/relayx:0.2.0"`).
     pub image: String,
@@ -157,6 +158,11 @@ impl RelayXClusterSpec {
     pub fn validate(&self) -> Result<(), ClusterError> {
         validate_k8s_dns_label("name", &self.name)?;
         validate_k8s_dns_label("namespace", &self.namespace)?;
+        if [self.mqtt_port, self.cluster_port, self.management_port].contains(&0) {
+            return Err(ClusterError::InvalidConfig(
+                "RelayXCluster ports must be in 1..=65535".into(),
+            ));
+        }
         if self.image.trim().is_empty() {
             return Err(ClusterError::InvalidConfig(
                 "RelayXClusterSpec.image cannot be empty".into(),
@@ -268,9 +274,10 @@ pub struct ObjectMeta {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayXCluster {
     /// Kubernetes `apiVersion` (`"apps.relayx.io/v1alpha1"`).
-    #[serde(rename = "apiVersion")]
+    #[serde(default, rename = "apiVersion")]
     pub api_version: String,
     /// Kubernetes `kind` (`"RelayXCluster"`).
+    #[serde(default)]
     pub kind: String,
     /// Standard Kubernetes metadata.
     pub metadata: ObjectMeta,
@@ -407,7 +414,7 @@ pub struct ReconcileOutcome {
     pub actions: Vec<ReconcileAction>,
 }
 
-fn validate_k8s_dns_label(field: &str, value: &str) -> Result<(), ClusterError> {
+pub(super) fn validate_k8s_dns_label(field: &str, value: &str) -> Result<(), ClusterError> {
     let valid_len = !value.is_empty() && value.len() <= 63;
     let valid_chars = value
         .chars()

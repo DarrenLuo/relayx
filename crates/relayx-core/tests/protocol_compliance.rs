@@ -132,6 +132,19 @@ fn simple_connect(version: ProtocolVersion, client_id: &str, clean_start: bool) 
 }
 
 #[tokio::test]
+async fn v5_connack_omits_maximum_qos_when_qos2_is_supported() {
+    let tb = start_broker().await;
+    let (_, ack) = TestClient::connect(
+        tb.addr,
+        simple_connect(ProtocolVersion::V5, "connack-qos", true),
+    )
+    .await;
+    assert!(matches!(ack, Packet::ConnAck(c)
+        if c.reason_code == ReasonCode::Success
+            && c.properties.as_ref().is_some_and(|p| p.maximum_qos.is_none())));
+}
+
+#[tokio::test]
 async fn test_qos0_qos1_qos2_and_ping() {
     let tb = start_broker().await;
 

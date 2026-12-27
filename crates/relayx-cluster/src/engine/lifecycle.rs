@@ -1,9 +1,9 @@
 //! Cluster engine startup, OpenRaft bootstrapping, manual `join`/`leave`, and graceful eviction.
 
-use super::{ClusterEngine, PeerLink};
+use super::{ClusterCallbacks, ClusterEngine, PeerLink};
 use crate::discovery::{EvictionConfig, EvictionReport};
 use crate::error::ClusterError;
-use crate::protocol::{ClusterFrame, NodeInfo, NodeRole};
+use crate::protocol::{ClusterFrame, NodeInfo, NodeRole, SessionTransfer};
 use crate::raft::{
     ApplyCallback, ClusterRaftNetworkFactory, CoreRaftHandle, EmqxStateMachine, SnapshotCallback,
 };
@@ -339,45 +339,62 @@ impl ClusterEngine {
         target_node: Option<&str>,
         client_id: String,
     ) {
-        let target_link =
-            target_node.and_then(|nid| self.links.get(nid).map(|l| Arc::clone(l.value())));
-        let redirect_addr = cfg
-            .server_reference
-            .clone()
-            .or_else(|| target_link.as_ref().map(|l| l.info.mqtt_addr.clone()));
-
-        let exported = if let Some(cb) = self.get_callbacks() {
-            cb.on_evict_disconnect_client(client_id, redirect_addr)
-                .await
-        } else {
-            None
-        };
-        self.eviction.record_evicted();
-
-        let Some(session) = exported else {
-            return;
-        };
-        let Some(link) = target_link else {
+        let Some(link) = target_node.and_then(|node| self.eviction_target(node)) else {
             self.eviction.record_failed();
             return;
         };
-
-        let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
-        match self
-            .rpc_call(
-                &link,
-                req_id,
-                ClusterFrame::EvictSessionReq { req_id, session },
-                Duration::from_secs(3),
-            )
+        let Some(cb) = self.get_callbacks() else {
+            self.eviction.record_failed();
+            return;
+        };
+        let redirect = cfg
+            .server_reference
+            .clone()
+            .or_else(|| Some(link.info.mqtt_addr.clone()));
+        let Some(session) = cb
+            .on_evict_disconnect_client(client_id.clone(), redirect)
+            .await
+        else {
+            self.eviction.record_failed();
+            return;
+        };
+        self.eviction.record_evicted();
+        if self
+            .migrate_evicted_session(&link.info.node_id, cb.as_ref(), client_id, session)
             .await
         {
-            Some(ClusterFrame::EvictSessionResp { accepted: true, .. }) => {
-                self.eviction.record_migrated();
-            }
-            _ => {
-                self.eviction.record_failed();
-            }
+            self.eviction.record_migrated();
+        } else {
+            self.eviction.record_failed();
+        }
+    }
+
+    pub(crate) fn eviction_target(&self, node: &str) -> Option<Arc<PeerLink>> {
+        let link = self.links.get(node)?;
+        (!link.closed.load(Ordering::Acquire) && !link.ctrl_tx.is_closed())
+            .then(|| Arc::clone(link.value()))
+    }
+
+    /// Both drain and rebalance retain a rollback copy until the peer acknowledges the RPC.
+    pub(crate) async fn migrate_evicted_session(
+        &self,
+        target: &str,
+        cb: &dyn ClusterCallbacks,
+        client_id: String,
+        session: SessionTransfer,
+    ) -> bool {
+        let response = self
+            .send_evict_session_rpc(target, session.clone(), Duration::from_secs(3))
+            .await;
+        if matches!(
+            response,
+            Ok(ClusterFrame::EvictSessionResp { accepted: true, .. })
+        ) {
+            cb.on_evict_commit_migration(client_id).await;
+            true
+        } else {
+            cb.on_evict_restore_session(session).await;
+            false
         }
     }
 

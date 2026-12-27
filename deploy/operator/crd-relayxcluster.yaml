@@ -54,10 +54,10 @@ spec:
               properties:
                 name:
                   type: string
-                  description: Optional cluster name override (defaults to metadata.name).
+                  description: Optional. If set, MUST match metadata.name.
                 namespace:
                   type: string
-                  description: Optional namespace override (defaults to metadata.namespace).
+                  description: Optional. If set, MUST match metadata.namespace.
                 image:
                   type: string
                   description: RelayX container image (e.g. relayx/relayx:0.2.0).
@@ -87,12 +87,18 @@ spec:
                   default: RollingUpdate
                 mqtt_port:
                   type: integer
+                  minimum: 1
+                  maximum: 65535
                   default: 1883
                 cluster_port:
                   type: integer
+                  minimum: 1
+                  maximum: 65535
                   default: 5369
                 management_port:
                   type: integer
+                  minimum: 1
+                  maximum: 65535
                   default: 18083
                 extra_config:
                   type: object

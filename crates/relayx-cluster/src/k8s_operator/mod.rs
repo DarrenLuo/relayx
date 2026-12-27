@@ -170,25 +170,76 @@ impl OperatorReconciler {
         Ok(ReconcileOutcome { status, actions })
     }
 
-    /// List all `RelayXCluster` CRs in `namespace` (or cluster-wide when `None`) and reconcile each.
+    /// Reconcile each CR independently, returning the successful outcomes.
     pub async fn reconcile_all(
         &self,
         namespace: Option<&str>,
     ) -> Result<Vec<(String, ReconcileOutcome)>, ClusterError> {
         let clusters = self.client.list_relayx_clusters(namespace).await?;
         let mut results = Vec::with_capacity(clusters.len());
-        for mut cr in clusters {
-            if cr.spec.name.is_empty() {
-                cr.spec.name = cr.metadata.name.clone();
+        for cr in clusters {
+            let name = cr.metadata.name;
+            let ns = if cr.metadata.namespace.is_empty() {
+                DEFAULT_NAMESPACE.to_owned()
+            } else {
+                cr.metadata.namespace
+            };
+            // Even a failure status must never be addressed using an untrusted spec.
+            if namespace.is_some_and(|scope| scope != ns)
+                || types::validate_k8s_dns_label("name", &name).is_err()
+                || types::validate_k8s_dns_label("namespace", &ns).is_err()
+            {
+                tracing::warn!(%ns, %name, "Skipping invalid or out-of-scope RelayXCluster metadata");
+                continue;
             }
-            if cr.spec.namespace.is_empty() {
-                cr.spec.namespace = cr.metadata.namespace.clone();
+            match self.reconcile_resource(&ns, &name, cr.spec).await {
+                Ok(outcome) => results.push((format!("{ns}/{name}"), outcome)),
+                Err(ClusterError::InvalidConfig(message)) => {
+                    self.report_invalid_spec(&ns, &name, message).await;
+                }
+                Err(err) => tracing::warn!(%ns, %name, %err, "RelayXCluster reconciliation failed"),
             }
-            let key = format!("{}/{}", cr.spec.namespace, cr.spec.name);
-            let outcome = self.reconcile(&cr.spec).await?;
-            results.push((key, outcome));
         }
         Ok(results)
+    }
+
+    async fn reconcile_resource(
+        &self,
+        ns: &str,
+        name: &str,
+        mut spec: RelayXClusterSpec,
+    ) -> Result<ReconcileOutcome, ClusterError> {
+        if !spec.namespace.is_empty() && spec.namespace != ns {
+            return Err(ClusterError::InvalidConfig(
+                "spec.namespace must match metadata.namespace".into(),
+            ));
+        }
+        if !spec.name.is_empty() && spec.name != name {
+            return Err(ClusterError::InvalidConfig(
+                "spec.name must match metadata.name".into(),
+            ));
+        }
+        spec.namespace = ns.to_owned();
+        spec.name = name.to_owned();
+        self.reconcile(&spec).await
+    }
+
+    async fn report_invalid_spec(&self, ns: &str, name: &str, message: String) {
+        tracing::warn!(%ns, %name, %message, "Invalid RelayXCluster spec");
+        let status = RelayXClusterStatus {
+            phase: ClusterPhase::Failed,
+            conditions: vec![ClusterCondition {
+                r#type: "Available".into(),
+                status: "False".into(),
+                reason: "InvalidSpec".into(),
+                message,
+                last_transition_time_ms: now_epoch_ms(),
+            }],
+            ..Default::default()
+        };
+        if let Err(err) = self.client.patch_cluster_status(ns, name, &status).await {
+            tracing::warn!(%ns, %name, %err, "Failed to report invalid RelayXCluster spec");
+        }
     }
 
     async fn reconcile_config_map(

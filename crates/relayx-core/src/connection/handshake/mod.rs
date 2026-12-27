@@ -434,7 +434,8 @@ fn encode_connack_packet(broker: &Broker, ctx: ConnAckEncodeCtx, write_buf: &mut
     let connack_props = if ctx.version.is_v5() {
         Some(Box::new(ConnAckProperties {
             receive_maximum: Some(broker.config.receive_maximum),
-            maximum_qos: Some(2),
+            // MQTT 5 §3.2.2.3.4 signals support for QoS 2 by omission.
+            maximum_qos: None,
             retain_available: Some(true),
             maximum_packet_size: Some(broker.config.max_packet_size as u32),
             assigned_client_identifier: ctx.assigned_client_id,

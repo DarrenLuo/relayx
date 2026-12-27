@@ -190,6 +190,14 @@ impl ClusterCallbacks for Broker {
             .await
     }
 
+    async fn on_evict_commit_migration(&self, client_id: String) {
+        self.cm.commit_evicted_session(&client_id, self).await;
+    }
+
+    async fn on_evict_restore_session(&self, session: SessionTransfer) -> bool {
+        self.cm.restore_evicted_session(session, self).await
+    }
+
     async fn on_evict_receive_session(&self, session: SessionTransfer) -> bool {
         self.cm.receive_evicted_session(session, self).await
     }

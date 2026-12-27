@@ -18,7 +18,6 @@ pub use planner::{
 
 use crate::engine::ClusterEngine;
 use crate::error::ClusterError;
-use crate::protocol::{ClusterFrame, SessionTransfer};
 use parking_lot::RwLock;
 use relayx_common::time::now_epoch_ms;
 use serde::{Deserialize, Serialize};
@@ -295,40 +294,38 @@ impl RebalanceCoordinator {
             let Some(client_id) = clients.next() else {
                 break;
             };
-            let exported = callbacks
-                .on_evict_disconnect_client(client_id, redirect.clone())
-                .await;
+            if engine.eviction_target(&transfer.recipient_node).is_none() {
+                self.failed_migrations.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            let Some(session) = callbacks
+                .on_evict_disconnect_client(client_id.clone(), redirect.clone())
+                .await
+            else {
+                self.failed_migrations.fetch_add(1, Ordering::Relaxed);
+                continue;
+            };
             self.migrated_connections.fetch_add(1, Ordering::Relaxed);
 
-            if let Some(session) = exported {
-                self.migrate_session_to_recipient(engine, &transfer.recipient_node, session)
-                    .await;
-                if let Some(d) = sess_delay {
-                    tokio::time::sleep(d).await;
-                }
+            if engine
+                .migrate_evicted_session(
+                    &transfer.recipient_node,
+                    callbacks.as_ref(),
+                    client_id,
+                    session,
+                )
+                .await
+            {
+                self.migrated_sessions.fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.failed_migrations.fetch_add(1, Ordering::Relaxed);
+            }
+            if let Some(d) = sess_delay {
+                tokio::time::sleep(d).await;
             }
             if let Some(d) = conn_delay {
                 tokio::time::sleep(d).await;
             }
-        }
-    }
-
-    async fn migrate_session_to_recipient(
-        &self,
-        engine: &Arc<ClusterEngine>,
-        recipient_node: &str,
-        session: SessionTransfer,
-    ) {
-        let accepted = matches!(
-            engine
-                .send_evict_session_rpc(recipient_node, session, Duration::from_secs(3))
-                .await,
-            Ok(ClusterFrame::EvictSessionResp { accepted: true, .. })
-        );
-        if accepted {
-            self.migrated_sessions.fetch_add(1, Ordering::Relaxed);
-        } else {
-            self.failed_migrations.fetch_add(1, Ordering::Relaxed);
         }
     }
 

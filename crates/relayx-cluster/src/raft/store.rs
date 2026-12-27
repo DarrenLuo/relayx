@@ -9,7 +9,9 @@
 use super::state_machine::CoreStateMachine;
 use super::types::{ApplyOutcome, CoreSnapshot, EmqxRaftNode, EmqxTypeConfig};
 use crate::protocol::SharedDispatchStrategy;
-use crate::raft_storage::{RaftHardState, RaftStorage, RecoveredRaftState, StoredSnapshot};
+use crate::raft_storage::{
+    RaftHardState, RaftStorage, RecoveredRaftState, StoredSnapshot, MAX_SNAPSHOT_BYTES,
+};
 use openraft::storage::{LogFlushed, RaftLogStorage, RaftStateMachine};
 use openraft::{
     Entry, EntryPayload, ErrorSubject, ErrorVerb, LogId, LogState, OptionalSend, RaftLogReader,
@@ -213,20 +215,18 @@ impl RaftLogStorage<EmqxTypeConfig> for EmqxLogStore {
         let mut guard = self.inner.lock();
         let mut next_hs = guard.hard_state();
         next_hs.last_purged_log_id = Some(log_id);
+        // The WAL marker is recoverable on its own. Never advance hard state
+        // before the entire retained log has passed the frame size checks.
+        if let Some(ref storage) = guard.storage {
+            storage
+                .purge_wal(log_id, guard.logs.values())
+                .map_err(|e| {
+                    StorageError::from_io_error(ErrorSubject::Logs, ErrorVerb::Delete, e)
+                })?;
+        }
         guard
             .persist_hard_state(&next_hs)
             .map_err(|e| StorageError::from_io_error(ErrorSubject::Vote, ErrorVerb::Write, e))?;
-
-        let remaining: Vec<Entry<EmqxTypeConfig>> = guard
-            .logs
-            .range((log_id.index.saturating_add(1))..)
-            .map(|(_, e)| e.clone())
-            .collect();
-        if let Some(ref storage) = guard.storage {
-            storage.purge_wal(log_id, &remaining).map_err(|e| {
-                StorageError::from_io_error(ErrorSubject::Logs, ErrorVerb::Delete, e)
-            })?;
-        }
         guard.last_purged_log_id = Some(log_id);
         guard.logs.retain(|&idx, _| idx > log_id.index);
         Ok(())
@@ -464,6 +464,16 @@ impl RaftStateMachine<EmqxTypeConfig> for EmqxStateMachine {
         snapshot: Box<Cursor<Vec<u8>>>,
     ) -> Result<(), StorageError<u64>> {
         let data = snapshot.into_inner();
+        if data.len() > MAX_SNAPSHOT_BYTES {
+            return Err(StorageError::from_io_error(
+                ErrorSubject::Snapshot(Some(meta.signature())),
+                ErrorVerb::Read,
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Raft snapshot exceeds size limit",
+                ),
+            ));
+        }
         let mut decoded: CoreSnapshot = bincode::deserialize(&data).map_err(|e| {
             StorageError::from_io_error(
                 ErrorSubject::Snapshot(Some(meta.signature())),

@@ -166,20 +166,21 @@ impl K8sRestClient {
             Some(ns) => format!("/apis/{CRD_GROUP}/{CRD_VERSION}/namespaces/{ns}/{CRD_PLURAL}"),
             None => format!("/apis/{CRD_GROUP}/{CRD_VERSION}/{CRD_PLURAL}"),
         };
-        let Some(val) = self.get_resource(&path).await? else {
+        let Some(mut val) = self.get_resource(&path).await? else {
             return Ok(Vec::new());
         };
         let items = val
-            .get("items")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let mut out = Vec::with_capacity(items.len());
-        for item in items {
-            let cr: RelayXCluster = serde_json::from_value(item).map_err(|e| {
-                ClusterError::Kubernetes(format!("invalid RelayXCluster item JSON: {e}"))
+            .get_mut("items")
+            .and_then(Value::as_array_mut)
+            .ok_or_else(|| {
+                ClusterError::Kubernetes("RelayXCluster list requires an items array".into())
             })?;
-            out.push(cr);
+        let mut out = Vec::with_capacity(items.len());
+        for (index, item) in items.drain(..).enumerate() {
+            match serde_json::from_value(item) {
+                Ok(cr) => out.push(cr),
+                Err(err) => tracing::warn!(index, %path, %err, "Skipping malformed RelayXCluster"),
+            }
         }
         Ok(out)
     }

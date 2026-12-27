@@ -83,7 +83,15 @@ pub(super) fn decode_connack_properties(
         match pr.read_u8()? {
             0x11 => props.session_expiry_interval = Some(pr.read_u32()?),
             0x21 => props.receive_maximum = Some(pr.read_u16()?),
-            0x24 => props.maximum_qos = Some(pr.read_u8()?),
+            0x24 => {
+                let v = pr.read_u8()?;
+                if v > 1 {
+                    return Err(CodecError::ProtocolError(
+                        "invalid maximum_qos (must be 0 or 1)",
+                    ));
+                }
+                props.maximum_qos = Some(v);
+            }
             0x25 => props.retain_available = Some(pr.read_u8()? != 0),
             0x27 => props.maximum_packet_size = Some(pr.read_u32()?),
             0x12 => props.assigned_client_identifier = Some(pr.read_str()?),
@@ -410,7 +418,11 @@ pub(super) fn encode_connack_props(props: Option<&ConnAckProperties>) -> BytesMu
         p.session_expiry_interval,
     );
     put_opt_u16(&mut dst, PropertyId::ReceiveMaximum, p.receive_maximum);
-    put_opt_u8(&mut dst, PropertyId::MaximumQoS, p.maximum_qos);
+    put_opt_u8(
+        &mut dst,
+        PropertyId::MaximumQoS,
+        p.maximum_qos.filter(|&qos| qos <= 1),
+    );
     put_opt_bool(&mut dst, PropertyId::RetainAvailable, p.retain_available);
     put_opt_u32(
         &mut dst,

@@ -175,7 +175,7 @@ fn test_snapshot_save_and_wal_purge_recovery() {
 }
 
 #[test]
-fn test_tmp_promotion_after_crash_between_remove_and_rename() {
+fn test_tmp_promotion_after_crash_between_remove_and_rename() -> io::Result<()> {
     let dir = temp_dir("tmp-promote");
     fs::create_dir_all(&dir).unwrap();
     let n3 = raft_node_id("core3");
@@ -188,7 +188,7 @@ fn test_tmp_promotion_after_crash_between_remove_and_rename() {
     let hs_payload = bincode::serialize(&hs).unwrap();
     fs::write(
         dir.join("raft.hardstate.tmp"),
-        encode_versioned_frame(HARDSTATE_MAGIC, &hs_payload),
+        encode_versioned_frame(HARDSTATE_MAGIC, &hs_payload, MAX_WAL_RECORD_BYTES)?,
     )
     .unwrap();
 
@@ -212,7 +212,7 @@ fn test_tmp_promotion_after_crash_between_remove_and_rename() {
     let snap_payload = bincode::serialize(&snap).unwrap();
     fs::write(
         dir.join("raft.snap.tmp"),
-        encode_versioned_frame(SNAP_MAGIC, &snap_payload),
+        encode_versioned_frame(SNAP_MAGIC, &snap_payload, MAX_SNAPSHOT_BYTES)?,
     )
     .unwrap();
 
@@ -233,7 +233,7 @@ fn test_tmp_promotion_after_crash_between_remove_and_rename() {
     // Corrupt `.tmp` (bad CRC32) when final file is absent must be discarded safely
     let dir_corrupt = temp_dir("tmp-corrupt");
     fs::create_dir_all(&dir_corrupt).unwrap();
-    let mut bad_frame = encode_versioned_frame(HARDSTATE_MAGIC, &hs_payload);
+    let mut bad_frame = encode_versioned_frame(HARDSTATE_MAGIC, &hs_payload, MAX_WAL_RECORD_BYTES)?;
     let last = bad_frame.len() - 1;
     bad_frame[last] ^= 0xFF;
     fs::write(dir_corrupt.join("raft.hardstate.tmp"), bad_frame).unwrap();
@@ -245,4 +245,98 @@ fn test_tmp_promotion_after_crash_between_remove_and_rename() {
 
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&dir_corrupt);
+    Ok(())
+}
+
+#[test]
+fn purge_splits_at_serialized_byte_limit_and_keeps_old_log_on_error() -> io::Result<()> {
+    let dir = temp_dir("bounded-purge");
+    let storage = RaftStorage::open(&dir, false)?;
+    let entries: Vec<_> = (1..=7).map(|i| route_entry(1, 1, i, "topic")).collect();
+    storage.append_wal(&entries)?;
+    let before = fs::read(&storage.wal_path)?;
+    let upto = log_id(1, 1, 2);
+    let two_entries = WalRecord::Append(Cow::Borrowed(&entries[..2]));
+    let limit = bincode::serialized_size(&two_entries).map_err(invalid_data)? as usize;
+    let oversized = route_entry(1, 1, 8, &"x".repeat(limit));
+    let result = storage.purge_wal_with_limit(upto, entries.iter().chain([&oversized]), limit);
+    assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::InvalidData));
+    assert_eq!(fs::read(&storage.wal_path)?, before);
+    assert!(storage.wal_lock.lock().file.is_some());
+
+    storage.purge_wal_with_limit(upto, &entries, limit)?;
+    let mut file = File::open(&storage.wal_path)?;
+    let mut offset = 0;
+    let mut chunks = Vec::new();
+    while let WalDecodeStep::Record(record, end) =
+        decode_next_wal_record(&mut file, offset, storage.wal_bytes())?
+    {
+        assert!(end - offset - WAL_HEADER_BYTES <= limit as u64);
+        if let WalRecord::Append(batch) = record {
+            chunks.push(batch.len());
+        }
+        offset = end;
+    }
+    assert_eq!(chunks, [2, 2, 1]);
+    drop(file);
+    drop(storage);
+    let recovered = RaftStorage::open(&dir, false)?.recover()?;
+    assert_eq!(recovered.truncated_tail_bytes, 0);
+    assert_eq!(recovered.last_purged_log_id, Some(upto));
+    assert!(recovered.entries.values().eq(entries.iter().skip(2)));
+    fs::remove_dir_all(dir)
+}
+
+#[test]
+fn oversized_writes_leave_previous_files_intact() -> io::Result<()> {
+    let dir = temp_dir("oversized-write");
+    let storage = RaftStorage::open(&dir, false)?;
+    storage.append_wal(&[route_entry(1, 1, 1, "original")])?;
+    let wal = fs::read(&storage.wal_path)?;
+    let entry = route_entry(1, 1, 2, &"x".repeat(MAX_WAL_RECORD_BYTES));
+    assert!(
+        matches!(storage.append_wal(&[entry]), Err(e) if e.kind() == io::ErrorKind::InvalidData)
+    );
+    assert_eq!(fs::read(&storage.wal_path)?, wal);
+    let mut snapshot = StoredSnapshot {
+        meta: SnapshotMeta::default(),
+        data: vec![1],
+    };
+    storage.save_snapshot(&snapshot)?;
+    let snap = fs::read(&storage.snap_path)?;
+    snapshot.data = vec![0; MAX_SNAPSHOT_BYTES + 1];
+    assert!(
+        matches!(storage.save_snapshot(&snapshot), Err(e) if e.kind() == io::ErrorKind::InvalidData)
+    );
+    assert_eq!(fs::read(&storage.snap_path)?, snap);
+    drop(storage);
+    fs::remove_dir_all(dir)
+}
+
+#[test]
+fn complete_invalid_frames_are_fatal_but_incomplete_payload_is_truncated() -> io::Result<()> {
+    let dir = temp_dir("oversized-read");
+    let storage = RaftStorage::open(&dir, false)?;
+    storage.append_wal(&[route_entry(1, 1, 1, "keep")])?;
+    let good_len = storage.wal_bytes();
+    for len in [0, MAX_WAL_RECORD_BYTES as u32 + 1] {
+        let mut file = OpenOptions::new().write(true).open(&storage.wal_path)?;
+        file.seek(SeekFrom::Start(good_len))?;
+        file.write_all(&WAL_MAGIC)?;
+        file.write_all(&len.to_be_bytes())?;
+        file.write_all(&0u32.to_be_bytes())?;
+        let full_len = good_len + WAL_HEADER_BYTES + u64::from(len);
+        file.set_len(full_len)?;
+        assert!(matches!(storage.recover(), Err(e) if e.kind() == io::ErrorKind::InvalidData));
+        assert_eq!(file.metadata()?.len(), full_len);
+    }
+    let file = OpenOptions::new().write(true).open(&storage.wal_path)?;
+    file.set_len(good_len + WAL_HEADER_BYTES + 1)?;
+    let recovered = storage.recover()?;
+    assert_eq!(recovered.truncated_tail_bytes, WAL_HEADER_BYTES + 1);
+    assert_eq!(recovered.entries.len(), 1);
+    assert_eq!(file.metadata()?.len(), good_len);
+    drop(file);
+    drop(storage);
+    fs::remove_dir_all(dir)
 }

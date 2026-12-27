@@ -221,6 +221,12 @@ pub trait ClusterCallbacks: Send + Sync + 'static {
     ) -> Option<SessionTransfer> {
         None
     }
+    /// Release the donor's durable copy after the recipient confirms ownership.
+    async fn on_evict_commit_migration(&self, _client_id: String) {}
+    /// Re-park an exported session when the recipient does not confirm ownership.
+    async fn on_evict_restore_session(&self, _session: SessionTransfer) -> bool {
+        false
+    }
     /// Hydrate an evicted session migrated from a draining peer node.
     async fn on_evict_receive_session(&self, _session: SessionTransfer) -> bool {
         false

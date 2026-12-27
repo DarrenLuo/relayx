@@ -5,6 +5,41 @@ use crate::types::{MqttStr, ProtocolVersion, QoS, ReasonCode};
 use bytes::{Bytes, BytesMut};
 
 #[test]
+fn connack_maximum_qos_wire_values() -> Result<(), CodecError> {
+    let opts = DecodeOptions {
+        protocol_version: ProtocolVersion::V5,
+        ..Default::default()
+    };
+    for qos in [0, 1, 2, u8::MAX] {
+        let packet = Packet::ConnAck(crate::packet::ConnAckPacket {
+            session_present: false,
+            reason_code: ReasonCode::Success,
+            properties: Some(Box::new(crate::properties::ConnAckProperties {
+                maximum_qos: Some(qos),
+                ..Default::default()
+            })),
+        });
+        let mut buf = BytesMut::new();
+        encode_packet(&packet, ProtocolVersion::V5, &mut buf);
+        let wire = [0x20, 5, 0, 0, 2, 0x24, qos];
+        if qos <= 1 {
+            assert_eq!(buf.as_ref(), wire);
+            assert_eq!(decode_packet(&mut buf, opts)?, Some(packet));
+        } else {
+            assert_eq!(buf.as_ref(), [0x20, 3, 0, 0, 0]);
+            let mut invalid = BytesMut::from(wire.as_slice());
+            assert_eq!(
+                decode_packet(&mut invalid, opts),
+                Err(CodecError::ProtocolError(
+                    "invalid maximum_qos (must be 0 or 1)"
+                ))
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn test_roundtrip_v311_and_v5() {
     let mut buf = BytesMut::new();
 

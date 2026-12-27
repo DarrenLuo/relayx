@@ -9,7 +9,7 @@ use tokio::net::TcpListener;
 #[derive(Default)]
 struct MockApiState {
     resources: BTreeMap<String, Value>,
-    crs: Vec<RelayXCluster>,
+    crs: Vec<Value>,
     status_patches: Vec<(String, Value)>,
     raft_leader: Option<String>,
     raft_voters: BTreeSet<String>,
@@ -248,7 +248,7 @@ async fn setup_mock_reconciler(
         for ord in 0..spec.core_replicas {
             g.raft_voters.insert(spec.core_pod_node_id(ord));
         }
-        g.crs.push(RelayXCluster {
+        g.crs.push(json!(RelayXCluster {
             api_version: format!("{CRD_GROUP}/{CRD_VERSION}"),
             kind: CRD_KIND.into(),
             metadata: ObjectMeta {
@@ -258,7 +258,7 @@ async fn setup_mock_reconciler(
             },
             spec: spec.clone(),
             status: None,
-        });
+        }));
     }
     let (base_url, server_handle) = spawn_mock_k8s_and_mgmt_server(Arc::clone(&state)).await;
     let reconciler = OperatorReconciler::new(K8sClientConfig {
@@ -271,6 +271,80 @@ async fn setup_mock_reconciler(
     })
     .unwrap();
     (state, reconciler, server_handle)
+}
+
+#[tokio::test]
+async fn minimal_cr_uses_metadata_and_survives_bad_neighbors() -> Result<(), ClusterError> {
+    let (state, reconciler, server) = setup_mock_reconciler(&sample_spec()).await;
+    let minimal = json!({
+        "metadata": {"name": "good", "namespace": "tenant-a"},
+        "spec": {"image": "relayx/relayx:0.2.0"}
+    });
+    state.lock().crs = vec![
+        json!({
+            "metadata": {"name": "malformed", "namespace": "tenant-a"},
+            "spec": {"image": "relayx", "mqtt_port": 65536}
+        }),
+        json!({
+            "metadata": {"name": "invalid", "namespace": "tenant-a"},
+            "spec": {"image": "", "management_port": 0}
+        }),
+        minimal,
+    ];
+    let parsed = reconciler
+        .client()
+        .list_relayx_clusters(Some("tenant-a"))
+        .await?;
+    assert_eq!(parsed.len(), 2);
+    assert!(parsed
+        .iter()
+        .all(|cr| cr.spec.name.is_empty() && cr.spec.namespace.is_empty()));
+    let results = reconciler.reconcile_all(Some("tenant-a")).await?;
+    assert!(matches!(results.as_slice(), [(key, _)] if key == "tenant-a/good"));
+    let guard = state.lock();
+    assert_eq!(guard.resources.len(), 4);
+    assert!(guard
+        .resources
+        .keys()
+        .all(|path| path.contains("/namespaces/tenant-a/") && path.contains("/good-")));
+    assert_eq!(guard.status_patches.len(), 2);
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejects_identity_overrides_and_only_patches_canonical_status() -> Result<(), ClusterError>
+{
+    let (state, reconciler, server) = setup_mock_reconciler(&sample_spec()).await;
+    state.lock().crs = vec![
+        json!({
+            "metadata": {"name": "bad-ns", "namespace": "tenant-a"},
+            "spec": {"image": "relayx", "namespace": "kube-system"}
+        }),
+        json!({
+            "metadata": {"name": "bad-name", "namespace": "tenant-a"},
+            "spec": {"image": "relayx", "name": "other"}
+        }),
+    ];
+    assert!(reconciler.reconcile_all(None).await?.is_empty());
+    let guard = state.lock();
+    assert!(guard.resources.is_empty());
+    assert_eq!(guard.status_patches.len(), 2);
+    for ((path, body), name) in guard.status_patches.iter().zip(["bad-ns", "bad-name"]) {
+        assert_eq!(
+            path,
+            &format!(
+                "/apis/{CRD_GROUP}/{CRD_VERSION}/namespaces/tenant-a/{CRD_PLURAL}/{name}/status"
+            )
+        );
+        assert_eq!(body.pointer("/status/phase"), Some(&json!("Failed")));
+        assert_eq!(
+            body.pointer("/status/conditions/0/reason"),
+            Some(&json!("InvalidSpec"))
+        );
+    }
+    server.abort();
+    Ok(())
 }
 
 #[tokio::test]

@@ -9,12 +9,14 @@
 //!   `compact_lock`, followed by atomic WAL rewrite on log purge so disk usage stays bounded.
 
 use crate::raft::{EmqxRaftNode, EmqxTypeConfig};
+use bincode::Options;
 use openraft::{Entry, LogId, SnapshotMeta, Vote};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -23,7 +25,8 @@ const WAL_MAGIC: [u8; 4] = *b"ORWL";
 const SNAP_MAGIC: [u8; 4] = *b"ORSN";
 const FORMAT_VERSION: u8 = 2;
 const MAX_WAL_RECORD_BYTES: usize = 64 * 1024 * 1024;
-const MAX_SNAPSHOT_BYTES: usize = 256 * 1024 * 1024;
+pub(crate) const MAX_SNAPSHOT_BYTES: usize = 256 * 1024 * 1024;
+const WAL_HEADER_BYTES: u64 = 12;
 
 /// Durable OpenRaft hard state written atomically to `raft.hardstate`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,8 +50,9 @@ pub struct StoredSnapshot {
 
 /// Framed WAL record capturing OpenRaft log appends, conflict truncations, and log purges.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-enum WalRecord {
-    Append(Vec<Entry<EmqxTypeConfig>>),
+enum WalRecord<'a> {
+    // Borrow the caller's batch so even rejected appends need no deep copy.
+    Append(Cow<'a, [Entry<EmqxTypeConfig>]>),
     Truncate { from_index: u64 },
     Purge { upto: LogId<u64> },
 }
@@ -228,9 +232,8 @@ impl RaftStorage {
     pub fn save_hard_state(&self, hs: &RaftHardState) -> io::Result<()> {
         self.check_write_fault()?;
         let _guard = self.hardstate_lock.lock();
-        let payload =
-            bincode::serialize(hs).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let framed = encode_versioned_frame(HARDSTATE_MAGIC, &payload);
+        let payload = serialize_bounded(hs, MAX_WAL_RECORD_BYTES)?;
+        let framed = encode_versioned_frame(HARDSTATE_MAGIC, &payload, MAX_WAL_RECORD_BYTES)?;
         let tmp = self.dir.join("raft.hardstate.tmp");
         write_atomic_file(&tmp, &self.hardstate_path, &framed, self.fsync)?;
         if let Some(v) = hs.vote {
@@ -245,7 +248,7 @@ impl RaftStorage {
         if entries.is_empty() {
             return Ok(());
         }
-        self.write_wal_record(&WalRecord::Append(entries.to_vec()))
+        self.write_wal_record(&WalRecord::Append(Cow::Borrowed(entries)))
     }
 
     /// Record a conflict truncation deleting all log entries with `index >= from_index`.
@@ -257,9 +260,11 @@ impl RaftStorage {
     pub fn save_snapshot(&self, snapshot: &StoredSnapshot) -> io::Result<()> {
         self.check_write_fault()?;
         let _compact_guard = self.compact_lock.lock();
-        let payload = bincode::serialize(snapshot)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let framed = encode_versioned_frame(SNAP_MAGIC, &payload);
+        if snapshot.data.len() > MAX_SNAPSHOT_BYTES {
+            return Err(invalid_data("Raft snapshot exceeds size limit"));
+        }
+        let payload = serialize_bounded(snapshot, MAX_SNAPSHOT_BYTES)?;
+        let framed = encode_versioned_frame(SNAP_MAGIC, &payload, MAX_SNAPSHOT_BYTES)?;
         let tmp = self.dir.join("raft.snap.tmp");
         write_atomic_file(&tmp, &self.snap_path, &framed, self.fsync)?;
         let idx = snapshot.meta.last_log_id.map(|id| id.index).unwrap_or(0);
@@ -269,29 +274,29 @@ impl RaftStorage {
 
     /// Atomically rewrite `raft.wal` after an OpenRaft log purge, keeping only `remaining_entries`
     /// strictly after `upto.index` plus a durable `Purge` marker.
-    pub fn purge_wal(
+    pub fn purge_wal<'a>(
         &self,
         upto: LogId<u64>,
-        remaining_entries: &[Entry<EmqxTypeConfig>],
+        remaining_entries: impl IntoIterator<Item = &'a Entry<EmqxTypeConfig>>,
+    ) -> io::Result<()> {
+        self.purge_wal_with_limit(upto, remaining_entries, MAX_WAL_RECORD_BYTES)
+    }
+
+    fn purge_wal_with_limit<'a>(
+        &self,
+        upto: LogId<u64>,
+        remaining_entries: impl IntoIterator<Item = &'a Entry<EmqxTypeConfig>>,
+        max_record_bytes: usize,
     ) -> io::Result<()> {
         self.check_write_fault()?;
         let _compact_guard = self.compact_lock.lock();
 
-        let mut new_wal_bytes = Vec::new();
-        let purge_payload = bincode::serialize(&WalRecord::Purge { upto })
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        new_wal_bytes.extend_from_slice(&encode_wal_frame(&purge_payload));
-
-        let tail: Vec<Entry<EmqxTypeConfig>> = remaining_entries
-            .iter()
-            .filter(|e| e.log_id.index > upto.index)
-            .cloned()
-            .collect();
-        if !tail.is_empty() {
-            let payload = bincode::serialize(&WalRecord::Append(tail))
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            new_wal_bytes.extend_from_slice(&encode_wal_frame(&payload));
-        }
+        let purge_payload = serialize_bounded(&WalRecord::Purge { upto }, max_record_bytes)?;
+        let mut new_wal_bytes = encode_wal_frame(&purge_payload)?;
+        let tail = remaining_entries
+            .into_iter()
+            .filter(|e| e.log_id.index > upto.index);
+        encode_chunked_append_frames(tail, max_record_bytes, &mut new_wal_bytes)?;
 
         let mut wal_guard = self.wal_lock.lock();
         wal_guard.file = None;
@@ -309,11 +314,10 @@ impl RaftStorage {
         Ok(())
     }
 
-    fn write_wal_record(&self, rec: &WalRecord) -> io::Result<()> {
+    fn write_wal_record(&self, rec: &WalRecord<'_>) -> io::Result<()> {
         self.check_write_fault()?;
-        let payload =
-            bincode::serialize(rec).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let encoded = encode_wal_frame(&payload);
+        let payload = serialize_bounded(rec, MAX_WAL_RECORD_BYTES)?;
+        let encoded = encode_wal_frame(&payload)?;
 
         let mut wal_guard = self.wal_lock.lock();
         if wal_guard.file.is_none() {
@@ -344,7 +348,7 @@ impl RaftStorage {
         if !self.hardstate_path.exists() {
             return Ok(None);
         }
-        let data = fs::read(&self.hardstate_path)?;
+        let data = read_versioned_file(&self.hardstate_path, MAX_WAL_RECORD_BYTES)?;
         if data.is_empty() {
             return Ok(None);
         }
@@ -358,7 +362,7 @@ impl RaftStorage {
         if !self.snap_path.exists() {
             return Ok(None);
         }
-        let data = fs::read(&self.snap_path)?;
+        let data = read_versioned_file(&self.snap_path, MAX_SNAPSHOT_BYTES)?;
         if data.is_empty() {
             return Ok(None);
         }
@@ -377,16 +381,16 @@ impl RaftStorage {
                 truncated_tail_bytes: 0,
             });
         }
-        let mut f = File::open(&self.wal_path)?;
-        let mut data = Vec::new();
-        f.read_to_end(&mut data)?;
-
-        let total_len = data.len();
-        let mut offset = 0usize;
+        let file = File::open(&self.wal_path)?;
+        let total_len = file.metadata()?.len();
+        let mut reader = BufReader::new(file);
+        let mut offset = 0;
         let mut purged = initial_purged;
         let mut entries: BTreeMap<u64, Entry<EmqxTypeConfig>> = BTreeMap::new();
 
-        while let Some((rec, next_offset)) = decode_next_wal_record(&data, offset) {
+        while let WalDecodeStep::Record(rec, next_offset) =
+            decode_next_wal_record(&mut reader, offset, total_len)?
+        {
             match rec {
                 WalRecord::Truncate { from_index } => {
                     entries.split_off(&from_index);
@@ -398,7 +402,7 @@ impl RaftStorage {
                     entries.retain(|&idx, _| idx > upto.index);
                 }
                 WalRecord::Append(batch) => {
-                    for e in batch {
+                    for e in batch.into_owned() {
                         if purged.is_some_and(|p| e.log_id.index <= p.index) {
                             continue;
                         }
@@ -412,54 +416,138 @@ impl RaftStorage {
         Ok(RecoveredWal {
             entries,
             last_purged_log_id: purged,
-            valid_len: offset as u64,
-            truncated_tail_bytes: (total_len - offset) as u64,
+            valid_len: offset,
+            truncated_tail_bytes: total_len - offset,
         })
     }
 }
 
-fn decode_next_wal_record(data: &[u8], offset: usize) -> Option<(WalRecord, usize)> {
-    let total_len = data.len();
-    if total_len.saturating_sub(offset) < 12 || data[offset..offset + 4] != WAL_MAGIC {
-        return None;
-    }
-    let len = u32::from_be_bytes([
-        data[offset + 4],
-        data[offset + 5],
-        data[offset + 6],
-        data[offset + 7],
-    ]) as usize;
-    let expected_crc = u32::from_be_bytes([
-        data[offset + 8],
-        data[offset + 9],
-        data[offset + 10],
-        data[offset + 11],
-    ]);
-    if len == 0 || len > MAX_WAL_RECORD_BYTES {
-        return None;
-    }
-    let payload_end = offset.checked_add(12)?.checked_add(len)?;
-    if payload_end > total_len {
-        return None;
-    }
-    let payload = &data[offset + 12..payload_end];
-    if crc32fast::hash(payload) != expected_crc {
-        return None;
-    }
-    let rec = bincode::deserialize::<WalRecord>(payload).ok()?;
-    Some((rec, payload_end))
+fn invalid_data(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error)
 }
 
-fn encode_versioned_frame(magic: [u8; 4], payload: &[u8]) -> Vec<u8> {
+fn serialize_bounded(value: &impl Serialize, max_bytes: usize) -> io::Result<Vec<u8>> {
+    // Preserve bincode::serialize's fixed-width format and check size before allocating.
+    bincode::options()
+        .with_fixint_encoding()
+        .with_limit(max_bytes as u64)
+        .serialize(value)
+        .map_err(invalid_data)
+}
+
+fn encode_chunked_append_frames<'a>(
+    entries: impl Iterator<Item = &'a Entry<EmqxTypeConfig>>,
+    max_record_bytes: usize,
+    output: &mut Vec<u8>,
+) -> io::Result<()> {
+    // With fixed-width bincode the discriminant and vector count have constant size.
+    let overhead =
+        bincode::serialized_size(&WalRecord::Append(Cow::Borrowed(&[]))).map_err(invalid_data)?;
+    let capacity = (max_record_bytes as u64)
+        .checked_sub(overhead)
+        .ok_or_else(|| invalid_data("WAL limit smaller than Append header"))?;
+    let mut batch = Vec::new();
+    let mut remaining = capacity;
+    let mut flush = |batch| -> io::Result<()> {
+        let payload = serialize_bounded(&WalRecord::Append(Cow::Owned(batch)), max_record_bytes)?;
+        output.extend(encode_wal_frame(&payload)?);
+        Ok(())
+    };
+    for entry in entries {
+        let size = bincode::serialized_size(entry).map_err(invalid_data)?;
+        if size > capacity {
+            return Err(invalid_data("single Raft entry exceeds WAL record limit"));
+        }
+        if size > remaining {
+            flush(std::mem::take(&mut batch))?;
+            remaining = capacity;
+        }
+        batch.push(entry.clone());
+        remaining -= size;
+    }
+    if !batch.is_empty() {
+        flush(batch)?;
+    }
+    Ok(())
+}
+
+enum WalDecodeStep {
+    Record(WalRecord<'static>, u64),
+    TornTail,
+}
+
+// Fatal errors propagate to recover() without opening the WAL for truncation.
+fn decode_next_wal_record(
+    reader: &mut impl Read,
+    offset: u64,
+    total_len: u64,
+) -> io::Result<WalDecodeStep> {
+    if total_len.saturating_sub(offset) < WAL_HEADER_BYTES {
+        return Ok(WalDecodeStep::TornTail);
+    }
+    let (mut magic, mut len, mut crc) = ([0; 4], [0; 4], [0; 4]);
+    reader.read_exact(&mut magic)?;
+    reader.read_exact(&mut len)?;
+    reader.read_exact(&mut crc)?;
+    if magic != WAL_MAGIC {
+        return Err(invalid_data("invalid Raft WAL magic"));
+    }
+    let len = u32::from_be_bytes(len);
+    let Some(end) = offset
+        .checked_add(WAL_HEADER_BYTES)
+        .and_then(|start| start.checked_add(u64::from(len)))
+        .filter(|&end| end <= total_len)
+    else {
+        return Ok(WalDecodeStep::TornTail);
+    };
+    if len == 0 || len as usize > MAX_WAL_RECORD_BYTES {
+        return Err(invalid_data(format!(
+            "invalid Raft WAL record length {len} at {offset}"
+        )));
+    }
+    let mut payload = vec![0; len as usize];
+    reader.read_exact(&mut payload)?;
+    if crc32fast::hash(&payload) != u32::from_be_bytes(crc) {
+        if total_len - end < WAL_HEADER_BYTES {
+            return Ok(WalDecodeStep::TornTail);
+        }
+        return Err(invalid_data("Raft WAL CRC32 mismatch before end of log"));
+    }
+    let rec = bincode::deserialize(&payload).map_err(invalid_data)?;
+    Ok(WalDecodeStep::Record(rec, end))
+}
+
+fn checked_payload_len(payload: &[u8], max_bytes: usize) -> io::Result<u32> {
+    if payload.is_empty() || payload.len() > max_bytes {
+        return Err(invalid_data(format!(
+            "invalid Raft payload length {}",
+            payload.len()
+        )));
+    }
+    u32::try_from(payload.len()).map_err(invalid_data)
+}
+
+fn encode_versioned_frame(magic: [u8; 4], payload: &[u8], max_bytes: usize) -> io::Result<Vec<u8>> {
+    let len = checked_payload_len(payload, max_bytes)?;
     let crc = crc32fast::hash(payload);
-    let len = payload.len() as u32;
     let mut out = Vec::with_capacity(13 + payload.len());
     out.extend_from_slice(&magic);
     out.push(FORMAT_VERSION);
     out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(&crc.to_be_bytes());
     out.extend_from_slice(payload);
-    out
+    Ok(out)
+}
+
+fn read_versioned_file(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    if len > max_bytes as u64 + 13 {
+        return Err(invalid_data("Raft frame exceeds size limit"));
+    }
+    let mut data = vec![0; len as usize];
+    file.read_exact(&mut data)?;
+    Ok(data)
 }
 
 fn decode_versioned_frame(
@@ -491,15 +579,15 @@ fn decode_versioned_frame(
     Ok(payload)
 }
 
-fn encode_wal_frame(payload: &[u8]) -> Vec<u8> {
+fn encode_wal_frame(payload: &[u8]) -> io::Result<Vec<u8>> {
+    let len = checked_payload_len(payload, MAX_WAL_RECORD_BYTES)?;
     let crc = crc32fast::hash(payload);
-    let len = payload.len() as u32;
     let mut out = Vec::with_capacity(12 + payload.len());
     out.extend_from_slice(&WAL_MAGIC);
     out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(&crc.to_be_bytes());
     out.extend_from_slice(payload);
-    out
+    Ok(out)
 }
 
 fn reconcile_versioned_tmp<T: for<'de> Deserialize<'de>>(
@@ -515,7 +603,7 @@ fn reconcile_versioned_tmp<T: for<'de> Deserialize<'de>>(
         let _ = fs::remove_file(tmp_path);
         return Ok(());
     }
-    if let Ok(bytes) = fs::read(tmp_path) {
+    if let Ok(bytes) = read_versioned_file(tmp_path, max_bytes) {
         if let Ok(payload) = decode_versioned_frame(&bytes, expected_magic, max_bytes) {
             if bincode::deserialize::<T>(payload).is_ok() {
                 tracing::info!(
