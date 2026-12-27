@@ -348,7 +348,11 @@ impl ClusterEngine {
                 seeds: config.seeds.clone(),
             });
 
-        let cluster_links = ClusterLinkManager::new(config.node_id.clone());
+        let cluster_links = ClusterLinkManager::new(if options.cluster_name.is_empty() {
+            config.node_id.clone()
+        } else {
+            options.cluster_name.clone()
+        });
         Arc::new_cyclic(|weak| Self {
             config,
             options,

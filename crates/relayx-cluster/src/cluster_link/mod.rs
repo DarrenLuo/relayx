@@ -20,9 +20,9 @@ pub use buffer::{LinkSpillBuffer, DEFAULT_MAX_BUFFER_MESSAGES};
 pub use config::{
     is_inbound_loop, next_backoff_ms, stamp_cluster_hop, topic_matches_any,
     topic_matches_link_pattern, would_loop_to_target, ClusterLinkConfig, ClusterLinkMetrics,
-    ClusterLinkMetricsView, ClusterLinkView, CLUSTER_HOPS_PROP, DEFAULT_MAX_CLUSTER_HOPS,
-    DEFAULT_RECONNECT_MS, DEFAULT_SESSION_EXPIRY_INTERVAL, MAX_RECONNECT_BACKOFF_MS,
-    ORIGIN_CLUSTER_PROP,
+    ClusterLinkMetricsView, ClusterLinkView, CLUSTER_HOPS_PROP, CLUSTER_HOP_COUNT_PROP,
+    DEFAULT_MAX_CLUSTER_HOPS, DEFAULT_RECONNECT_MS, DEFAULT_SESSION_EXPIRY_INTERVAL,
+    MAX_RECONNECT_BACKOFF_MS, ORIGIN_CLUSTER_PROP,
 };
 
 use crate::error::ClusterError;
@@ -33,7 +33,8 @@ use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
 use runner::{run_link_loop, RunnerContext};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, LazyLock};
+use std::time::Duration;
 use tokio::sync::watch;
 
 /// Callback invoked when a remote Cluster Link receives a non-loop MQTT message.
@@ -42,17 +43,29 @@ pub trait ClusterLinkCallback: Send + Sync {
     fn on_link_message(&self, link_name: &str, msg: ForwardedMessage);
 }
 
+// The public lifecycle API is synchronous, including on current-thread Tokio
+// callers. Keep runner I/O on a shared executor that can finish during a stop.
+static LINK_RUNTIME: LazyLock<std::io::Result<tokio::runtime::Runtime>> = LazyLock::new(|| {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("relayx-cluster-link")
+        .enable_all()
+        .build()
+});
+
 struct ActiveLink {
     config: ClusterLinkConfig,
     metrics: Arc<ClusterLinkMetrics>,
     buffer: Arc<LinkSpillBuffer>,
     shutdown_tx: watch::Sender<bool>,
+    stopped: parking_lot::Mutex<mpsc::Receiver<()>>,
 }
 
 /// Manages outbound/inbound Multi-Cluster Links for one local cluster.
 pub struct ClusterLinkManager {
     local_cluster: String,
     link_count: AtomicUsize,
+    lifecycle: parking_lot::Mutex<()>,
     links: DashMap<String, Arc<ActiveLink>, RandomState>,
     callback: Arc<parking_lot::RwLock<Option<Arc<dyn ClusterLinkCallback>>>>,
 }
@@ -63,6 +76,7 @@ impl ClusterLinkManager {
         Arc::new(Self {
             local_cluster: local_cluster_name.into(),
             link_count: AtomicUsize::new(0),
+            lifecycle: parking_lot::Mutex::new(()),
             links: DashMap::with_hasher(RandomState::new()),
             callback: Arc::new(parking_lot::RwLock::new(None)),
         })
@@ -96,13 +110,30 @@ impl ClusterLinkManager {
     /// Fails with [`ClusterError::InvalidConfig`] on malformed settings, [`ClusterError::LinkAlreadyExists`]
     /// on duplicate names, or [`ClusterError::Io`] if optional TLS certificates or buffer directory fail.
     pub fn add_link(&self, cfg: ClusterLinkConfig) -> Result<(), ClusterError> {
+        let tls = Self::prepare(&cfg)?;
+        let _guard = self.lifecycle.lock();
+        self.start_locked(cfg, tls)
+    }
+
+    fn prepare(cfg: &ClusterLinkConfig) -> Result<Option<Arc<ClusterTlsContext>>, ClusterError> {
         cfg.validate()?;
+        let tls = cfg
+            .tls
+            .as_ref()
+            .map(ClusterTlsContext::from_config)
+            .transpose()?;
+        Ok(tls.map(Arc::new))
+    }
 
-        let tls = match &cfg.tls {
-            Some(tls_cfg) => Some(Arc::new(ClusterTlsContext::from_config(tls_cfg)?)),
-            None => None,
-        };
-
+    fn start_locked(
+        &self,
+        cfg: ClusterLinkConfig,
+        tls: Option<Arc<ClusterTlsContext>>,
+    ) -> Result<(), ClusterError> {
+        let runtime = LINK_RUNTIME
+            .as_ref()
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let (done, stopped) = mpsc::channel();
         let metrics = Arc::new(ClusterLinkMetrics::default());
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -121,6 +152,7 @@ impl ClusterLinkManager {
                     metrics: Arc::clone(&metrics),
                     buffer: Arc::clone(&buffer),
                     shutdown_tx,
+                    stopped: parking_lot::Mutex::new(stopped),
                 });
                 slot.insert(entry);
                 self.link_count.fetch_add(1, Ordering::Release);
@@ -136,39 +168,54 @@ impl ClusterLinkManager {
             buffer,
             callback_slot: Arc::clone(&self.callback),
         });
-        tokio::spawn(run_link_loop(runner_ctx, shutdown_rx));
+        runtime.spawn(async move {
+            run_link_loop(runner_ctx, shutdown_rx).await;
+            // The runner future (including its buffer and socket) has been dropped.
+            let _ = done.send(());
+        });
         Ok(())
     }
 
     /// Stop and remove a registered Cluster Link by name.
     pub fn remove_link(&self, name: &str) -> Result<(), ClusterError> {
-        let Some((_, link)) = self.links.remove(name) else {
-            return Err(ClusterError::LinkNotFound(name.to_string()));
-        };
-        self.link_count.fetch_sub(1, Ordering::Release);
+        let _guard = self.lifecycle.lock();
+        self.stop_locked(name)
+    }
+
+    fn stop_locked(&self, name: &str) -> Result<(), ClusterError> {
+        // Never hold a map guard while waiting: inbound callbacks may publish.
+        let link = self
+            .links
+            .get(name)
+            .map(|e| Arc::clone(e.value()))
+            .ok_or_else(|| ClusterError::LinkNotFound(name.to_owned()))?;
         let _ = link.shutdown_tx.send(true);
+        if let Err(mpsc::RecvTimeoutError::Timeout) =
+            link.stopped.lock().recv_timeout(Duration::from_secs(3))
+        {
+            // Keep the name reserved until a later stop observes completion.
+            return Err(ClusterError::Timeout(format!(
+                "stopping cluster link {name}"
+            )));
+        }
         link.metrics.connected.store(false, Ordering::Release);
+        self.links.remove(name);
+        self.link_count.fetch_sub(1, Ordering::Release);
         Ok(())
     }
 
-    /// Replace an existing Cluster Link configuration cleanly (validates before removing old link).
+    /// Validate first, then wait for the old WAL owner to exit before reopening it.
     pub fn update_link(&self, cfg: ClusterLinkConfig) -> Result<(), ClusterError> {
-        cfg.validate()?;
-        if !self.links.contains_key(&cfg.name) {
-            return Err(ClusterError::LinkNotFound(cfg.name));
-        }
-        if let Some(ref tls_cfg) = cfg.tls {
-            let _ = ClusterTlsContext::from_config(tls_cfg)?;
-        }
-        self.remove_link(&cfg.name)?;
-        self.add_link(cfg)
+        let tls = Self::prepare(&cfg)?;
+        let _guard = self.lifecycle.lock();
+        self.stop_locked(&cfg.name)?;
+        self.start_locked(cfg, tls)
     }
 
     /// Forward a locally published message to all matching remote Cluster Links.
     ///
     /// Messages are enqueued into each matching link's FIFO [`LinkSpillBuffer`] so publishes
-    /// survive temporary remote disconnects. Never blocks; increments `metrics.dropped` only
-    /// when a link's persistent buffer reaches `max_buffer_messages`.
+    /// survive temporary remote disconnects. Disk-backed links sync before acceptance.
     pub fn forward_publish(&self, msg: &ForwardedMessage) -> usize {
         if !self.has_links() {
             return 0;
@@ -180,7 +227,9 @@ impl ClusterLinkManager {
             if !topic_matches_any(&link.config.topics, &msg.topic) {
                 continue;
             }
-            if would_loop_to_target(msg, &link.config.name) {
+            if is_inbound_loop(msg, &self.local_cluster)
+                || would_loop_to_target(msg, link.config.target_cluster())
+            {
                 link.metrics.loop_prevented.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
@@ -249,9 +298,12 @@ impl ClusterLinkManager {
 
     /// Gracefully stop and remove all active Cluster Links.
     pub fn stop_all(&self) {
+        let _guard = self.lifecycle.lock();
         let names: Vec<String> = self.links.iter().map(|e| e.key().clone()).collect();
         for name in names {
-            let _ = self.remove_link(&name);
+            if let Err(err) = self.stop_locked(&name) {
+                tracing::error!(%err, "Cluster Link shutdown failed");
+            }
         }
     }
 }

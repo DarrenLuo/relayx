@@ -8,6 +8,7 @@ use crate::discovery::discover_peer_addrs;
 use crate::protocol::{ClusterFrame, LegacyHelloFrame, NodeInfo, NodeRole};
 use crate::raft::{ClusterMember, RaftCommand};
 use crate::tls::ClusterStream;
+use bincode::Options;
 use std::io;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -201,13 +202,19 @@ pub(in super::super) async fn write_frame<W: AsyncWriteExt + Unpin>(
     w: &mut W,
     frame: &ClusterFrame,
 ) -> io::Result<()> {
-    let payload =
-        bincode::serialize(frame).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let len = payload.len() as u32;
-    let mut buf = Vec::with_capacity(4 + payload.len());
-    buf.extend_from_slice(&len.to_be_bytes());
-    buf.extend_from_slice(&payload);
-    w.write_all(&buf).await
+    // Match bincode::serialize's fixed integers. Size checking happens before
+    // payload allocation and before any part of the header hits the socket.
+    let payload = bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .with_limit(MAX_CLUSTER_FRAME_SIZE as u64)
+        .serialize(frame)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        w.write_all(&(payload.len() as u32).to_be_bytes()).await?;
+        w.write_all(&payload).await
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "cluster frame write timeout"))?
 }
 
 pub(in super::super) async fn read_frame<R: AsyncReadExt + Unpin>(
@@ -230,4 +237,18 @@ pub(in super::super) async fn read_frame<R: AsyncReadExt + Unpin>(
             .map(ClusterFrame::from)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, primary_err)),
     }
+}
+
+#[tokio::test]
+async fn oversized_write_never_emits_a_length_header() {
+    let mut wire = Vec::new();
+    let frame = ClusterFrame::DataChannelHello {
+        node_id: "x".repeat(MAX_CLUSTER_FRAME_SIZE),
+        link_id: 1,
+        channel_id: 0,
+        total_channels: 1,
+    };
+    let err = write_frame(&mut wire, &frame).await.unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(wire.is_empty());
 }

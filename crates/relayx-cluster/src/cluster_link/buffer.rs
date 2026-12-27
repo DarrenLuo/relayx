@@ -2,8 +2,9 @@
 //!
 //! Buffers outbound cross-cluster messages in a bounded in-memory ring backed by an optional
 //! CRC32-verified append-only disk WAL so publishes are preserved in strict FIFO order while a
-//! remote cluster is offline or restarting, without ever blocking the local MQTT publish path:
+//! remote cluster is offline or restarting:
 //! - Record format on disk: `[u32 BE payload_len][u32 BE crc32][bincode ForwardedMessage]`
+//! - A zero-length record with a fixed CRC commits one FIFO head after MQTT settlement.
 //! - Torn trailing records from abrupt crashes are truncated cleanly during open.
 //! - Once all buffered messages are drained after reconnect, the WAL file is truncated to 0 bytes.
 //! - Zero-lost-wakeup async notification via `Notify::notified()` enabled before empty checks.
@@ -30,6 +31,7 @@ struct BufferInner {
     file: Option<File>,
     wal_path: Option<PathBuf>,
     wal_records: usize,
+    wal_healthy: bool,
 }
 
 /// Bounded in-memory + optional CRC32 disk-backed FIFO outbound buffer for a Cluster Link.
@@ -48,7 +50,7 @@ impl LinkSpillBuffer {
         let cap = max_messages.max(1);
         let (queue, file, wal_path, wal_records) = match buffer_dir {
             Some(dir) => {
-                let (q, f, p, n) = open_and_recover_wal(dir, link_name, cap)?;
+                let (q, f, p, n) = open_and_recover_wal(dir, link_name)?;
                 (q, Some(f), Some(p), n)
             }
             None => (VecDeque::new(), None, None, 0),
@@ -60,19 +62,21 @@ impl LinkSpillBuffer {
                 file,
                 wal_path,
                 wal_records,
+                wal_healthy: true,
             }),
             notify: Notify::new(),
         }))
     }
 
-    /// Enqueue a message without blocking. Returns `false` if the buffer is at capacity or fails to serialize.
+    /// Enqueue only after any configured WAL has durably accepted the message.
     pub fn push(&self, msg: ForwardedMessage) -> bool {
         let mut guard = self.inner.lock();
         if guard.queue.len() >= guard.max_messages {
             return false;
         }
-        if let Some(ref mut file) = guard.file {
-            if append_wal_record(file, &msg).is_err() {
+        if guard.wal_path.is_some() {
+            if let Err(err) = guard.persist(|file| append_wal_record(file, &msg)) {
+                tracing::error!(%err, "Cluster Link WAL append failed");
                 return false;
             }
             guard.wal_records += 1;
@@ -83,26 +87,53 @@ impl LinkSpillBuffer {
         true
     }
 
-    /// Peek at the next message to transmit without removing it (enables at-least-once retry on socket drop).
+    /// Peek at the oldest uncommitted message.
     pub fn peek(&self) -> Option<ForwardedMessage> {
-        self.inner.lock().queue.front().cloned()
+        self.peek_at(0)
     }
 
-    /// Remove the front message after it has been flushed to the remote link;
-    /// truncates or compacts the WAL to keep disk usage strictly bounded.
-    pub fn pop_committed(&self) {
+    pub(super) fn peek_at(&self, offset: usize) -> Option<ForwardedMessage> {
+        self.inner.lock().queue.get(offset).cloned()
+    }
+
+    /// Persist the FIFO commit before forgetting the head. A failed commit is replayable.
+    pub fn pop_committed(&self) -> bool {
         let mut guard = self.inner.lock();
-        let _ = guard.queue.pop_front();
-        if guard.queue.is_empty() && guard.wal_records > 0 {
-            if let Some(ref mut file) = guard.file {
-                let _ = truncate_wal_empty(file);
+        let remaining = guard.queue.len();
+        if remaining == 0 {
+            return false;
+        }
+        if guard.wal_path.is_some() {
+            let result = guard.persist(|file| {
+                if remaining == 1 {
+                    truncate_wal_empty(file)
+                } else {
+                    file.write_all(&commit_marker())
+                }
+            });
+            if let Err(err) = result {
+                tracing::error!(%err, "Cluster Link WAL commit failed");
+                return false;
             }
+        }
+        guard.queue.pop_front();
+        if guard.queue.is_empty() {
             guard.wal_records = 0;
         } else if guard.wal_records >= guard.max_messages.saturating_mul(2)
             && guard.wal_records > guard.queue.len().saturating_mul(2)
         {
-            compact_wal_inner(&mut guard);
+            // The commit is already durable. Refuse new writes until compaction recovers.
+            if let Err(err) = compact_wal_inner(&mut guard) {
+                guard.wal_healthy = false;
+                tracing::error!(%err, "Cluster Link WAL compaction failed");
+            }
         }
+        true
+    }
+
+    /// Whether the configured WAL accepted its last persistence operation.
+    pub fn wal_healthy(&self) -> bool {
+        self.inner.lock().wal_healthy
     }
 
     /// Current number of buffered messages awaiting transmission.
@@ -122,14 +153,43 @@ impl LinkSpillBuffer {
 
     /// Wait asynchronously until at least one buffered message is available (zero lost wakeups).
     pub async fn wait_for_item(&self) {
-        let notified = self.notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        if !self.is_empty() {
-            return;
-        }
-        notified.await;
+        self.wait_for_offset(0).await;
     }
+
+    pub(super) async fn wait_for_offset(&self, offset: usize) {
+        loop {
+            let notified = self.notify.notified();
+            if self.len() > offset {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+impl BufferInner {
+    fn persist(&mut self, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+        if !self.wal_healthy {
+            // Rebuild from the last accepted queue, discarding any partial append.
+            compact_wal_inner(self)?;
+        }
+        self.wal_healthy = false;
+        let file = self
+            .file
+            .as_mut()
+            .ok_or_else(|| io::Error::other("missing WAL handle"))?;
+        write(file)?;
+        file.flush()?;
+        file.sync_data()?;
+        self.wal_healthy = true;
+        Ok(())
+    }
+}
+
+fn commit_marker() -> [u8; 8] {
+    let mut marker = [0; 8];
+    marker[4..].copy_from_slice(&crc32fast::hash(b"relayx-link-commit").to_be_bytes());
+    marker
 }
 
 fn sanitize_link_filename(link_name: &str) -> String {
@@ -154,13 +214,12 @@ fn wal_path_for(dir: &Path, link_name: &str) -> PathBuf {
 fn open_and_recover_wal(
     dir: &Path,
     link_name: &str,
-    cap: usize,
 ) -> io::Result<(VecDeque<ForwardedMessage>, File, PathBuf, usize)> {
     std::fs::create_dir_all(dir)?;
     let path = wal_path_for(dir, link_name);
     let tmp_path = path.with_extension("wal.tmp");
     if !path.exists() && tmp_path.exists() {
-        let _ = std::fs::rename(&tmp_path, &path);
+        std::fs::rename(&tmp_path, &path)?;
     }
     let mut file = OpenOptions::new()
         .read(true)
@@ -169,60 +228,47 @@ fn open_and_recover_wal(
         .truncate(false)
         .open(&path)?;
 
-    let (queue, valid_offset, record_count) = scan_valid_wal_records(&mut file, cap)?;
+    let (queue, valid_offset, record_count) = scan_valid_wal_records(&mut file)?;
     file.set_len(valid_offset)?;
     file.seek(SeekFrom::End(0))?;
     Ok((queue, file, path, record_count))
 }
 
-fn compact_wal_inner(guard: &mut BufferInner) {
-    let Some(path) = guard.wal_path.clone() else {
-        return;
-    };
-    let tmp_path = path.with_extension("wal.tmp");
-    let Ok(mut tmp) = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&tmp_path)
-    else {
-        return;
-    };
-    for msg in &guard.queue {
-        if append_wal_record(&mut tmp, msg).is_err() {
-            let _ = std::fs::remove_file(&tmp_path);
-            return;
-        }
-    }
-    if tmp.sync_data().is_err() {
-        let _ = std::fs::remove_file(&tmp_path);
-        return;
-    }
-    drop(tmp);
-    // Close active handle before replacing file (required on Windows); preserve `.wal.tmp` on rename
-    // failure so `open_and_recover_wal` can still promote the intact compacted backup on restart.
-    let _prev = guard.file.take();
-    let _ = std::fs::remove_file(&path);
-    if std::fs::rename(&tmp_path, &path).is_err() {
-        return;
-    }
-    if let Ok(mut reopened) = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&path)
-    {
-        let _ = reopened.seek(SeekFrom::End(0));
-        guard.file = Some(reopened);
-        guard.wal_records = guard.queue.len();
-    }
+fn reopen_wal(path: &Path) -> io::Result<File> {
+    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+    file.seek(SeekFrom::End(0))?;
+    Ok(file)
 }
 
-fn scan_valid_wal_records(
-    file: &mut File,
-    cap: usize,
-) -> io::Result<(VecDeque<ForwardedMessage>, u64, usize)> {
+fn compact_wal_inner(guard: &mut BufferInner) -> io::Result<()> {
+    let path = guard
+        .wal_path
+        .as_ref()
+        .ok_or_else(|| io::Error::other("missing WAL path"))?;
+    let tmp_path = path.with_extension("wal.tmp");
+    let mut tmp = File::create(&tmp_path)?;
+    for msg in &guard.queue {
+        append_wal_record(&mut tmp, msg)?;
+    }
+    tmp.flush()?;
+    tmp.sync_data()?;
+    drop(tmp);
+    // Close both handles for Windows, but never unlink the live WAL. A failed
+    // replacement leaves the original path valid and eligible for recovery.
+    drop(guard.file.take());
+    let replace = std::fs::rename(&tmp_path, path);
+    guard.file = Some(reopen_wal(path)?);
+    replace?;
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        File::open(parent)?.sync_all()?;
+    }
+    guard.wal_records = guard.queue.len();
+    guard.wal_healthy = true;
+    Ok(())
+}
+
+fn scan_valid_wal_records(file: &mut File) -> io::Result<(VecDeque<ForwardedMessage>, u64, usize)> {
     file.seek(SeekFrom::Start(0))?;
     let mut queue = VecDeque::new();
     let mut valid_offset = 0u64;
@@ -237,6 +283,11 @@ fn scan_valid_wal_records(
         }
         let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
         let expected_crc = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
+        if header == commit_marker() && !queue.is_empty() {
+            queue.pop_front();
+            valid_offset += 8;
+            continue;
+        }
         if len == 0 || len > MAX_BUFFER_RECORD_BYTES {
             break;
         }
@@ -254,9 +305,7 @@ fn scan_valid_wal_records(
 
         valid_offset += 8 + len as u64;
         record_count += 1;
-        if queue.len() >= cap {
-            queue.pop_front();
-        }
+        // A lower capacity on restart must never evict recovered uncommitted messages.
         queue.push_back(msg);
     }
     Ok((queue, valid_offset, record_count))
@@ -299,12 +348,11 @@ fn append_wal_record(file: &mut File, msg: &ForwardedMessage) -> io::Result<()> 
     frame.extend_from_slice(&len.to_be_bytes());
     frame.extend_from_slice(&crc.to_be_bytes());
     frame.extend_from_slice(&payload);
-    file.write_all(&frame)?;
-    file.flush()
+    file.write_all(&frame)
 }
 
 fn truncate_wal_empty(file: &mut File) -> io::Result<()> {
     file.set_len(0)?;
     file.seek(SeekFrom::Start(0))?;
-    file.flush()
+    Ok(())
 }

@@ -72,18 +72,7 @@ impl ClusterEngine {
                             filter,
                             msg: msg.clone(),
                         };
-                        if msg.qos >= 1 {
-                            if let Err(mpsc::error::TrySendError::Full(f)) =
-                                link.ctrl_tx.try_send(frame)
-                            {
-                                let tx = link.ctrl_tx.clone();
-                                tokio::spawn(async move {
-                                    let _ = tx.send(f).await;
-                                });
-                            }
-                        } else {
-                            let _ = link.ctrl_tx.try_send(frame);
-                        }
+                        let _ = link.pool.enqueue_shared(frame);
                     }
                 }
             }
@@ -140,10 +129,8 @@ impl ClusterEngine {
                     filter,
                     msg: msg.clone(),
                 };
-                if msg.qos >= 1 {
-                    let _ = link.ctrl_tx.send(frame).await;
-                } else {
-                    let _ = link.ctrl_tx.try_send(frame);
+                if link.pool.enqueue_shared(frame) == EnqueueOutcome::Dropped {
+                    worst = EnqueueOutcome::Dropped;
                 }
             }
         }

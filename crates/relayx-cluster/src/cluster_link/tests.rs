@@ -621,7 +621,9 @@ async fn test_cluster_link_offline_buffer_replay_across_remote_restart() {
     let remote_v2 = MiniMqttCluster::start_on(remote_addr, Arc::clone(&mgr_remote)).await;
     wait_link_connected(&mgr_local, "remote-east", true).await;
     for _ in 0..80 {
-        if remote_v2.received_on_listener.lock().len() >= 5 {
+        if remote_v2.received_on_listener.lock().len() >= 5
+            && mgr_local.metrics("remote-east").unwrap().buffered == 0
+        {
             break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -657,4 +659,391 @@ async fn test_cluster_link_offline_buffer_replay_across_remote_restart() {
     mgr_local.stop_all();
     remote_v2.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn scripted_config(addr: SocketAddr) -> ClusterLinkConfig {
+    ClusterLinkConfig {
+        name: "wan".into(),
+        remote_cluster_name: Some("remote".into()),
+        remote_addr: addr.to_string(),
+        topics: vec!["events/#".into()],
+        client_id: "link-test".into(),
+        reconnect_ms: 50,
+        ..Default::default()
+    }
+}
+
+struct ScriptedPeer {
+    socket: tokio::net::TcpStream,
+    bytes: BytesMut,
+}
+
+impl ScriptedPeer {
+    async fn subscribe(listener: &TcpListener, resumed: bool) -> (Self, u16) {
+        let (socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut peer = Self {
+            socket,
+            bytes: BytesMut::new(),
+        };
+        assert!(matches!(peer.recv().await, Packet::Connect(_)));
+        peer.send(Packet::ConnAck(ConnAckPacket {
+            session_present: resumed,
+            reason_code: ReasonCode::Success,
+            properties: None,
+        }))
+        .await;
+        let Packet::Subscribe(sub) = peer.recv().await else {
+            panic!("expected SUBSCRIBE")
+        };
+        (peer, sub.packet_id)
+    }
+
+    async fn ready(listener: &TcpListener, resumed: bool) -> Self {
+        let (mut peer, id) = Self::subscribe(listener, resumed).await;
+        peer.suback(id).await;
+        peer
+    }
+
+    async fn suback(&mut self, packet_id: u16) {
+        self.send(Packet::SubAck(SubAckPacket {
+            packet_id,
+            return_codes: vec![ReasonCode::GrantedQoS2],
+            properties: None,
+        }))
+        .await;
+    }
+
+    async fn recv(&mut self) -> Packet {
+        let opts = DecodeOptions {
+            protocol_version: ProtocolVersion::V5,
+            max_packet_size: 1024 * 1024,
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(packet) = decode_packet(&mut self.bytes, opts).unwrap() {
+                    return packet;
+                }
+                assert_ne!(
+                    self.socket.read_buf(&mut self.bytes).await.unwrap(),
+                    0,
+                    "unexpected EOF"
+                );
+            }
+        })
+        .await
+        .expect("timed out waiting for runner")
+    }
+
+    async fn publish(&mut self) -> PublishPacket {
+        let Packet::Publish(msg) = self.recv().await else {
+            panic!("expected PUBLISH")
+        };
+        msg
+    }
+
+    async fn send(&mut self, packet: Packet) {
+        let mut bytes = BytesMut::new();
+        encode_packet(&packet, ProtocolVersion::V5, &mut bytes);
+        self.socket.write_all(&bytes).await.unwrap();
+    }
+
+    async fn puback(&mut self, packet_id: u16, reason_code: ReasonCode) {
+        self.send(Packet::PubAck(PubAckPacket {
+            packet_id,
+            reason_code,
+            properties: None,
+        }))
+        .await;
+    }
+}
+
+async fn wait_delivery(mgr: &ClusterLinkManager, sent: u64, buffered: u64, dropped: u64) {
+    for _ in 0..200 {
+        let view = mgr.metrics("wan").unwrap();
+        if (view.sent, view.buffered, view.dropped) == (sent, buffered, dropped) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("unexpected settlement {:?}", mgr.metrics("wan"));
+}
+
+#[tokio::test]
+async fn qos1_requires_suback_and_replays_unacked_publish_with_dup() {
+    let dir = fresh_link_buffer_dir("qos1");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mgr = ClusterLinkManager::new("local");
+    let mut cfg = scripted_config(listener.local_addr().unwrap());
+    cfg.buffer_dir = Some(dir.clone());
+    mgr.add_link(cfg).unwrap();
+    assert_eq!(mgr.forward_publish(&sample_msg("events/1", b"keep")), 1);
+    let (mut peer, sub) = ScriptedPeer::subscribe(&listener, false).await;
+    assert!(!mgr.metrics("wan").unwrap().connected);
+    assert!(tokio::time::timeout(Duration::from_millis(60), peer.recv())
+        .await
+        .is_err());
+    peer.suback(sub).await;
+    let first = peer.publish().await;
+    assert!(!first.dup);
+    let pid = first.packet_id.unwrap();
+    assert_ne!(pid, 0);
+    drop(peer);
+    let mut peer = ScriptedPeer::ready(&listener, true).await;
+    let replay = peer.publish().await;
+    assert!(replay.dup);
+    assert_eq!(replay.packet_id, Some(pid));
+    assert_eq!(replay.payload, first.payload);
+    wait_delivery(&mgr, 0, 1, 0).await;
+    peer.puback(pid, ReasonCode::Success).await;
+    wait_delivery(&mgr, 1, 0, 0).await;
+
+    assert_eq!(mgr.forward_publish(&sample_msg("events/2", b"deny")), 1);
+    let denied = peer.publish().await.packet_id.unwrap();
+    peer.puback(denied, ReasonCode::NotAuthorized).await;
+    wait_delivery(&mgr, 1, 0, 1).await;
+    mgr.stop_all();
+    assert!(LinkSpillBuffer::open("wan", 10, Some(&dir))
+        .unwrap()
+        .is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn qos2_waits_for_pubcomp_and_replays_pubrel_before_fifo_commit() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mgr = ClusterLinkManager::new("local");
+    mgr.add_link(scripted_config(listener.local_addr().unwrap()))
+        .unwrap();
+    let mut peer = ScriptedPeer::ready(&listener, false).await;
+    let mut msg = sample_msg("events/2", b"two");
+    msg.qos = 2;
+    assert_eq!(mgr.forward_publish(&msg), 1);
+    assert_eq!(mgr.forward_publish(&sample_msg("events/1", b"one")), 1);
+    let first = peer.publish().await;
+    let pid = first.packet_id.unwrap();
+    let later = peer.publish().await.packet_id.unwrap();
+    assert_ne!(pid, later);
+    peer.puback(pid, ReasonCode::Success).await; // wrong phase
+    peer.puback(later, ReasonCode::Success).await;
+    wait_delivery(&mgr, 1, 2, 0).await;
+    peer.send(Packet::PubRec(relayx_proto::PubRecPacket {
+        packet_id: pid,
+        reason_code: ReasonCode::Success,
+        properties: None,
+    }))
+    .await;
+    assert!(matches!(peer.recv().await, Packet::PubRel(rel) if rel.packet_id == pid));
+    wait_delivery(&mgr, 1, 2, 0).await;
+    drop(peer);
+    let mut peer = ScriptedPeer::ready(&listener, true).await;
+    assert!(matches!(peer.recv().await, Packet::PubRel(rel) if rel.packet_id == pid));
+    peer.send(Packet::PubComp(relayx_proto::PubCompPacket {
+        packet_id: pid,
+        reason_code: ReasonCode::Success,
+        properties: None,
+    }))
+    .await;
+    wait_delivery(&mgr, 2, 0, 0).await;
+    mgr.stop_all();
+}
+
+#[tokio::test]
+async fn inbound_qos2_duplicate_is_acked_once_per_publish_attempt_and_delivered_once() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mgr = ClusterLinkManager::new("local");
+    let callback = Arc::new(RecordingLinkCallback {
+        received: Mutex::new(Vec::new()),
+    });
+    mgr.set_inbound_callback(callback.clone());
+    mgr.add_link(scripted_config(listener.local_addr().unwrap()))
+        .unwrap();
+    let mut peer = ScriptedPeer::ready(&listener, false).await;
+    let mut msg = PublishPacket {
+        dup: false,
+        qos: relayx_proto::QoS::ExactlyOnce,
+        retain: false,
+        topic: relayx_proto::MqttStr::from("events/test"),
+        packet_id: Some(42),
+        payload: bytes::Bytes::from_static(b"hello"),
+        properties: None,
+    };
+    for dup in [false, true] {
+        msg.dup = dup;
+        peer.send(Packet::Publish(msg.clone())).await;
+        assert!(matches!(peer.recv().await, Packet::PubRec(rec) if rec.packet_id == 42));
+    }
+    assert_eq!(callback.received.lock().len(), 1);
+    let inbound = callback.received.lock()[0].1.clone();
+    assert!(would_loop_to_target(&inbound, "remote"));
+    assert_eq!(mgr.forward_publish(&inbound), 0);
+    peer.send(Packet::PubRel(relayx_proto::PubRelPacket {
+        packet_id: 42,
+        reason_code: ReasonCode::Success,
+        properties: None,
+    }))
+    .await;
+    assert!(matches!(peer.recv().await, Packet::PubComp(comp) if comp.packet_id == 42));
+    msg.dup = false;
+    peer.send(Packet::Publish(msg)).await;
+    assert!(matches!(peer.recv().await, Packet::PubRec(_)));
+    assert_eq!(callback.received.lock().len(), 2);
+    mgr.stop_all();
+}
+
+#[test]
+fn monotonic_hops_and_listener_ingress_stop_alias_loops() {
+    let mgr = ClusterLinkManager::new("local");
+    mgr.add_link(scripted_config("127.0.0.1:1".parse().unwrap()))
+        .unwrap();
+    let mut msg = sample_msg("events/test", b"x");
+    stamp_cluster_hop(&mut msg, "remote");
+    assert_eq!(mgr.forward_publish(&msg), 0);
+    let mut msg = sample_msg("events/test", b"x");
+    stamp_cluster_hop(&mut msg, "local");
+    assert_eq!(mgr.forward_publish(&msg), 0);
+    let mut msg = sample_msg("events/test", b"x");
+    for i in 1..=DEFAULT_MAX_CLUSTER_HOPS {
+        stamp_cluster_hop(&mut msg, "alias");
+        assert!(msg
+            .user_properties
+            .contains(&(CLUSTER_HOP_COUNT_PROP.to_owned(), i.to_string())));
+    }
+    assert!(would_loop_to_target(&msg, "other"));
+    assert_eq!(mgr.forward_publish(&msg), 0);
+    assert_eq!(mgr.metrics("wan").unwrap().loop_prevented, 3);
+    mgr.stop_all();
+}
+
+#[test]
+fn wal_partial_drain_survives_failed_compaction_and_recovers() {
+    let dir = fresh_link_buffer_dir("compaction");
+    let buffer = LinkSpillBuffer::open("wan", 2, Some(&dir)).unwrap();
+    let path = buffer.wal_file_path().unwrap();
+    let temp = path.with_extension("wal.tmp");
+    assert!(buffer.push(sample_msg("events/0", &[0])));
+    for i in 1..=2 {
+        assert!(buffer.push(sample_msg("events/next", &[i])));
+        assert!(buffer.pop_committed());
+    }
+    assert!(buffer.push(sample_msg("events/3", &[3])));
+    // Prevent creation of the replacement without touching the live WAL.
+    std::fs::create_dir(&temp).unwrap();
+    assert!(buffer.pop_committed());
+    assert!(!buffer.wal_healthy());
+    assert!(!buffer.push(sample_msg("events/rejected", &[9])));
+    assert!(path.is_file());
+    drop(buffer);
+    let buffer = LinkSpillBuffer::open("wan", 2, Some(&dir)).unwrap();
+    assert_eq!(buffer.len(), 1);
+    assert_eq!(buffer.peek().unwrap().payload, [3]);
+    std::fs::remove_dir(&temp).unwrap();
+    assert!(buffer.push(sample_msg("events/4", &[4])));
+    assert!(buffer.pop_committed());
+    assert!(buffer.wal_healthy());
+    assert!(buffer.push(sample_msg("events/5", &[5])));
+    drop(buffer);
+    let buffer = LinkSpillBuffer::open("wan", 1, Some(&dir)).unwrap();
+    assert_eq!(buffer.len(), 2);
+    for i in [4, 5] {
+        assert_eq!(buffer.peek().unwrap().payload, [i]);
+        assert!(buffer.pop_committed());
+    }
+    drop(buffer);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn rapid_replacement_waits_for_previous_wal_owner() {
+    let dir = fresh_link_buffer_dir("replace");
+    let mgr = ClusterLinkManager::new("local");
+    let mut cfg = scripted_config("127.0.0.1:1".parse().unwrap());
+    cfg.buffer_dir = Some(dir.clone());
+    mgr.add_link(cfg.clone()).unwrap();
+    for i in 0..12 {
+        let previous = Arc::downgrade(&mgr.links.get("wan").unwrap().buffer);
+        if i % 2 == 0 {
+            mgr.update_link(cfg.clone()).unwrap();
+        } else {
+            mgr.remove_link("wan").unwrap();
+            mgr.add_link(cfg.clone()).unwrap();
+        }
+        assert!(previous.upgrade().is_none());
+        assert_eq!(mgr.forward_publish(&sample_msg("events/data", &[i])), 1);
+    }
+    cfg.client_id.clear();
+    assert!(mgr.update_link(cfg).is_err());
+    assert_eq!(mgr.metrics("wan").unwrap().buffered, 12);
+    mgr.stop_all();
+    let buffer = LinkSpillBuffer::open("wan", 16, Some(&dir)).unwrap();
+    for i in 0..12 {
+        assert_eq!(buffer.peek().unwrap().payload, [i]);
+        assert!(buffer.pop_committed());
+    }
+    drop(buffer);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn logical_identity_is_shared_across_nodes_with_empty_name_fallback() {
+    for (node, cluster, identity) in [
+        ("node-a", "west", "west"),
+        ("node-b", "west", "west"),
+        ("node-c", "", "node-c"),
+    ] {
+        let engine = crate::ClusterEngine::with_options(
+            crate::ClusterConfig {
+                node_id: node.into(),
+                ..Default::default()
+            },
+            crate::ClusterOptions {
+                cluster_name: cluster.into(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(engine.cluster_links.local_cluster_name(), identity);
+    }
+    let legacy: ClusterLinkConfig = serde_json::from_str(
+        r#"{"name":"east","remote_addr":"localhost:1883","client_id":"west-east"}"#,
+    )
+    .unwrap();
+    assert_eq!(legacy.target_cluster(), "east");
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_rename_failure_keeps_live_wal_and_retries_compaction() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let dir = fresh_link_buffer_dir("share-violation");
+    let buffer = LinkSpillBuffer::open("wan", 2, Some(&dir)).unwrap();
+    let path = buffer.wal_file_path().unwrap();
+    let reader = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1 | 2) // share read/write but deny delete or replacement
+        .open(&path)
+        .unwrap();
+    assert!(buffer.push(sample_msg("events/first", &[0])));
+    for i in 1..=3 {
+        assert!(buffer.push(sample_msg("events/next", &[i])));
+        assert!(buffer.pop_committed());
+    }
+    assert!(path.exists());
+    assert!(!buffer.wal_healthy());
+    assert!(!buffer.push(sample_msg("events/blocked", &[9])));
+    drop(reader);
+    assert!(buffer.push(sample_msg("events/after", &[4])));
+    assert!(buffer.wal_healthy());
+    drop(buffer);
+
+    let recovered = LinkSpillBuffer::open("wan", 2, Some(&dir)).unwrap();
+    assert_eq!(recovered.len(), 2);
+    for i in [3, 4] {
+        assert_eq!(recovered.peek().unwrap().payload, [i]);
+        assert!(recovered.pop_committed());
+    }
+    drop(recovered);
+    std::fs::remove_dir_all(dir).unwrap();
 }
