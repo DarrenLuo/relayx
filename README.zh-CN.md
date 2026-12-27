@@ -32,7 +32,7 @@
 
 ## 与 EMQX 性能基准对比
 
-在相同 Docker 资源配额下使用 `relayx-bench` 实测（可通过 [`scripts/bench_docker.ps1`](scripts/bench_docker.ps1) 与 [`scripts/bench_cluster_3node.ps1`](scripts/bench_cluster_3node.ps1) 复现，原始 JSON 报告均位于仓库根目录，完整分析见 [docs/zh-CN/deployment-and-benchmarks.md](docs/zh-CN/deployment-and-benchmarks.md)）。
+在相同 Docker 资源配额下使用 `relayx-bench` 实测（Linux 可通过 [`scripts/bench_docker.sh`](scripts/bench_docker.sh) / [`scripts/bench_cluster_3node.sh`](scripts/bench_cluster_3node.sh) 复现，Windows 可通过 [`scripts/bench_docker.ps1`](scripts/bench_docker.ps1) / [`scripts/bench_cluster_3node.ps1`](scripts/bench_cluster_3node.ps1) 复现，原始 JSON 报告均位于仓库根目录，完整分析见 [docs/zh-CN/deployment-and-benchmarks.md](docs/zh-CN/deployment-and-benchmarks.md)）。
 
 ### 单节点 Docker 对比（4 vCPU，2 GiB 内存）
 

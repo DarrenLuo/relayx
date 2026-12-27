@@ -32,7 +32,7 @@
 
 ## Benchmarks vs EMQX
 
-Measured on identical Docker resource limits using `relayx-bench` (reproducible via [`scripts/bench_docker.ps1`](scripts/bench_docker.ps1) and [`scripts/bench_cluster_3node.ps1`](scripts/bench_cluster_3node.ps1); full raw JSON results are committed in the repository and analyzed in [docs/deployment-and-benchmarks.md](docs/deployment-and-benchmarks.md)).
+Measured on identical Docker resource limits using `relayx-bench` (reproducible on Linux via [`scripts/bench_docker.sh`](scripts/bench_docker.sh) / [`scripts/bench_cluster_3node.sh`](scripts/bench_cluster_3node.sh) or on Windows via [`scripts/bench_docker.ps1`](scripts/bench_docker.ps1) / [`scripts/bench_cluster_3node.ps1`](scripts/bench_cluster_3node.ps1); full raw JSON results are committed in the repository and analyzed in [docs/deployment-and-benchmarks.md](docs/deployment-and-benchmarks.md)).
 
 ### Single-Node Docker (4 vCPU, 2 GiB RAM)
 

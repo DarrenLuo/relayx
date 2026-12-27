@@ -89,7 +89,7 @@ spec:
 
 ### 3.1 单节点 Docker 同规格对比（4 vCPU，2 GiB 内存）
 
-复现命令：`pwsh scripts/bench_docker.ps1 -BrokerKind relayx` 与 `-BrokerKind emqx`。
+复现命令：Linux 下执行 `./scripts/bench_docker.sh relayx` 与 `./scripts/bench_docker.sh emqx`（Windows 下执行 `pwsh scripts/bench_docker.ps1 -BrokerKind relayx|emqx`）。
 
 | 测试场景 | RelayX | EMQX (`emqx/emqx:latest`) | 对比提升 |
 |---|---:|---:|---:|
@@ -105,7 +105,7 @@ spec:
 
 ### 3.2 3 节点 Docker 集群对比（每节点 2 vCPU，1.5 GiB，总计 6 vCPU）
 
-复现命令：`pwsh scripts/bench_cluster_3node.ps1 -ClusterKind relayx` 与 `-ClusterKind emqx`。
+复现命令：Linux 下执行 `./scripts/bench_cluster_3node.sh relayx` 与 `./scripts/bench_cluster_3node.sh emqx`（Windows 下执行 `pwsh scripts/bench_cluster_3node.ps1 -ClusterKind relayx|emqx`）。
 *拓扑说明*：RelayX 运行 **1 Core + 2 Replicants**；EMQX 开源版因 Replicant 仅限企业版，运行 **3 Core** 节点。在纯跨节点饱和测试（`c2`/`c3`）中，发布者向 `rep1` 不限速注入而订阅者位于 `rep2`，下表如实同时列出实际交付 `recv_rate` 与发布 `pub_rate`。
 
 | 测试场景 | RelayX（3 节点） | EMQX（3 节点） | 对比提升 |
@@ -117,7 +117,7 @@ spec:
 | C4：3 节点均衡网格 QoS 1（60p/60s，v5） | **3,010,164 recv/s**（p50 6.45 ms，34.55 MiB） | 125,867 recv/s（p50 13.10 ms，802.8 MiB） | **交付 23.9x，内存低 23.2 倍** |
 | C5：100% 跨节点端到端延迟（6k/s QoS 1，256 B，v5） | **p50 249 µs · p99 547 µs**（CPU 24.5%，33.56 MiB） | p50 535 µs · p99 1,600 µs（CPU 104.6%，778.9 MiB） | **p99 降 2.9 倍，CPU 省 4.3 倍** |
 
-### 3.3 原生 Windows 基准（4 Workers，`scripts/bench_native.ps1`）
+### 3.3 原生单机基准（4 Workers，`scripts/bench_native.sh` / `scripts/bench_native.ps1`）
 
 | 指标 / 场景 | 原生实测结果 |
 |---|---|

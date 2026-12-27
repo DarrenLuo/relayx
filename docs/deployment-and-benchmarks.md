@@ -89,7 +89,7 @@ All results below are taken verbatim from the raw JSON reports committed in the 
 
 ### 3.1 Single-Node Docker Head-to-Head (4 vCPU, 2 GiB RAM)
 
-Reproduce via `pwsh scripts/bench_docker.ps1 -BrokerKind relayx` and `-BrokerKind emqx`.
+Reproduce on Linux via `./scripts/bench_docker.sh relayx` and `./scripts/bench_docker.sh emqx` (or Windows `pwsh scripts/bench_docker.ps1 -BrokerKind relayx|emqx`).
 
 | Scenario | RelayX | EMQX (`emqx/emqx:latest`) | Speedup / Savings |
 |---|---:|---:|---:|
@@ -105,7 +105,7 @@ Reproduce via `pwsh scripts/bench_docker.ps1 -BrokerKind relayx` and `-BrokerKin
 
 ### 3.2 3-Node Docker Cluster Head-to-Head (2 vCPU, 1.5 GiB per Node = 6 vCPU Total)
 
-Reproduce via `pwsh scripts/bench_cluster_3node.ps1 -ClusterKind relayx` and `-ClusterKind emqx`.
+Reproduce on Linux via `./scripts/bench_cluster_3node.sh relayx` and `./scripts/bench_cluster_3node.sh emqx` (or Windows `pwsh scripts/bench_cluster_3node.ps1 -ClusterKind relayx|emqx`).
 *Topology note*: RelayX runs **1 Core + 2 Replicants**; EMQX OSS runs **3 Core** nodes (EMQX restricts the Replicant role to Enterprise). In pure cross-node saturation tests (`c2`/`c3`), publishers push unbounded traffic into `rep1` while subscribers consume on `rep2`, so both `pub_rate` and delivered `recv_rate` are reported transparently.
 
 | Scenario | RelayX (3 Nodes) | EMQX (3 Nodes) | Speedup / Savings |
@@ -117,7 +117,7 @@ Reproduce via `pwsh scripts/bench_cluster_3node.ps1 -ClusterKind relayx` and `-C
 | C4: 3-Node Balanced Mesh QoS 1 (60p/60s, v5) | **3,010,164 recv/s** (p50 6.45 ms, 34.55 MiB) | 125,867 recv/s (p50 13.10 ms, 802.8 MiB) | **23.9x recv, 23.2x less RAM** |
 | C5: 100% Cross-Node E2E Latency (6k/s QoS 1, 256 B, v5) | **p50 249 µs · p99 547 µs** (24.5% CPU, 33.56 MiB) | p50 535 µs · p99 1,600 µs (104.6% CPU, 778.9 MiB) | **2.9x lower p99, 4.3x less CPU** |
 
-### 3.3 Native Windows Baseline (4 Workers, `scripts/bench_native.ps1`)
+### 3.3 Native Baseline (4 Workers, `scripts/bench_native.sh` / `scripts/bench_native.ps1`)
 
 | Metric / Scenario | Native Result |
 |---|---|
