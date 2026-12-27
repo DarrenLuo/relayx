@@ -74,7 +74,10 @@ spec:
                 storage_size:
                   type: string
                   default: 20Gi
-                  description: PersistentVolumeClaim storage size per Core OpenRaft pod.
+                  description: PersistentVolumeClaim storage size per Core pod. Immutable after initial cluster creation.
+                  x-kubernetes-validations:
+                    - rule: self == oldSelf
+                      message: storage_size is immutable after cluster creation.
                 tls_secret:
                   type: string
                   nullable: true
@@ -102,6 +105,7 @@ spec:
                   default: 18083
                 extra_config:
                   type: object
+                  description: Broker settings with dotted TOML keys. Decimal integers and true/false are typed, other values are strings.
                   additionalProperties:
                     type: string
             status:

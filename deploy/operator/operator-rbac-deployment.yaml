@@ -26,6 +26,10 @@ rules:
   - apiGroups: ["apps.relayx.io"]
     resources: ["relayxclusters/status"]
     verbs: ["patch"]
+  # Required by Kubernetes admission for ownerReferences with blockOwnerDeletion.
+  - apiGroups: ["apps.relayx.io"]
+    resources: ["relayxclusters/finalizers"]
+    verbs: ["update"]
   - apiGroups: ["apps"]
     resources: ["statefulsets", "deployments"]
     verbs: ["get", "create", "patch", "update"]
@@ -68,6 +72,9 @@ spec:
       serviceAccountName: relayx-operator
       securityContext:
         runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
         seccompProfile:
           type: RuntimeDefault
       containers:
@@ -83,6 +90,12 @@ spec:
                   fieldPath: metadata.namespace
             - name: RUST_LOG
               value: "info,relayx_cluster::k8s_operator=info"
+            - name: RELAYX_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: relayx-operator-api
+                  key: token
+                  optional: true
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

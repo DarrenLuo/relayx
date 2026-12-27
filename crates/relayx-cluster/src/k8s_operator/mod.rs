@@ -27,7 +27,7 @@ pub use types::{
 };
 
 use crate::error::ClusterError;
-use manifests::{extract_container_image, extract_status_u32};
+use manifests::{attach_owner_reference, extract_container_image, extract_status_u32};
 use relayx_common::time::now_epoch_ms;
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -38,6 +38,106 @@ use tokio::sync::watch;
 #[derive(Clone)]
 pub struct OperatorReconciler {
     client: K8sRestClient,
+}
+
+/// Snapshot before any writes in this pass. Never treat a successful voter
+/// request as an observation of the resulting membership.
+struct CoreState {
+    replicas: u32,
+    ready: u32,
+    leader: Option<String>,
+    leader_url: Option<String>,
+    voters: BTreeSet<String>,
+    quorum_healthy: bool,
+}
+
+impl CoreState {
+    async fn observe(
+        client: &K8sRestClient,
+        spec: &RelayXClusterSpec,
+        sts: Option<&Value>,
+    ) -> Result<Self, ClusterError> {
+        let replicas = match sts {
+            None => 0,
+            Some(sts) => sts["spec"]["replicas"]
+                .as_u64()
+                .and_then(|count| u32::try_from(count).ok())
+                .ok_or_else(|| {
+                    ClusterError::Kubernetes("invalid StatefulSet replica count".into())
+                })?,
+        };
+        let ready = sts.map_or(0, |sts| extract_status_u32(sts, "readyReplicas"));
+        let endpoints =
+            (0..replicas).map(|n| (spec.core_pod_node_id(n), spec.core_management_url(n)));
+        let mut state = Self {
+            replicas,
+            ready,
+            leader: None,
+            leader_url: None,
+            voters: BTreeSet::new(),
+            quorum_healthy: false,
+        };
+        if let Some(view) = client.probe_cores(endpoints).await {
+            state.leader = view.status.leader_id;
+            state.leader_url = view.leader_url;
+            state.voters = view.status.voters.into_iter().collect();
+            state.quorum_healthy = state.has_quorum(spec);
+        }
+        Ok(state)
+    }
+
+    fn has_quorum(&self, spec: &RelayXClusterSpec) -> bool {
+        let quorum = self.replicas / 2 + 1;
+        let Some(leader) = self.leader.as_ref() else {
+            return false;
+        };
+        if self.leader_url.is_none() || self.ready < quorum || !self.voters.contains(leader) {
+            return false;
+        }
+        let managed = (0..self.replicas).map(|n| spec.core_pod_node_id(n));
+        if !managed.clone().any(|id| id == *leader) {
+            return false;
+        }
+        // After the final 2 -> 1 removal, the entire committed membership is
+        // Core 0. Still require both pods ready until the StatefulSet shrinks.
+        if self.replicas == 2 && spec.core_replicas == 1 && self.voters.len() == 1 {
+            return leader == &spec.core_pod_node_id(0);
+        }
+        managed.filter(|id| self.voters.contains(id)).count() >= quorum as usize
+    }
+
+    async fn step_down(
+        &self,
+        client: &K8sRestClient,
+        spec: &RelayXClusterSpec,
+        actions: &mut Vec<ReconcileAction>,
+    ) -> Result<u32, String> {
+        let Some(url) = self.leader_url.as_deref().filter(|_| self.quorum_healthy) else {
+            return Err(format!(
+                "Holding {} Core pods until Raft leader, voters and readiness confirm quorum ({} ready, {} voters)",
+                self.replicas, self.ready, self.voters.len()
+            ));
+        };
+        let ordinal = self.replicas - 1;
+        let node_id = spec.core_pod_node_id(ordinal);
+        if !self.voters.contains(&node_id) {
+            return Ok(ordinal);
+        }
+        let remaining = (0..ordinal)
+            .filter(|&i| self.voters.contains(&spec.core_pod_node_id(i)))
+            .count();
+        if remaining <= (ordinal / 2) as usize {
+            return Err(format!(
+                "Insufficient remaining Core voters to safely remove {node_id}"
+            ));
+        }
+        client
+            .remove_raft_voter(url, &node_id)
+            .await
+            .map_err(|err| format!("Cannot remove {node_id}, holding Core replicas: {err}"))?;
+        actions.push(ReconcileAction::RemoveRaftVoter { node_id });
+        Ok(self.replicas)
+    }
 }
 
 impl OperatorReconciler {
@@ -65,14 +165,36 @@ impl OperatorReconciler {
         spec: &RelayXClusterSpec,
     ) -> Result<ReconcileOutcome, ClusterError> {
         spec.validate()?;
+        let path = format!(
+            "/apis/{CRD_GROUP}/{CRD_VERSION}/namespaces/{}/{CRD_PLURAL}/{}",
+            spec.namespace, spec.name
+        );
+        let cr = self.client.get_resource(&path).await?;
+        let owner_uid = cr.as_ref().and_then(|v| v["metadata"]["uid"].as_str());
+        let previous = cr
+            .as_ref()
+            .and_then(|v| serde_json::from_value(v["status"].clone()).ok());
+        if cr
+            .as_ref()
+            .is_some_and(|v| !v["metadata"]["deletionTimestamp"].is_null())
+        {
+            return Ok(ReconcileOutcome {
+                status: previous.unwrap_or_default(),
+                actions: Vec::new(),
+            });
+        }
+        self.reconcile_spec(spec, owner_uid, previous.as_ref())
+            .await
+    }
+
+    async fn reconcile_spec(
+        &self,
+        spec: &RelayXClusterSpec,
+        owner_uid: Option<&str>,
+        previous: Option<&RelayXClusterStatus>,
+    ) -> Result<ReconcileOutcome, ClusterError> {
         let mut actions = Vec::new();
         let ns = &spec.namespace;
-
-        // 1. Reconcile ConfigMap & Headless Service
-        self.reconcile_config_map(spec, &mut actions).await?;
-        self.reconcile_headless_service(spec, &mut actions).await?;
-
-        // 2. Observe current workloads + live OpenRaft quorum status
         let sts_path = format!(
             "/apis/apps/v1/namespaces/{ns}/statefulsets/{}",
             spec.core_statefulset_name()
@@ -83,34 +205,32 @@ impl OperatorReconciler {
         );
         let current_sts = self.client.get_resource(&sts_path).await?;
         let current_deploy = self.client.get_resource(&deploy_path).await?;
+        let cores = CoreState::observe(&self.client, spec, current_sts.as_ref()).await?;
+        let shrinking = cores.replicas > spec.core_replicas;
+        let mut effective = spec.clone();
+        let mut blocked = None;
+        if shrinking {
+            // Keep both the bootstrap list and the StatefulSet at the safe step.
+            effective.core_replicas = match cores.step_down(&self.client, spec, &mut actions).await
+            {
+                Ok(count) => count,
+                Err(reason) => {
+                    blocked = Some(reason);
+                    cores.replicas
+                }
+            };
+        }
+        self.reconcile_config_map(&effective, owner_uid, &mut actions)
+            .await?;
+        self.reconcile_headless_service(spec, owner_uid, &mut actions)
+            .await?;
 
-        let ready_cores = current_sts
-            .as_ref()
-            .map(|v| extract_status_u32(v, "readyReplicas"))
-            .unwrap_or(0);
-        let ready_replicants = current_deploy
-            .as_ref()
-            .map(|v| extract_status_u32(v, "readyReplicas"))
-            .unwrap_or(0);
-
-        let mgmt_base = self
-            .client
-            .management_base_override()
-            .map(str::to_string)
-            .unwrap_or_else(|| spec.default_management_url());
-        let raft_status = self.client.get_raft_status(&mgmt_base).await?;
-        let quorum_needed = (spec.core_replicas / 2) + 1;
-        let raft_quorum_healthy = raft_status
-            .as_ref()
-            .is_some_and(|r| r.leader_id.is_some() && (r.voters.len() as u32) >= quorum_needed);
-
-        // 3. Ordered Core rolling-upgrade step check & StatefulSet reconciliation
         let rollout = compute_core_rollout_plan(
             current_sts.as_ref(),
             current_deploy.as_ref(),
-            spec,
-            ready_cores,
-            raft_quorum_healthy,
+            &effective,
+            cores.ready,
+            cores.quorum_healthy && !shrinking,
         );
         if let Some(ref reason) = rollout.paused_reason {
             actions.push(ReconcileAction::RollingUpgradePaused {
@@ -118,55 +238,51 @@ impl OperatorReconciler {
             });
         }
         let updated_sts = self
-            .reconcile_core_statefulset(spec, current_sts.as_ref(), &rollout, &mut actions)
+            .reconcile_core_statefulset(
+                &effective,
+                current_sts.as_ref(),
+                &rollout,
+                owner_uid,
+                shrinking,
+                &mut actions,
+            )
             .await?;
-
-        // 4. Replicant Deployment reconciliation (holds image until Core rollout completes)
         self.reconcile_replicant_deployment(
             spec,
             current_deploy.as_ref(),
             &rollout.replicant_image,
+            owner_uid,
             &mut actions,
         )
         .await?;
+        if !shrinking {
+            self.sync_raft_voters(spec, &cores, &mut actions).await?;
+        }
 
-        // 5. Automatic OpenRaft voter membership sync (`add_voter` / `remove_voter`)
-        let observed_voters = self
-            .sync_raft_voters(
-                spec,
-                &mgmt_base,
-                raft_status.as_ref(),
-                ready_cores,
-                &mut actions,
-            )
-            .await?;
-
-        // 6. Compute & persist RelayXClusterStatus subresource
-        let current_version = updated_sts
-            .as_ref()
-            .and_then(extract_container_image)
-            .map(extract_tag)
-            .unwrap_or_else(|| spec.image_version());
-        let status = build_cluster_status(StatusInput {
+        let mut status = build_cluster_status(StatusInput {
             spec,
-            ready_cores,
-            ready_replicants,
-            raft_leader: raft_status.as_ref().and_then(|r| r.leader_id.clone()),
-            observed_voters,
-            current_version,
-            raft_quorum_healthy,
+            cores: &cores,
+            ready_replicants: current_deploy
+                .as_ref()
+                .map_or(0, |v| extract_status_u32(v, "readyReplicas")),
+            current_version: extract_container_image(&updated_sts)
+                .map(extract_tag)
+                .unwrap_or_else(|| spec.image_version()),
             rollout: &rollout,
+            blocked,
+            storage: current_sts.as_ref().and_then(manifests::core_storage_size),
         });
-        if self
-            .client
-            .patch_cluster_status(ns, &spec.name, &status)
-            .await?
+        status.preserve_transition_times(previous);
+        if previous != Some(&status)
+            && self
+                .client
+                .patch_cluster_status(ns, &spec.name, &status)
+                .await?
         {
             actions.push(ReconcileAction::UpdateClusterStatus {
                 phase: status.phase,
             });
         }
-
         Ok(ReconcileOutcome { status, actions })
     }
 
@@ -178,6 +294,11 @@ impl OperatorReconciler {
         let clusters = self.client.list_relayx_clusters(namespace).await?;
         let mut results = Vec::with_capacity(clusters.len());
         for cr in clusters {
+            if cr.metadata.deletion_timestamp.is_some() {
+                continue;
+            }
+            let previous = cr.status.as_ref();
+            let uid = cr.metadata.uid.as_deref();
             let name = cr.metadata.name;
             let ns = if cr.metadata.namespace.is_empty() {
                 DEFAULT_NAMESPACE.to_owned()
@@ -192,10 +313,14 @@ impl OperatorReconciler {
                 tracing::warn!(%ns, %name, "Skipping invalid or out-of-scope RelayXCluster metadata");
                 continue;
             }
-            match self.reconcile_resource(&ns, &name, cr.spec).await {
+            match self
+                .reconcile_resource(&ns, &name, cr.spec, uid, previous)
+                .await
+            {
                 Ok(outcome) => results.push((format!("{ns}/{name}"), outcome)),
                 Err(ClusterError::InvalidConfig(message)) => {
-                    self.report_invalid_spec(&ns, &name, message).await;
+                    self.report_invalid_spec(&ns, &name, message, previous)
+                        .await;
                 }
                 Err(err) => tracing::warn!(%ns, %name, %err, "RelayXCluster reconciliation failed"),
             }
@@ -208,6 +333,8 @@ impl OperatorReconciler {
         ns: &str,
         name: &str,
         mut spec: RelayXClusterSpec,
+        owner_uid: Option<&str>,
+        previous: Option<&RelayXClusterStatus>,
     ) -> Result<ReconcileOutcome, ClusterError> {
         if !spec.namespace.is_empty() && spec.namespace != ns {
             return Err(ClusterError::InvalidConfig(
@@ -221,12 +348,19 @@ impl OperatorReconciler {
         }
         spec.namespace = ns.to_owned();
         spec.name = name.to_owned();
-        self.reconcile(&spec).await
+        spec.validate()?;
+        self.reconcile_spec(&spec, owner_uid, previous).await
     }
 
-    async fn report_invalid_spec(&self, ns: &str, name: &str, message: String) {
+    async fn report_invalid_spec(
+        &self,
+        ns: &str,
+        name: &str,
+        message: String,
+        previous: Option<&RelayXClusterStatus>,
+    ) {
         tracing::warn!(%ns, %name, %message, "Invalid RelayXCluster spec");
-        let status = RelayXClusterStatus {
+        let mut status = RelayXClusterStatus {
             phase: ClusterPhase::Failed,
             conditions: vec![ClusterCondition {
                 r#type: "Available".into(),
@@ -237,6 +371,10 @@ impl OperatorReconciler {
             }],
             ..Default::default()
         };
+        status.preserve_transition_times(previous);
+        if previous == Some(&status) {
+            return;
+        }
         if let Err(err) = self.client.patch_cluster_status(ns, name, &status).await {
             tracing::warn!(%ns, %name, %err, "Failed to report invalid RelayXCluster spec");
         }
@@ -245,11 +383,13 @@ impl OperatorReconciler {
     async fn reconcile_config_map(
         &self,
         spec: &RelayXClusterSpec,
+        owner_uid: Option<&str>,
         actions: &mut Vec<ReconcileAction>,
     ) -> Result<(), ClusterError> {
         let col = format!("/api/v1/namespaces/{}/configmaps", spec.namespace);
         let item = format!("{col}/{}", spec.config_map_name());
-        let desired = build_config_map(spec);
+        let mut desired = build_config_map(spec);
+        attach_owner_reference(&mut desired, spec, owner_uid);
         match self.client.get_resource(&item).await? {
             None => {
                 self.client.create_resource(&col, &desired).await?;
@@ -271,11 +411,13 @@ impl OperatorReconciler {
     async fn reconcile_headless_service(
         &self,
         spec: &RelayXClusterSpec,
+        owner_uid: Option<&str>,
         actions: &mut Vec<ReconcileAction>,
     ) -> Result<(), ClusterError> {
         let col = format!("/api/v1/namespaces/{}/services", spec.namespace);
         let item = format!("{col}/{}", spec.headless_service_name());
-        let desired = build_headless_service(spec);
+        let mut desired = build_headless_service(spec);
+        attach_owner_reference(&mut desired, spec, owner_uid);
         match self.client.get_resource(&item).await? {
             None => {
                 self.client.create_resource(&col, &desired).await?;
@@ -299,29 +441,36 @@ impl OperatorReconciler {
         spec: &RelayXClusterSpec,
         existing: Option<&Value>,
         rollout: &CoreRolloutPlan,
+        owner_uid: Option<&str>,
+        shrinking: bool,
         actions: &mut Vec<ReconcileAction>,
-    ) -> Result<Option<Value>, ClusterError> {
+    ) -> Result<Value, ClusterError> {
         let col = format!("/apis/apps/v1/namespaces/{}/statefulsets", spec.namespace);
         let item = format!("{col}/{}", spec.core_statefulset_name());
-        let desired = build_core_statefulset(spec, &rollout.core_image, rollout.core_partition);
-        match existing {
-            None => {
-                let created = self.client.create_resource(&col, &desired).await?;
-                actions.push(ReconcileAction::CreateCoreStatefulSet {
-                    name: spec.core_statefulset_name(),
-                });
-                Ok(Some(created))
-            }
-            Some(cur) if resource_needs_update(cur, &desired) => {
-                let updated = self.client.patch_resource(&item, &desired).await?;
-                actions.push(ReconcileAction::UpdateCoreStatefulSet {
-                    name: spec.core_statefulset_name(),
-                    partition: rollout.core_partition,
-                });
-                Ok(Some(updated))
-            }
-            Some(cur) => Ok(Some(cur.clone())),
+        let mut desired = build_core_statefulset(spec, &rollout.core_image, rollout.core_partition);
+        attach_owner_reference(&mut desired, spec, owner_uid);
+        let Some(current) = existing else {
+            let created = self.client.create_resource(&col, &desired).await?;
+            actions.push(ReconcileAction::CreateCoreStatefulSet {
+                name: spec.core_statefulset_name(),
+            });
+            return Ok(created);
+        };
+        manifests::prepare_core_patch(
+            &mut desired,
+            current,
+            shrinking,
+            rollout.paused_reason.is_some(),
+        );
+        if !resource_needs_update(current, &desired) {
+            return Ok(current.clone());
         }
+        let updated = self.client.patch_resource(&item, &desired).await?;
+        actions.push(ReconcileAction::UpdateCoreStatefulSet {
+            name: spec.core_statefulset_name(),
+            partition: rollout.core_partition,
+        });
+        Ok(updated)
     }
 
     async fn reconcile_replicant_deployment(
@@ -329,11 +478,13 @@ impl OperatorReconciler {
         spec: &RelayXClusterSpec,
         existing: Option<&Value>,
         image: &str,
+        owner_uid: Option<&str>,
         actions: &mut Vec<ReconcileAction>,
     ) -> Result<(), ClusterError> {
         let col = format!("/apis/apps/v1/namespaces/{}/deployments", spec.namespace);
         let item = format!("{col}/{}", spec.replicant_deployment_name());
-        let desired = build_replicant_deployment(spec, image);
+        let mut desired = build_replicant_deployment(spec, image);
+        attach_owner_reference(&mut desired, spec, owner_uid);
         match existing {
             None => {
                 self.client.create_resource(&col, &desired).await?;
@@ -355,54 +506,47 @@ impl OperatorReconciler {
     async fn sync_raft_voters(
         &self,
         spec: &RelayXClusterSpec,
-        mgmt_base: &str,
-        raft_status: Option<&MgmtRaftStatus>,
-        ready_cores: u32,
+        cores: &CoreState,
         actions: &mut Vec<ReconcileAction>,
-    ) -> Result<Vec<String>, ClusterError> {
-        let Some(raft) = raft_status else {
-            return Ok(Vec::new());
+    ) -> Result<(), ClusterError> {
+        let Some(url) = cores.leader_url.as_deref() else {
+            return Ok(());
         };
-        let mut current: BTreeSet<String> = raft.voters.iter().cloned().collect();
-        if raft.leader_id.is_none() {
-            return Ok(current.into_iter().collect());
+        if !cores
+            .leader
+            .as_ref()
+            .is_some_and(|id| cores.voters.contains(id))
+        {
+            return Ok(());
         }
-
-        let desired_list: Vec<(String, String)> = (0..spec.core_replicas)
-            .map(|i| (spec.core_pod_node_id(i), spec.core_pod_cluster_addr(i)))
-            .collect();
-        let desired_set: BTreeSet<String> = desired_list.iter().map(|(id, _)| id.clone()).collect();
-
-        // Raft §6 single-server safety: add at most one newly-ready missing Core voter per pass
-        for (ord, (node_id, cluster_addr)) in desired_list.iter().enumerate() {
-            if !current.contains(node_id) && ready_cores > (ord as u32) {
+        // Add at most one ready Core. A fresh cluster may still be building up
+        // to the configured quorum, so this path must allow a smaller membership.
+        let mut desired = BTreeSet::new();
+        for ordinal in 0..spec.core_replicas {
+            let node_id = spec.core_pod_node_id(ordinal);
+            if !cores.voters.contains(&node_id) && cores.ready > ordinal {
+                let cluster_addr = spec.core_pod_cluster_addr(ordinal);
                 self.client
-                    .add_raft_voter(mgmt_base, node_id, cluster_addr)
+                    .add_raft_voter(url, &node_id, &cluster_addr)
                     .await?;
-                current.insert(node_id.clone());
                 actions.push(ReconcileAction::AddRaftVoter {
-                    node_id: node_id.clone(),
-                    cluster_addr: cluster_addr.clone(),
+                    node_id,
+                    cluster_addr,
                 });
-                return Ok(current.into_iter().collect());
+                return Ok(());
+            }
+            desired.insert(node_id);
+        }
+        // Repair a leftover voter from a previous, already completed scale-in.
+        if cores.quorum_healthy && desired.is_subset(&cores.voters) {
+            if let Some(node_id) = cores.voters.difference(&desired).next() {
+                self.client.remove_raft_voter(url, node_id).await?;
+                actions.push(ReconcileAction::RemoveRaftVoter {
+                    node_id: node_id.clone(),
+                });
             }
         }
-
-        // Remove at most one surplus voter outside `0..core_replicas` (never remove the last voter)
-        if current.len() > 1 {
-            if let Some(surplus) = current
-                .iter()
-                .rev()
-                .find(|v| !desired_set.contains(*v))
-                .cloned()
-            {
-                self.client.remove_raft_voter(mgmt_base, &surplus).await?;
-                current.remove(&surplus);
-                actions.push(ReconcileAction::RemoveRaftVoter { node_id: surplus });
-            }
-        }
-
-        Ok(current.into_iter().collect())
+        Ok(())
     }
 }
 
@@ -433,45 +577,73 @@ pub async fn run_operator_loop(
     Ok(())
 }
 
+impl RelayXClusterStatus {
+    fn preserve_transition_times(&mut self, previous: Option<&Self>) {
+        let Some(previous) = previous else {
+            return;
+        };
+        for condition in &mut self.conditions {
+            if let Some(old) = previous
+                .conditions
+                .iter()
+                .find(|old| old.r#type == condition.r#type && old.status == condition.status)
+            {
+                condition.last_transition_time_ms = old.last_transition_time_ms;
+            }
+        }
+    }
+}
+
 struct StatusInput<'a> {
     spec: &'a RelayXClusterSpec,
-    ready_cores: u32,
+    cores: &'a CoreState,
     ready_replicants: u32,
-    raft_leader: Option<String>,
-    observed_voters: Vec<String>,
     current_version: String,
-    raft_quorum_healthy: bool,
     rollout: &'a CoreRolloutPlan,
+    blocked: Option<String>,
+    storage: Option<&'a str>,
+}
+
+impl StatusInput<'_> {
+    fn phase(&self) -> ClusterPhase {
+        if self.blocked.is_some() {
+            ClusterPhase::Degraded
+        } else if self.cores.replicas > self.spec.core_replicas {
+            ClusterPhase::Scaling
+        } else if self.rollout.upgrading {
+            ClusterPhase::Upgrading
+        } else if self.cores.ready == 0 {
+            ClusterPhase::Initializing
+        } else if !self.cores.quorum_healthy || self.cores.ready < self.spec.core_replicas {
+            ClusterPhase::Degraded
+        } else if self.ready_replicants < self.spec.replicant_replicas
+            || self.cores.voters.len() != self.spec.core_replicas as usize
+        {
+            ClusterPhase::Scaling
+        } else {
+            ClusterPhase::Running
+        }
+    }
 }
 
 fn build_cluster_status(input: StatusInput<'_>) -> RelayXClusterStatus {
+    let phase = input.phase();
     let StatusInput {
         spec,
-        ready_cores,
+        cores,
         ready_replicants,
-        raft_leader,
-        observed_voters,
         current_version,
-        raft_quorum_healthy,
         rollout,
+        blocked,
+        storage,
     } = input;
+    let ready_cores = cores.ready;
+    let raft_quorum_healthy = cores.quorum_healthy;
+    let raft_leader = cores.leader.clone();
+    let observed_voters: Vec<_> = cores.voters.iter().cloned().collect();
     let now_ms = now_epoch_ms();
-    let phase = if rollout.upgrading {
-        ClusterPhase::Upgrading
-    } else if ready_cores == 0 {
-        ClusterPhase::Initializing
-    } else if !raft_quorum_healthy || ready_cores < spec.core_replicas {
-        ClusterPhase::Degraded
-    } else if ready_replicants < spec.replicant_replicas
-        || (observed_voters.len() as u32) != spec.core_replicas
-    {
-        ClusterPhase::Scaling
-    } else {
-        ClusterPhase::Running
-    };
-
     let available = phase == ClusterPhase::Running;
-    let conditions = vec![
+    let mut conditions = vec![
         ClusterCondition {
             r#type: "Available".into(),
             status: if available { "True" } else { "False" }.into(),
@@ -510,6 +682,28 @@ fn build_cluster_status(input: StatusInput<'_>) -> RelayXClusterStatus {
             last_transition_time_ms: now_ms,
         },
     ];
+
+    if let Some(message) = blocked {
+        conditions.push(ClusterCondition {
+            r#type: "Degraded".into(),
+            status: "True".into(),
+            reason: "ScaleDownBlocked".into(),
+            message,
+            last_transition_time_ms: now_ms,
+        });
+    }
+    if let Some(size) = storage.filter(|size| *size != spec.storage_size) {
+        conditions.push(ClusterCondition {
+            r#type: "StorageResizeUnsupported".into(),
+            status: "True".into(),
+            reason: "StorageResizeUnsupported".into(),
+            message: format!(
+                "Core storage_size is immutable (existing {size}, requested {})",
+                spec.storage_size
+            ),
+            last_transition_time_ms: now_ms,
+        });
+    }
 
     RelayXClusterStatus {
         phase,

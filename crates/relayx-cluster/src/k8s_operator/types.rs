@@ -133,7 +133,7 @@ pub struct RelayXClusterSpec {
     /// PersistentVolumeClaim storage size per Core pod (e.g. `"20Gi"`).
     #[serde(default = "default_storage_size")]
     pub storage_size: String,
-    /// Optional Kubernetes TLS Secret name mounted for inter-node mTLS & MQTT TLS.
+    /// Optional Kubernetes TLS Secret name mounted for inter-node mTLS.
     #[serde(default)]
     pub tls_secret: Option<String>,
     /// Rolling upgrade orchestration strategy (default `RollingUpdate`).
@@ -181,7 +181,64 @@ impl RelayXClusterSpec {
         if let Some(ref sec) = self.tls_secret {
             validate_k8s_dns_label("tls_secret", sec)?;
         }
+        for key in self.extra_config.keys() {
+            if !self.valid_extra_key(key) {
+                return Err(ClusterError::InvalidConfig(format!(
+                    "invalid, conflicting or operator-managed extra_config key: {key:?}"
+                )));
+            }
+        }
         Ok(())
+    }
+
+    pub(super) fn valid_extra_key(&self, key: &str) -> bool {
+        if key.split('.').any(|part| {
+            part.is_empty()
+                || !part
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+        }) {
+            return false;
+        }
+        if matches!(key, "cluster" | "cluster.tls")
+            || (key.starts_with("cluster.tls.") && self.tls_secret.is_none())
+        {
+            return false;
+        }
+        // A scalar cannot also be the parent table of another key.
+        let mut path = key;
+        loop {
+            if matches!(
+                path,
+                "listen_addr"
+                    | "stats_addr"
+                    | "data_dir"
+                    | "cluster.enabled"
+                    | "cluster.cluster_name"
+                    | "cluster.bind_addr"
+                    | "cluster.node_id"
+                    | "cluster.role"
+                    | "cluster.advertise_addr"
+                    | "cluster.seeds"
+                    | "cluster.discovery_dns"
+                    | "cluster.discovery_dns_port"
+                    | "cluster.core_voters"
+                    | "cluster.raft_data_dir"
+                    | "cluster.tls.cert_path"
+                    | "cluster.tls.key_path"
+                    | "cluster.tls.ca_cert_path"
+                    | "cluster.tls.verify_peer"
+            ) {
+                return false;
+            }
+            let Some((parent, _)) = path.rsplit_once('.') else {
+                return true;
+            };
+            if self.extra_config.contains_key(parent) {
+                return false;
+            }
+            path = parent;
+        }
     }
 
     /// Canonical ConfigMap resource name (`"{name}-config"`).
@@ -207,8 +264,17 @@ impl RelayXClusterSpec {
     /// Stable Kubernetes DNS FQDN for Core pod `ordinal`.
     pub fn core_pod_fqdn(&self, ordinal: u32) -> String {
         format!(
-            "{}-core-{}.{}-headless.{}.svc.cluster.local",
-            self.name, ordinal, self.name, self.namespace
+            "{}-{ordinal}.{}",
+            self.core_statefulset_name(),
+            self.headless_fqdn()
+        )
+    }
+
+    pub(super) fn headless_fqdn(&self) -> String {
+        format!(
+            "{}.{}.svc.cluster.local",
+            self.headless_service_name(),
+            self.namespace
         )
     }
 
@@ -224,7 +290,15 @@ impl RelayXClusterSpec {
 
     /// Default Management API base URL targeting the headless service (`core-0`).
     pub fn default_management_url(&self) -> String {
-        format!("http://{}:{}", self.core_pod_fqdn(0), self.management_port)
+        self.core_management_url(0)
+    }
+
+    pub(super) fn core_management_url(&self, ordinal: u32) -> String {
+        format!(
+            "http://{}:{}",
+            self.core_pod_fqdn(ordinal),
+            self.management_port
+        )
     }
 
     /// Extract image version tag (after the final `:`) or fall back to the full image string.
@@ -268,6 +342,19 @@ pub struct ObjectMeta {
     /// Optional K8s `resourceVersion`.
     #[serde(default, rename = "resourceVersion")]
     pub resource_version: Option<String>,
+    /// Kubernetes UID used by dependent controller references.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<String>,
+    /// Set by Kubernetes while the resource is being deleted.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "deletionTimestamp"
+    )]
+    pub deletion_timestamp: Option<String>,
+    /// Generation of the desired state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<i64>,
 }
 
 /// Full `RelayXCluster` Kubernetes Custom Resource object (`apps.relayx.io/v1alpha1`).
@@ -323,7 +410,9 @@ impl K8sClientConfig {
             .ok()
             .filter(|s| !s.is_empty());
         let ca_cert_pem = std::fs::read_to_string(SA_CA_CERT_PATH).ok();
-        let management_bearer_token = std::env::var("RELAYX_API_TOKEN").ok();
+        let management_bearer_token = ["RELAYX_API_TOKEN", "RELAYX_TOKEN"]
+            .into_iter()
+            .find_map(|key| std::env::var(key).ok().filter(|v| !v.trim().is_empty()));
         Ok(Self {
             api_server_url,
             bearer_token,
