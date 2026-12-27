@@ -1,6 +1,19 @@
 # Production-grade 5-node relayx cluster (3 Core Raft + 2 Stateless Replicants)
 # with pre-provisioned Prometheus alerting & Grafana observability dashboard.
-# Usage: docker compose -f deploy/docker-compose.prod.yml up -d --build
+# Set RELAYX_DASHBOARD_PASSWORD, RELAYX_DASHBOARD_JWT_SECRET and GRAFANA_ADMIN_PASSWORD
+# to independent secrets, then run docker compose -f deploy/docker-compose.prod.yml up -d --build
+
+x-dashboard-env: &dashboard-env
+  RELAYX_DASHBOARD_AUTH: "${RELAYX_DASHBOARD_AUTH:-true}"
+  RELAYX_DASHBOARD_USER: "${RELAYX_DASHBOARD_USER:-admin}"
+  RELAYX_DASHBOARD_PASSWORD: "${RELAYX_DASHBOARD_PASSWORD:?Set RELAYX_DASHBOARD_PASSWORD before starting the production stack}"
+  RELAYX_DASHBOARD_JWT_SECRET: "${RELAYX_DASHBOARD_JWT_SECRET:?Set RELAYX_DASHBOARD_JWT_SECRET before starting the production stack}"
+
+x-broker-healthcheck: &broker-healthcheck
+  test: ["CMD", "/usr/local/bin/relayx", "--healthcheck", "http://127.0.0.1:18083/healthz"]
+  interval: 10s
+  timeout: 5s
+  retries: 5
 
 services:
   core1:
@@ -23,21 +36,14 @@ services:
       - "--seeds=core1:5369,core2:5369,core3:5369"
       - "--core-voters=relayx@core1,relayx@core2,relayx@core3"
       - "--sys-interval=10"
-    environment:
-      RELAYX_DASHBOARD_AUTH: "false"
-      RELAYX_DASHBOARD_USER: "admin"
-      RELAYX_DASHBOARD_PASSWORD: "${RELAYX_DASHBOARD_PASSWORD:-public}"
+    environment: *dashboard-env
     ports:
-      - "18083:18083"
+      - "${RELAYX_MGMT_BIND_IP:-127.0.0.1}:18083:18083"
       - "1883:1883"
       - "8083:8083"
     volumes:
       - core1-data:/var/lib/relayx/data
-    healthcheck:
-      test: ["CMD", "/usr/local/bin/relayx-ctl", "--url", "http://127.0.0.1:18083", "status"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
+    healthcheck: *broker-healthcheck
     restart: unless-stopped
     networks: [emqx-net]
 
@@ -59,13 +65,10 @@ services:
       - "--seeds=core1:5369,core2:5369,core3:5369"
       - "--core-voters=relayx@core1,relayx@core2,relayx@core3"
       - "--sys-interval=10"
+    environment: *dashboard-env
     volumes:
       - core2-data:/var/lib/relayx/data
-    healthcheck:
-      test: ["CMD", "/usr/local/bin/relayx-ctl", "--url", "http://127.0.0.1:18083", "status"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
+    healthcheck: *broker-healthcheck
     restart: unless-stopped
     networks: [emqx-net]
 
@@ -87,13 +90,10 @@ services:
       - "--seeds=core1:5369,core2:5369,core3:5369"
       - "--core-voters=relayx@core1,relayx@core2,relayx@core3"
       - "--sys-interval=10"
+    environment: *dashboard-env
     volumes:
       - core3-data:/var/lib/relayx/data
-    healthcheck:
-      test: ["CMD", "/usr/local/bin/relayx-ctl", "--url", "http://127.0.0.1:18083", "status"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
+    healthcheck: *broker-healthcheck
     restart: unless-stopped
     networks: [emqx-net]
 
@@ -112,14 +112,11 @@ services:
       - "--cluster-advertise=rep1:5369"
       - "--seeds=core1:5369,core2:5369,core3:5369"
       - "--sys-interval=10"
+    environment: *dashboard-env
     ports:
       - "1884:1883"
-      - "18084:18083"
-    healthcheck:
-      test: ["CMD", "/usr/local/bin/relayx-ctl", "--url", "http://127.0.0.1:18083", "status"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
+      - "${RELAYX_MGMT_BIND_IP:-127.0.0.1}:18084:18083"
+    healthcheck: *broker-healthcheck
     restart: unless-stopped
     networks: [emqx-net]
 
@@ -138,14 +135,11 @@ services:
       - "--cluster-advertise=rep2:5369"
       - "--seeds=core1:5369,core2:5369,core3:5369"
       - "--sys-interval=10"
+    environment: *dashboard-env
     ports:
       - "1885:1883"
-      - "18085:18083"
-    healthcheck:
-      test: ["CMD", "/usr/local/bin/relayx-ctl", "--url", "http://127.0.0.1:18083", "status"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
+      - "${RELAYX_MGMT_BIND_IP:-127.0.0.1}:18085:18083"
+    healthcheck: *broker-healthcheck
     restart: unless-stopped
     networks: [emqx-net]
 
@@ -156,7 +150,7 @@ services:
       - ./prometheus/alerts.yaml:/etc/prometheus/alerts.yaml:ro
       - prometheus-data:/prometheus
     ports:
-      - "9090:9090"
+      - "${RELAYX_MGMT_BIND_IP:-127.0.0.1}:9090:9090"
     command:
       - "--config.file=/etc/prometheus/prometheus.yml"
       - "--storage.tsdb.retention.time=15d"
@@ -168,14 +162,14 @@ services:
     image: grafana/grafana:11.2.0
     environment:
       GF_SECURITY_ADMIN_USER: "admin"
-      GF_SECURITY_ADMIN_PASSWORD: "${GRAFANA_ADMIN_PASSWORD:-admin}"
+      GF_SECURITY_ADMIN_PASSWORD: "${GRAFANA_ADMIN_PASSWORD:?Set GRAFANA_ADMIN_PASSWORD before starting the production stack}"
       GF_USERS_ALLOW_SIGN_UP: "false"
     volumes:
       - ./grafana/provisioning:/etc/grafana/provisioning:ro
       - ./grafana/relayx-dashboard.json:/var/lib/grafana/dashboards/relayx-dashboard.json:ro
       - grafana-data:/var/lib/grafana
     ports:
-      - "3000:3000"
+      - "${RELAYX_MGMT_BIND_IP:-127.0.0.1}:3000:3000"
     depends_on: [prometheus]
     restart: unless-stopped
     networks: [emqx-net]
