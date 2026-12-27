@@ -38,8 +38,13 @@ impl ClusterEngine {
         shard_count: u16,
         data_dir: impl AsRef<Path>,
     ) -> Result<Arc<MultiRaftDsEngine>, ClusterError> {
-        let engine =
-            MultiRaftDsEngine::open(self.config.node_id.clone(), shard_count, data_dir).await?;
+        let engine = MultiRaftDsEngine::open_with_sync(
+            self.config.node_id.clone(),
+            shard_count,
+            data_dir,
+            self.options.raft_fsync,
+        )
+        .await?;
         let prev = self.multi_raft_ds.write().replace(Arc::clone(&engine));
         if let Some(old) = prev {
             old.shutdown().await;

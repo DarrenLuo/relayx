@@ -24,7 +24,7 @@ use parking_lot::{Mutex, RwLock};
 use relayx_common::time::now_epoch_ms;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -179,18 +179,30 @@ impl FileTransferManager {
         offset: u64,
         data: &[u8],
     ) -> Result<u64, FileTransferError> {
+        self.write_chunk_for_client(file_id, offset, data, None)
+    }
+
+    /// Write a chunk after checking the authenticated caller, when available.
+    pub fn write_chunk_for_client(
+        &self,
+        file_id: &str,
+        offset: u64,
+        data: &[u8],
+        client_id: Option<&str>,
+    ) -> Result<u64, FileTransferError> {
         self.ensure_enabled()?;
         validate_file_id(file_id)?;
 
         let ttl_ms = self.config.transfer_ttl_secs.saturating_mul(1000);
-        let expired = {
+        let expired_path = {
             let entry = self
                 .active
                 .get(file_id)
                 .ok_or_else(|| FileTransferError::NotFound(file_id.to_string()))?;
             let mut guard = entry.value().lock();
+            guard.check_owner(client_id)?;
             if guard.is_expired(now_epoch_ms(), ttl_ms) {
-                true
+                guard.staging_path.clone()
             } else {
                 let max_off = guard.write_chunk(offset, data, self.config.max_file_size_bytes)?;
                 self.bytes_written
@@ -199,9 +211,7 @@ impl FileTransferManager {
             }
         };
 
-        if expired {
-            self.remove_and_cleanup(file_id, true);
-        }
+        self.remove_and_cleanup(file_id, Some((now_epoch_ms(), &expired_path)));
         Err(FileTransferError::Expired(file_id.to_string()))
     }
 
@@ -216,13 +226,24 @@ impl FileTransferManager {
         expected_size: Option<u64>,
         expected_sha256: Option<&str>,
     ) -> Result<CompletedFileInfo, FileTransferError> {
+        self.finalize_for_client(file_id, expected_size, expected_sha256, None)
+    }
+
+    /// Check ownership and remove the transfer in the same map operation.
+    pub fn finalize_for_client(
+        &self,
+        file_id: &str,
+        expected_size: Option<u64>,
+        expected_sha256: Option<&str>,
+        client_id: Option<&str>,
+    ) -> Result<CompletedFileInfo, FileTransferError> {
         self.ensure_enabled()?;
         validate_file_id(file_id)?;
-
-        let (_, mutex) = self
-            .active
-            .remove(file_id)
-            .ok_or_else(|| FileTransferError::NotFound(file_id.to_string()))?;
+        let Entry::Occupied(entry) = self.active.entry(file_id.to_owned()) else {
+            return Err(FileTransferError::NotFound(file_id.to_owned()));
+        };
+        entry.get().lock().check_owner(client_id)?;
+        let mutex = entry.remove();
         let slot_guard = SlotGuard::armed(self);
 
         let mut transfer = mutex.into_inner();
@@ -264,17 +285,28 @@ impl FileTransferManager {
         expected_sha256: Option<&str>,
     ) -> Result<CompletedFileInfo, FileTransferError> {
         transfer.close_and_sync()?;
-        let (actual_size, actual_sha256) = stream_sha256_and_size(&transfer.staging_path)?;
-
-        if let Some(exp_size) = expected_size.or(transfer.meta.size) {
-            if actual_size != exp_size {
+        for exp_size in expected_size.into_iter().chain(transfer.meta.size) {
+            if transfer.max_offset_written != exp_size {
                 return Err(FileTransferError::SizeMismatch {
                     expected: exp_size,
-                    actual: actual_size,
+                    actual: transfer.max_offset_written,
                 });
             }
         }
-        if let Some(exp_sha) = expected_sha256.or(transfer.meta.checksum_sha256.as_deref()) {
+        if !transfer.covers(expected_size.or(transfer.meta.size)) {
+            return Err(FileTransferError::Incomplete);
+        }
+        let (actual_size, actual_sha256) = stream_sha256_and_size(&transfer.staging_path)?;
+        if transfer.max_offset_written != actual_size {
+            return Err(FileTransferError::SizeMismatch {
+                expected: transfer.max_offset_written,
+                actual: actual_size,
+            });
+        }
+        for exp_sha in expected_sha256
+            .into_iter()
+            .chain(transfer.meta.checksum_sha256.as_deref())
+        {
             if !sha256_hex_matches(exp_sha, &actual_sha256) {
                 return Err(FileTransferError::ChecksumMismatch {
                     expected: exp_sha.to_string(),
@@ -301,7 +333,7 @@ impl FileTransferManager {
     pub fn abort(&self, file_id: &str) -> Result<bool, FileTransferError> {
         self.ensure_enabled()?;
         validate_file_id(file_id)?;
-        Ok(self.remove_and_cleanup(file_id, false))
+        Ok(self.remove_and_cleanup(file_id, None))
     }
 
     /// Reap all incomplete transfers whose TTL has elapsed at the current wall-clock time.
@@ -317,13 +349,14 @@ impl FileTransferManager {
         let ttl_ms = self.config.transfer_ttl_secs.saturating_mul(1000);
         let mut expired_ids = Vec::new();
         for entry in self.active.iter() {
-            if entry.value().lock().is_expired(now_ms, ttl_ms) {
-                expired_ids.push(entry.key().clone());
+            let transfer = entry.value().lock();
+            if transfer.is_expired(now_ms, ttl_ms) {
+                expired_ids.push((entry.key().clone(), transfer.staging_path.clone()));
             }
         }
         let mut reaped = 0;
-        for id in expired_ids {
-            if self.remove_and_cleanup(&id, true) {
+        for (id, path) in expired_ids {
+            if self.remove_and_cleanup(&id, Some((now_ms, &path))) {
                 reaped += 1;
             }
         }
@@ -393,14 +426,20 @@ impl FileTransferManager {
         }
     }
 
-    fn remove_and_cleanup(&self, file_id: &str, count_as_expired: bool) -> bool {
-        let Some((_, mutex)) = self.active.remove(file_id) else {
+    fn remove_and_cleanup(&self, file_id: &str, expired_at: Option<(u64, &Path)>) -> bool {
+        let ttl = self.config.transfer_ttl_secs.saturating_mul(1000);
+        let Some((_, mutex)) = self.active.remove_if(file_id, |_, entry| {
+            expired_at.is_none_or(|(now, path)| {
+                let transfer = entry.lock();
+                transfer.staging_path == path && transfer.is_expired(now, ttl)
+            })
+        }) else {
             return false;
         };
         self.release_slot();
         let mut transfer = mutex.into_inner();
         transfer.drop_and_delete();
-        if count_as_expired {
+        if expired_at.is_some() {
             self.expired_reaped.fetch_add(1, Ordering::Relaxed);
         }
         true

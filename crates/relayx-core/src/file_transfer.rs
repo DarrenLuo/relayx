@@ -129,40 +129,45 @@ pub fn handle_file_transfer_publish(
     client_id: Option<&str>,
 ) -> Option<Result<FileTransferOutcome, FileTransferError>> {
     let cmd = parse_file_topic(topic)?;
+    let client_id = client_id.filter(|id| !id.is_empty());
     Some(match cmd {
-        FileTransferCommand::Init { file_id } => {
-            let meta = parse_init_meta(payload, client_id);
-            mgr.init(file_id, meta)
-                .map(|()| FileTransferOutcome::Initialized)
-        }
+        FileTransferCommand::Init { file_id } => parse_init_meta(payload, client_id)
+            .and_then(|meta| mgr.init(file_id, meta))
+            .map(|()| FileTransferOutcome::Initialized),
         FileTransferCommand::Chunk { file_id, offset } => mgr
-            .write_chunk(file_id, offset, payload)
+            .write_chunk_for_client(file_id, offset, payload, client_id)
             .map(FileTransferOutcome::ChunkWritten),
         FileTransferCommand::Finalize {
             file_id,
             size,
             sha256,
-        } => {
-            let body: FinPayload = if payload.is_empty() {
-                FinPayload::default()
-            } else {
-                serde_json::from_slice(payload).unwrap_or_default()
-            };
+        } => parse_metadata::<FinPayload>(payload).and_then(|body| {
             let exp_size = size.or(body.size);
             let exp_sha = sha256.or(body.sha256.as_deref());
-            mgr.finalize(file_id, exp_size, exp_sha)
+            mgr.finalize_for_client(file_id, exp_size, exp_sha, client_id)
                 .map(|info| FileTransferOutcome::Completed(Box::new(info)))
-        }
+        }),
     })
 }
 
-fn parse_init_meta(payload: &[u8], client_id: Option<&str>) -> FileTransferMeta {
-    let parsed: InitPayload = if payload.is_empty() {
-        InitPayload::default()
-    } else {
-        serde_json::from_slice(payload).unwrap_or_default()
-    };
-    FileTransferMeta {
+fn parse_metadata<T: serde::de::DeserializeOwned + Default>(
+    payload: &[u8],
+) -> Result<T, FileTransferError> {
+    if payload.is_empty() {
+        return Ok(T::default());
+    }
+    if !payload.trim_ascii_start().starts_with(b"{") {
+        return Err(FileTransferError::InvalidMetadata);
+    }
+    serde_json::from_slice(payload).map_err(|_| FileTransferError::InvalidMetadata)
+}
+
+fn parse_init_meta(
+    payload: &[u8],
+    client_id: Option<&str>,
+) -> Result<FileTransferMeta, FileTransferError> {
+    let parsed = parse_metadata::<InitPayload>(payload)?;
+    Ok(FileTransferMeta {
         name: parsed.name,
         size: parsed.size,
         checksum_sha256: parsed.checksum_sha256,
@@ -172,7 +177,7 @@ fn parse_init_meta(payload: &[u8], client_id: Option<&str>) -> FileTransferMeta 
             .or(parsed.client_id),
         expire_at_secs: parsed.expire_at_secs,
         user_data: parsed.user_data,
-    }
+    })
 }
 
 /// Spawn a periodic background reaper cleaning up expired incomplete file transfers.
@@ -257,6 +262,29 @@ mod tests {
             }
             other => panic!("expected Completed, got {:?}", other),
         }
+
+        let send = |topic, payload: &[u8], caller| {
+            handle_file_transfer_publish(&mgr, topic, payload, Some(caller)).unwrap()
+        };
+        assert!(matches!(
+            send("$file/t/init", b"{", "a"),
+            Err(FileTransferError::InvalidMetadata)
+        ));
+        send("$file/t/init", b"", "a").unwrap();
+        assert!(matches!(
+            send("$file/t/0", b"x", "b"),
+            Err(FileTransferError::WrongOwner)
+        ));
+        send("$file/t/0", b"x", "a").unwrap();
+        assert!(matches!(
+            send("$file/t/fin", b"[]", "a"),
+            Err(FileTransferError::InvalidMetadata)
+        ));
+        assert!(matches!(
+            send("$file/t/fin", b"{}", "b"),
+            Err(FileTransferError::WrongOwner)
+        ));
+        send("$file/t/fin", b"{}", "a").unwrap();
 
         // Fallback to payload client_id only when authenticated client_id is absent/empty.
         assert!(matches!(

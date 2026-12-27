@@ -5,23 +5,19 @@
 //! with atomic snapshot compaction (`timer.snap.bin`) and automatic torn-tail truncation
 //! so scheduled delayed publishes survive abrupt broker crashes and restarts cleanly.
 
-use crate::durable::wal::{
-    decode_single_frame, discover_segments, encode_frame, maybe_sync_file, open_active_segment,
-    scan_segment_file, segment_path, truncate_torn_tail, KIND_SNAPSHOT, KIND_WAL_OP,
-};
-use crate::durable::{ActiveSegment, SyncMode};
+use crate::durable::wal::{encode_frame, load_snapshot, recover_wal, KIND_WAL_OP};
+use crate::durable::{SyncMode, WalWriteState};
 use parking_lot::{Mutex, RwLock};
 use relayx_common::time::now_epoch_ms;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs::{self, File};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const TIMER_SEG_PREFIX: &str = "timer-";
 const TIMER_SNAP_FILE: &str = "timer.snap.bin";
-const TIMER_SNAP_TMP: &str = "timer.snap.bin.tmp";
 
 /// Serializable MQTT 5.0 PUBLISH properties preserved alongside a durable delayed timer.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,8 +114,7 @@ enum TimerWalOp {
 }
 
 struct TimerWalState {
-    active: ActiveSegment,
-    closed_segment_ids: Vec<u64>,
+    writer: WalWriteState,
     ops_since_compact: u64,
 }
 
@@ -153,51 +148,17 @@ impl DurableTimerStore {
         fs::create_dir_all(&dir)?;
 
         let mut corrupted_skipped = 0u64;
-        let (mut pending, cut_seg_id) = load_timer_snapshot(&dir, &mut corrupted_skipped)?;
+        let (records, cut) = load_snapshot::<Vec<TimerRecord>>(
+            &dir,
+            TIMER_SNAP_FILE,
+            TIMER_SEG_PREFIX,
+            &mut corrupted_skipped,
+        )?;
+        let mut pending: BTreeMap<_, _> = records.into_iter().map(|b| (b.id, b)).collect();
+        let writer = recover_wal(&dir, TIMER_SEG_PREFIX, cut, &mut corrupted_skipped, |op| {
+            apply_timer_op(&mut pending, op);
+        })?;
 
-        let segments = discover_segments(&dir, TIMER_SEG_PREFIX)?;
-        let mut max_seg_id = cut_seg_id;
-        let mut closed_ids = Vec::new();
-        for (idx, (seg_id, path)) in segments.iter().enumerate() {
-            if *seg_id <= cut_seg_id {
-                let _ = fs::remove_file(path);
-                continue;
-            }
-            if *seg_id > max_seg_id {
-                max_seg_id = *seg_id;
-            }
-            let mut valid_offset = 0u64;
-            let mut had_corruption = false;
-            scan_segment_file(
-                path,
-                |kind, offset, payload, frame_len| {
-                    if kind != KIND_WAL_OP {
-                        return Ok(false);
-                    }
-                    let Ok(op) = serde_json::from_slice::<TimerWalOp>(payload) else {
-                        return Ok(false);
-                    };
-                    apply_timer_op(&mut pending, op);
-                    valid_offset = offset + frame_len as u64;
-                    Ok(true)
-                },
-                &mut had_corruption,
-            )?;
-            if had_corruption {
-                corrupted_skipped += 1;
-                truncate_torn_tail(path, valid_offset)?;
-            }
-            if idx + 1 < segments.len() {
-                closed_ids.push(*seg_id);
-            }
-        }
-
-        let active_id = if max_seg_id == cut_seg_id {
-            cut_seg_id + 1
-        } else {
-            max_seg_id
-        };
-        let active = open_active_segment(&dir, TIMER_SEG_PREFIX, active_id)?;
         let recovered_len = pending.len() as u64;
 
         Ok(Self {
@@ -205,8 +166,7 @@ impl DurableTimerStore {
             config,
             pending: RwLock::new(pending),
             wal: Mutex::new(TimerWalState {
-                active,
-                closed_segment_ids: closed_ids,
+                writer,
                 ops_since_compact: 0,
             }),
             compact_lock: Mutex::new(()),
@@ -226,54 +186,35 @@ impl DurableTimerStore {
 
     /// Durably schedule a delayed publish record.
     pub fn schedule(&self, record: TimerRecord) -> io::Result<()> {
-        let should_compact = self.append_op(TimerWalOp::Schedule(record))?;
+        self.append_op(TimerWalOp::Schedule(record))?;
         self.total_scheduled.fetch_add(1, Ordering::Relaxed);
-        if should_compact {
-            let _ = self.compact();
-        }
         Ok(())
     }
 
     /// Mark timer `id` as delivered and remove it from pending schedules.
     /// Returns `true` if `id` existed in pending schedules.
     pub fn mark_delivered(&self, id: u64) -> io::Result<bool> {
-        let existed = self.pending.read().contains_key(&id);
-        let should_compact = self.append_op(TimerWalOp::Delivered(id))?;
+        let existed = self.append_op(TimerWalOp::Delivered(id))? != 0;
         if existed {
             self.total_delivered.fetch_add(1, Ordering::Relaxed);
-        }
-        if should_compact {
-            let _ = self.compact();
         }
         Ok(existed)
     }
 
     /// Cancel a single scheduled timer by `id`. Returns `true` if removed.
     pub fn cancel_id(&self, id: u64) -> io::Result<bool> {
-        let existed = self.pending.read().contains_key(&id);
-        let should_compact = self.append_op(TimerWalOp::CancelId(id))?;
+        let existed = self.append_op(TimerWalOp::CancelId(id))? != 0;
         if existed {
             self.total_cancelled.fetch_add(1, Ordering::Relaxed);
-        }
-        if should_compact {
-            let _ = self.compact();
         }
         Ok(existed)
     }
 
     /// Cancel all pending timers targeting `topic`, returning the count removed.
     pub fn cancel_topic(&self, topic: &str) -> io::Result<usize> {
-        let before = self.pending.read().len();
-        let should_compact = self.append_op(TimerWalOp::CancelTopic(topic.to_string()))?;
-        let after = self.pending.read().len();
-        let removed = before.saturating_sub(after);
-        if removed > 0 {
-            self.total_cancelled
-                .fetch_add(removed as u64, Ordering::Relaxed);
-        }
-        if should_compact {
-            let _ = self.compact();
-        }
+        let removed = self.append_op(TimerWalOp::CancelTopic(topic.to_string()))?;
+        self.total_cancelled
+            .fetch_add(removed as u64, Ordering::Relaxed);
         Ok(removed)
     }
 
@@ -317,84 +258,58 @@ impl DurableTimerStore {
     /// Atomically snapshot pending timers into `timer.snap.bin` and remove obsolete WAL segments.
     pub fn compact(&self) -> io::Result<()> {
         let _guard = self.compact_lock.lock();
-        let (snapshot_records, cut_seg_id, obsolete_paths) = {
-            let mut wal = self.wal.lock();
-            let snapshot_records: Vec<TimerRecord> =
-                self.pending.read().values().cloned().collect();
-            let mut paths = Vec::new();
-            for old_id in wal.closed_segment_ids.drain(..) {
-                paths.push(segment_path(&self.dir, TIMER_SEG_PREFIX, old_id));
-            }
-            let prev_id = wal.active.segment_id;
-            let next_id = prev_id + 1;
-            wal.active = open_active_segment(&self.dir, TIMER_SEG_PREFIX, next_id)?;
-            wal.ops_since_compact = 0;
-            paths.push(segment_path(&self.dir, TIMER_SEG_PREFIX, prev_id));
-            (snapshot_records, prev_id, paths)
-        };
-
-        let json = serde_json::to_vec(&snapshot_records)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let mut payload = Vec::with_capacity(8 + json.len());
-        payload.extend_from_slice(&cut_seg_id.to_le_bytes());
-        payload.extend_from_slice(&json);
-        let frame = encode_frame(KIND_SNAPSHOT, &payload)?;
-
-        let tmp = self.dir.join(TIMER_SNAP_TMP);
-        let snap = self.dir.join(TIMER_SNAP_FILE);
-        {
-            let mut f = File::create(&tmp)?;
-            f.write_all(&frame)?;
-            f.flush()?;
-            if self.config.sync_mode != SyncMode::OsBuffered {
-                f.sync_all()?;
-            }
-        }
-        fs::rename(&tmp, &snap)?;
-
-        for path in obsolete_paths {
-            let _ = fs::remove_file(path);
-        }
+        let mut wal = self.wal.lock();
+        let records: Vec<_> = self.pending.read().values().cloned().collect();
+        wal.writer.install_snapshot(
+            &self.dir,
+            TIMER_SEG_PREFIX,
+            TIMER_SNAP_FILE,
+            &records,
+            self.config.sync_mode,
+        )?;
+        wal.ops_since_compact = 0;
         self.compactions_completed.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
-    fn append_op(&self, op: TimerWalOp) -> io::Result<bool> {
+    fn append_op(&self, op: TimerWalOp) -> io::Result<usize> {
+        let mut wal = self.wal.lock();
+        let (count, should_compact) = self.write_op_locked(&mut wal, op)?;
+        drop(wal);
+        if should_compact {
+            let _ = self.compact();
+        }
+        Ok(count)
+    }
+
+    fn write_op_locked(
+        &self,
+        wal: &mut TimerWalState,
+        op: TimerWalOp,
+    ) -> io::Result<(usize, bool)> {
         let raw =
             serde_json::to_vec(&op).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         let frame = encode_frame(KIND_WAL_OP, &raw)?;
-
-        let mut wal = self.wal.lock();
-        if wal.active.size_bytes > 0
-            && wal.active.size_bytes + frame.len() as u64 > self.config.segment_max_bytes.max(1024)
-        {
-            let old_id = wal.active.segment_id;
-            let _ = wal.active.file.flush();
-            if self.config.sync_mode != SyncMode::OsBuffered {
-                let _ = wal.active.file.sync_data();
-                self.last_sync_ms.store(now_epoch_ms(), Ordering::Relaxed);
-            }
-            wal.closed_segment_ids.push(old_id);
-            wal.active = open_active_segment(&self.dir, TIMER_SEG_PREFIX, old_id + 1)?;
-        }
-
-        wal.active.file.write_all(&frame)?;
-        wal.active.file.flush()?;
-        maybe_sync_file(&wal.active.file, self.config.sync_mode, &self.last_sync_ms)?;
-        wal.active.size_bytes += frame.len() as u64;
+        wal.writer.append(
+            &self.dir,
+            TIMER_SEG_PREFIX,
+            &frame,
+            self.config.segment_max_bytes.max(1024),
+            self.config.sync_mode,
+            &self.last_sync_ms,
+        )?;
         wal.ops_since_compact += 1;
-
-        {
-            let mut map = self.pending.write();
-            apply_timer_op(&mut map, op);
-        }
-
-        Ok(self.config.compact_after_ops > 0
-            && wal.ops_since_compact >= self.config.compact_after_ops)
+        let count = apply_timer_op(&mut self.pending.write(), op);
+        Ok((
+            count,
+            self.config.compact_after_ops > 0
+                && wal.ops_since_compact >= self.config.compact_after_ops,
+        ))
     }
 }
 
-fn apply_timer_op(pending: &mut BTreeMap<u64, TimerRecord>, op: TimerWalOp) {
+fn apply_timer_op(pending: &mut BTreeMap<u64, TimerRecord>, op: TimerWalOp) -> usize {
+    let before = pending.len();
     match op {
         TimerWalOp::Schedule(rec) => {
             pending.insert(rec.id, rec);
@@ -406,40 +321,15 @@ fn apply_timer_op(pending: &mut BTreeMap<u64, TimerRecord>, op: TimerWalOp) {
             pending.retain(|_, r| r.topic != topic);
         }
     }
-}
-
-fn load_timer_snapshot(
-    dir: &Path,
-    corrupted_skipped: &mut u64,
-) -> io::Result<(BTreeMap<u64, TimerRecord>, u64)> {
-    let snap_path = dir.join(TIMER_SNAP_FILE);
-    if !snap_path.exists() {
-        return Ok((BTreeMap::new(), 0));
-    }
-    let bytes = fs::read(&snap_path)?;
-    if let Some((KIND_SNAPSHOT, payload)) = decode_single_frame(&bytes) {
-        if payload.len() >= 8 {
-            if let Ok(seg_bytes) = payload[0..8].try_into() {
-                let cut_seg_id = u64::from_le_bytes(seg_bytes);
-                if let Ok(records) = serde_json::from_slice::<Vec<TimerRecord>>(&payload[8..]) {
-                    let map = records.into_iter().map(|r| (r.id, r)).collect();
-                    return Ok((map, cut_seg_id));
-                }
-            }
-        }
-    }
-    *corrupted_skipped += 1;
-    tracing::warn!(
-        "Corrupted CRC32 timer snapshot at {:?}; replaying WAL segments",
-        snap_path
-    );
-    Ok((BTreeMap::new(), 0))
+    before.saturating_sub(pending.len())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::durable::wal::discover_segments;
     use std::fs::OpenOptions;
+    use std::io::Write;
 
     fn sample_timer(id: u64, deliver_at_ms: u64, topic: &str) -> TimerRecord {
         TimerRecord {
@@ -458,6 +348,25 @@ mod tests {
             publish_at_ms: deliver_at_ms.saturating_sub(5_000),
             delay_interval_secs: 5,
         }
+    }
+
+    #[test]
+    fn timer_rejects_corrupt_snapshot_without_wal_coverage() {
+        let dir = std::env::temp_dir().join(format!("relayx-timer-bad-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = DurableTimerStore::open(&dir).unwrap();
+        store
+            .schedule(sample_timer(3, 20_000, "scheduled"))
+            .unwrap();
+        store.compact().unwrap();
+        store.compact().unwrap();
+        drop(store);
+        fs::write(dir.join(TIMER_SNAP_FILE), b"bad").unwrap();
+        assert_eq!(
+            DurableTimerStore::open(&dir).err().unwrap().kind(),
+            io::ErrorKind::InvalidData
+        );
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

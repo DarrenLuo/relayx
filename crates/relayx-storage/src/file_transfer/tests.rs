@@ -301,3 +301,49 @@ fn test_completed_hook_fires_on_success_only() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn coverage_rejects_holes_and_merges_overlaps_and_retries() {
+    let root = temp_transfer_dir("coverage");
+    let mgr = FileTransferManager::new(FileTransferConfig {
+        enabled: true,
+        root_dir: root.clone(),
+        ..Default::default()
+    })
+    .unwrap();
+    mgr.init("hole", FileTransferMeta::default()).unwrap();
+    mgr.write_chunk("hole", 2, b"cd").unwrap();
+    mgr.write_chunk("hole", 2, b"cd").unwrap();
+    assert!(matches!(
+        mgr.finalize("hole", Some(4), None),
+        Err(FileTransferError::Incomplete)
+    ));
+    mgr.init("merged", FileTransferMeta::default()).unwrap();
+    mgr.write_chunk("merged", 4, b"ef").unwrap();
+    mgr.write_chunk("merged", 0, b"ab").unwrap();
+    mgr.write_chunk("merged", 1, b"bcde").unwrap();
+    let info = mgr.finalize("merged", None, None).unwrap();
+    assert_eq!(std::fs::read(info.path).unwrap(), b"abcdef");
+    mgr.init("empty", FileTransferMeta::default()).unwrap();
+    mgr.finalize("empty", Some(0), None).unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn stale_reaper_candidate_cannot_remove_reinitialized_upload() {
+    let root = temp_transfer_dir("stale-reap");
+    let mgr = FileTransferManager::new(FileTransferConfig {
+        enabled: true,
+        root_dir: root.clone(),
+        ..Default::default()
+    })
+    .unwrap();
+    mgr.init("same", FileTransferMeta::default()).unwrap();
+    let old_path = mgr.active.get("same").unwrap().lock().staging_path.clone();
+    mgr.abort("same").unwrap();
+    mgr.init("same", FileTransferMeta::default()).unwrap();
+    assert!(!mgr.remove_and_cleanup("same", Some((u64::MAX, &old_path))));
+    mgr.write_chunk("same", 0, b"second").unwrap();
+    mgr.finalize("same", Some(6), None).unwrap();
+    let _ = fs::remove_dir_all(root);
+}

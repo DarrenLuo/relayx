@@ -503,6 +503,11 @@ impl StreamManager {
         ds: &DsState,
     ) {
         let mut guard = self.state.write();
+        guard.streams.retain(|name, _| configs.contains_key(name));
+        guard.ds = DsState {
+            retention: ds.retention,
+            ..Default::default()
+        };
         for (name, cfg) in configs {
             let entry = guard
                 .streams
@@ -512,11 +517,7 @@ impl StreamManager {
         }
         for (name, cfg) in configs {
             let ds_id = stream_ds_stream_id(name);
-            let recs = ds.read_after(&ds_id, 0, cfg.max_records);
-            guard.ds.ingest_replicated(&ds_id, &recs, cfg.max_records);
-            for (group, off) in ds.list_cursors(&ds_id) {
-                guard.ds.ack_cursor(&ds_id, &group, off, false);
-            }
+            guard.ds.hydrate_stream(ds, &ds_id, 0, cfg.max_records);
             if cfg.max_bytes > 0 {
                 guard
                     .ds

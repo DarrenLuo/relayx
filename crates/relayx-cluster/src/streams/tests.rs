@@ -280,3 +280,31 @@ async fn test_streams_openraft_3core_replication_and_group_offsets() {
     drop(engines);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn hydrate_multiple_pages_and_fully_pruned_sequences() {
+    let mut ds = DsState::default();
+    let rec = DsInputRecord {
+        topic: "t".into(),
+        payload: vec![1],
+        qos: 1,
+        retain: false,
+        timestamp_ms: now_epoch_ms(),
+        expiry_interval_secs: None,
+    };
+    let manager = StreamManager::new();
+    let mut cfg = test_stream_cfg("test", "t");
+    cfg.max_records = 3000;
+    let id = stream_ds_stream_id("test");
+    for _ in 0..3 {
+        ds.append_batch(&id, &vec![rec.clone(); 701], None);
+    }
+    let configs = BTreeMap::from([("test".to_owned(), cfg)]);
+    manager.hydrate_from_state(&configs, &ds);
+    assert_eq!(manager.state.read().ds.stream_summary(&id).0, 2103);
+    ds.ack_cursor(&id, "group", 2103, true);
+    manager.hydrate_from_state(&configs, &ds);
+    assert_eq!(manager.latest_offset("test").unwrap(), 2103);
+    assert_eq!(manager.state.read().ds.stream_summary(&id).0, 0);
+    assert_eq!(manager.state.read().ds.cursor(&id, "group"), 2103);
+}

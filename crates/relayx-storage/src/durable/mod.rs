@@ -158,11 +158,12 @@ pub(crate) struct ActiveSegment {
     pub(crate) path: PathBuf,
     pub(crate) file: File,
     pub(crate) size_bytes: u64,
+    pub(crate) poisoned: bool,
 }
 
-struct WalWriteState {
-    active: ActiveSegment,
-    closed_segment_ids: Vec<u64>,
+pub(crate) struct WalWriteState {
+    pub(crate) active: ActiveSegment,
+    pub(crate) closed_segment_ids: Vec<u64>,
 }
 
 struct StreamWriteState {

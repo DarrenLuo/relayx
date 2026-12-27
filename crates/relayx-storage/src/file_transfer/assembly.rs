@@ -65,6 +65,15 @@ pub enum FileTransferError {
     /// Transfer expired according to `transfer_ttl_secs` or `meta.expire_at_secs`.
     #[error("file transfer '{0}' expired")]
     Expired(String),
+    /// One or more bytes were never uploaded.
+    #[error("file transfer has incomplete byte coverage")]
+    Incomplete,
+    /// Caller differs from the owner recorded at initialization.
+    #[error("file transfer belongs to another client")]
+    WrongOwner,
+    /// A non-empty command payload must be a valid JSON object.
+    #[error("invalid file transfer metadata")]
+    InvalidMetadata,
     /// Filesystem I/O error.
     #[error("file transfer I/O error: {0}")]
     Io(#[from] std::io::Error),
@@ -177,7 +186,7 @@ pub(crate) struct ActiveTransfer {
     pub(crate) meta: FileTransferMeta,
     pub(crate) last_activity_ms: u64,
     pub(crate) max_offset_written: u64,
-    pub(crate) bytes_received: u64,
+    ranges: Vec<(u64, u64)>,
 }
 
 impl ActiveTransfer {
@@ -198,8 +207,39 @@ impl ActiveTransfer {
             meta,
             last_activity_ms: now_ms,
             max_offset_written: 0,
-            bytes_received: 0,
+            ranges: Vec::new(),
         })
+    }
+
+    pub(crate) fn check_owner(&self, caller: Option<&str>) -> Result<(), FileTransferError> {
+        if let (Some(owner), Some(client)) = (self.meta.client_id.as_deref(), caller) {
+            if owner != client {
+                return Err(FileTransferError::WrongOwner);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn covers(&self, expected: Option<u64>) -> bool {
+        let size = expected.unwrap_or(self.max_offset_written);
+        if size == 0 {
+            return expected == Some(0) && self.ranges.is_empty();
+        }
+        self.ranges == [(0, size)]
+    }
+
+    fn record_range(&mut self, mut start: u64, mut end: u64) {
+        let first = self.ranges.partition_point(|&(_, right)| right < start);
+        let mut last = first;
+        while let Some(&(left, right)) = self.ranges.get(last) {
+            if left > end {
+                break;
+            }
+            start = start.min(left);
+            end = end.max(right);
+            last += 1;
+        }
+        self.ranges.splice(first..last, [(start, end)]);
     }
 
     pub(crate) fn is_expired(&self, now_ms: u64, ttl_ms: u64) -> bool {
@@ -241,8 +281,10 @@ impl ActiveTransfer {
         file.seek(SeekFrom::Start(offset))?;
         file.write_all(data)?;
         self.last_activity_ms = now_epoch_ms();
-        self.max_offset_written = self.max_offset_written.max(end);
-        self.bytes_received = self.bytes_received.saturating_add(data.len() as u64);
+        if !data.is_empty() {
+            self.max_offset_written = self.max_offset_written.max(end);
+            self.record_range(offset, end);
+        }
         Ok(self.max_offset_written)
     }
 

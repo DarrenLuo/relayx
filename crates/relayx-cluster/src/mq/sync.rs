@@ -3,7 +3,7 @@
 use super::bucket::QueueBucket;
 use super::types::{queue_dlq_stream_id, queue_ds_stream_id, QueueConfig, QueueMessage};
 use super::{MessageQueueManager, MqState, MQ_WATERMARK_CONSUMER};
-use crate::replicated_ds::{DsInputRecord, DsRecord, DsState, DEFAULT_DS_MAX_READ_LIMIT};
+use crate::replicated_ds::{DsInputRecord, DsRecord, DsState};
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 
@@ -86,43 +86,63 @@ impl MessageQueueManager {
 
     pub(crate) fn hydrate_from_state(&self, configs: &BTreeMap<String, QueueConfig>, ds: &DsState) {
         let mut guard = self.state.write();
+        let MqState { queues, ds: mirror } = &mut *guard;
+        queues.retain(|name, _| configs.contains_key(name));
+        *mirror = DsState {
+            retention: ds.retention,
+            ..Default::default()
+        };
         for (name, cfg) in configs {
-            let bucket = guard
-                .queues
+            let bucket = queues
                 .entry(name.clone())
                 .or_insert_with(|| QueueBucket::new(cfg.clone()));
             bucket.config = cfg.clone();
-        }
-        for (name, cfg) in configs {
-            let ds_id = queue_ds_stream_id(name);
-            let watermark = ds.cursor(&ds_id, MQ_WATERMARK_CONSUMER);
-            let recs = ds.read_after(&ds_id, watermark, cfg.max_len);
-            let added = guard.ds.ingest_replicated(&ds_id, &recs, cfg.max_len);
-            if watermark > 0 {
-                guard
-                    .ds
-                    .ack_cursor(&ds_id, MQ_WATERMARK_CONSUMER, watermark, true);
-            }
-            if let Some(bucket) = guard.queues.get_mut(name) {
-                for rec in added {
-                    if bucket.ready.iter().any(|m| m.msg_id == rec.seq)
-                        || bucket.inflight.contains_key(&rec.seq)
-                    {
+            let id = queue_ds_stream_id(name);
+            let watermark = ds.cursor(&id, MQ_WATERMARK_CONSUMER);
+            mirror.hydrate_stream(ds, &id, watermark, cfg.max_len);
+            let dlq_id = queue_dlq_stream_id(name);
+            mirror.hydrate_stream(ds, &dlq_id, 0, ds.retention.max_records_per_stream);
+            bucket.counters.dlq_count = mirror.next_seq(&dlq_id).saturating_sub(1);
+            bucket.ready.clear();
+            // An installed snapshot may have pruned or recreated this queue.
+            // Retain leases only while the underlying message is still present.
+            bucket.consumer_inflight.clear();
+            bucket.inflight.retain(|seq, active| {
+                let msg = &active.lease.message;
+                let present = mirror
+                    .get_stream(&id)
+                    .and_then(|s| s.record_by_seq(*seq))
+                    .is_some_and(|r| {
+                        r.topic == msg.topic
+                            && r.timestamp_ms == msg.enqueued_at_ms
+                            && r.payload == msg.payload
+                    });
+                if present {
+                    *bucket
+                        .consumer_inflight
+                        .entry(active.lease.consumer_id.clone())
+                        .or_default() += 1;
+                }
+                present
+            });
+            if let Some(stream) = mirror.get_stream(&id) {
+                for rec in &stream.records {
+                    if bucket.inflight.contains_key(&rec.seq) {
                         continue;
                     }
                     bucket.ready.push_back(QueueMessage {
                         msg_id: rec.seq,
                         queue: name.clone(),
-                        topic: rec.topic,
-                        payload: rec.payload,
+                        topic: rec.topic.clone(),
+                        payload: rec.payload.clone(),
                         qos: rec.qos,
                         props: BTreeMap::new(),
                         enqueued_at_ms: rec.timestamp_ms,
                         retries: 0,
                     });
                 }
-                bucket.enforce_max_len();
             }
+            bucket.enforce_max_len();
         }
         self.queue_count
             .store(guard.queues.len(), Ordering::Release);
@@ -184,7 +204,7 @@ impl MessageQueueManager {
             timestamp_ms: msg.enqueued_at_ms,
             expiry_interval_secs: None,
         };
-        ds.append_batch(&dlq_id, &[input], Some(DEFAULT_DS_MAX_READ_LIMIT));
+        ds.append_batch(&dlq_id, &[input], None);
     }
 
     pub(super) fn advance_ds_watermark(

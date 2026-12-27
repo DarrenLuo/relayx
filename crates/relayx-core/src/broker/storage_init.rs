@@ -61,7 +61,9 @@ fn open_segmented_storage(
     config: &BrokerConfig,
     strict: bool,
 ) -> std::io::Result<Option<Arc<SegmentedDurableStorage>>> {
-    match SegmentedDurableStorage::open_with_config(dir, config.storage.clone()) {
+    let mut storage = config.storage.clone();
+    storage.sync_mode = config.storage.effective_sync_mode();
+    match SegmentedDurableStorage::open_with_config(dir, storage) {
         Ok(ds) => {
             tracing::info!("Segmented durable storage opened at {}", dir);
             Ok(Some(Arc::new(ds)))
@@ -81,7 +83,7 @@ fn open_timer_store(
 ) -> std::io::Result<Option<Arc<DurableTimerStore>>> {
     let timer_dir = Path::new(dir).join("timers");
     let timer_cfg = DurableTimerConfig {
-        sync_mode: config.storage.sync_mode,
+        sync_mode: config.storage.effective_sync_mode(),
         ..DurableTimerConfig::default()
     };
     match DurableTimerStore::open_with_config(&timer_dir, timer_cfg) {
@@ -109,7 +111,7 @@ fn open_session_store(
     let sess_dir = Path::new(dir).join("sessions");
     let sess_cfg = DurableSessionConfig {
         max_messages_per_client: config.max_mqueue_len.max(10_000),
-        sync_mode: config.storage.sync_mode,
+        sync_mode: config.storage.effective_sync_mode(),
         ..DurableSessionConfig::default()
     };
     match DurableSessionStore::open_with_config(&sess_dir, sess_cfg) {
@@ -136,7 +138,7 @@ fn open_lsm_store(
 ) -> std::io::Result<Option<Arc<LsmDurableStore>>> {
     let lsm_dir = Path::new(dir).join("lsm");
     let lsm_cfg = LsmConfig {
-        sync_mode: config.storage.sync_mode,
+        sync_mode: config.storage.effective_sync_mode(),
         max_session_messages_per_client: config.max_mqueue_len.max(10_000),
         ..LsmConfig::default()
     };
@@ -189,13 +191,15 @@ fn hydrate_legacy_wal(broker: &Arc<Broker>, storage: &dyn StorageBackend) {
             qos: QoS::from_u8(r.qos).unwrap_or(QoS::AtMostOnce),
             retain: true,
             sender_session_id: 0,
-            properties: r.message_expiry_interval.map(|exp| {
-                Box::new(PublishProperties {
-                    message_expiry_interval: Some(exp),
-                    content_type: r.content_type.map(MqttStr::from),
-                    ..Default::default()
-                })
-            }),
+            properties: (r.message_expiry_interval.is_some() || r.content_type.is_some()).then(
+                || {
+                    Box::new(PublishProperties {
+                        message_expiry_interval: r.message_expiry_interval,
+                        content_type: r.content_type.map(MqttStr::from),
+                        ..Default::default()
+                    })
+                },
+            ),
             created_at: Instant::now(),
         });
         let cnt = broker.retainer.store(msg);

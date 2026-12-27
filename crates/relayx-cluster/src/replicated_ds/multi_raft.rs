@@ -21,7 +21,8 @@ use openraft::raft::{
 use openraft::{Raft, ServerState, SnapshotPolicy};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::io;
+use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -99,6 +100,71 @@ impl RaftNetwork<ShardRaftTypeConfig> for LocalShardNetwork {
     }
 }
 
+#[derive(Serialize, Deserialize, PartialEq)]
+struct DsManifest {
+    hash_version: u16,
+    shard_count: u16,
+}
+
+fn verify_layout(dir: &Path, shard_count: u16) -> io::Result<()> {
+    let expected = DsManifest {
+        hash_version: 1,
+        shard_count,
+    };
+    let path = dir.join("ds_manifest.json");
+    let mismatch = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "incompatible DS layout at {} (expected hash version 1 and {shard_count} shards)",
+                dir.display()
+            ),
+        )
+    };
+    if path.try_exists()? {
+        let manifest: DsManifest = serde_json::from_slice(&fs::read(path)?)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        if manifest != expected {
+            return Err(mismatch());
+        }
+        return Ok(());
+    }
+
+    // Legacy directories must be the exact contiguous set, not just the same count.
+    let mut existing = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("shard-") && entry.file_type()?.is_dir() {
+            existing.push(name);
+        }
+    }
+    existing.sort();
+    if !existing.is_empty()
+        && existing
+            .into_iter()
+            .ne((0..shard_count).map(|i| format!("shard-{i:04}")))
+    {
+        return Err(mismatch());
+    }
+
+    // Publish only a fully synced file. A concurrent opener cannot replace
+    // a manifest created with a different shard count.
+    static STAGING_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let id = STAGING_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!("ds_manifest.{}.{id}.tmp", std::process::id()));
+    let mut file = fs::File::create_new(&tmp)?;
+    let result = (|| {
+        file.write_all(&serde_json::to_vec(&expected)?)?;
+        file.flush()?;
+        file.sync_all()?;
+        drop(file);
+        fs::hard_link(&tmp, path)
+    })();
+    let _ = fs::remove_file(tmp);
+    result
+}
+
 struct ShardHandle {
     shard_id: u16,
     raft: Raft<ShardRaftTypeConfig>,
@@ -122,6 +188,16 @@ impl MultiRaftDsEngine {
         shard_count: u16,
         data_dir: impl AsRef<Path>,
     ) -> Result<Arc<Self>, ClusterError> {
+        Self::open_with_sync(node_id, shard_count, data_dir, true).await
+    }
+
+    /// Open the shard groups with the configured Raft journal flush policy.
+    pub async fn open_with_sync(
+        node_id: impl Into<String>,
+        shard_count: u16,
+        data_dir: impl AsRef<Path>,
+        sync_writes: bool,
+    ) -> Result<Arc<Self>, ClusterError> {
         let node_id = node_id.into();
         if node_id.trim().is_empty() {
             return Err(ClusterError::InvalidConfig(
@@ -135,6 +211,7 @@ impl MultiRaftDsEngine {
         }
         let data_dir = data_dir.as_ref().to_path_buf();
         std::fs::create_dir_all(&data_dir)?;
+        verify_layout(&data_dir, shard_count)?;
         let raft_id = raft_node_id(&node_id);
 
         let mut handles = Vec::with_capacity(usize::from(shard_count));
@@ -142,7 +219,7 @@ impl MultiRaftDsEngine {
             let shard_dir = data_dir.join(format!("shard-{sid:04}"));
             let nid = node_id.clone();
             handles.push(tokio::spawn(async move {
-                open_single_shard(sid, nid, raft_id, shard_dir).await
+                open_single_shard(sid, nid, raft_id, shard_dir, sync_writes).await
             }));
         }
 
@@ -402,9 +479,10 @@ async fn open_single_shard(
     node_id: String,
     raft_id: u64,
     shard_dir: PathBuf,
+    sync_writes: bool,
 ) -> Result<ShardHandle, ClusterError> {
-    let parts = ShardLsmPartitions::open(shard_id, &shard_dir, false)?;
-    let replay_target = parts.persisted_replay_target();
+    let parts = ShardLsmPartitions::open(shard_id, &shard_dir, sync_writes)?;
+    let replay_target = parts.persisted_replay_target()?;
     let log_store = ShardLsmLogStore::new(parts.clone());
     let sm = ShardLsmStateMachine::new(parts.clone());
 
@@ -487,6 +565,31 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[tokio::test]
+    async fn reject_manifest_mismatch_before_shard_start() {
+        let dir = fresh_dir("manifest");
+        fs::create_dir_all(dir.join("shard-0000")).unwrap();
+        let rejected = || async {
+            let err = MultiRaftDsEngine::open("node", 2, &dir)
+                .await
+                .err()
+                .unwrap();
+            assert!(matches!(err, ClusterError::Io(e) if e.kind() == io::ErrorKind::InvalidData));
+            assert!(!dir.join("shard-0001").exists());
+        };
+        rejected().await;
+        assert!(!dir.join("ds_manifest.json").exists());
+        verify_layout(&dir, 1).unwrap();
+        rejected().await;
+        fs::write(
+            dir.join("ds_manifest.json"),
+            br#"{"hash_version":2,"shard_count":2}"#,
+        )
+        .unwrap();
+        rejected().await;
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
