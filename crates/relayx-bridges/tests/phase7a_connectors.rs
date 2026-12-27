@@ -517,7 +517,11 @@ async fn test_resource_registry_bridge_manager_e2e_interop() {
     mgr.on_publish(&BridgeMessage::new("factory/line1/temp", b"42.5".to_vec()));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
     while tokio::time::Instant::now() < deadline {
-        if !hook_log.lock().is_empty() {
+        let delivered_ok = !hook_log.lock().is_empty();
+        let metrics_ok = res
+            .get_action("push_temp")
+            .is_some_and(|v| v.metrics.success >= 1);
+        if delivered_ok && metrics_ok {
             break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
