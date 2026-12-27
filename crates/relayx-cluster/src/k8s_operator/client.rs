@@ -20,8 +20,19 @@ pub struct MgmtRaftStatus {
     #[serde(default)]
     pub term: u64,
     /// Current voting member node IDs.
-    #[serde(default)]
     pub voters: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct RaftEnvelope {
+    raft: Option<MgmtRaftStatus>,
+}
+
+/// A follower's local membership may lag a committed change. Only a confirmed
+/// leader (or the explicitly configured management endpoint) can authorize writes.
+pub(super) struct RaftView {
+    pub status: MgmtRaftStatus,
+    pub leader_url: Option<String>,
 }
 
 /// Async pure-Rust HTTP/TLS client talking to Kubernetes API Server & RelayX Management API.
@@ -140,7 +151,8 @@ impl K8sRestClient {
             .send()
             .await
             .map_err(|e| ClusterError::Kubernetes(format!("PATCH {item_path} failed: {e}")))?;
-        if resp.status() == StatusCode::METHOD_NOT_ALLOWED {
+        // A mutable-fields-only StatefulSet patch is never a valid replacement.
+        if resp.status() == StatusCode::METHOD_NOT_ALLOWED && body["kind"] != "StatefulSet" {
             return self.put_resource(item_path, body).await;
         }
         let status = resp.status();
@@ -231,10 +243,53 @@ impl K8sRestClient {
             return Ok(None);
         }
         let body = resp.text().await.unwrap_or_default();
-        let parsed: MgmtRaftStatus = serde_json::from_str(&body).map_err(|e| {
+        let parsed: RaftEnvelope = serde_json::from_str(&body).map_err(|e| {
             ClusterError::Kubernetes(format!("invalid /api/v5/cluster/raft JSON: {e}"))
         })?;
-        Ok(Some(parsed))
+        Ok(parsed.raft)
+    }
+
+    /// Only send the management token to configured endpoints or operator-built
+    /// pod URLs. Never construct a destination from an untrusted leader string.
+    pub(super) async fn probe_cores(
+        &self,
+        cores: impl IntoIterator<Item = (String, String)>,
+    ) -> Option<RaftView> {
+        if let Some(url) = self.management_base_override() {
+            let status = self.read_raft(url).await?;
+            return Some(RaftView {
+                leader_url: status.leader_id.as_ref().map(|_| url.to_owned()),
+                status,
+            });
+        }
+
+        let mut follower = None;
+        for (id, url) in cores {
+            let Some(status) = self.read_raft(&url).await else {
+                continue;
+            };
+            if status.leader_id.as_deref() == Some(id.as_str()) {
+                return Some(RaftView {
+                    status,
+                    leader_url: Some(url),
+                });
+            }
+            follower = Some(RaftView {
+                status,
+                leader_url: None,
+            });
+        }
+        follower
+    }
+
+    async fn read_raft(&self, url: &str) -> Option<MgmtRaftStatus> {
+        match self.get_raft_status(url).await {
+            Ok(status) => status,
+            Err(err) => {
+                tracing::warn!(%url, %err, "Ignoring invalid Core Raft status");
+                None
+            }
+        }
     }
 
     /// Dynamically add an OpenRaft Core voter via `POST /api/v5/cluster/raft/voters`.

@@ -1,8 +1,11 @@
 //! Deterministic Kubernetes manifest builders, semantic diffing, and ordered Core rolling
 //! upgrade partition calculations for [`super::OperatorReconciler`].
 
-use super::types::{RelayXClusterSpec, UpgradeStrategy};
+use super::types::{RelayXClusterSpec, UpgradeStrategy, CRD_GROUP, CRD_KIND, CRD_VERSION};
+use crate::NodeRole;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fmt::Write;
 
 /// Deterministic plan governing the next Core StatefulSet and Replicant Deployment rollout step.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,43 +24,87 @@ pub struct CoreRolloutPlan {
 
 /// Render the cluster `relayx.toml` contents stored in the managed `ConfigMap`.
 pub fn render_relayx_toml(spec: &RelayXClusterSpec) -> String {
-    let voters: Vec<String> = (0..spec.core_replicas)
-        .map(|i| format!("\"{}\"", spec.core_pod_node_id(i)))
+    let voters: Vec<_> = (0..spec.core_replicas)
+        .map(|i| spec.core_pod_node_id(i))
         .collect();
-    let seeds: Vec<String> = (0..spec.core_replicas)
-        .map(|i| format!("\"{}\"", spec.core_pod_cluster_addr(i)))
-        .collect();
-
     let mut out = format!(
         "listen_addr = \"0.0.0.0:{}\"\n\
-         dashboard_addr = \"0.0.0.0:{}\"\n\
-         \n\
-         [cluster]\n\
-         enabled = true\n\
-         cluster_name = \"{}\"\n\
-         bind_addr = \"0.0.0.0:{}\"\n\
-         seeds = [{}]\n\
-         core_voters = [{}]\n\
-         raft_data_dir = \"/var/lib/relayx/raft\"\n",
-        spec.mqtt_port,
-        spec.management_port,
-        spec.name,
-        spec.cluster_port,
-        seeds.join(", "),
-        voters.join(", "),
+         stats_addr = \"0.0.0.0:{}\"\n\
+         data_dir = \"/var/lib/relayx\"\n",
+        spec.mqtt_port, spec.management_port,
     );
-
+    let mut sections = BTreeMap::new();
+    sections.insert(
+        "cluster",
+        format!(
+            "enabled = true\n\
+         cluster_name = {}\n\
+         bind_addr = \"0.0.0.0:{}\"\n\
+         discovery_dns = {}\n\
+         discovery_dns_port = {}\n\
+         core_voters = {}\n\
+         raft_data_dir = \"/var/lib/relayx/raft\"\n",
+            toml_string(&spec.name),
+            spec.cluster_port,
+            toml_string(&spec.headless_fqdn()),
+            spec.cluster_port,
+            json!(voters),
+        ),
+    );
     if spec.tls_secret.is_some() {
-        out.push_str(
-            "tls_cert_path = \"/etc/relayx/tls/tls.crt\"\n\
-             tls_key_path = \"/etc/relayx/tls/tls.key\"\n\
-             tls_ca_cert_path = \"/etc/relayx/tls/ca.crt\"\n",
+        sections.insert(
+            "cluster.tls",
+            "cert_path = \"/etc/relayx/tls/tls.crt\"\n\
+             key_path = \"/etc/relayx/tls/tls.key\"\n\
+             ca_cert_path = \"/etc/relayx/tls/ca.crt\"\n\
+             verify_peer = true\n"
+                .to_string(),
         );
     }
-    for (k, v) in &spec.extra_config {
-        out.push_str(&format!("{k} = \"{v}\"\n"));
+    for (key, value) in &spec.extra_config {
+        // The public builder can also be called without a preceding validate().
+        if !spec.valid_extra_key(key) {
+            continue;
+        }
+        let (body, field) = match key.rsplit_once('.') {
+            Some((section, field)) => (sections.entry(section).or_default(), field),
+            None => (&mut out, key.as_str()),
+        };
+        let scalar = match value.as_str() {
+            "true" | "false" => value.clone(),
+            _ => value
+                .parse::<i64>()
+                .map_or_else(|_| toml_string(value), |n| n.to_string()),
+        };
+        writeln!(body, "{field} = {scalar}").unwrap();
+    }
+    for (section, body) in sections {
+        write!(out, "\n[{section}]\n{body}").unwrap();
     }
     out
+}
+
+fn toml_string(value: &str) -> String {
+    // JSON string escapes emitted by serde_json are valid TOML basic string escapes.
+    // TOML additionally forbids literal DEL.
+    json!(value).to_string().replace('\u{7f}', "\\u007f")
+}
+
+pub(super) fn attach_owner_reference(
+    manifest: &mut Value,
+    spec: &RelayXClusterSpec,
+    uid: Option<&str>,
+) {
+    if let Some(uid) = uid.filter(|uid| !uid.trim().is_empty()) {
+        manifest["metadata"]["ownerReferences"] = json!([{
+            "apiVersion": format!("{CRD_GROUP}/{CRD_VERSION}"),
+            "kind": CRD_KIND,
+            "name": spec.name,
+            "uid": uid,
+            "controller": true,
+            "blockOwnerDeletion": true,
+        }]);
+    }
 }
 
 /// Build the desired Kubernetes `ConfigMap` manifest for `spec`.
@@ -116,9 +163,6 @@ pub fn build_core_statefulset(
         UpgradeStrategy::OnDelete => json!({ "type": "OnDelete" }),
     };
 
-    let (volumes, mut mounts) = build_common_volumes(spec);
-    mounts.push(json!({ "name": "raft-data", "mountPath": "/var/lib/relayx" }));
-
     json!({
         "apiVersion": "apps/v1",
         "kind": "StatefulSet",
@@ -147,25 +191,7 @@ pub fn build_core_statefulset(
                         "relayx.io/role": "core",
                     }
                 },
-                "spec": {
-                    "containers": [{
-                        "name": "relayx",
-                        "image": image,
-                        "args": ["--config", "/etc/relayx/relayx.toml", "--cluster-role", "core"],
-                        "ports": [
-                            { "name": "mqtt", "containerPort": spec.mqtt_port },
-                            { "name": "cluster", "containerPort": spec.cluster_port },
-                            { "name": "mgmt", "containerPort": spec.management_port }
-                        ],
-                        "readinessProbe": {
-                            "httpGet": { "path": "/api/v5/status", "port": spec.management_port },
-                            "initialDelaySeconds": 3,
-                            "periodSeconds": 5
-                        },
-                        "volumeMounts": mounts,
-                    }],
-                    "volumes": volumes,
-                }
+                "spec": broker_pod(spec, image, NodeRole::Core)
             },
             "volumeClaimTemplates": [{
                 "metadata": { "name": "raft-data" },
@@ -180,7 +206,6 @@ pub fn build_core_statefulset(
 
 /// Build the desired Kubernetes Replicant `Deployment` manifest for stateless edge fan-out.
 pub fn build_replicant_deployment(spec: &RelayXClusterSpec, image: &str) -> Value {
-    let (volumes, mounts) = build_common_volumes(spec);
     json!({
         "apiVersion": "apps/v1",
         "kind": "Deployment",
@@ -210,27 +235,113 @@ pub fn build_replicant_deployment(spec: &RelayXClusterSpec, image: &str) -> Valu
                         "relayx.io/role": "replicant",
                     }
                 },
-                "spec": {
-                    "containers": [{
-                        "name": "relayx",
-                        "image": image,
-                        "args": ["--config", "/etc/relayx/relayx.toml", "--cluster-role", "replicant"],
-                        "ports": [
-                            { "name": "mqtt", "containerPort": spec.mqtt_port },
-                            { "name": "cluster", "containerPort": spec.cluster_port },
-                            { "name": "mgmt", "containerPort": spec.management_port }
-                        ],
-                        "readinessProbe": {
-                            "httpGet": { "path": "/api/v5/status", "port": spec.management_port },
-                            "initialDelaySeconds": 3,
-                            "periodSeconds": 5
-                        },
-                        "volumeMounts": mounts,
-                    }],
-                    "volumes": volumes,
-                }
+                "spec": broker_pod(spec, image, NodeRole::Replicant)
             }
         }
+    })
+}
+
+pub(super) fn core_storage_size(sts: &Value) -> Option<&str> {
+    sts["spec"]["volumeClaimTemplates"]
+        .as_array()?
+        .iter()
+        .find(|claim| claim["metadata"]["name"] == "raft-data")?
+        .pointer("/spec/resources/requests/storage")?
+        .as_str()
+}
+
+pub(super) fn prepare_core_patch(
+    desired: &mut Value,
+    current: &Value,
+    shrinking: bool,
+    paused: bool,
+) {
+    let fields = desired["spec"]
+        .as_object_mut()
+        .expect("built StatefulSet spec");
+    for field in [
+        "volumeClaimTemplates",
+        "selector",
+        "serviceName",
+        "podManagementPolicy",
+    ] {
+        fields.remove(field);
+    }
+    if shrinking {
+        // A membership change and an automatic pod restart must not race.
+        fields.remove("template");
+    }
+    if shrinking || paused {
+        fields.remove("updateStrategy");
+    } else if fields["updateStrategy"]["type"] == "OnDelete"
+        && !current["spec"]["updateStrategy"]["rollingUpdate"].is_null()
+    {
+        fields["updateStrategy"]["rollingUpdate"] = Value::Null;
+    }
+    // Reject stale writes if another controller changed replicas after observation.
+    if let Some(version) = current["metadata"]["resourceVersion"].as_str() {
+        desired["metadata"]["resourceVersion"] = json!(version);
+    }
+}
+
+fn broker_pod(spec: &RelayXClusterSpec, image: &str, role: NodeRole) -> Value {
+    let (volumes, mut mounts) = build_common_volumes(spec);
+    let (host, advertise) = match role {
+        NodeRole::Core => {
+            let fqdn = format!("$(POD_NAME).{}", spec.headless_fqdn());
+            (fqdn.clone(), fqdn)
+        }
+        NodeRole::Replicant => ("$(POD_NAME)".into(), "$(POD_IP)".into()),
+    };
+    let mut args = vec![
+        "--config".into(),
+        "/etc/relayx/relayx.toml".into(),
+        "--role".into(),
+        role.as_str().into(),
+        "--node-id".into(),
+        format!("relayx@{host}"),
+        "--cluster-advertise".into(),
+        format!("{advertise}:{}", spec.cluster_port),
+    ];
+    if role == NodeRole::Core {
+        mounts.push(json!({ "name": "raft-data", "mountPath": "/var/lib/relayx" }));
+        args.extend(["--data-dir".to_string(), "/var/lib/relayx".to_string()]);
+    }
+    json!({
+        "securityContext": {
+            "runAsNonRoot": true, "runAsUser": 1000, "runAsGroup": 1000, "fsGroup": 1000,
+            "seccompProfile": { "type": "RuntimeDefault" }
+        },
+        "containers": [{
+            "name": "relayx",
+            "image": image,
+            "securityContext": {
+                "allowPrivilegeEscalation": false,
+                "capabilities": { "drop": ["ALL"] }
+            },
+            "env": [
+                { "name": "POD_NAME", "valueFrom": { "fieldRef": { "fieldPath": "metadata.name" } } },
+                { "name": "POD_IP", "valueFrom": { "fieldRef": { "fieldPath": "status.podIP" } } }
+            ],
+            "args": args,
+            "ports": [
+                { "name": "mqtt", "containerPort": spec.mqtt_port },
+                { "name": "cluster", "containerPort": spec.cluster_port },
+                { "name": "mgmt", "containerPort": spec.management_port }
+            ],
+            "readinessProbe": {
+                "httpGet": { "path": "/readyz", "port": spec.management_port },
+                "initialDelaySeconds": 3,
+                "periodSeconds": 5
+            },
+            "livenessProbe": {
+                "httpGet": { "path": "/healthz", "port": spec.management_port },
+                "initialDelaySeconds": 15,
+                "periodSeconds": 10
+            },
+            "volumeMounts": mounts,
+        }],
+        "volumes": volumes,
     })
 }
 
@@ -275,10 +386,12 @@ pub fn compute_core_rollout_plan(
     let current_partition = extract_sts_partition(sts).unwrap_or(0);
     let updated_replicas = extract_status_u32(sts, "updatedReplicas");
 
-    // Case 1: Image already matches AND partition reached 0 AND all replicas updated -> steady state!
+    // Finishing the Replicant rollout also requires a healthy Core cluster.
+    let can_advance = raft_quorum_healthy && ready_cores >= spec.core_replicas;
     if current_core_image == spec.image
         && current_partition == 0
         && updated_replicas >= spec.core_replicas
+        && (current_rep_image == spec.image || can_advance)
     {
         return CoreRolloutPlan {
             core_image: spec.image.clone(),
@@ -290,12 +403,7 @@ pub fn compute_core_rollout_plan(
     }
 
     // Safety gate: never begin or advance a Core partition step while degraded or lacking quorum!
-    if !raft_quorum_healthy || ready_cores < spec.core_replicas {
-        let held_partition = if current_core_image != spec.image {
-            spec.core_replicas
-        } else {
-            current_partition
-        };
+    if !can_advance {
         let reason = if !raft_quorum_healthy {
             "Raft quorum unhealthy; pausing Core rolling upgrade".to_string()
         } else {
@@ -306,7 +414,7 @@ pub fn compute_core_rollout_plan(
         };
         return CoreRolloutPlan {
             core_image: current_core_image.to_string(),
-            core_partition: Some(held_partition),
+            core_partition: Some(current_partition),
             replicant_image: current_rep_image.to_string(),
             upgrading: true,
             paused_reason: Some(reason),

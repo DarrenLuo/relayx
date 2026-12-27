@@ -11,6 +11,10 @@ struct MockApiState {
     resources: BTreeMap<String, Value>,
     crs: Vec<Value>,
     status_patches: Vec<(String, Value)>,
+    sts_patches: Vec<Value>,
+    raft_response: Option<Value>,
+    reject_removal: bool,
+    delay_removal: bool,
     raft_leader: Option<String>,
     raft_voters: BTreeSet<String>,
     added_voters: Vec<(String, String)>,
@@ -103,10 +107,18 @@ fn handle_mock_request(
     }
 
     if path == "/api/v5/cluster/raft" && method == "GET" {
+        if let Some(response) = &g.raft_response {
+            return ("200 OK", response.to_string());
+        }
         let val = json!({
-            "leader_id": g.raft_leader,
-            "term": 2,
-            "voters": g.raft_voters.iter().cloned().collect::<Vec<_>>(),
+            "role": "core",
+            "raft": {
+                "node_id": g.raft_leader,
+                "role": "leader",
+                "leader_id": g.raft_leader,
+                "term": 2,
+                "voters": g.raft_voters,
+            },
         });
         return ("200 OK", val.to_string());
     }
@@ -121,7 +133,12 @@ fn handle_mock_request(
     if let Some(encoded) = path.strip_prefix("/api/v5/cluster/raft/voters/") {
         if method == "DELETE" {
             let nid = decode_pct(encoded);
-            g.raft_voters.remove(&nid);
+            if g.reject_removal {
+                return ("503 Service Unavailable", "{}".into());
+            }
+            if !g.delay_removal {
+                g.raft_voters.remove(&nid);
+            }
             g.removed_voters.push(nid);
             return ("200 OK", json!({ "ok": true }).to_string());
         }
@@ -130,12 +147,33 @@ fn handle_mock_request(
         let val = json!({ "items": g.crs });
         return ("200 OK", val.to_string());
     }
-    if path.ends_with("/status") && method == "PATCH" {
-        let v: Value = serde_json::from_str(body).unwrap_or_default();
-        g.status_patches.push((path.to_string(), v.clone()));
-        return ("200 OK", v.to_string());
+    if let Some((_, suffix)) = path.split_once("/relayxclusters/") {
+        let name = suffix.trim_end_matches("/status");
+        let cr = g.crs.iter_mut().find(|cr| cr["metadata"]["name"] == name);
+        if method == "GET" {
+            return match cr {
+                Some(cr) => ("200 OK", cr.to_string()),
+                None => ("404 Not Found", "{}".into()),
+            };
+        }
+        if path.ends_with("/status") && method == "PATCH" {
+            let v: Value = serde_json::from_str(body).unwrap();
+            if let Some(cr) = cr {
+                cr["status"] = v["status"].clone();
+            }
+            g.status_patches.push((path.to_string(), v.clone()));
+            return ("200 OK", v.to_string());
+        }
     }
+    handle_resource_request(&mut g, method, path, body)
+}
 
+fn handle_resource_request(
+    g: &mut MockApiState,
+    method: &str,
+    path: &str,
+    body: &str,
+) -> (&'static str, String) {
     match method {
         "GET" => match g.resources.get(path) {
             Some(v) => ("200 OK", v.to_string()),
@@ -153,6 +191,20 @@ fn handle_mock_request(
         }
         "PATCH" | "PUT" => {
             let patch: Value = serde_json::from_str(body).unwrap_or_default();
+            if path.contains("/statefulsets/") {
+                g.sts_patches.push(patch.clone());
+                if [
+                    "volumeClaimTemplates",
+                    "selector",
+                    "serviceName",
+                    "podManagementPolicy",
+                ]
+                .iter()
+                .any(|field| patch["spec"].get(field).is_some())
+                {
+                    return ("422 Unprocessable Entity", "{}".into());
+                }
+            }
             let merged = match g.resources.get(path) {
                 Some(existing) => merge_json(existing.clone(), patch),
                 None => patch,
@@ -214,6 +266,313 @@ fn sample_spec() -> RelayXClusterSpec {
     }
 }
 
+const CORE: &str = "/apis/apps/v1/namespaces/iot/statefulsets/prod-core";
+const REPLICANTS: &str = "/apis/apps/v1/namespaces/iot/deployments/prod-replicant";
+
+fn set_ready(state: &Mutex<MockApiState>, ready: u32) {
+    let mut g = state.lock();
+    g.resources.get_mut(CORE).unwrap()["status"] =
+        json!({ "readyReplicas": ready, "updatedReplicas": ready });
+    g.resources.get_mut(REPLICANTS).unwrap()["status"] = json!({ "readyReplicas": 2 });
+}
+
+#[test]
+fn extra_config_rejects_malformed_reserved_and_colliding_paths() {
+    for key in [
+        "",
+        ".a",
+        "a.",
+        "a..b",
+        "a b",
+        "a=b",
+        "a\n[evil]",
+        "café",
+        "cluster",
+        "cluster.tls",
+        "cluster.node_id",
+        "stats_addr",
+        "data_dir.child",
+        "cluster.core_voters",
+        "cluster.discovery_dns_port",
+        "cluster.tls.verify_peer",
+        "cluster.tls.key_path.extra",
+    ] {
+        let mut spec = sample_spec();
+        spec.extra_config
+            .insert(key.to_string(), "unsafe-value".into());
+        assert!(spec.validate().is_err(), "accepted {key:?}");
+        assert!(!render_relayx_toml(&spec).contains("unsafe-value"));
+    }
+    let mut spec = sample_spec();
+    spec.extra_config.insert("a.b".into(), "42".into());
+    spec.extra_config.insert("a.b.c".into(), "42".into());
+    assert!(spec.validate().is_err());
+    spec.extra_config.clear();
+    spec.tls_secret = None;
+    spec.extra_config
+        .insert("cluster.tls.server_name".into(), "example.com".into());
+    assert!(spec.validate().is_err());
+    assert!(!render_relayx_toml(&spec).contains("[cluster.tls]"));
+}
+
+#[tokio::test]
+async fn reconciled_resources_have_controller_owners_and_stable_status() {
+    let spec = sample_spec();
+    let (state, reconciler, server) = setup_mock_reconciler(&spec).await;
+    reconciler.reconcile_all(Some("iot")).await.unwrap();
+    {
+        let g = state.lock();
+        assert_eq!(g.resources.len(), 4);
+        for obj in g.resources.values() {
+            assert_eq!(
+                obj["metadata"]["ownerReferences"],
+                json!([{
+                    "apiVersion": "apps.relayx.io/v1alpha1", "kind": "RelayXCluster",
+                    "name": "prod", "uid": "prod-uid", "controller": true, "blockOwnerDeletion": true
+                }])
+            );
+        }
+        assert!(
+            g.resources[CORE]["spec"]["volumeClaimTemplates"][0]["metadata"]
+                .get("ownerReferences")
+                .is_none()
+        );
+    }
+    set_ready(&state, 3);
+    reconciler.reconcile_all(Some("iot")).await.unwrap();
+    // Force recognizable times so this also catches a rewrite in the same millisecond.
+    for condition in state.lock().crs[0]["status"]["conditions"]
+        .as_array_mut()
+        .unwrap()
+    {
+        condition["last_transition_time_ms"] = json!(7);
+    }
+    let all = reconciler.reconcile_all(Some("iot")).await.unwrap();
+    assert!(all[0].1.actions.is_empty());
+    assert!(all[0]
+        .1
+        .status
+        .conditions
+        .iter()
+        .all(|c| c.last_transition_time_ms == 7));
+    assert_eq!(state.lock().status_patches.len(), 2);
+    state.lock().raft_leader = Some(spec.core_pod_node_id(1));
+    let changed = reconciler.reconcile(&spec).await.unwrap();
+    assert!(changed
+        .status
+        .conditions
+        .iter()
+        .all(|c| c.last_transition_time_ms == 7));
+    assert_eq!(state.lock().status_patches.len(), 3);
+    {
+        let mut g = state.lock();
+        g.crs[0]["metadata"]["deletionTimestamp"] = json!("2026-01-02T00:00:00Z");
+        g.resources.clear();
+    }
+    assert!(reconciler
+        .reconcile_all(Some("iot"))
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(state.lock().resources.is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn storage_drift_warns_without_replacing_immutable_fields_or_stalling_mutable_updates() {
+    let mut spec = sample_spec();
+    let (state, reconciler, server) = setup_mock_reconciler(&spec).await;
+    reconciler.reconcile(&spec).await.unwrap();
+    set_ready(&state, 3);
+    spec.storage_size = "40Gi".into();
+    let drift = reconciler.reconcile(&spec).await.unwrap();
+    assert!(drift
+        .status
+        .conditions
+        .iter()
+        .any(|c| c.reason == "StorageResizeUnsupported"
+            && c.message.contains("20Gi")
+            && c.message.contains("40Gi")));
+    assert!(state.lock().sts_patches.is_empty());
+    spec.image = "relayx/relayx:0.3.0".into();
+    reconciler.reconcile(&spec).await.unwrap();
+    let g = state.lock();
+    assert_eq!(g.sts_patches.len(), 1);
+    assert_eq!(
+        extract_container_image(&g.resources[CORE]),
+        Some(spec.image.as_str())
+    );
+    assert_eq!(
+        manifests::core_storage_size(&g.resources[CORE]),
+        Some("20Gi")
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn missing_raft_holds_core_partition_and_replicant_image() {
+    let mut spec = sample_spec();
+    let (state, reconciler, server) = setup_mock_reconciler(&spec).await;
+    reconciler.reconcile(&spec).await.unwrap();
+    set_ready(&state, 3);
+    state.lock().raft_response = Some(json!({"raft": null}));
+    let old_image = spec.image.clone();
+    spec.image = "relayx/relayx:0.3.0".into();
+    // Simulate an unstarted rollout, a partial rollout and completed Core pods.
+    for (image, partition) in [(&old_image, 0), (&spec.image, 2), (&spec.image, 0)] {
+        {
+            let mut g = state.lock();
+            let sts = g.resources.get_mut(CORE).unwrap();
+            sts["spec"]["template"]["spec"]["containers"][0]["image"] = json!(image);
+            sts["spec"]["updateStrategy"]["rollingUpdate"]["partition"] = json!(partition);
+        }
+        let result = reconciler.reconcile(&spec).await.unwrap();
+        assert!(result
+            .actions
+            .iter()
+            .any(|a| matches!(a, ReconcileAction::RollingUpgradePaused { .. })));
+        let g = state.lock();
+        assert!(g.sts_patches.is_empty());
+        assert_eq!(
+            extract_container_image(&g.resources[REPLICANTS]),
+            Some(old_image.as_str())
+        );
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn scale_down_waits_for_each_committed_highest_ordinal_removal() {
+    let mut spec = sample_spec();
+    let (state, reconciler, server) = setup_mock_reconciler(&spec).await;
+    reconciler.reconcile(&spec).await.unwrap();
+    spec.core_replicas = 1;
+    for count in [3, 2] {
+        set_ready(&state, count);
+        let highest = spec.core_pod_node_id(count - 1);
+        state.lock().delay_removal = true;
+        let request = reconciler.reconcile(&spec).await.unwrap();
+        assert_eq!(request.status.phase, ClusterPhase::Scaling);
+        assert!(request.status.observed_voters.contains(&highest));
+        assert!(request.actions.contains(&ReconcileAction::RemoveRaftVoter {
+            node_id: highest.clone(),
+        }));
+        assert_eq!(state.lock().resources[CORE]["spec"]["replicas"], count);
+        // A successful DELETE alone cannot authorize a shrink, even on a later pass.
+        reconciler.reconcile(&spec).await.unwrap();
+        {
+            let mut g = state.lock();
+            assert_eq!(g.resources[CORE]["spec"]["replicas"], count);
+            assert_eq!(g.removed_voters.last(), Some(&highest));
+            assert!(g.raft_voters.remove(&highest));
+        }
+        let confirmed = reconciler.reconcile(&spec).await.unwrap();
+        assert!(!confirmed.status.observed_voters.contains(&highest));
+        assert!(!confirmed.actions.iter().any(|action| matches!(
+            action,
+            ReconcileAction::RemoveRaftVoter { .. } | ReconcileAction::AddRaftVoter { .. }
+        )));
+        assert_eq!(state.lock().resources[CORE]["spec"]["replicas"], count - 1);
+    }
+    set_ready(&state, 1);
+    let settled = reconciler.reconcile(&spec).await.unwrap();
+    assert_eq!(settled.status.phase, ClusterPhase::Running);
+    assert_eq!(state.lock().sts_patches.len(), 2);
+    server.abort();
+}
+
+#[tokio::test]
+async fn unverified_raft_or_quorum_and_failed_delete_block_scale_down() {
+    let mut spec = sample_spec();
+    let (state, reconciler, server) = setup_mock_reconciler(&spec).await;
+    reconciler.reconcile(&spec).await.unwrap();
+    spec.core_replicas = 1;
+    let leader = spec.core_pod_node_id(0);
+    let voters = [
+        leader.clone(),
+        spec.core_pod_node_id(1),
+        spec.core_pod_node_id(2),
+    ];
+    for (ready, response) in [
+        (3, Some(json!({"raft": null}))),
+        (3, Some(json!({"leader_id": leader, "voters": voters}))),
+        (3, Some(json!({"raft": {"leader_id": leader}}))),
+        (
+            3,
+            Some(json!({"raft": {"leader_id": null, "voters": voters}})),
+        ),
+        (
+            3,
+            Some(json!({"raft": {"leader_id": leader, "voters": [leader, leader]}})),
+        ),
+        (
+            3,
+            Some(json!({"raft": {"leader_id": leader, "voters": [leader, "unrelated"]}})),
+        ),
+        (1, None),
+        (3, None),
+    ] {
+        set_ready(&state, ready);
+        {
+            let mut g = state.lock();
+            g.reject_removal = response.is_none() && ready == 3;
+            g.raft_response = response;
+        }
+        let result = reconciler.reconcile(&spec).await.unwrap();
+        assert_eq!(result.status.phase, ClusterPhase::Degraded);
+        assert!(result
+            .status
+            .conditions
+            .iter()
+            .any(|c| c.reason == "ScaleDownBlocked"));
+        let g = state.lock();
+        assert_eq!(g.resources[CORE]["spec"]["replicas"], 3);
+        assert!(g.sts_patches.is_empty() && g.removed_voters.is_empty());
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn core_probes_skip_unavailable_and_stale_followers_and_select_leader() {
+    let spec = sample_spec();
+    let (state, reconciler, server) = setup_mock_reconciler(&spec).await;
+    let url = reconciler.client().management_base_override().unwrap();
+    let client = K8sRestClient::new(K8sClientConfig {
+        api_server_url: url.to_string(),
+        bearer_token: None,
+        ca_cert_pem: None,
+        management_api_base: None,
+        management_bearer_token: Some("mgmt-token".into()),
+        timeout_secs: 2,
+    })
+    .unwrap();
+    state.lock().raft_leader = Some(spec.core_pod_node_id(2));
+    let (follower, follower_server) = spawn_mock_k8s_and_mgmt_server(Arc::clone(&state)).await;
+    let endpoints = [
+        (spec.core_pod_node_id(0), format!("{url}/unavailable")),
+        (spec.core_pod_node_id(1), follower),
+        (spec.core_pod_node_id(2), url.to_owned()),
+    ];
+    let stale = client
+        .probe_cores(endpoints[..2].iter().cloned())
+        .await
+        .unwrap();
+    assert!(stale.leader_url.is_none());
+    let result = client.probe_cores(endpoints).await.unwrap();
+    assert_eq!(result.status.term, 2);
+    assert_eq!(result.leader_url.as_deref(), Some(url));
+    assert_eq!(
+        state.lock().last_auth_header.as_deref(),
+        Some("Bearer mgmt-token")
+    );
+    for response in [json!({"raft": null}), json!({})] {
+        state.lock().raft_response = Some(response);
+        assert_eq!(client.get_raft_status(url).await.unwrap(), None);
+    }
+    follower_server.abort();
+    server.abort();
+}
+
 #[test]
 fn test_k8s_spec_validation_and_manifest_builders() {
     let spec = sample_spec();
@@ -226,7 +585,8 @@ fn test_k8s_spec_validation_and_manifest_builders() {
 
     let cm = build_config_map(&spec);
     let toml_str = cm.pointer("/data/relayx.toml").unwrap().as_str().unwrap();
-    assert!(toml_str.contains("tls_cert_path"));
+    assert!(toml_str.contains("[cluster.tls]"));
+    assert!(toml_str.contains("cert_path = \"/etc/relayx/tls/tls.crt\""));
     assert!(toml_str.contains("prod-core-2.prod-headless.iot.svc.cluster.local"));
 
     let sts = build_core_statefulset(&spec, &spec.image, Some(0));
@@ -255,6 +615,8 @@ async fn setup_mock_reconciler(
                 name: spec.name.clone(),
                 namespace: spec.namespace.clone(),
                 resource_version: Some("1".into()),
+                uid: Some("prod-uid".into()),
+                ..Default::default()
             },
             spec: spec.clone(),
             status: None,
@@ -305,6 +667,10 @@ async fn minimal_cr_uses_metadata_and_survives_bad_neighbors() -> Result<(), Clu
     assert_eq!(guard.resources.len(), 4);
     assert!(guard
         .resources
+        .values()
+        .all(|v| v["metadata"].get("ownerReferences").is_none()));
+    assert!(guard
+        .resources
         .keys()
         .all(|path| path.contains("/namespaces/tenant-a/") && path.contains("/good-")));
     assert_eq!(guard.status_patches.len(), 2);
@@ -326,6 +692,7 @@ async fn rejects_identity_overrides_and_only_patches_canonical_status() -> Resul
             "spec": {"image": "relayx", "name": "other"}
         }),
     ];
+    assert!(reconciler.reconcile_all(None).await?.is_empty());
     assert!(reconciler.reconcile_all(None).await?.is_empty());
     let guard = state.lock();
     assert!(guard.resources.is_empty());
@@ -396,6 +763,10 @@ async fn test_operator_reconcile_create_idempotent_and_ordered_rolling_upgrade()
         json!({ "readyReplicas": 2, "updatedReplicas": 3 });
     let paused = reconciler.reconcile(&upgraded).await.unwrap();
     assert_eq!(paused.status.phase, ClusterPhase::Upgrading);
+    assert!(!paused
+        .actions
+        .iter()
+        .any(|action| matches!(action, ReconcileAction::UpdateCoreStatefulSet { .. })));
     assert!(paused
         .actions
         .iter()
@@ -462,11 +833,13 @@ async fn test_operator_raft_voter_scale_sync_and_reconcile_all() {
         ReconcileAction::RemoveRaftVoter { node_id } if node_id == &scaled_out.core_pod_node_id(3)
     )));
     assert_eq!(state.lock().removed_voters.len(), 1);
+    assert_eq!(state.lock().resources[sts_path]["spec"]["replicas"], 4);
 
     // reconcile_all discovers RelayXCluster CRs from CRD list endpoint
     let all = reconciler.reconcile_all(Some("iot")).await.unwrap();
     assert_eq!(all.len(), 1);
     assert_eq!(all[0].0, "iot/prod");
+    assert_eq!(state.lock().resources[sts_path]["spec"]["replicas"], 3);
     assert_eq!(
         state.lock().last_auth_header.as_deref(),
         Some("Bearer k8s-sa-token")
