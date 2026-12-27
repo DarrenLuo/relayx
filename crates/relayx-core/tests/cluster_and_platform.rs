@@ -2,7 +2,7 @@
 
 use bytes::{Bytes, BytesMut};
 use futures_util::{SinkExt, StreamExt};
-use relayx_cluster::NodeRole;
+use relayx_cluster::{ClusterEngine, ForwardedMessage, NodeRole, SharedDispatchStrategy};
 use relayx_core::config::ClusterSection;
 use relayx_core::connection::{bind_addr, serve, serve_tls, serve_ws};
 use relayx_core::tls::load_tls_acceptor;
@@ -632,5 +632,252 @@ async fn verify_tls_jwt_and_ws_mqtt(
         assert!(matches!(pkt, Packet::ConnAck(a) if a.reason_code == ReasonCode::Success));
     } else {
         panic!("expected binary CONNACK over WebSocket");
+    }
+}
+
+async fn wait_for_cluster(condition: impl Fn() -> bool) {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !condition() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("cluster did not converge");
+}
+
+async fn subscribe_client(addr: SocketAddr, id: &str, filter: &str) -> MqttClient<TcpStream> {
+    let (mut client, _) = connect_tcp(addr, mk_connect(ProtocolVersion::V5, id, true)).await;
+    client
+        .send(Packet::Subscribe(SubscribePacket {
+            packet_id: 1,
+            filters: vec![(MqttStr::from(filter), SubOptions::default())],
+            properties: None,
+        }))
+        .await;
+    assert!(matches!(
+        client.recv(Duration::from_secs(2)).await,
+        Some(Packet::SubAck(_))
+    ));
+    client
+}
+
+#[tokio::test]
+async fn core_restart_replays_raft_snapshot_before_first_local_subscribe() {
+    let dir = std::env::temp_dir().join(format!(
+        "relayx-raft-replay-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let cfg = BrokerConfig {
+        data_dir: None,
+        cluster: ClusterSection {
+            enabled: true,
+            node_id: "restart".into(),
+            role: NodeRole::Core,
+            raft_data_dir: Some(dir.to_string_lossy().into_owned()),
+            bind_addr: "127.0.0.1:0".into(),
+            advertise_addr: "127.0.0.1:0".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    // Seed an actual on-disk OpenRaft snapshot with a low compaction threshold.
+    let mut opts = cfg.to_cluster_options();
+    opts.raft.snapshot_threshold = 2;
+    let core = ClusterEngine::open_with_options(cfg.to_cluster_config(), opts).unwrap();
+    let (tx, rx) = watch::channel(false);
+    core.start(rx).await.unwrap();
+    wait_for_cluster(|| core.is_raft_leader()).await;
+    let before = core.raft_status().unwrap().last_applied;
+    for _ in 0..4 {
+        core.replicate_retained_put(ForwardedMessage {
+            topic: "boot/state".into(),
+            payload: b"recovered".to_vec(),
+            qos: 0,
+            retain: true,
+            sender_node: "restart".into(),
+            sender_client_id: None,
+            message_expiry_interval: None,
+            content_type: None,
+            response_topic: None,
+            correlation_data: None,
+            user_properties: vec![],
+        });
+    }
+    wait_for_cluster(|| core.raft_status().unwrap().snapshot_index > before + 1).await;
+    tx.send(true).unwrap();
+    wait_for_cluster(|| !core.is_raft_leader()).await;
+    drop(core);
+
+    let broker = Broker::try_new(cfg.clone()).unwrap();
+    assert_eq!(broker.retainer.len(), 1);
+    assert_eq!(broker.metrics.snapshot().retained_count, 1);
+    // The listener can serve immediately, even before cluster.start() replays the WAL.
+    let listener = bind_addr("127.0.0.1:0", 128).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, rx) = watch::channel(false);
+    let server = tokio::spawn(serve(Arc::clone(&broker), listener, rx));
+    let mut sub = subscribe_client(addr, "first-local", "boot/state").await;
+    let Some(Packet::Publish(msg)) = sub.recv(Duration::from_secs(2)).await else {
+        panic!("missing recovered retained publish");
+    };
+    assert!(msg.retain);
+    assert_eq!(msg.payload.as_ref(), b"recovered");
+    drop(sub);
+    stop.send(true).unwrap();
+    server.await.unwrap().unwrap();
+    drop(broker);
+    check_newer_broker_wal(cfg, &dir);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn check_newer_broker_wal(mut cfg: BrokerConfig, dir: &std::path::Path) {
+    use relayx_storage::{SegmentedDurableStorage, StorageBackend, StoredRetained, WalOp};
+    let data = dir.join("broker");
+    cfg.data_dir = Some(data.to_string_lossy().into_owned());
+    let storage = SegmentedDurableStorage::open(&data).unwrap();
+    let modified = std::fs::metadata(dir.join("raft.snap"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    storage
+        .append(&WalOp::PutRetained(StoredRetained {
+            topic: "boot/state".into(),
+            payload: b"newer".to_vec(),
+            qos: 0,
+            message_expiry_interval: None,
+            content_type: None,
+            stored_at_ms: modified
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64
+                + 1,
+        }))
+        .unwrap();
+    drop(storage);
+    let broker = Broker::try_new(cfg).unwrap();
+    assert_eq!(
+        broker.retainer.match_filter("boot/state")[0]
+            .payload
+            .as_ref(),
+        b"newer"
+    );
+    assert_eq!(broker.metrics.snapshot().retained_count, 1);
+}
+
+async fn collect_shared_deliveries(
+    a: &mut MqttClient<TcpStream>,
+    b: &mut MqttClient<TcpStream>,
+    total: usize,
+) -> Vec<usize> {
+    let mut owners = vec![None; total];
+    for _ in 0..total {
+        let (node, packet) = tokio::select! {
+            p = a.recv(Duration::from_secs(3)) => (0, p),
+            p = b.recv(Duration::from_secs(3)) => (1, p),
+        };
+        let Some(Packet::Publish(msg)) = packet else {
+            panic!("missing shared delivery");
+        };
+        let id = msg.payload[0] as usize;
+        assert!(owners[id].replace(node).is_none(), "duplicate message {id}");
+    }
+    let quiet = Duration::from_millis(150);
+    let extra = tokio::join!(a.recv(quiet), b.recv(quiet));
+    assert!(
+        extra.0.is_none() && extra.1.is_none(),
+        "extra delivery after batch"
+    );
+    owners.into_iter().map(Option::unwrap).collect()
+}
+
+async fn send_job(publisher: &mut MqttClient<TcpStream>, topic: &str, id: usize) {
+    publisher
+        .send(Packet::Publish(PublishPacket {
+            dup: false,
+            qos: QoS::AtMostOnce,
+            retain: false,
+            topic: MqttStr::from(topic),
+            packet_id: None,
+            payload: Bytes::from(vec![id as u8]),
+            properties: None,
+        }))
+        .await;
+}
+
+#[tokio::test]
+async fn shared_publish_selects_one_winner_across_local_and_remote_members() {
+    use SharedDispatchStrategy::*;
+    let a = spawn_cluster_node("a", NodeRole::Core, vec![]).await;
+    let b = spawn_cluster_node("b", NodeRole::Replicant, vec![a.cluster_addr.to_string()]).await;
+    wait_for_cluster(|| {
+        a.broker.cluster.connected_peer_count() == 1 && b.broker.cluster.connected_peer_count() == 1
+    })
+    .await;
+    let mut sub_a = subscribe_client(a.mqtt_addr, "member-a", "$share/g/jobs").await;
+    let mut sub_b = subscribe_client(b.mqtt_addr, "member-b", "$share/g/jobs").await;
+    wait_for_cluster(|| {
+        a.broker
+            .cluster
+            .routes
+            .match_remote("jobs")
+            .is_some_and(|m| !m.shared_groups.is_empty())
+    })
+    .await;
+    let (p1, _) = connect_tcp(a.mqtt_addr, mk_connect(ProtocolVersion::V5, "p1", true)).await;
+    let (p2, _) = connect_tcp(a.mqtt_addr, mk_connect(ProtocolVersion::V5, "p2", true)).await;
+    let mut publishers = [p1, p2];
+    const TOTAL: usize = 48;
+    for strategy in [
+        RoundRobin,
+        HashTopic,
+        Random,
+        Sticky,
+        Local,
+        RoundRobinPerGroup,
+        HashClientId,
+    ] {
+        a.broker.cluster.set_shared_dispatch_strategy(strategy);
+        wait_for_cluster(|| {
+            a.broker.cluster.shared_dispatch_strategy() == strategy
+                && b.broker.cluster.shared_dispatch_strategy() == strategy
+        })
+        .await;
+        for i in 0..TOTAL {
+            send_job(&mut publishers[i % 2], "jobs", i).await;
+        }
+        let owners = collect_shared_deliveries(&mut sub_a, &mut sub_b, TOTAL).await;
+        let local = owners.iter().filter(|n| **n == 0).count();
+        match strategy {
+            Local => assert_eq!(local, TOTAL),
+            // A single hash key must stay on one node. Two publisher keys
+            // exercise distribution for both per-client strategies.
+            HashTopic => {
+                assert!(local == TOTAL || local == 0);
+                // Adjacent keys hash to opposite nodes in a two-member set.
+                let mut wa = subscribe_client(a.mqtt_addr, "wild-a", "$share/g/work/+").await;
+                let mut wb = subscribe_client(b.mqtt_addr, "wild-b", "$share/g/work/+").await;
+                wait_for_cluster(|| a.broker.cluster.routes.match_remote("work/0").is_some()).await;
+                for i in 0..TOTAL {
+                    send_job(&mut publishers[0], ["work/0", "work/1"][i % 2], i).await;
+                }
+                let by_topic = collect_shared_deliveries(&mut wa, &mut wb, TOTAL).await;
+                assert_ne!(by_topic[0], by_topic[1]);
+                for i in 2..TOTAL {
+                    assert_eq!(by_topic[i], by_topic[i % 2]);
+                }
+            }
+            Random => assert!((1..TOTAL).contains(&local)),
+            RoundRobin | RoundRobinPerGroup => assert_eq!(local, TOTAL / 2),
+            Sticky | HashClientId => {
+                assert_eq!(local, TOTAL / 2);
+                for i in 2..TOTAL {
+                    assert_eq!(owners[i], owners[i % 2]);
+                }
+            }
+        }
     }
 }

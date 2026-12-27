@@ -59,19 +59,14 @@ impl ClusterCallbacks for Broker {
     }
 
     fn on_remote_retained_del(&self, topic: String) {
-        let empty = Arc::new(Message {
-            topic: MqttStr::from(topic),
-            payload: Bytes::new(),
-            qos: QoS::AtMostOnce,
-            retain: true,
-            sender_session_id: 0,
-            properties: None,
-            created_at: Instant::now(),
-        });
-        let cnt = self.retainer.store(empty);
+        if self.retainer.delete(&topic) {
+            if let Some(storage) = &self.storage {
+                let _ = storage.append(&relayx_storage::WalOp::DelRetained(topic));
+            }
+        }
         self.metrics
             .retained_count
-            .store(cnt as u64, Ordering::Relaxed);
+            .store(self.retainer.len() as u64, Ordering::Relaxed);
     }
 
     async fn on_remote_takeover(

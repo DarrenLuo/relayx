@@ -156,10 +156,12 @@ impl Broker {
             self.store_retained_publish(&msg, client_id, is_local);
         }
 
-        let res = if is_local {
+        let res = if !is_local {
+            self.router.dispatch_local_regular(&msg)
+        } else if !self.cluster.config.enabled || !self.cluster.routes.has_remote_routes() {
             self.router.dispatch(&msg)
         } else {
-            self.router.dispatch_local_regular(&msg)
+            self.dispatch_cluster_publish(&msg, client_id)
         };
 
         self.record_dispatch_outcomes(&msg, client_id, &res);
@@ -181,6 +183,23 @@ impl Broker {
             );
         }
         Ok(res)
+    }
+
+    fn dispatch_cluster_publish(
+        &self,
+        msg: &Arc<Message>,
+        client_id: Option<&str>,
+    ) -> DispatchResult {
+        let mut res = self.router.dispatch_local_regular(msg);
+        let local = self.router.matching_local_shared_groups(msg.topic.as_str());
+        let fwd = msg_to_forwarded(msg, &self.cluster.config.node_id, client_id);
+        self.cluster
+            .forward_with_local_shared(&fwd, local, |group, filter| {
+                let shared = self.router.dispatch_local_shared(group, filter, msg);
+                res.delivered += shared.delivered;
+                res.dropped += shared.dropped;
+            });
+        res
     }
 
     #[cold]
@@ -319,10 +338,6 @@ impl Broker {
         res: &DispatchResult,
         active_otel: Option<&ActivePublishTrace>,
     ) {
-        if self.cluster.config.enabled && self.cluster.routes.has_remote_routes() {
-            let fwd = msg_to_forwarded(msg, &self.cluster.config.node_id, client_id);
-            self.cluster.forward_publish(&fwd);
-        }
         if self.cluster.cluster_links.has_links() {
             let fwd = msg_to_forwarded(msg, &self.cluster.config.node_id, client_id);
             self.cluster.cluster_links.forward_publish(&fwd);

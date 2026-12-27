@@ -168,3 +168,65 @@ fn test_shared_dispatch_hash_local_and_random() {
         assert!(candidates.contains(&r));
     }
 }
+
+#[test]
+fn replace_snapshot_keeps_only_live_local_and_current_remote_routes() {
+    let table = ClusterRouteTable::new("a".into());
+    table.on_local_subscribe("local/#");
+    table.on_local_subscribe("$share/local/jobs");
+    table.apply_snapshot(&ClusterSnapshot {
+        routes: vec![
+            ("stale".into(), vec!["a".into(), "b".into()]),
+            ("old/#".into(), vec!["c".into()]),
+        ],
+        shared_routes: vec![
+            ("old".into(), "jobs".into(), vec!["c".into()]),
+            ("old".into(), "+".into(), vec!["b".into()]),
+        ],
+        ..Default::default()
+    });
+    table.apply_snapshot(&ClusterSnapshot {
+        routes: vec![("local/#".into(), vec!["new".into()])],
+        ..Default::default()
+    });
+    assert!(table.match_remote("old/x").is_none());
+    assert!(table.match_remote("stale").is_none());
+    assert!(table.match_remote("jobs").is_none());
+    assert_eq!(table.match_remote("local/1").unwrap().target_nodes, ["new"]);
+    table.clear_remote_routes();
+    assert!(!table.has_remote_routes());
+    assert_eq!(table.list_routes(), vec![("local/#".into(), "a".into())]);
+    assert!(table.has_local_shared_member("local", "jobs"));
+    assert_eq!(table.local_route_ops().len(), 2);
+}
+
+#[test]
+fn unified_candidates_include_local_exactly_once_for_all_strategies() {
+    use SharedDispatchStrategy::*;
+    let table = ClusterRouteTable::new("a".into());
+    table.apply_snapshot(&ClusterSnapshot {
+        shared_routes: vec![("g".into(), "jobs/#".into(), vec!["b".into()])],
+        ..Default::default()
+    });
+    let local = vec![("g".into(), "jobs/#".into()), ("g".into(), "jobs/+".into())];
+    let mut routes = table.match_with_local_shared("jobs/1", local).shared_groups;
+    routes.sort();
+    assert_eq!(routes.len(), 2);
+    assert_eq!(routes[1].2, ["a"]);
+    let nodes = &routes[0].2;
+    assert_eq!(nodes, &["b", "a"]);
+    let pick = |strategy, topic| {
+        table
+            .pick_shared_node_with_strategy(strategy, "g", "jobs/#", topic, Some("sender"), nodes)
+            .unwrap()
+    };
+    for strategy in [RoundRobin, RoundRobinPerGroup] {
+        assert_eq!(pick(strategy, "jobs/1"), "a");
+        assert_eq!(pick(strategy, "jobs/1"), "b");
+    }
+    assert_eq!(pick(Local, "jobs/1"), "a");
+    assert_eq!(pick(Sticky, "jobs/1"), pick(Sticky, "jobs/2"));
+    assert_eq!(pick(HashClientId, "jobs/1"), pick(HashClientId, "jobs/2"));
+    assert_ne!(pick(HashTopic, "jobs/1"), pick(HashTopic, "jobs/2"));
+    assert!(nodes.contains(&pick(Random, "jobs/1")));
+}

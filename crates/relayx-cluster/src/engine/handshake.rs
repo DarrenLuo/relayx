@@ -1,8 +1,9 @@
 //! `bpapi` peer handshake, protocol capability negotiation, and cluster capability queries.
 
 use super::peer::{read_frame, write_frame};
+use super::replication::{PendingCommit, ReplicationState};
 use super::route_sync::{decode_compressed_snapshot, prepare_handshake_snapshot};
-use super::ClusterEngine;
+use super::{ClusterEngine, PeerLink};
 use crate::bpapi::{
     compute_cluster_capabilities, negotiate_protocol, sanitize_snapshot_for_peer, CapabilityFlags,
     ClusterCapabilitiesView, PeerNegotiation,
@@ -13,6 +14,12 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpStream;
+use tokio::sync::broadcast::{error::TryRecvError, Receiver};
+
+struct JoiningFeed {
+    cut: u64,
+    commits: Receiver<PendingCommit>,
+}
 
 impl ClusterEngine {
     /// Return the cluster-wide negotiated `bpapi` capability matrix across local + connected peers.
@@ -93,20 +100,8 @@ impl ClusterEngine {
         );
 
         self.ingest_discovered_peers(&remote_info, &peers);
-        if self.config.role == NodeRole::Replicant {
-            self.apply_handshake_snapshot(snapshot, compressed_snapshot)?;
-        }
-
-        let link = self.attach_peer_stream(remote_info.clone(), negotiation, stream, true);
-        if remote_info.role == NodeRole::Core {
-            let local_ops = self.routes.local_route_ops();
-            if !local_ops.is_empty() {
-                let _ = link.ctrl_tx.try_send(ClusterFrame::RouteDeltaPush {
-                    node_id: self.config.node_id.clone(),
-                    ops: local_ops,
-                });
-            }
-        }
+        let snap = self.decode_snapshot(snapshot, compressed_snapshot)?;
+        self.attach_primary(&remote_info, negotiation, stream, true, snap, None)?;
         self.maybe_propose_member_added(&remote_info);
         Ok(remote_info)
     }
@@ -171,54 +166,209 @@ impl ClusterEngine {
 
         self.ingest_discovered_peers(&remote_info, &[]);
 
-        let (snapshot, compressed_snapshot) =
+        // Subscribe under the same barrier as the commit hook. Network IO
+        // happens outside the barrier, with a bounded buffer for the suffix.
+        let (snap, joining) =
             if self.config.role == NodeRole::Core && remote_info.role == NodeRole::Replicant {
-                let sanitized =
-                    sanitize_snapshot_for_peer(self.export_core_snapshot(), negotiated_caps);
-                prepare_handshake_snapshot(sanitized, negotiated_caps, &self.sync_compression)
+                let state = self.replication.lock();
+                let commits = state.pending.subscribe();
+                let snap = self.export_core_snapshot();
+                let cut = snap.seq;
+                (Some(snap), Some(JoiningFeed { cut, commits }))
             } else {
                 (None, None)
             };
-        let peers = self.collect_known_peers();
-        write_frame(
-            &mut stream,
-            &ClusterFrame::HelloAck {
-                node: self.self_info.clone(),
-                peers,
-                snapshot,
-                compressed_snapshot,
-                protocol_min: local_bp.protocol_min,
-                protocol_max: local_bp.protocol_max,
-                capabilities: local_bp.capabilities,
-            },
-        )
-        .await?;
-
-        self.attach_peer_stream(remote_info.clone(), negotiation, stream, false);
+        let ack = self.snapshot_ack(snap, negotiated_caps, self.collect_known_peers());
+        write_frame(&mut stream, &ack).await?;
+        self.attach_primary(&remote_info, negotiation, stream, false, None, joining)?;
         self.maybe_propose_member_added(&remote_info);
         Ok(())
     }
 
-    fn apply_handshake_snapshot(
+    fn snapshot_ack(
+        &self,
+        snap: Option<ClusterSnapshot>,
+        caps: CapabilityFlags,
+        peers: Vec<NodeInfo>,
+    ) -> ClusterFrame {
+        let (snapshot, compressed_snapshot) = snap
+            .map(|snap| {
+                prepare_handshake_snapshot(
+                    sanitize_snapshot_for_peer(snap, caps),
+                    caps,
+                    &self.sync_compression,
+                )
+            })
+            .unwrap_or_default();
+        let bp = &self.options.bpapi;
+        ClusterFrame::HelloAck {
+            node: self.self_info.clone(),
+            peers,
+            snapshot,
+            compressed_snapshot,
+            protocol_min: bp.protocol_min,
+            protocol_max: bp.protocol_max,
+            capabilities: bp.capabilities,
+        }
+    }
+
+    fn attach_primary(
+        self: &Arc<Self>,
+        remote: &NodeInfo,
+        negotiation: PeerNegotiation,
+        stream: ClusterStream,
+        outbound: bool,
+        snapshot: Option<ClusterSnapshot>,
+        joining: Option<JoiningFeed>,
+    ) -> io::Result<()> {
+        let mut state = self.replication.lock();
+        let existing = self
+            .links
+            .get(&remote.node_id)
+            .map(|l| (l.link_id, l.info.started_at_ms));
+        if existing.is_some_and(|(_, start)| start > remote.started_at_ms)
+            || state.source.as_ref().is_some_and(|(id, start, _)| {
+                id == &remote.node_id && *start > remote.started_at_ms
+            })
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "obsolete peer incarnation",
+            ));
+        }
+        let link = self.attach_peer_stream(remote.clone(), negotiation, stream, outbound);
+        if existing.is_some_and(|(id, _)| id == link.link_id) {
+            return Ok(()); // Lost the simultaneous-dial tie. Ignore its snapshot too.
+        }
+        if self.config.role == NodeRole::Core && remote.role == NodeRole::Replicant {
+            if let Some(joining) = joining {
+                self.finish_join(&mut state, &link, joining);
+            } else {
+                // Core dialed a Replicant. Send the snapshot as the first feed frame.
+                self.send_full_snapshot(&mut state, &link);
+            }
+        }
+        if remote.role == NodeRole::Core {
+            if let Some(snap) = snapshot {
+                self.install_peer_snapshot(&mut state, &link, snap);
+            }
+            let ops = self.routes.local_route_ops();
+            if !ops.is_empty() {
+                link.send_sync_frame(ClusterFrame::RouteDeltaPush {
+                    node_id: self.config.node_id.clone(),
+                    ops,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_join(&self, state: &mut ReplicationState, link: &PeerLink, mut joining: JoiningFeed) {
+        state.sent.insert(link.link_id, joining.cut);
+        loop {
+            match joining.commits.try_recv() {
+                Ok(Some((seq, entries))) => self.send_rlog(state, link, seq, &entries),
+                Err(TryRecvError::Empty) => break,
+                Ok(None) | Err(_) => {
+                    self.send_full_snapshot(state, link);
+                    break;
+                }
+            }
+        }
+    }
+
+    /// The negotiated HelloAck envelope already carries both wire encodings
+    /// for snapshot sync, including when the Core initiated the connection.
+    pub(super) fn send_full_snapshot(&self, state: &mut ReplicationState, link: &PeerLink) {
+        let snap = self.export_core_snapshot();
+        let cut = snap.seq;
+        let ack = self.snapshot_ack(
+            Some(snap),
+            link.negotiation.negotiated_capabilities,
+            Vec::new(),
+        );
+        if link.send_sync_frame(ack) {
+            state.sent.insert(link.link_id, cut);
+        }
+    }
+
+    pub(super) fn receive_snapshot(
+        &self,
+        link: &PeerLink,
+        node: NodeInfo,
+        snapshot: Option<ClusterSnapshot>,
+        compressed: Option<Vec<u8>>,
+    ) {
+        if node != link.info
+            || self.config.role != NodeRole::Replicant
+            || node.role != NodeRole::Core
+        {
+            return;
+        }
+        match self.decode_snapshot(snapshot, compressed) {
+            Ok(Some(snap)) => self.install_peer_snapshot(&mut self.replication.lock(), link, snap),
+            Ok(None) => {}
+            Err(_) => link.require_resnapshot("invalid compressed snapshot"),
+        }
+    }
+
+    fn install_peer_snapshot(
+        &self,
+        state: &mut ReplicationState,
+        link: &PeerLink,
+        snap: ClusterSnapshot,
+    ) {
+        if self.config.role != NodeRole::Replicant || !self.is_current_link(link) {
+            return;
+        }
+        let previous = self.log_seq.load(std::sync::atomic::Ordering::Acquire);
+        // The active source can reinstall a cut or restart from an older one.
+        // A lagging second Core must never roll a healthy feed back.
+        let same_source = state
+            .source
+            .as_ref()
+            .is_some_and(|(id, start, generation)| {
+                id == &link.info.node_id
+                    && (link.info.started_at_ms > *start
+                        || *generation == link.link_id
+                        || snap.seq == previous)
+            });
+        if state.source.is_some() && snap.seq <= previous && !same_source {
+            return;
+        }
+        // A legacy v1 snapshot may omit ACLs. Current peers send an authoritative
+        // list even when it is empty. No ACL-specific bpapi bit exists.
+        let acl_present = link.negotiation.negotiated_version > 1 || !snap.acl_rules.is_empty();
+        self.apply_snapshot_and_metadata(
+            snap,
+            link.negotiation.negotiated_capabilities,
+            acl_present,
+        );
+        state.source = Some((
+            link.info.node_id.clone(),
+            link.info.started_at_ms,
+            link.link_id,
+        ));
+    }
+
+    fn decode_snapshot(
         &self,
         snapshot: Option<ClusterSnapshot>,
         compressed_snapshot: Option<Vec<u8>>,
-    ) -> io::Result<()> {
-        if let Some(bytes) = compressed_snapshot {
-            match decode_compressed_snapshot(&bytes) {
-                Ok(snap) => {
-                    self.sync_compression.record_decompressed_ok();
-                    self.apply_snapshot_and_metadata(snap);
-                }
-                Err(err) => {
-                    self.sync_compression.record_decompression_rejected();
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, err.to_string()));
-                }
+    ) -> io::Result<Option<ClusterSnapshot>> {
+        let Some(bytes) = compressed_snapshot else {
+            return Ok(snapshot);
+        };
+        match decode_compressed_snapshot(&bytes) {
+            Ok(snap) => {
+                self.sync_compression.record_decompressed_ok();
+                Ok(Some(snap))
             }
-        } else if let Some(snap) = snapshot {
-            self.apply_snapshot_and_metadata(snap);
+            Err(err) => {
+                self.sync_compression.record_decompression_rejected();
+                Err(io::Error::new(io::ErrorKind::InvalidData, err.to_string()))
+            }
         }
-        Ok(())
     }
 }
 
@@ -227,8 +377,10 @@ mod tests {
     use crate::bpapi::{BpapiConfig, CapabilityFlags};
     use crate::engine::{ClusterConfig, ClusterEngine, ClusterOptions};
     use crate::mq::QueueConfig;
-    use crate::protocol::NodeRole;
+    use crate::protocol::{ClusterFrame, ClusterSnapshot, NodeRole, ReplicatedUser, RlogEntry};
     use std::net::TcpListener as StdTcpListener;
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
     use std::time::Duration;
     use tokio::sync::watch;
 
@@ -269,6 +421,119 @@ mod tests {
         let (tx, rx) = watch::channel(false);
         let bound = eng.start(rx).await.unwrap();
         (eng, bound, tx)
+    }
+
+    async fn wait_for(condition: impl Fn() -> bool) {
+        tokio::time::timeout(Duration::from_secs(7), async {
+            while !condition() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("replication did not recover");
+    }
+
+    #[tokio::test]
+    async fn gap_and_overflow_reconnect_at_committed_cut_and_reject_old_generation() {
+        let (core, addr, _stop_core) =
+            spawn_bpapi_node("core", NodeRole::Core, vec![], BpapiConfig::default()).await;
+        let (rep, _, _stop_rep) =
+            spawn_bpapi_node("rep", NodeRole::Replicant, vec![], BpapiConfig::default()).await;
+        wait_for(|| core.is_raft_leader()).await;
+        let user = ReplicatedUser {
+            username: "live".into(),
+            password_hash: "x".into(),
+            salt: "s".into(),
+            is_superuser: false,
+        };
+        core.replicate_user_put(user.clone());
+        wait_for(|| !core.list_replicated_users().is_empty()).await;
+        let snap = core.export_core_snapshot();
+        assert_eq!(
+            snap.seq,
+            core.shared_sm.as_ref().unwrap().last_applied_index()
+        );
+        assert!(snap.seq > 1); // Includes membership and blank entries.
+        rep.try_join(&addr.to_string()).await.unwrap();
+        let old = Arc::clone(rep.links.get("core").unwrap().value());
+        let cut = rep.log_seq.load(Ordering::Acquire);
+        rep.receive_rlog(&old, cut + 2, vec![RlogEntry::UserDel("live".into())]);
+        assert_eq!(rep.log_seq.load(Ordering::Acquire), cut);
+        assert_eq!(rep.list_replicated_users(), std::slice::from_ref(&user));
+        assert!(old.closed.load(Ordering::Acquire));
+        wait_for(|| {
+            rep.links
+                .get("core")
+                .is_some_and(|l| l.link_id != old.link_id)
+        })
+        .await;
+        rep.receive_snapshot(
+            &old,
+            old.info.clone(),
+            Some(ClusterSnapshot {
+                seq: cut + 50,
+                ..Default::default()
+            }),
+            None,
+        );
+        assert_eq!(rep.list_replicated_users(), [user]);
+
+        let link = Arc::clone(core.links.get("rep").unwrap().value());
+        let reserved = link
+            .ctrl_tx
+            .try_reserve_many(link.ctrl_tx.capacity())
+            .unwrap();
+        core.replicate_user_del("live".into());
+        wait_for(|| link.closed.load(Ordering::Acquire)).await;
+        drop(reserved);
+        wait_for(|| rep.list_replicated_users().is_empty()).await;
+        assert!(core
+            .links
+            .get("rep")
+            .is_some_and(|l| l.link_id != link.link_id));
+        assert!(rep.log_seq.load(Ordering::Acquire) > cut);
+    }
+
+    #[tokio::test]
+    async fn forced_snapshot_replaces_equal_and_lower_cuts_without_losing_local_routes() {
+        let (core, addr, _stop_core) =
+            spawn_bpapi_node("core", NodeRole::Core, vec![], BpapiConfig::default()).await;
+        let (rep, _, _stop_rep) =
+            spawn_bpapi_node("rep", NodeRole::Replicant, vec![], BpapiConfig::default()).await;
+        rep.try_join(&addr.to_string()).await.unwrap();
+        let link = Arc::clone(rep.links.get("core").unwrap().value());
+        rep.on_local_subscribe("local");
+        let snap = |seq| ClusterSnapshot {
+            seq,
+            routes: vec![("stale".into(), vec!["peer".into()])],
+            ..Default::default()
+        };
+        rep.receive_snapshot(&link, core.self_info.clone(), Some(snap(40)), None);
+        assert!(rep.routes.has_remote_routes());
+        rep.receive_snapshot(
+            &link,
+            core.self_info.clone(),
+            Some(ClusterSnapshot {
+                seq: 40,
+                ..Default::default()
+            }),
+            None,
+        );
+        assert!(!rep.routes.has_remote_routes());
+        rep.receive_snapshot(&link, core.self_info.clone(), Some(snap(30)), None);
+        assert_eq!(rep.log_seq.load(Ordering::Acquire), 30);
+        assert!(rep.routes.has_remote_routes());
+        assert_eq!(rep.routes.local_route_ops().len(), 1);
+        let reserved = link
+            .ctrl_tx
+            .try_reserve_many(link.ctrl_tx.capacity())
+            .unwrap();
+        assert!(!link.send_sync_frame(ClusterFrame::RouteDeltaPush {
+            node_id: "rep".into(),
+            ops: rep.routes.local_route_ops()
+        }));
+        assert!(link.closed.load(Ordering::Acquire));
+        drop(reserved);
     }
 
     #[tokio::test]
