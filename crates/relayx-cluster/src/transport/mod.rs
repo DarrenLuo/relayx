@@ -274,6 +274,8 @@ impl DataChannelShard {
 
     pub(crate) async fn writer_cancelled(&self, gen: u64) {
         let changed = self.writer_changed.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
         if self.is_current_writer(gen) {
             changed.await;
         }
@@ -727,6 +729,8 @@ impl ShardedPeerPool {
     pub(crate) async fn next_shared(&self) -> Option<ClusterFrame> {
         loop {
             let ready = self.shared_ready.notified();
+            tokio::pin!(ready);
+            ready.as_mut().enable();
             {
                 let mut q = self.shared.lock();
                 if q.closed {

@@ -159,6 +159,8 @@ impl LinkSpillBuffer {
     pub(super) async fn wait_for_offset(&self, offset: usize) {
         loop {
             let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.len() > offset {
                 return;
             }

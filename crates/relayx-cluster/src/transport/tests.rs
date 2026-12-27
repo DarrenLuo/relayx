@@ -228,6 +228,31 @@ async fn bounded_batches_and_oversized_singletons() {
     assert_eq!(s.metrics.qos12_overflow_dropped.load(Ordering::Relaxed), 1);
 }
 
+#[test]
+fn writer_cancellation_is_ready_on_first_poll_after_handoff() {
+    use std::future::Future;
+    use std::task::{Context, Waker};
+
+    let shard = test_shard();
+    let first = shard.claim_writer_generation();
+    let registered = shard.writer_cancelled(first);
+    let unpolled = shard.writer_cancelled(first);
+    tokio::pin!(registered, unpolled);
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(registered.as_mut().poll(&mut cx).is_pending());
+
+    // Replace the writer between polls, without a timer or executor scheduling race.
+    let second = shard.claim_writer_generation();
+    assert!(registered.poll(&mut cx).is_ready());
+    assert!(unpolled.poll(&mut cx).is_ready());
+
+    let closing = shard.writer_cancelled(second);
+    tokio::pin!(closing);
+    assert!(closing.as_mut().poll(&mut cx).is_pending());
+    shard.close();
+    assert!(closing.poll(&mut cx).is_ready());
+}
+
 #[tokio::test]
 async fn generation_claim_requeues_before_stale_writer_exits() {
     let mut s = test_shard();
