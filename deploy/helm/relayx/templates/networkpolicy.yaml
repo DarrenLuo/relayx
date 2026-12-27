@@ -1,0 +1,92 @@
+{{- if .Values.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "relayx.fullname" . }}
+  labels:
+    {{- include "relayx.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "relayx.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    # 1. Inter-node Raft & cluster forwarding strictly between relayx cluster pods
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "relayx.selectorLabels" . | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.cluster.port }}
+    # 2. MQTT / TLS / WebSocket / QUIC / IoT gateway client traffic
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.service.ports.mqtt }}
+        - protocol: TCP
+          port: {{ .Values.service.ports.ws }}
+        {{- if .Values.tls.enabled }}
+        - protocol: TCP
+          port: {{ .Values.service.ports.mqttTls }}
+        - protocol: TCP
+          port: {{ .Values.service.ports.wss }}
+        {{- end }}
+        {{- if .Values.config.gateways.quic.enabled }}
+        - protocol: UDP
+          port: {{ .Values.config.gateways.quic.port }}
+        {{- end }}
+        {{- if .Values.config.gateways.mqttsn.enabled }}
+        - protocol: UDP
+          port: {{ .Values.config.gateways.mqttsn.port }}
+        {{- end }}
+        {{- if .Values.config.gateways.coap.enabled }}
+        - protocol: UDP
+          port: {{ .Values.config.gateways.coap.port }}
+        {{- end }}
+        {{- if .Values.config.gateways.lwm2m.enabled }}
+        - protocol: UDP
+          port: {{ .Values.config.gateways.lwm2m.port }}
+        {{- end }}
+        {{- if .Values.config.gateways.stomp.enabled }}
+        - protocol: TCP
+          port: {{ .Values.config.gateways.stomp.port }}
+        {{- end }}
+        {{- if .Values.config.gateways.jt808.enabled }}
+        - protocol: TCP
+          port: {{ .Values.config.gateways.jt808.port }}
+        {{- end }}
+        {{- if .Values.config.gateways.exproto.enabled }}
+        - protocol: TCP
+          port: {{ .Values.config.gateways.exproto.port }}
+        {{- end }}
+        {{- if .Values.config.gateways.gbt32960.enabled }}
+        - protocol: TCP
+          port: {{ .Values.config.gateways.gbt32960.port }}
+        {{- end }}
+        {{- if .Values.config.gateways.ocpp.enabled }}
+        - protocol: TCP
+          port: {{ .Values.config.gateways.ocpp.port }}
+        {{- end }}
+        {{- if .Values.config.gateways.nats.enabled }}
+        - protocol: TCP
+          port: {{ .Values.config.gateways.nats.port }}
+        {{- end }}
+    # 3. Management API, Dashboard, Probes & Prometheus scraping restricted to admin CIDRs / monitoring namespace
+    - from:
+        {{- if .Values.networkPolicy.allowMonitoringNamespaceSelector }}
+        - namespaceSelector:
+            matchLabels:
+              {{- toYaml .Values.networkPolicy.allowMonitoringNamespaceSelector | nindent 14 }}
+        {{- end }}
+        {{- range .Values.networkPolicy.allowDashboardCidrs }}
+        - ipBlock:
+            cidr: {{ . }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.service.ports.dashboard }}
+  egress:
+    - {}
+{{- end }}

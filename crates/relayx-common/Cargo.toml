@@ -1,0 +1,37 @@
+[package]
+name = "relayx-common"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Shared zero-domain cryptographic, time, circuit-breaker, TLS, and bounded HTTP helpers for relayx"
+
+[features]
+default = []
+tls = ["dep:rustls", "dep:rustls-pemfile", "dep:tokio-rustls"]
+http = ["dep:reqwest"]
+full = ["tls", "http"]
+
+[dependencies]
+base64.workspace = true
+getrandom.workspace = true
+hmac.workspace = true
+jsonwebtoken.workspace = true
+parking_lot.workspace = true
+reqwest = { workspace = true, optional = true }
+ring.workspace = true
+rustls = { workspace = true, optional = true }
+rustls-pemfile = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio-rustls = { workspace = true, optional = true }
+
+[dev-dependencies]
+rcgen.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

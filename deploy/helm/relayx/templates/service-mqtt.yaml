@@ -1,0 +1,140 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "relayx.fullname" . }}-mqtt
+  labels:
+    {{- include "relayx.labels" . | nindent 4 }}
+    app.kubernetes.io/component: mqtt-ingress
+  {{- with .Values.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  selector:
+    {{- include "relayx.selectorLabels" . | nindent 4 }}
+    {{- if .Values.replicant.enabled }}
+    app.kubernetes.io/role: replicant
+    {{- end }}
+  ports:
+    - name: mqtt
+      port: {{ .Values.service.ports.mqtt }}
+      targetPort: mqtt
+      protocol: TCP
+    - name: ws
+      port: {{ .Values.service.ports.ws }}
+      targetPort: ws
+      protocol: TCP
+    {{- if .Values.tls.enabled }}
+    - name: mqtt-tls
+      port: {{ .Values.service.ports.mqttTls }}
+      targetPort: mqtt-tls
+      protocol: TCP
+    - name: wss
+      port: {{ .Values.service.ports.wss }}
+      targetPort: wss
+      protocol: TCP
+    {{- end }}
+    {{- if .Values.config.gateways.stomp.enabled }}
+    - name: stomp
+      port: {{ .Values.config.gateways.stomp.port }}
+      targetPort: stomp
+      protocol: TCP
+    {{- end }}
+    {{- if .Values.config.gateways.jt808.enabled }}
+    - name: jt808
+      port: {{ .Values.config.gateways.jt808.port }}
+      targetPort: jt808
+      protocol: TCP
+    {{- end }}
+    {{- if .Values.config.gateways.exproto.enabled }}
+    - name: exproto
+      port: {{ .Values.config.gateways.exproto.port }}
+      targetPort: exproto
+      protocol: TCP
+    {{- end }}
+    {{- if .Values.config.gateways.gbt32960.enabled }}
+    - name: gbt32960
+      port: {{ .Values.config.gateways.gbt32960.port }}
+      targetPort: gbt32960
+      protocol: TCP
+    {{- end }}
+    {{- if .Values.config.gateways.ocpp.enabled }}
+    - name: ocpp
+      port: {{ .Values.config.gateways.ocpp.port }}
+      targetPort: ocpp
+      protocol: TCP
+    {{- end }}
+    {{- if .Values.config.gateways.nats.enabled }}
+    - name: nats
+      port: {{ .Values.config.gateways.nats.port }}
+      targetPort: nats
+      protocol: TCP
+    {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "relayx.fullname" . }}-dashboard
+  labels:
+    {{- include "relayx.labels" . | nindent 4 }}
+    app.kubernetes.io/component: dashboard
+  {{- with .Values.service.dashboardService.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.dashboardService.type }}
+  selector:
+    {{- include "relayx.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: dashboard
+      port: {{ .Values.service.ports.dashboard }}
+      targetPort: dashboard
+      protocol: TCP
+{{- if .Values.service.udpService.enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "relayx.fullname" . }}-udp
+  labels:
+    {{- include "relayx.labels" . | nindent 4 }}
+    app.kubernetes.io/component: mqtt-udp-gateways
+  {{- with .Values.service.udpService.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.udpService.type }}
+  selector:
+    {{- include "relayx.selectorLabels" . | nindent 4 }}
+    {{- if .Values.replicant.enabled }}
+    app.kubernetes.io/role: replicant
+    {{- end }}
+  ports:
+    {{- if .Values.config.gateways.quic.enabled }}
+    - name: quic
+      port: {{ .Values.config.gateways.quic.port }}
+      targetPort: quic
+      protocol: UDP
+    {{- end }}
+    {{- if .Values.config.gateways.mqttsn.enabled }}
+    - name: mqttsn
+      port: {{ .Values.config.gateways.mqttsn.port }}
+      targetPort: mqttsn
+      protocol: UDP
+    {{- end }}
+    {{- if .Values.config.gateways.coap.enabled }}
+    - name: coap
+      port: {{ .Values.config.gateways.coap.port }}
+      targetPort: coap
+      protocol: UDP
+    {{- end }}
+    {{- if .Values.config.gateways.lwm2m.enabled }}
+    - name: lwm2m
+      port: {{ .Values.config.gateways.lwm2m.port }}
+      targetPort: lwm2m
+      protocol: UDP
+    {{- end }}
+{{- end }}

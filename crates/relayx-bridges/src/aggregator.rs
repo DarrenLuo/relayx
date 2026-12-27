@@ -1,0 +1,424 @@
+//! Time-window, max-bytes, and max-records NDJSON / CSV Batch Object Aggregator Sink.
+//!
+//! Wraps any downstream [`Sink`] (such as [`crate::s3::S3Sink`]) to coalesce high-frequency
+//! MQTT messages into large archival objects, slashing S3 PUT request overhead.
+//!
+//! Locking invariant: the internal `parking_lot::Mutex<PendingBatch>` is strictly held only
+//! to append/swap buffers and is NEVER held across `.await`.
+
+use crate::s3::{S3Sink, S3SinkConfig};
+use crate::template::render_message_template;
+use crate::types::{BridgeError, BridgeHealth, BridgeMessage, Connector, Sink};
+use async_trait::async_trait;
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::watch;
+
+/// Output serialization format for aggregated object batches.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AggregateFormat {
+    /// Newline-delimited JSON (`application/x-ndjson`).
+    #[default]
+    Ndjson,
+    /// RFC 4180 CSV with configurable column headers & `${field}` value templates.
+    Csv {
+        /// Ordered `(column_header, "${template}")` definitions.
+        columns: Vec<(String, String)>,
+        /// Include the CSV column header line at the top of each object.
+        #[serde(default = "default_true")]
+        include_header: bool,
+    },
+}
+
+/// Configuration for [`BatchAggregatorSink`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchAggregatorConfig {
+    /// Serialization format (`ndjson` or `csv`).
+    #[serde(default)]
+    pub format: AggregateFormat,
+    /// Flush once this many records have accumulated.
+    #[serde(default = "default_max_records")]
+    pub max_records: usize,
+    /// Flush once accumulated raw payload bytes reach this threshold.
+    #[serde(default = "default_max_bytes")]
+    pub max_bytes: usize,
+    /// Flush once the oldest buffered record exceeds this age (ms).
+    #[serde(default = "default_flush_interval_ms")]
+    pub flush_interval_ms: u64,
+    /// Synthetic topic/key template stamped onto the flushed aggregate [`BridgeMessage`].
+    #[serde(default = "default_topic_template")]
+    pub topic_template: String,
+    /// Hard cap on buffered records (prevents OOM on sustained downstream failure; default 4x `max_records`).
+    #[serde(default)]
+    pub max_buffer_records: Option<usize>,
+    /// Hard cap on buffered bytes (prevents OOM on sustained downstream failure; default 4x `max_bytes`).
+    #[serde(default)]
+    pub max_buffer_bytes: Option<usize>,
+}
+
+impl Default for BatchAggregatorConfig {
+    fn default() -> Self {
+        Self {
+            format: AggregateFormat::Ndjson,
+            max_records: default_max_records(),
+            max_bytes: default_max_bytes(),
+            flush_interval_ms: default_flush_interval_ms(),
+            topic_template: default_topic_template(),
+            max_buffer_records: None,
+            max_buffer_bytes: None,
+        }
+    }
+}
+
+impl BatchAggregatorConfig {
+    fn effective_max_buffer_records(&self) -> usize {
+        self.max_buffer_records
+            .unwrap_or_else(|| self.max_records.saturating_mul(4))
+            .max(self.max_records.max(1))
+    }
+
+    fn effective_max_buffer_bytes(&self) -> usize {
+        self.max_buffer_bytes
+            .unwrap_or_else(|| self.max_bytes.saturating_mul(4))
+            .max(self.max_bytes.max(64))
+    }
+}
+
+/// Combined S3 + Batch Object Aggregator bridge specification for [`crate::BridgeConfig`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct S3AggregatorBridgeConfig {
+    /// Downstream S3 sink configuration.
+    pub s3: S3SinkConfig,
+    /// Batch aggregation threshold and serialization settings.
+    #[serde(default)]
+    pub aggregator: BatchAggregatorConfig,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_max_records() -> usize {
+    1_000
+}
+fn default_max_bytes() -> usize {
+    4 * 1024 * 1024
+}
+fn default_flush_interval_ms() -> u64 {
+    5_000
+}
+fn default_topic_template() -> String {
+    "${topic}".into()
+}
+
+/// Encode a slice of [`BridgeMessage`]s into newline-delimited JSON bytes.
+pub fn encode_ndjson_batch(messages: &[BridgeMessage]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(messages.len() * 128);
+    for msg in messages {
+        let line = serde_json::to_vec(&msg.to_template_value()).unwrap_or_else(|_| b"{}".to_vec());
+        out.extend_from_slice(&line);
+        out.push(b'\n');
+    }
+    out
+}
+
+/// Encode a slice of [`BridgeMessage`]s into RFC 4180 CSV bytes.
+pub fn encode_csv_batch(
+    messages: &[BridgeMessage],
+    columns: &[(String, String)],
+    include_header: bool,
+) -> Vec<u8> {
+    let mut out = String::with_capacity(messages.len() * 96);
+    if include_header {
+        let hdrs: Vec<String> = if columns.is_empty() {
+            vec![
+                "timestamp".into(),
+                "topic".into(),
+                "clientid".into(),
+                "qos".into(),
+                "payload".into(),
+            ]
+        } else {
+            columns.iter().map(|(h, _)| csv_escape_field(h)).collect()
+        };
+        out.push_str(&hdrs.join(","));
+        out.push('\n');
+    }
+
+    for msg in messages {
+        let row: Vec<String> = if columns.is_empty() {
+            vec![
+                msg.timestamp_ms.to_string(),
+                csv_escape_field(&msg.topic),
+                csv_escape_field(&msg.client_id),
+                msg.qos.to_string(),
+                csv_escape_field(&msg.payload_utf8_lossy()),
+            ]
+        } else {
+            columns
+                .iter()
+                .map(|(_, tpl)| csv_escape_field(&render_message_template(tpl, msg)))
+                .collect()
+        };
+        out.push_str(&row.join(","));
+        out.push('\n');
+    }
+    out.into_bytes()
+}
+
+fn csv_escape_field(field: &str) -> String {
+    if field.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", field.replace('"', "\"\""))
+    } else {
+        field.to_string()
+    }
+}
+
+#[derive(Default)]
+struct PendingBatch {
+    messages: Vec<BridgeMessage>,
+    approx_bytes: usize,
+    opened_at: Option<Instant>,
+}
+
+#[inline]
+fn record_approx_bytes(msg: &BridgeMessage) -> usize {
+    msg.payload.len().saturating_add(64)
+}
+
+/// Aggregating wrapper [`Sink`] coalescing messages by record count, byte size, or time window.
+pub struct BatchAggregatorSink {
+    name: String,
+    config: BatchAggregatorConfig,
+    inner: Arc<dyn Sink>,
+    pending: Mutex<PendingBatch>,
+    dropped: AtomicU64,
+}
+
+impl BatchAggregatorSink {
+    /// Wrap any downstream [`Sink`] with NDJSON / CSV batch object aggregation.
+    pub fn new(
+        name: impl Into<String>,
+        config: BatchAggregatorConfig,
+        inner: Arc<dyn Sink>,
+    ) -> Result<Self, BridgeError> {
+        if config.max_records == 0 || config.max_bytes == 0 {
+            return Err(BridgeError::Config(
+                "aggregator max_records and max_bytes must be > 0".into(),
+            ));
+        }
+        Ok(Self {
+            name: name.into(),
+            config,
+            inner,
+            pending: Mutex::new(PendingBatch::default()),
+            dropped: AtomicU64::new(0),
+        })
+    }
+
+    /// Number of oldest records dropped due to hard memory cap overflow during outages.
+    pub fn dropped_count(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
+    /// Convenience constructor wrapping an [`S3Sink`] directly for object archival.
+    pub fn with_s3(
+        name: impl Into<String>,
+        mut cfg: S3AggregatorBridgeConfig,
+    ) -> Result<Self, BridgeError> {
+        let name = name.into();
+        // Aggregator produces a single pre-encoded object per flush; disable inner re-aggregation.
+        cfg.s3.aggregate_batch = false;
+        cfg.s3.content_type = match cfg.aggregator.format {
+            AggregateFormat::Ndjson => "application/x-ndjson".into(),
+            AggregateFormat::Csv { .. } => "text/csv; charset=utf-8".into(),
+        };
+        let s3 = Arc::new(S3Sink::new(&name, cfg.s3)?);
+        Self::new(name, cfg.aggregator, s3)
+    }
+
+    /// Number of messages currently buffered awaiting flush.
+    pub fn buffered_count(&self) -> usize {
+        self.pending.lock().messages.len()
+    }
+
+    /// Force-flush all currently buffered messages to the downstream sink.
+    pub async fn flush(&self) -> Result<usize, BridgeError> {
+        let taken = {
+            let mut guard = self.pending.lock();
+            if guard.messages.is_empty() {
+                return Ok(0);
+            }
+            guard.approx_bytes = 0;
+            guard.opened_at = None;
+            std::mem::take(&mut guard.messages)
+        };
+        self.dispatch_taken(taken).await
+    }
+
+    /// Spawn a background timer task flushing elapsed time windows cleanly until `shutdown`.
+    pub fn spawn_flush_timer(
+        self: &Arc<Self>,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> tokio::task::JoinHandle<()> {
+        let this = Arc::clone(self);
+        let interval = Duration::from_millis((this.config.flush_interval_ms / 2).clamp(25, 1_000));
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = shutdown.changed() => {
+                        let _ = this.flush().await;
+                        break;
+                    }
+                    _ = tokio::time::sleep(interval) => {
+                        if this.is_window_expired() {
+                            let _ = this.flush().await;
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    fn is_window_expired(&self) -> bool {
+        let guard = self.pending.lock();
+        if guard.messages.is_empty() {
+            return false;
+        }
+        guard
+            .opened_at
+            .map(|t| t.elapsed() >= Duration::from_millis(self.config.flush_interval_ms.max(10)))
+            .unwrap_or(false)
+    }
+
+    fn should_flush(pending: &PendingBatch, cfg: &BatchAggregatorConfig) -> bool {
+        if pending.messages.is_empty() {
+            return false;
+        }
+        if pending.messages.len() >= cfg.max_records || pending.approx_bytes >= cfg.max_bytes {
+            return true;
+        }
+        pending
+            .opened_at
+            .map(|t| t.elapsed() >= Duration::from_millis(cfg.flush_interval_ms.max(10)))
+            .unwrap_or(false)
+    }
+
+    async fn dispatch_taken(&self, taken: Vec<BridgeMessage>) -> Result<usize, BridgeError> {
+        let count = taken.len();
+        let payload = match &self.config.format {
+            AggregateFormat::Ndjson => encode_ndjson_batch(&taken),
+            AggregateFormat::Csv {
+                columns,
+                include_header,
+            } => encode_csv_batch(&taken, columns, *include_header),
+        };
+        let topic = render_message_template(&self.config.topic_template, &taken[0]);
+        let mut agg = BridgeMessage::new(topic, payload);
+        agg.client_id = taken[0].client_id.clone();
+        agg.metadata = serde_json::json!({
+            "aggregated_count": count,
+            "format": match self.config.format {
+                AggregateFormat::Ndjson => "ndjson",
+                AggregateFormat::Csv { .. } => "csv",
+            },
+        });
+
+        match self.inner.send_one(&agg).await {
+            Ok(()) => Ok(count),
+            Err(e) => {
+                // Re-prepend failed messages under a hard cap so sustained outages cannot OOM.
+                let mut guard = self.pending.lock();
+                let added_bytes: usize = taken.iter().map(record_approx_bytes).sum();
+                let mut restored = taken;
+                restored.append(&mut guard.messages);
+                guard.messages = restored;
+                guard.approx_bytes = guard.approx_bytes.saturating_add(added_bytes);
+                if guard.opened_at.is_none() {
+                    guard.opened_at = Some(Instant::now());
+                }
+                self.enforce_buffer_cap(&mut guard);
+                Err(e)
+            }
+        }
+    }
+
+    fn enforce_buffer_cap(&self, pending: &mut PendingBatch) {
+        let cap_recs = self.config.effective_max_buffer_records();
+        let cap_bytes = self.config.effective_max_buffer_bytes();
+        let mut drop_n = 0usize;
+        let mut bytes = pending.approx_bytes;
+        let total = pending.messages.len();
+        while total.saturating_sub(drop_n) > cap_recs || (bytes > cap_bytes && drop_n + 1 < total) {
+            bytes = bytes.saturating_sub(record_approx_bytes(&pending.messages[drop_n]));
+            drop_n += 1;
+        }
+        if drop_n > 0 {
+            pending.messages.drain(0..drop_n);
+            pending.approx_bytes = pending.messages.iter().map(record_approx_bytes).sum();
+            self.dropped.fetch_add(drop_n as u64, Ordering::Relaxed);
+            if pending.messages.is_empty() {
+                pending.opened_at = None;
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl Connector for BatchAggregatorSink {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn connector_type(&self) -> &'static str {
+        "s3_aggregator"
+    }
+
+    async fn connect(&self) -> Result<(), BridgeError> {
+        self.inner.connect().await
+    }
+
+    async fn disconnect(&self) -> Result<(), BridgeError> {
+        let _ = self.flush().await;
+        self.inner.disconnect().await
+    }
+
+    async fn health_check(&self) -> BridgeHealth {
+        self.inner.health_check().await
+    }
+}
+
+#[async_trait]
+impl Sink for BatchAggregatorSink {
+    async fn send_batch(&self, batch: &[BridgeMessage]) -> Result<(), BridgeError> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let to_flush = {
+            let mut guard = self.pending.lock();
+            if guard.opened_at.is_none() {
+                guard.opened_at = Some(Instant::now());
+            }
+            for msg in batch {
+                guard.approx_bytes = guard.approx_bytes.saturating_add(record_approx_bytes(msg));
+                guard.messages.push(msg.clone());
+            }
+            self.enforce_buffer_cap(&mut guard);
+            if Self::should_flush(&guard, &self.config) {
+                guard.approx_bytes = 0;
+                guard.opened_at = None;
+                Some(std::mem::take(&mut guard.messages))
+            } else {
+                None
+            }
+        };
+
+        if let Some(taken) = to_flush {
+            self.dispatch_taken(taken).await?;
+        }
+        Ok(())
+    }
+}

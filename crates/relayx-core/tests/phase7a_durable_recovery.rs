@@ -1,0 +1,403 @@
+//! Phase 7A end-to-end restart-recovery tests for [`DurableTimerStore`] (`$delayed/`)
+//! and [`DurableSessionStore`] (`session_expiry_interval > 0` offline mqueue spill).
+
+use bytes::{Bytes, BytesMut};
+use relayx_core::connection::{bind_listener, serve};
+use relayx_core::{Broker, BrokerConfig};
+use relayx_proto::{
+    decode_packet, encode_packet, ConnectPacket, ConnectProperties, DecodeOptions,
+    DisconnectPacket, MqttStr, Packet, ProtocolVersion, PubAckPacket, PublishPacket,
+    PublishProperties, QoS, ReasonCode, SubOptions, SubscribePacket,
+};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::watch;
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Self {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "relayx_p7a_{prefix}_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+
+    fn path_str(&self) -> String {
+        self.0.to_string_lossy().into_owned()
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct RunningBroker {
+    broker: Arc<Broker>,
+    addr: SocketAddr,
+    shutdown: watch::Sender<bool>,
+}
+
+impl RunningBroker {
+    async fn start(data_dir: String) -> Self {
+        let cfg = BrokerConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            stats_addr: None,
+            data_dir: Some(data_dir),
+            ..BrokerConfig::default()
+        };
+        let broker = Broker::try_new(cfg).expect("open broker with data_dir");
+        let listener = bind_listener(&broker).expect("bind test listener");
+        let addr = listener.local_addr().expect("local addr");
+        let (shutdown, rx) = watch::channel(false);
+        let b = Arc::clone(&broker);
+        tokio::spawn(async move {
+            let _ = serve(b, listener, rx).await;
+        });
+        Self {
+            broker,
+            addr,
+            shutdown,
+        }
+    }
+
+    async fn stop(self) {
+        let _ = self.shutdown.send(true);
+        self.broker.shutdown_subsystems();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+}
+
+struct MqttClient {
+    stream: TcpStream,
+    rbuf: BytesMut,
+}
+
+impl MqttClient {
+    async fn connect(
+        addr: SocketAddr,
+        client_id: &str,
+        clean_start: bool,
+        session_expiry_interval: Option<u32>,
+    ) -> (Self, bool) {
+        let mut stream = TcpStream::connect(addr).await.expect("tcp connect");
+        let _ = stream.set_nodelay(true);
+        let props = session_expiry_interval.map(|sei| {
+            Box::new(ConnectProperties {
+                session_expiry_interval: Some(sei),
+                ..Default::default()
+            })
+        });
+        let pkt = ConnectPacket {
+            protocol_version: ProtocolVersion::V5,
+            client_id: MqttStr::from(client_id),
+            clean_start,
+            keep_alive: 30,
+            username: None,
+            password: None,
+            will: None,
+            properties: props,
+        };
+        let mut wbuf = BytesMut::new();
+        encode_packet(&Packet::Connect(pkt), ProtocolVersion::V5, &mut wbuf);
+        stream.write_all(&wbuf).await.expect("write connect");
+
+        let mut client = Self {
+            stream,
+            rbuf: BytesMut::with_capacity(1024),
+        };
+        let ack = client
+            .recv(Duration::from_secs(2))
+            .await
+            .expect("expected CONNACK");
+        match ack {
+            Packet::ConnAck(c) => {
+                assert_eq!(c.reason_code, ReasonCode::Success);
+                (client, c.session_present)
+            }
+            other => panic!("expected CONNACK, got {other:?}"),
+        }
+    }
+
+    async fn send(&mut self, pkt: Packet) {
+        let mut wbuf = BytesMut::new();
+        encode_packet(&pkt, ProtocolVersion::V5, &mut wbuf);
+        self.stream.write_all(&wbuf).await.expect("write packet");
+    }
+
+    async fn recv(&mut self, dur: Duration) -> Option<Packet> {
+        let opts = DecodeOptions {
+            protocol_version: ProtocolVersion::V5,
+            max_packet_size: 1024 * 1024,
+        };
+        tokio::time::timeout(dur, async {
+            loop {
+                if let Some(pkt) = decode_packet(&mut self.rbuf, opts).expect("decode packet") {
+                    return Some(pkt);
+                }
+                let n = self.stream.read_buf(&mut self.rbuf).await.unwrap_or(0);
+                if n == 0 {
+                    return None;
+                }
+            }
+        })
+        .await
+        .unwrap_or(None)
+    }
+
+    async fn disconnect_clean(mut self) {
+        self.send(Packet::Disconnect(DisconnectPacket {
+            reason_code: ReasonCode::Success,
+            properties: None,
+        }))
+        .await;
+        let _ = self.stream.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn test_delayed_publish_survives_broker_restart_with_mqtt5_properties() {
+    let dir = TempDirGuard::new("delayed_restart");
+
+    // 1. Broker 1 schedules a 2-second delayed publish with MQTT 5.0 properties
+    let b1 = RunningBroker::start(dir.path_str()).await;
+    let (mut pub_c, _) = MqttClient::connect(b1.addr, "delay-pub", true, None).await;
+    pub_c
+        .send(Packet::Publish(PublishPacket {
+            dup: false,
+            qos: QoS::AtLeastOnce,
+            retain: false,
+            topic: MqttStr::from("$delayed/2/alerts/restart"),
+            packet_id: Some(1),
+            payload: Bytes::from_static(b"delayed-after-restart"),
+            properties: Some(Box::new(PublishProperties {
+                content_type: Some(MqttStr::from("text/plain")),
+                user_properties: vec![(MqttStr::from("origin"), MqttStr::from("broker1"))],
+                ..Default::default()
+            })),
+        }))
+        .await;
+    let puback = pub_c.recv(Duration::from_secs(2)).await.expect("PUBACK");
+    assert!(matches!(puback, Packet::PubAck(_)));
+    assert_eq!(b1.broker.delayed.len(), 1);
+    assert_eq!(
+        b1.broker
+            .durable_timers
+            .as_ref()
+            .expect("durable_timers")
+            .stats()
+            .pending_count,
+        1
+    );
+    pub_c.disconnect_clean().await;
+
+    // 2. Shut down Broker 1 cleanly (must NOT delete persisted timer!) and start Broker 2
+    b1.stop().await;
+    let b2 = RunningBroker::start(dir.path_str()).await;
+    assert_eq!(b2.broker.delayed.len(), 1);
+
+    // 3. Subscriber connects to Broker 2 and receives the recovered delayed message when due
+    let (mut sub_c, _) = MqttClient::connect(b2.addr, "delay-sub", true, None).await;
+    sub_c
+        .send(Packet::Subscribe(SubscribePacket {
+            packet_id: 10,
+            filters: vec![(
+                MqttStr::from("alerts/restart"),
+                SubOptions {
+                    qos: QoS::AtLeastOnce,
+                    ..Default::default()
+                },
+            )],
+            properties: None,
+        }))
+        .await;
+    assert!(matches!(
+        sub_c.recv(Duration::from_secs(2)).await,
+        Some(Packet::SubAck(_))
+    ));
+
+    let delivered = sub_c
+        .recv(Duration::from_secs(4))
+        .await
+        .expect("recovered delayed PUBLISH must fire after restart");
+    match delivered {
+        Packet::Publish(p) => {
+            assert_eq!(p.topic.as_str(), "alerts/restart");
+            assert_eq!(p.payload.as_ref(), b"delayed-after-restart");
+            let props = p.properties.expect("preserved MQTT 5.0 properties");
+            assert_eq!(
+                props.content_type.as_ref().map(|s| s.as_str()),
+                Some("text/plain")
+            );
+            assert!(props
+                .user_properties
+                .iter()
+                .any(|(k, v)| k.as_str() == "origin" && v.as_str() == "broker1"));
+        }
+        other => panic!("expected PUBLISH, got {other:?}"),
+    }
+    assert_eq!(
+        b2.broker
+            .durable_timers
+            .as_ref()
+            .expect("durable_timers")
+            .stats()
+            .pending_count,
+        0
+    );
+
+    sub_c.disconnect_clean().await;
+    b2.stop().await;
+}
+
+#[tokio::test]
+async fn test_persistent_session_offline_spill_survives_broker_restart() {
+    let dir = TempDirGuard::new("session_spill_restart");
+
+    // 1. Start Broker 1; persistent client subscribes to `orders/#` and goes offline
+    let b1 = RunningBroker::start(dir.path_str()).await;
+    let (mut sub_c, session_present) =
+        MqttClient::connect(b1.addr, "persist-sub", false, Some(300)).await;
+    assert!(!session_present);
+    subscribe_orders(&mut sub_c, 1).await;
+    sub_c.disconnect_clean().await;
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // 2. Publisher sends 3 QoS 1 messages while `persist-sub` is offline
+    publish_offline_orders(b1.addr).await;
+    let spill_stats = b1
+        .broker
+        .durable_sessions
+        .as_ref()
+        .expect("durable_sessions")
+        .stats();
+    assert_eq!(spill_stats.clients, 1);
+    assert_eq!(spill_stats.total_queued_messages, 3);
+
+    // 3. Restart broker on the SAME data_dir and verify FIFO recovery + live delivery
+    b1.stop().await;
+    let b2 = RunningBroker::start(dir.path_str()).await;
+    let (mut resumed, resumed_present) =
+        MqttClient::connect(b2.addr, "persist-sub", false, Some(300)).await;
+    assert!(
+        resumed_present,
+        "persisted session must resume after restart"
+    );
+    assert_eq!(
+        recv_and_ack_publishes(&mut resumed, 3).await,
+        vec![
+            ("orders/1".to_string(), "m1".to_string()),
+            ("orders/2".to_string(), "m2".to_string()),
+            ("orders/3".to_string(), "m3".to_string()),
+        ]
+    );
+
+    let (mut pub2, _) = MqttClient::connect(b2.addr, "orders-pub-2", true, None).await;
+    pub2.send(Packet::Publish(PublishPacket {
+        dup: false,
+        qos: QoS::AtLeastOnce,
+        retain: false,
+        topic: MqttStr::from("orders/4"),
+        packet_id: Some(4),
+        payload: Bytes::from_static(b"m4"),
+        properties: None,
+    }))
+    .await;
+    let live = resumed
+        .recv(Duration::from_secs(2))
+        .await
+        .expect("live publish on recovered subscription");
+    assert!(matches!(
+        live,
+        Packet::Publish(p) if p.topic.as_str() == "orders/4" && p.payload.as_ref() == b"m4"
+    ));
+
+    pub2.disconnect_clean().await;
+    resumed.disconnect_clean().await;
+    b2.stop().await;
+}
+
+async fn subscribe_orders(client: &mut MqttClient, packet_id: u16) {
+    client
+        .send(Packet::Subscribe(SubscribePacket {
+            packet_id,
+            filters: vec![(
+                MqttStr::from("orders/#"),
+                SubOptions {
+                    qos: QoS::AtLeastOnce,
+                    ..Default::default()
+                },
+            )],
+            properties: None,
+        }))
+        .await;
+    assert!(matches!(
+        client.recv(Duration::from_secs(2)).await,
+        Some(Packet::SubAck(_))
+    ));
+}
+
+async fn publish_offline_orders(addr: SocketAddr) {
+    let (mut pub_c, _) = MqttClient::connect(addr, "orders-pub", true, None).await;
+    for (idx, body) in [(1u16, "m1"), (2u16, "m2"), (3u16, "m3")] {
+        pub_c
+            .send(Packet::Publish(PublishPacket {
+                dup: false,
+                qos: QoS::AtLeastOnce,
+                retain: false,
+                topic: MqttStr::from(format!("orders/{idx}")),
+                packet_id: Some(idx),
+                payload: Bytes::from(body),
+                properties: None,
+            }))
+            .await;
+        assert!(matches!(
+            pub_c.recv(Duration::from_secs(2)).await,
+            Some(Packet::PubAck(_))
+        ));
+    }
+    pub_c.disconnect_clean().await;
+}
+
+async fn recv_and_ack_publishes(client: &mut MqttClient, count: usize) -> Vec<(String, String)> {
+    let mut received = Vec::with_capacity(count);
+    for _ in 0..count {
+        let pkt = client
+            .recv(Duration::from_secs(2))
+            .await
+            .expect("expected spilled offline PUBLISH");
+        match pkt {
+            Packet::Publish(p) => {
+                if let Some(pid) = p.packet_id {
+                    client
+                        .send(Packet::PubAck(PubAckPacket {
+                            packet_id: pid,
+                            reason_code: ReasonCode::Success,
+                            properties: None,
+                        }))
+                        .await;
+                }
+                received.push((
+                    p.topic.as_str().to_string(),
+                    String::from_utf8(p.payload.to_vec()).expect("utf8"),
+                ));
+            }
+            other => panic!("expected PUBLISH, got {other:?}"),
+        }
+    }
+    received
+}

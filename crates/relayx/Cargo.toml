@@ -1,0 +1,23 @@
+[package]
+name = "relayx"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description.workspace = true
+repository.workspace = true
+readme.workspace = true
+
+[dependencies]
+clap.workspace = true
+relayx-cluster = { path = "../relayx-cluster" }
+relayx-core = { path = "../relayx-core" }
+relayx-gateway = { path = "../relayx-gateway" }
+relayx-mgmt = { path = "../relayx-mgmt" }
+relayx-storage = { path = "../relayx-storage" }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

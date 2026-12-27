@@ -1,0 +1,142 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "relayx.fullname" . }}-config
+  labels:
+    {{- include "relayx.labels" . | nindent 4 }}
+data:
+  relayx.toml: |
+    listen_addr = "0.0.0.0:{{ .Values.service.ports.mqtt }}"
+    ws_listen_addr = "0.0.0.0:{{ .Values.service.ports.ws }}"
+    ws_path = {{ .Values.config.wsPath | quote }}
+    stats_addr = "0.0.0.0:{{ .Values.service.ports.dashboard }}"
+    sys_interval_secs = {{ .Values.config.sysIntervalSecs }}
+    max_packet_size = {{ .Values.config.maxPacketSize }}
+    max_inflight = {{ .Values.config.maxInflight }}
+    max_mqueue_len = {{ .Values.config.maxMqueueLen }}
+    channel_capacity = {{ .Values.config.channelCapacity }}
+    proxy_protocol = {{ .Values.config.proxyProtocol }}
+    {{- if .Values.tls.enabled }}
+    tls_listen_addr = "0.0.0.0:{{ .Values.service.ports.mqttTls }}"
+    wss_listen_addr = "0.0.0.0:{{ .Values.service.ports.wss }}"
+    tls_cert_path = "{{ .Values.tls.mountPath }}/tls.crt"
+    tls_key_path = "{{ .Values.tls.mountPath }}/tls.key"
+    {{- if .Values.tls.clientMtls }}
+    tls_ca_cert_path = "{{ .Values.tls.mountPath }}/ca.crt"
+    {{- end }}
+    {{- end }}
+
+    [cluster]
+    enabled = true
+    cluster_name = {{ .Values.cluster.name | quote }}
+    bind_addr = "0.0.0.0:{{ .Values.cluster.port }}"
+    seeds = {{ include "relayx.coreSeedsToml" . }}
+    discovery_dns = "{{ include "relayx.headlessServiceName" . }}.{{ .Release.Namespace }}.svc.cluster.local"
+    discovery_dns_port = {{ .Values.cluster.port }}
+    discovery_dns_type = {{ .Values.cluster.discoveryType | quote }}
+    core_voters = {{ include "relayx.coreVotersToml" . }}
+    shared_dispatch_strategy = {{ .Values.cluster.sharedDispatchStrategy | quote }}
+    heartbeat_interval_secs = {{ .Values.cluster.heartbeatIntervalSecs }}
+    peer_timeout_secs = {{ .Values.cluster.peerTimeoutSecs }}
+    {{- if .Values.cluster.mtls.enabled }}
+    [cluster.tls]
+    cert_path = "{{ .Values.cluster.mtls.mountPath }}/tls.crt"
+    key_path = "{{ .Values.cluster.mtls.mountPath }}/tls.key"
+    ca_cert_path = "{{ .Values.cluster.mtls.mountPath }}/ca.crt"
+    verify_peer = {{ .Values.cluster.mtls.verifyPeer }}
+    {{- end }}
+
+    [security]
+    allow_anonymous = {{ .Values.config.security.allowAnonymous }}
+    acl_nomatch_allow = {{ .Values.config.security.aclNomatchAllow }}
+    max_conn_rate = {{ .Values.config.security.maxConnRate }}
+    max_client_msg_rate = {{ .Values.config.security.maxClientMsgRate }}
+
+    [security.flapping]
+    enabled = {{ .Values.config.security.flapping.enabled }}
+    max_count = {{ .Values.config.security.flapping.maxCount }}
+    window_time_secs = {{ .Values.config.security.flapping.windowTimeSecs }}
+    ban_time_secs = {{ .Values.config.security.flapping.banTimeSecs }}
+
+    [security.overload]
+    enabled = {{ .Values.config.security.overload.enabled }}
+    max_connections = {{ .Values.config.security.overload.maxConnections }}
+    high_watermark_pct = {{ .Values.config.security.overload.highWatermarkPct }}
+    low_watermark_pct = {{ .Values.config.security.overload.lowWatermarkPct }}
+
+    [security.slow_subs]
+    enabled = {{ .Values.config.security.slowSubs.enabled }}
+    threshold_ms = {{ .Values.config.security.slowSubs.thresholdMs }}
+    top_k = {{ .Values.config.security.slowSubs.topK }}
+    {{- if .Values.config.gateways.quic.enabled }}
+
+    [gateways.quic]
+    listen_addr = "0.0.0.0:{{ .Values.config.gateways.quic.port }}"
+    enable_0rtt = {{ .Values.config.gateways.quic.enable0rtt }}
+    {{- if .Values.tls.enabled }}
+    cert_path = "{{ .Values.tls.mountPath }}/tls.crt"
+    key_path = "{{ .Values.tls.mountPath }}/tls.key"
+    {{- end }}
+    {{- end }}
+    {{- if .Values.config.gateways.mqttsn.enabled }}
+
+    [gateways.mqttsn]
+    listen_addr = "0.0.0.0:{{ .Values.config.gateways.mqttsn.port }}"
+    {{- end }}
+    {{- if .Values.config.gateways.coap.enabled }}
+
+    [gateways.coap]
+    listen_addr = "0.0.0.0:{{ .Values.config.gateways.coap.port }}"
+    {{- end }}
+    {{- if .Values.config.gateways.lwm2m.enabled }}
+
+    [gateways.lwm2m]
+    listen_addr = "0.0.0.0:{{ .Values.config.gateways.lwm2m.port }}"
+    {{- end }}
+    {{- if .Values.config.gateways.stomp.enabled }}
+
+    [gateways.stomp]
+    listen_addr = "0.0.0.0:{{ .Values.config.gateways.stomp.port }}"
+    {{- end }}
+    {{- if .Values.config.gateways.jt808.enabled }}
+
+    [gateways.jt808]
+    listen_addr = "0.0.0.0:{{ .Values.config.gateways.jt808.port }}"
+    {{- end }}
+    {{- if .Values.config.gateways.exproto.enabled }}
+
+    [gateways.exproto]
+    listen_addr = "0.0.0.0:{{ .Values.config.gateways.exproto.port }}"
+    {{- end }}
+    {{- if .Values.config.gateways.gbt32960.enabled }}
+
+    [gateways.gbt32960]
+    listen_addr = "0.0.0.0:{{ .Values.config.gateways.gbt32960.port }}"
+    {{- end }}
+    {{- if .Values.config.gateways.ocpp.enabled }}
+
+    [gateways.ocpp]
+    listen_addr = "0.0.0.0:{{ .Values.config.gateways.ocpp.port }}"
+    {{- end }}
+    {{- if .Values.config.gateways.nats.enabled }}
+
+    [gateways.nats]
+    listen_addr = "0.0.0.0:{{ .Values.config.gateways.nats.port }}"
+    {{- end }}
+    {{- if .Values.config.otel.enabled }}
+
+    [otel]
+    enabled = true
+    endpoint = {{ .Values.config.otel.endpoint | quote }}
+    service_name = {{ .Values.config.otel.serviceName | quote }}
+    sample_ratio = {{ .Values.config.otel.sampleRatio }}
+    batch_size = {{ .Values.config.otel.batchSize }}
+    flush_interval_ms = {{ .Values.config.otel.flushIntervalMs }}
+    {{- end }}
+    {{- range .Values.config.clusterLinks }}
+
+    [[cluster_links]]
+    name = {{ .name | quote }}
+    remote_addr = {{ .remoteAddr | quote }}
+    topics = [{{- range $idx, $t := .topics }}{{- if $idx }}, {{ end }}{{ $t | quote }}{{- end }}]
+    {{- end }}

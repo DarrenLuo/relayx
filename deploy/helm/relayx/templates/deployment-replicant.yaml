@@ -1,0 +1,237 @@
+{{- if .Values.replicant.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "relayx.fullname" . }}-replicant
+  labels:
+    {{- include "relayx.labels" . | nindent 4 }}
+    app.kubernetes.io/role: replicant
+spec:
+  {{- if not .Values.replicant.autoscaling.enabled }}
+  replicas: {{ .Values.replicant.replicas }}
+  {{- end }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      {{- include "relayx.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/role: replicant
+  template:
+    metadata:
+      labels:
+        {{- include "relayx.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/role: replicant
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- with .Values.replicant.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      terminationGracePeriodSeconds: {{ .Values.replicant.terminationGracePeriodSeconds }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: relayx
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          args:
+            - "--config"
+            - "/etc/relayx/relayx.toml"
+            - "--role"
+            - "replicant"
+            - "--node-id"
+            - "relayx@$(POD_NAME)"
+            - "--cluster-advertise"
+            - "$(POD_IP):{{ .Values.cluster.port }}"
+            - "--log-level"
+            - "{{ .Values.config.logLevel }}"
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: RELAYX_DASHBOARD_AUTH
+              value: {{ .Values.config.dashboard.enforceAuth | quote }}
+            {{- if .Values.config.dashboard.existingAuthSecret }}
+            - name: RELAYX_DASHBOARD_USER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.config.dashboard.existingAuthSecret }}
+                  key: admin-user
+            - name: RELAYX_DASHBOARD_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.config.dashboard.existingAuthSecret }}
+                  key: admin-password
+            - name: RELAYX_DASHBOARD_JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.config.dashboard.existingAuthSecret }}
+                  key: jwt-secret
+            {{- else }}
+            - name: RELAYX_DASHBOARD_USER
+              value: {{ .Values.config.dashboard.adminUser | quote }}
+            - name: RELAYX_DASHBOARD_PASSWORD
+              value: {{ .Values.config.dashboard.adminPassword | quote }}
+            - name: RELAYX_DASHBOARD_JWT_SECRET
+              value: {{ .Values.config.dashboard.jwtSecret | quote }}
+            {{- end }}
+          ports:
+            - name: mqtt
+              containerPort: {{ .Values.service.ports.mqtt }}
+              protocol: TCP
+            - name: ws
+              containerPort: {{ .Values.service.ports.ws }}
+              protocol: TCP
+            - name: cluster
+              containerPort: {{ .Values.cluster.port }}
+              protocol: TCP
+            - name: dashboard
+              containerPort: {{ .Values.service.ports.dashboard }}
+              protocol: TCP
+            {{- if .Values.tls.enabled }}
+            - name: mqtt-tls
+              containerPort: {{ .Values.service.ports.mqttTls }}
+              protocol: TCP
+            - name: wss
+              containerPort: {{ .Values.service.ports.wss }}
+              protocol: TCP
+            {{- end }}
+            {{- if .Values.config.gateways.quic.enabled }}
+            - name: quic
+              containerPort: {{ .Values.config.gateways.quic.port }}
+              protocol: UDP
+            {{- end }}
+            {{- if .Values.config.gateways.mqttsn.enabled }}
+            - name: mqttsn
+              containerPort: {{ .Values.config.gateways.mqttsn.port }}
+              protocol: UDP
+            {{- end }}
+            {{- if .Values.config.gateways.coap.enabled }}
+            - name: coap
+              containerPort: {{ .Values.config.gateways.coap.port }}
+              protocol: UDP
+            {{- end }}
+            {{- if .Values.config.gateways.lwm2m.enabled }}
+            - name: lwm2m
+              containerPort: {{ .Values.config.gateways.lwm2m.port }}
+              protocol: UDP
+            {{- end }}
+            {{- if .Values.config.gateways.stomp.enabled }}
+            - name: stomp
+              containerPort: {{ .Values.config.gateways.stomp.port }}
+              protocol: TCP
+            {{- end }}
+            {{- if .Values.config.gateways.jt808.enabled }}
+            - name: jt808
+              containerPort: {{ .Values.config.gateways.jt808.port }}
+              protocol: TCP
+            {{- end }}
+            {{- if .Values.config.gateways.exproto.enabled }}
+            - name: exproto
+              containerPort: {{ .Values.config.gateways.exproto.port }}
+              protocol: TCP
+            {{- end }}
+            {{- if .Values.config.gateways.gbt32960.enabled }}
+            - name: gbt32960
+              containerPort: {{ .Values.config.gateways.gbt32960.port }}
+              protocol: TCP
+            {{- end }}
+            {{- if .Values.config.gateways.ocpp.enabled }}
+            - name: ocpp
+              containerPort: {{ .Values.config.gateways.ocpp.port }}
+              protocol: TCP
+            {{- end }}
+            {{- if .Values.config.gateways.nats.enabled }}
+            - name: nats
+              containerPort: {{ .Values.config.gateways.nats.port }}
+              protocol: TCP
+            {{- end }}
+          lifecycle:
+            preStop:
+              exec:
+                command:
+                  - /bin/sh
+                  - -c
+                  - "sleep {{ .Values.replicant.preStopSleepSeconds }}"
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: dashboard
+            failureThreshold: 30
+            periodSeconds: 2
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: dashboard
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: dashboard
+            initialDelaySeconds: 3
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            {{- toYaml .Values.replicant.resources | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/relayx/relayx.toml
+              subPath: relayx.toml
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+            {{- if .Values.tls.enabled }}
+            - name: mqtt-tls
+              mountPath: {{ .Values.tls.mountPath }}
+              readOnly: true
+            {{- end }}
+            {{- if .Values.cluster.mtls.enabled }}
+            - name: cluster-mtls
+              mountPath: {{ .Values.cluster.mtls.mountPath }}
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "relayx.fullname" . }}-config
+        - name: tmp
+          emptyDir: {}
+        {{- if .Values.tls.enabled }}
+        - name: mqtt-tls
+          secret:
+            secretName: {{ .Values.tls.existingSecret }}
+            defaultMode: 0400
+        {{- end }}
+        {{- if .Values.cluster.mtls.enabled }}
+        - name: cluster-mtls
+          secret:
+            secretName: {{ .Values.cluster.mtls.existingSecret }}
+            defaultMode: 0400
+        {{- end }}
+      {{- with .Values.replicant.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.replicant.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

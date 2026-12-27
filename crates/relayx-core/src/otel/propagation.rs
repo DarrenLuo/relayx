@@ -1,0 +1,180 @@
+//! W3C Trace Context (`traceparent` / `tracestate`) propagation over MQTT 5.0 `User-Property`
+//! backed directly by [`opentelemetry_sdk::propagation::TraceContextPropagator`].
+
+use opentelemetry::propagation::{Extractor, Injector, TextMapPropagator};
+use opentelemetry::trace::{SpanContext, SpanId, TraceContextExt, TraceFlags, TraceId, TraceState};
+use opentelemetry::Context;
+use opentelemetry_sdk::propagation::TraceContextPropagator;
+use relayx_proto::MqttStr;
+use std::str::FromStr;
+
+/// Parsed W3C Trace Context `traceparent` header value backed by OpenTelemetry [`TraceId`]/[`SpanId`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraceParent {
+    /// 128-bit globally unique trace identifier (guaranteed non-zero).
+    pub trace_id: [u8; 16],
+    /// 64-bit parent span identifier (guaranteed non-zero).
+    pub parent_id: [u8; 8],
+    /// 8-bit W3C trace flags bitfield (`0x01` = sampled).
+    pub trace_flags: u8,
+}
+
+impl TraceParent {
+    /// Parse a W3C `traceparent` header string via [`TraceContextPropagator`].
+    pub fn parse(header: &str) -> Option<Self> {
+        let cx = TraceContextPropagator::new().extract(&SingleTraceParentExtractor(header.trim()));
+        Self::from_span_context(cx.span().span_context())
+    }
+
+    /// Construct a [`TraceParent`] from a valid OpenTelemetry [`SpanContext`].
+    pub fn from_span_context(sc: &SpanContext) -> Option<Self> {
+        if !sc.is_valid() {
+            return None;
+        }
+        Some(Self {
+            trace_id: sc.trace_id().to_bytes(),
+            parent_id: sc.span_id().to_bytes(),
+            trace_flags: sc.trace_flags().to_u8(),
+        })
+    }
+
+    /// Convert this [`TraceParent`] and optional `tracestate` into a remote OpenTelemetry [`SpanContext`].
+    pub fn to_span_context(&self, tracestate: Option<&str>) -> SpanContext {
+        let state = tracestate
+            .and_then(|raw| TraceState::from_str(raw.trim()).ok())
+            .unwrap_or_default();
+        SpanContext::new(
+            TraceId::from_bytes(self.trace_id),
+            SpanId::from_bytes(self.parent_id),
+            TraceFlags::new(self.trace_flags),
+            true,
+            state,
+        )
+    }
+
+    /// Format this trace context as a canonical lowercase W3C `traceparent` header string.
+    pub fn format(&self) -> String {
+        let cx = Context::new().with_remote_span_context(self.to_span_context(None));
+        let mut out = String::new();
+        TraceContextPropagator::new().inject_context(&cx, &mut SingleTraceParentInjector(&mut out));
+        out
+    }
+
+    /// Return the lowercase 32-character hexadecimal trace ID.
+    pub fn trace_id_hex(&self) -> String {
+        TraceId::from_bytes(self.trace_id).to_string()
+    }
+
+    /// Return the lowercase 16-character hexadecimal parent span ID.
+    pub fn parent_id_hex(&self) -> String {
+        SpanId::from_bytes(self.parent_id).to_string()
+    }
+
+    /// Return `true` when the W3C `sampled` flag (`0x01`) is set.
+    #[inline]
+    pub fn is_sampled(&self) -> bool {
+        (self.trace_flags & 0x01) != 0
+    }
+}
+
+/// Extract an OpenTelemetry [`Context`] from MQTT 5.0 `User-Property` headers via [`TraceContextPropagator`].
+pub fn extract_context_from_user_properties(props: &[(MqttStr, MqttStr)]) -> Context {
+    TraceContextPropagator::new().extract(&MqttUserPropsExtractor(props))
+}
+
+/// Extract and parse a W3C `traceparent` value from MQTT 5.0 `User-Property` headers.
+pub fn extract_from_user_properties(props: &[(MqttStr, MqttStr)]) -> Option<TraceParent> {
+    let cx = extract_context_from_user_properties(props);
+    TraceParent::from_span_context(cx.span().span_context())
+}
+
+/// Extract an optional W3C `tracestate` header value from MQTT 5.0 `User-Property` headers.
+pub fn extract_tracestate(props: &[(MqttStr, MqttStr)]) -> Option<String> {
+    for (k, v) in props {
+        if k.as_str().eq_ignore_ascii_case("tracestate") {
+            let trimmed = v.as_str().trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Inject a W3C `traceparent` header (and optional `tracestate`) into MQTT 5.0 `User-Property`
+/// headers via [`TraceContextPropagator`], replacing any existing `traceparent` in place.
+pub fn inject_trace_context(
+    props: &mut Vec<(MqttStr, MqttStr)>,
+    traceparent: &TraceParent,
+    tracestate: Option<&str>,
+) {
+    let effective_ts = tracestate
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| extract_tracestate(props));
+    let cx = Context::new()
+        .with_remote_span_context(traceparent.to_span_context(effective_ts.as_deref()));
+    TraceContextPropagator::new().inject_context(&cx, &mut MqttUserPropsInjector(props));
+}
+
+struct SingleTraceParentExtractor<'a>(&'a str);
+
+impl Extractor for SingleTraceParentExtractor<'_> {
+    fn get(&self, key: &str) -> Option<&str> {
+        if key.eq_ignore_ascii_case("traceparent") {
+            Some(self.0)
+        } else {
+            None
+        }
+    }
+
+    fn keys(&self) -> Vec<&str> {
+        vec!["traceparent"]
+    }
+}
+
+struct SingleTraceParentInjector<'a>(&'a mut String);
+
+impl Injector for SingleTraceParentInjector<'_> {
+    fn set(&mut self, key: &str, value: String) {
+        if key.eq_ignore_ascii_case("traceparent") {
+            *self.0 = value;
+        }
+    }
+}
+
+struct MqttUserPropsExtractor<'a>(&'a [(MqttStr, MqttStr)]);
+
+impl Extractor for MqttUserPropsExtractor<'_> {
+    fn get(&self, key: &str) -> Option<&str> {
+        for (k, v) in self.0 {
+            if k.as_str().eq_ignore_ascii_case(key) {
+                return Some(v.as_str().trim());
+            }
+        }
+        None
+    }
+
+    fn keys(&self) -> Vec<&str> {
+        self.0.iter().map(|(k, _)| k.as_str()).collect()
+    }
+}
+
+struct MqttUserPropsInjector<'a>(&'a mut Vec<(MqttStr, MqttStr)>);
+
+impl Injector for MqttUserPropsInjector<'_> {
+    fn set(&mut self, key: &str, value: String) {
+        if value.is_empty() {
+            return;
+        }
+        let val = MqttStr::from(value);
+        for (k, v) in self.0.iter_mut() {
+            if k.as_str().eq_ignore_ascii_case(key) {
+                *v = val;
+                return;
+            }
+        }
+        self.0.push((MqttStr::from(key), val));
+    }
+}

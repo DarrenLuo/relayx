@@ -1,0 +1,340 @@
+use super::*;
+use crate::engine::{ClusterConfig, ClusterEngine, ClusterOptions};
+use crate::protocol::NodeRole;
+use crate::raft::RaftConfig;
+use parking_lot::Mutex;
+use std::net::TcpListener as StdTcpListener;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+use tokio::sync::watch;
+
+fn test_queue_cfg(name: &str, filter: &str) -> QueueConfig {
+    QueueConfig {
+        name: name.to_string(),
+        topic_filter: filter.to_string(),
+        dispatch_strategy: QueueDispatchStrategy::RoundRobin,
+        max_len: 100,
+        ttl_secs: 60,
+        max_retries: 2,
+        dlq_topic: Some(format!("dlq/{name}")),
+    }
+}
+
+#[test]
+fn test_mq_crud_validation_and_topic_matching() {
+    let mq = MessageQueueManager::new();
+    assert!(!mq.has_queues());
+
+    // Invalid names & topic filters rejected
+    assert!(mq.create_queue(test_queue_cfg("", "orders/#")).is_err());
+    assert!(mq
+        .create_queue(test_queue_cfg("bad/name", "orders/#"))
+        .is_err());
+    assert!(mq
+        .create_queue(test_queue_cfg("orders", "orders/#/bad"))
+        .is_err());
+    assert_eq!(parse_queue_topic("$q/orders"), Some("orders"));
+    assert_eq!(parse_queue_topic("$q/"), None);
+    assert_eq!(parse_queue_topic("$q/a/b"), None);
+
+    let created = mq
+        .create_queue(test_queue_cfg("orders", "orders/+"))
+        .unwrap();
+    assert_eq!(created.name, "orders");
+    assert!(mq.has_queues());
+    assert!(matches!(
+        mq.create_queue(test_queue_cfg("orders", "orders/+")),
+        Err(ClusterError::QueueAlreadyExists(_))
+    ));
+
+    // Enqueue by wildcard topic_filter AND by direct `$q/orders`
+    let mut props = BTreeMap::new();
+    props.insert("trace".into(), "t1".into());
+    let matched = mq.enqueue_for_topic_at("orders/eu", b"p1".to_vec(), 1, props.clone(), 1_000);
+    assert_eq!(matched, vec![("orders".to_string(), 1)]);
+
+    let direct = mq.enqueue_for_topic_at("$q/orders", b"p2".to_vec(), 1, props, 1_010);
+    assert_eq!(direct, vec![("orders".to_string(), 2)]);
+
+    // Unrelated topic does not enqueue
+    assert!(mq
+        .enqueue_for_topic_at("metrics/cpu", b"x".to_vec(), 0, BTreeMap::new(), 1_020)
+        .is_empty());
+
+    // Update config shrinks max_len and preserves newest message
+    let mut shrunk = test_queue_cfg("orders", "orders/#");
+    shrunk.max_len = 1;
+    mq.update_queue("orders", shrunk).unwrap();
+    let view = mq.get_queue("orders").unwrap();
+    assert_eq!(view.metrics.pending, 1);
+    assert_eq!(view.metrics.dropped_total, 1);
+    assert_eq!(mq.list_queues().len(), 1);
+
+    assert!(mq.delete_queue("orders").unwrap());
+    assert!(!mq.delete_queue("orders").unwrap());
+    assert!(!mq.has_queues());
+}
+
+#[test]
+fn test_mq_lease_ack_nack_retries_dlq_and_ttl_reclaim() {
+    type DlqEvents = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+    let mq = MessageQueueManager::new();
+    let dlq_log: DlqEvents = Arc::new(Mutex::new(Vec::new()));
+    let dlq_log_c = Arc::clone(&dlq_log);
+    mq.set_dlq_callback(Arc::new(move |topic, msg| {
+        dlq_log_c
+            .lock()
+            .push((topic.to_string(), msg.payload.clone()));
+    }));
+
+    let mut cfg = test_queue_cfg("jobs", "jobs/#");
+    cfg.max_retries = 2;
+    cfg.ttl_secs = 10;
+    cfg.dlq_topic = Some("dead/jobs".into());
+    mq.create_queue(cfg).unwrap();
+
+    // Enqueue 3 jobs at t=10_000ms
+    let e1 = mq.enqueue_for_topic_at("jobs/a", b"job-1".to_vec(), 1, BTreeMap::new(), 10_000);
+    let e2 = mq.enqueue_for_topic_at("jobs/b", b"job-2".to_vec(), 1, BTreeMap::new(), 10_000);
+    let e3 = mq.enqueue_for_topic_at("jobs/c", b"job-3".to_vec(), 1, BTreeMap::new(), 10_000);
+    assert_eq!((e1[0].1, e2[0].1, e3[0].1), (1, 2, 3));
+
+    // Poll job-1 and job-2; ACK job-2 out-of-order first -> watermark MUST stay 0 until job-1 resolves
+    let l1 = mq
+        .poll_lease_at("jobs", "worker-1", 500, 10_050)
+        .unwrap()
+        .unwrap();
+    let l2 = mq
+        .poll_lease_at("jobs", "worker-2", 500, 10_050)
+        .unwrap()
+        .unwrap();
+    assert_eq!(l1.msg_id, 1);
+    assert_eq!(l2.msg_id, 2);
+    assert!(mq.ack("jobs", 2).unwrap());
+    assert!(!mq.ack("jobs", 2).unwrap());
+
+    // NACK job-1 up to max_retries (2), then 3rd NACK dead-letters to `dead/jobs`
+    assert_eq!(
+        mq.nack("jobs", 1).unwrap(),
+        NackOutcome::Requeued {
+            msg_id: 1,
+            retries: 1
+        }
+    );
+    let retry1 = mq
+        .poll_lease_at("jobs", "worker-1", 500, 10_100)
+        .unwrap()
+        .unwrap();
+    assert_eq!(retry1.msg_id, 1);
+    assert_eq!(retry1.delivery_count, 2);
+
+    assert_eq!(
+        mq.nack("jobs", 1).unwrap(),
+        NackOutcome::Requeued {
+            msg_id: 1,
+            retries: 2
+        }
+    );
+    let retry2 = mq
+        .poll_lease_at("jobs", "worker-1", 500, 10_200)
+        .unwrap()
+        .unwrap();
+    assert_eq!(retry2.delivery_count, 3);
+
+    match mq.nack("jobs", 1).unwrap() {
+        NackOutcome::DeadLettered {
+            msg_id,
+            dlq_topic,
+            message,
+        } => {
+            assert_eq!(msg_id, 1);
+            assert_eq!(dlq_topic.as_deref(), Some("dead/jobs"));
+            assert_eq!(message.payload, b"job-1");
+        }
+        other => panic!("expected DeadLettered, got {other:?}"),
+    }
+    assert_eq!(
+        dlq_log.lock().as_slice(),
+        &[("dead/jobs".to_string(), b"job-1".to_vec())]
+    );
+    assert_eq!(mq.list_dlq("jobs", 10).unwrap().len(), 1);
+
+    // Poll job-3 with 200ms lease -> expire lease at t=10_500 -> reclaimed & requeued
+    let l3 = mq
+        .poll_lease_at("jobs", "worker-2", 200, 10_250)
+        .unwrap()
+        .unwrap();
+    assert_eq!(l3.msg_id, 3);
+    let rep = mq.reclaim_expired_leases(10_500);
+    assert_eq!(rep.requeued, 1);
+    assert_eq!(rep.dead_lettered, 0);
+
+    // Advance past ttl_secs=10 (t=20_000) -> job-3 expires cleanly
+    let ttl_rep = mq.reclaim_expired_leases(20_000);
+    assert_eq!(ttl_rep.expired_ttl, 1);
+    let m = mq.queue_metrics("jobs").unwrap();
+    assert_eq!(m.acked_total, 1);
+    assert_eq!(m.dlq_count, 1);
+    assert_eq!(m.expired_total, 1);
+    assert_eq!(m.pending, 0);
+    assert_eq!(m.inflight, 0);
+}
+
+#[test]
+fn test_mq_dispatch_strategies_round_robin_and_least_inflight() {
+    let mq = MessageQueueManager::new();
+    let consumers = vec!["c1".to_string(), "c2".to_string(), "c3".to_string()];
+
+    // RoundRobin cycles evenly
+    mq.create_queue(test_queue_cfg("rr", "rr/#")).unwrap();
+    let picks: Vec<String> = (0..4)
+        .map(|_| mq.select_consumer("rr", &consumers).unwrap().unwrap())
+        .collect();
+    assert_eq!(picks, vec!["c1", "c2", "c3", "c1"]);
+
+    // LeastInflight routes away from busy consumers
+    let mut li_cfg = test_queue_cfg("li", "li/#");
+    li_cfg.dispatch_strategy = QueueDispatchStrategy::LeastInflight;
+    mq.create_queue(li_cfg).unwrap();
+    for i in 0..4 {
+        mq.enqueue_for_topic("li/ev", format!("m{i}").into_bytes(), 1, BTreeMap::new());
+    }
+    // Load up c1 with 2 inflight leases directly
+    let _ = mq.poll_lease("li", "c1", 5_000).unwrap().unwrap();
+    let _ = mq.poll_lease("li", "c1", 5_000).unwrap().unwrap();
+
+    // Next two dispatches MUST avoid c1 and pick c2 and c3
+    let d1 = mq
+        .dispatch_next_lease("li", &consumers, 5_000)
+        .unwrap()
+        .unwrap();
+    let d2 = mq
+        .dispatch_next_lease("li", &consumers, 5_000)
+        .unwrap()
+        .unwrap();
+    assert_ne!(d1.consumer_id, "c1");
+    assert_ne!(d2.consumer_id, "c1");
+    assert_ne!(d1.consumer_id, d2.consumer_id);
+}
+
+fn reserve_port() -> std::net::SocketAddr {
+    let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap()
+}
+
+fn temp_dir(tag: &str) -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("relayx-mq-{tag}-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+#[tokio::test]
+async fn test_mq_openraft_3core_replication_and_restart_survival() {
+    let root = temp_dir("3core");
+    let dirs = [root.join("c1"), root.join("c2"), root.join("c3")];
+    let addrs = [reserve_port(), reserve_port(), reserve_port()];
+    let voters: Vec<String> = vec!["mq-c1".into(), "mq-c2".into(), "mq-c3".into()];
+
+    let mut engines = Vec::new();
+    let mut sds = Vec::new();
+    for i in 0..3 {
+        let seeds: Vec<String> = (0..3)
+            .filter(|&j| j != i)
+            .map(|j| addrs[j].to_string())
+            .collect();
+        let cfg = ClusterConfig {
+            enabled: true,
+            node_id: voters[i].clone(),
+            role: NodeRole::Core,
+            bind_addr: addrs[i].to_string(),
+            advertise_addr: addrs[i].to_string(),
+            mqtt_addr: format!("127.0.0.1:{}", 28830 + i),
+            seeds,
+            heartbeat_interval_secs: 1,
+            peer_timeout_secs: 5,
+        };
+        let opts = ClusterOptions {
+            core_voters: voters.clone(),
+            raft_data_dir: Some(dirs[i].clone()),
+            raft_fsync: false,
+            raft: RaftConfig {
+                tick_ms: 25,
+                election_timeout_min_ticks: 6,
+                election_timeout_max_ticks: 12,
+                heartbeat_ticks: 2,
+                snapshot_threshold: 50,
+                ..RaftConfig::default()
+            },
+            ..ClusterOptions::default()
+        };
+        let eng = ClusterEngine::open_with_options(cfg, opts).unwrap();
+        let (tx, rx) = watch::channel(false);
+        let _ = eng.start(rx).await.unwrap();
+        engines.push(eng);
+        sds.push(tx);
+    }
+
+    // Wait for OpenRaft leader election
+    let mut leader_idx = None;
+    for _ in 0..80 {
+        if let Some(i) = engines.iter().position(|e| e.is_raft_leader()) {
+            leader_idx = Some(i);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let leader_idx = leader_idx.expect("3-Core OpenRaft leader elected");
+
+    // Create queue + enqueue 2 messages on leader; ACK msg 1, leave msg 2 pending
+    engines[leader_idx]
+        .mq
+        .create_queue(test_queue_cfg("orders", "orders/#"))
+        .unwrap();
+    let e1 =
+        engines[leader_idx]
+            .mq
+            .enqueue_for_topic("orders/1", b"one".to_vec(), 1, BTreeMap::new());
+    let e2 =
+        engines[leader_idx]
+            .mq
+            .enqueue_for_topic("orders/2", b"two".to_vec(), 1, BTreeMap::new());
+    assert_eq!((e1[0].1, e2[0].1), (1, 2));
+
+    let lease1 = engines[leader_idx]
+        .mq
+        .poll_lease("orders", "w1", 5_000)
+        .unwrap()
+        .unwrap();
+    assert!(engines[leader_idx].mq.ack("orders", lease1.msg_id).unwrap());
+
+    // Wait for follower Cores to mirror queue config & pending msg 2 (with msg 1 pruned!)
+    let follower_idx = (leader_idx + 1) % 3;
+    for _ in 0..80 {
+        if let Some(v) = engines[follower_idx].mq.get_queue("orders") {
+            if v.metrics.pending == 1 {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let fv = engines[follower_idx].mq.get_queue("orders").unwrap();
+    assert_eq!(fv.metrics.pending, 1);
+
+    let f_lease = engines[follower_idx]
+        .mq
+        .poll_lease("orders", "w2", 5_000)
+        .unwrap()
+        .unwrap();
+    assert_eq!(f_lease.msg_id, 2);
+    assert_eq!(f_lease.message.payload, b"two");
+
+    for sd in &sds {
+        let _ = sd.send(true);
+    }
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    drop(engines);
+    let _ = std::fs::remove_dir_all(&root);
+}

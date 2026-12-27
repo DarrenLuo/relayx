@@ -1,0 +1,143 @@
+groups:
+  - name: relayx.availability
+    rules:
+      - alert: RustEmqxNodeDown
+        expr: up{job=~"relayx.*"} == 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "relayx node {{ $labels.instance }} is down"
+          description: "Prometheus failed to scrape {{ $labels.instance }} for more than 30s."
+
+      - alert: RustEmqxNoRaftLeader
+        expr: sum(emqx_cluster_raft_is_leader) < 1
+        for: 20s
+        labels:
+          severity: critical
+        annotations:
+          summary: "relayx cluster has no Raft leader"
+          description: "Zero Core nodes report Raft leader status for >20s; check Core quorum and network."
+
+      - alert: RustEmqxMultipleRaftLeaders
+        expr: sum(emqx_cluster_raft_is_leader) > 1
+        for: 15s
+        labels:
+          severity: critical
+        annotations:
+          summary: "relayx cluster split-brain detected"
+          description: "Multiple Core nodes report Raft leader status simultaneously."
+
+      - alert: RustEmqxClusterPeerDrop
+        expr: emqx_cluster_peers_count < 2
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "relayx node {{ $labels.node }} lost cluster peers"
+          description: "Node {{ $labels.node }} sees only {{ $value }} connected peers (expected >= 2 in 3+ node cluster)."
+
+  - name: relayx.throughput_and_health
+    rules:
+      - alert: RustEmqxHighMessageDropRate
+        expr: sum by (node) (rate(emqx_messages_dropped_total[2m])) > 100
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High message drop rate on {{ $labels.node }}"
+          description: "Node {{ $labels.node }} is dropping {{ $value | printf \"%.1f\" }} msg/s (check slow subscribers or mqueue limits)."
+
+      - alert: RustEmqxCrossNodeForwardDrops
+        expr: sum by (node) (rate(emqx_cluster_forward_dropped_total[2m])) > 10
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Cross-node forwarding drops on {{ $labels.node }}"
+          description: "Sharded cluster peer pool is dropping forwarded messages on {{ $labels.node }}."
+
+      - alert: RustEmqxOverloadShedding
+        expr: emqx_overload_active == 1
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Overload protection shedding active on {{ $labels.node }}"
+          description: "Node {{ $labels.node }} entered overload shedding; scale Replicant replicas immediately."
+
+      - alert: RustEmqxBridgeCircuitOpen
+        expr: emqx_bridges_circuit_open > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Data Bridge circuit breaker open on {{ $labels.node }}"
+          description: "{{ $value }} data bridge(s) have open circuit breakers on {{ $labels.node }}; inspect downstream sink health."
+
+      - alert: RustEmqxActiveAlarm
+        expr: emqx_alarms_active > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Active broker alarm on {{ $labels.node }}"
+          description: "Node {{ $labels.node }} reports {{ $value }} active alarm(s) via /api/v5/alarms."
+
+  - name: relayx.security_and_storage
+    rules:
+      - alert: RustEmqxHighAuthFailureRate
+        expr: sum by (node) (rate(emqx_client_auth_failed_total[5m])) > 50
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Elevated MQTT authentication failures on {{ $labels.node }}"
+          description: "Auth failures exceeded 50/s on {{ $labels.node }}; check credentials, JWT expiry, or brute-force attempts."
+
+      - alert: RustEmqxHighAclDenyRate
+        expr: sum by (node) (rate(emqx_client_acl_deny_total[5m])) > 100
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Elevated MQTT ACL denials on {{ $labels.node }}"
+          description: "ACL denials exceeded 100/s on {{ $labels.node }}."
+
+      - alert: RustEmqxHighStorageUsage
+        expr: emqx_storage_disk_bytes > 8589934592
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Durable storage exceeds 8 GiB on {{ $labels.node }}"
+          description: "Check WAL compaction and stream retention quota on {{ $labels.node }}."
+
+  - name: relayx.enterprise
+    rules:
+      - alert: RustEmqxClusterLinkDisconnected
+        expr: emqx_cluster_links_count > 0 and emqx_cluster_links_connected < emqx_cluster_links_count
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Multi-Cluster Link disconnected on {{ $labels.node }}"
+          description: "One or more configured Multi-Cluster Links on {{ $labels.node }} are not connected; inspect WAN connectivity."
+
+      - alert: RustEmqxOtelSpanDrops
+        expr: sum by (node) (rate(emqx_otel_spans_dropped_total[5m])) > 50
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "OpenTelemetry OTLP spans dropping on {{ $labels.node }}"
+          description: "OTLP export dropped {{ $value | printf \"%.1f\" }} spans/s on {{ $labels.node }}; verify OTLP collector availability."
+
+      - alert: RustEmqxNamespaceRateLimitSpike
+        expr: sum by (node) (rate(emqx_namespaces_rate_limited_total[5m])) > 100
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Multi-tenant namespace rate-limiting active on {{ $labels.node }}"
+          description: "Tenant namespaces on {{ $labels.node }} rate-limited {{ $value | printf \"%.1f\" }} publishes/s."

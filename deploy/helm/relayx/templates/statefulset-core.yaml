@@ -1,0 +1,231 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "relayx.fullname" . }}-core
+  labels:
+    {{- include "relayx.labels" . | nindent 4 }}
+    app.kubernetes.io/role: core
+spec:
+  serviceName: {{ include "relayx.headlessServiceName" . }}
+  podManagementPolicy: Parallel
+  replicas: {{ .Values.core.replicas }}
+  updateStrategy:
+    type: RollingUpdate
+  selector:
+    matchLabels:
+      {{- include "relayx.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/role: core
+  template:
+    metadata:
+      labels:
+        {{- include "relayx.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/role: core
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- with .Values.core.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      terminationGracePeriodSeconds: {{ .Values.core.terminationGracePeriodSeconds }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- if ne .Values.core.podAntiAffinity "none" }}
+      affinity:
+        podAntiAffinity:
+          {{- if eq .Values.core.podAntiAffinity "hard" }}
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  {{- include "relayx.selectorLabels" . | nindent 18 }}
+                  app.kubernetes.io/role: core
+              topologyKey: kubernetes.io/hostname
+          {{- else }}
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    {{- include "relayx.selectorLabels" . | nindent 20 }}
+                    app.kubernetes.io/role: core
+                topologyKey: kubernetes.io/hostname
+          {{- end }}
+      {{- end }}
+      containers:
+        - name: relayx
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          args:
+            - "--config"
+            - "/etc/relayx/relayx.toml"
+            - "--role"
+            - "core"
+            - "--node-id"
+            - "relayx@$(POD_NAME).{{ include "relayx.headlessServiceName" . }}.{{ .Release.Namespace }}.svc.cluster.local"
+            - "--cluster-advertise"
+            - "$(POD_NAME).{{ include "relayx.headlessServiceName" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.cluster.port }}"
+            - "--data-dir"
+            - "{{ .Values.core.persistence.mountPath }}"
+            - "--raft-data-dir"
+            - "{{ .Values.core.persistence.mountPath }}/raft"
+            - "--log-level"
+            - "{{ .Values.config.logLevel }}"
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: RELAYX_DASHBOARD_AUTH
+              value: {{ .Values.config.dashboard.enforceAuth | quote }}
+            {{- if .Values.config.dashboard.existingAuthSecret }}
+            - name: RELAYX_DASHBOARD_USER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.config.dashboard.existingAuthSecret }}
+                  key: admin-user
+            - name: RELAYX_DASHBOARD_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.config.dashboard.existingAuthSecret }}
+                  key: admin-password
+            - name: RELAYX_DASHBOARD_JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.config.dashboard.existingAuthSecret }}
+                  key: jwt-secret
+            {{- else }}
+            - name: RELAYX_DASHBOARD_USER
+              value: {{ .Values.config.dashboard.adminUser | quote }}
+            - name: RELAYX_DASHBOARD_PASSWORD
+              value: {{ .Values.config.dashboard.adminPassword | quote }}
+            - name: RELAYX_DASHBOARD_JWT_SECRET
+              value: {{ .Values.config.dashboard.jwtSecret | quote }}
+            {{- end }}
+          ports:
+            - name: mqtt
+              containerPort: {{ .Values.service.ports.mqtt }}
+              protocol: TCP
+            - name: ws
+              containerPort: {{ .Values.service.ports.ws }}
+              protocol: TCP
+            - name: cluster
+              containerPort: {{ .Values.cluster.port }}
+              protocol: TCP
+            - name: dashboard
+              containerPort: {{ .Values.service.ports.dashboard }}
+              protocol: TCP
+            {{- if .Values.tls.enabled }}
+            - name: mqtt-tls
+              containerPort: {{ .Values.service.ports.mqttTls }}
+              protocol: TCP
+            - name: wss
+              containerPort: {{ .Values.service.ports.wss }}
+              protocol: TCP
+            {{- end }}
+            {{- if .Values.config.gateways.quic.enabled }}
+            - name: quic
+              containerPort: {{ .Values.config.gateways.quic.port }}
+              protocol: UDP
+            {{- end }}
+          lifecycle:
+            preStop:
+              exec:
+                command:
+                  - /bin/sh
+                  - -c
+                  - "sleep {{ .Values.core.preStopSleepSeconds }}"
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: dashboard
+            failureThreshold: 30
+            periodSeconds: 2
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: dashboard
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: dashboard
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            {{- toYaml .Values.core.resources | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/relayx/relayx.toml
+              subPath: relayx.toml
+              readOnly: true
+            - name: data
+              mountPath: {{ .Values.core.persistence.mountPath }}
+            {{- if .Values.tls.enabled }}
+            - name: mqtt-tls
+              mountPath: {{ .Values.tls.mountPath }}
+              readOnly: true
+            {{- end }}
+            {{- if .Values.cluster.mtls.enabled }}
+            - name: cluster-mtls
+              mountPath: {{ .Values.cluster.mtls.mountPath }}
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "relayx.fullname" . }}-config
+        {{- if not .Values.core.persistence.enabled }}
+        - name: data
+          emptyDir: {}
+        {{- end }}
+        {{- if .Values.tls.enabled }}
+        - name: mqtt-tls
+          secret:
+            secretName: {{ .Values.tls.existingSecret }}
+            defaultMode: 0400
+        {{- end }}
+        {{- if .Values.cluster.mtls.enabled }}
+        - name: cluster-mtls
+          secret:
+            secretName: {{ .Values.cluster.mtls.existingSecret }}
+            defaultMode: 0400
+        {{- end }}
+      {{- with .Values.core.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.core.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+  {{- if .Values.core.persistence.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels:
+          {{- include "relayx.selectorLabels" . | nindent 10 }}
+          app.kubernetes.io/role: core
+      spec:
+        accessModes:
+          {{- toYaml .Values.core.persistence.accessModes | nindent 10 }}
+        {{- if .Values.core.persistence.storageClassName }}
+        storageClassName: {{ .Values.core.persistence.storageClassName | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.core.persistence.size }}
+  {{- end }}

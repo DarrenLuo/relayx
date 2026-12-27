@@ -1,0 +1,32 @@
+[package]
+name = "relayx-ctl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "relayx_ctl"
+path = "src/lib.rs"
+
+[[bin]]
+name = "relayx-ctl"
+path = "src/main.rs"
+
+[dependencies]
+base64.workspace = true
+clap.workspace = true
+reqwest.workspace = true
+relayx-cluster = { path = "../relayx-cluster" }
+relayx-common.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+toml.workspace = true

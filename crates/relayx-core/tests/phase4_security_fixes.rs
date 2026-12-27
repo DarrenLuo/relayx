@@ -1,0 +1,507 @@
+//! Regression tests for Phase 4 Stage B security & session audit fixes (`#133`):
+//! 1. Rejected persistent-session CONNECT never parks/leaks sessions or fires Will, and
+//!    resumed sessions clear stale namespace leases when no longer in a namespace.
+//! 2. Multi-tenant Last Will topics are mounted inside the client's namespace/mountpoint
+//!    before authorization and storage so tenants cannot escape isolation via Will messages.
+//! 3. mTLS peer certificate identity is registered during Enhanced Auth (`CHALLENGE-PLAIN` /
+//!    `SCRAM-SHA-256`) for X.509 namespace resolution & mountpoints, and cleared on plain-TCP
+//!    takeover.
+//! 4. `$file/{id}/init` prefers the authenticated MQTT `client_id` over untrusted JSON payload.
+
+use bytes::{Bytes, BytesMut};
+use rcgen::{
+    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
+    KeyPair, KeyUsagePurpose,
+};
+use relayx_common::tls::{build_tls_connector, ClientTlsConfig};
+use relayx_core::connection::{bind_addr, serve, serve_tls_reloadable};
+use relayx_core::{Broker, BrokerConfig, ReloadableTlsAcceptor};
+use relayx_proto::{
+    decode_packet, encode_packet, AuthPacket, AuthProperties, ConnectPacket, ConnectProperties,
+    DecodeOptions, DisconnectPacket, MqttStr, Packet, ProtocolVersion, PublishPacket, QoS,
+    ReasonCode, SubOptions, SubscribePacket, WillMessage,
+};
+use relayx_security::NamespaceConfig;
+use rustls::pki_types::ServerName;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::watch;
+
+struct StreamClient<S> {
+    stream: S,
+    rbuf: BytesMut,
+    next_pid: u16,
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> StreamClient<S> {
+    fn new(stream: S) -> Self {
+        Self {
+            stream,
+            rbuf: BytesMut::with_capacity(4096),
+            next_pid: 1,
+        }
+    }
+
+    async fn send(&mut self, pkt: &Packet) {
+        let mut wbuf = BytesMut::new();
+        encode_packet(pkt, ProtocolVersion::V5, &mut wbuf);
+        self.stream.write_all(&wbuf).await.expect("write packet");
+    }
+
+    async fn read_packet(&mut self) -> Packet {
+        let opts = DecodeOptions {
+            protocol_version: ProtocolVersion::V5,
+            max_packet_size: 1024 * 1024,
+        };
+        let mut tmp = [0u8; 4096];
+        loop {
+            if let Some(pkt) = decode_packet(&mut self.rbuf, opts).expect("decode packet") {
+                return pkt;
+            }
+            let n = tokio::time::timeout(Duration::from_secs(3), self.stream.read(&mut tmp))
+                .await
+                .expect("read timeout")
+                .expect("read io");
+            assert!(n > 0, "unexpected EOF");
+            self.rbuf.extend_from_slice(&tmp[..n]);
+        }
+    }
+
+    async fn connect_pkt(&mut self, pkt: ConnectPacket) -> (bool, ReasonCode) {
+        self.send(&Packet::Connect(pkt)).await;
+        match self.read_packet().await {
+            Packet::ConnAck(a) => (a.session_present, a.reason_code),
+            other => panic!("expected CONNACK, got {:?}", other),
+        }
+    }
+
+    async fn subscribe(&mut self, filter: &str) {
+        let pid = self.next_pid;
+        self.next_pid = self.next_pid.wrapping_add(1).max(1);
+        self.send(&Packet::Subscribe(SubscribePacket {
+            packet_id: pid,
+            filters: vec![(MqttStr::from(filter), SubOptions::default())],
+            properties: None,
+        }))
+        .await;
+        match self.read_packet().await {
+            Packet::SubAck(a) => assert_eq!(a.packet_id, pid),
+            other => panic!("expected SUBACK, got {:?}", other),
+        }
+    }
+
+    async fn expect_publish(&mut self) -> PublishPacket {
+        loop {
+            match self.read_packet().await {
+                Packet::Publish(p) => return p,
+                Packet::PubAck(_) | Packet::PingResp => continue,
+                other => panic!("expected PUBLISH, got {:?}", other),
+            }
+        }
+    }
+
+    async fn connect_challenge_plain(
+        &mut self,
+        client_id: &str,
+        creds: &'static [u8],
+    ) -> ReasonCode {
+        let mut conn = simple_connect(client_id, true, Some(0));
+        conn.properties = Some(Box::new(ConnectProperties {
+            authentication_method: Some(MqttStr::from("CHALLENGE-PLAIN")),
+            ..Default::default()
+        }));
+        self.send(&Packet::Connect(conn)).await;
+        assert!(matches!(
+            self.read_packet().await,
+            Packet::Auth(a) if a.reason_code == ReasonCode::ContinueAuthentication
+        ));
+        self.send(&Packet::Auth(AuthPacket {
+            reason_code: ReasonCode::ContinueAuthentication,
+            properties: Some(Box::new(AuthProperties {
+                authentication_method: Some(MqttStr::from("CHALLENGE-PLAIN")),
+                authentication_data: Some(Bytes::from_static(creds)),
+                ..Default::default()
+            })),
+        }))
+        .await;
+        match self.read_packet().await {
+            Packet::ConnAck(a) => a.reason_code,
+            other => panic!("expected CONNACK, got {:?}", other),
+        }
+    }
+
+    async fn disconnect(mut self) {
+        self.send(&Packet::Disconnect(DisconnectPacket {
+            reason_code: ReasonCode::Success,
+            properties: None,
+        }))
+        .await;
+    }
+
+    async fn expect_no_packet(&mut self, wait: Duration) {
+        let mut tmp = [0u8; 128];
+        let res = tokio::time::timeout(wait, self.stream.read(&mut tmp)).await;
+        assert!(res.is_err(), "unexpected packet received within {:?}", wait);
+    }
+}
+
+fn simple_connect(client_id: &str, clean_start: bool, expiry: Option<u32>) -> ConnectPacket {
+    ConnectPacket {
+        protocol_version: ProtocolVersion::V5,
+        clean_start,
+        keep_alive: 60,
+        client_id: MqttStr::from(client_id),
+        username: None,
+        password: None,
+        will: None,
+        properties: expiry.map(|e| {
+            Box::new(ConnectProperties {
+                session_expiry_interval: Some(e),
+                ..Default::default()
+            })
+        }),
+    }
+}
+
+async fn start_tcp_broker(cfg: BrokerConfig) -> (Arc<Broker>, SocketAddr, watch::Sender<bool>) {
+    let broker = Broker::new(cfg);
+    let listener = bind_addr("127.0.0.1:0", 128).expect("bind tcp");
+    let addr = listener.local_addr().expect("local addr");
+    let (tx, rx) = watch::channel(false);
+    let b = Arc::clone(&broker);
+    tokio::spawn(async move {
+        let _ = serve(b, listener, rx).await;
+    });
+    (broker, addr, tx)
+}
+
+async fn wait_until(mut cond: impl FnMut() -> bool) {
+    for _ in 0..40 {
+        if cond() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn unique_dir(tag: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    std::env::temp_dir().join(format!("relayx-{}-{}-{}", tag, std::process::id(), nanos))
+}
+
+#[tokio::test]
+async fn test_rejected_persistent_connect_no_parked_leak_and_stale_lease_cleared() {
+    let mut cfg = BrokerConfig::default();
+    cfg.security.namespaces = vec![NamespaceConfig {
+        name: "acme".to_string(),
+        mountpoint_prefix: "tenants/acme/".to_string(),
+        max_sessions: 1,
+        ..NamespaceConfig::default()
+    }];
+    let (broker, addr, shutdown_tx) = start_tcp_broker(cfg).await;
+
+    // Client 1 holds the single acme slot and subscribes to the Will target.
+    let mut c1 = StreamClient::new(TcpStream::connect(addr).await.expect("tcp"));
+    assert_eq!(
+        c1.connect_pkt(simple_connect("acme/dev1", true, Some(0)))
+            .await,
+        (false, ReasonCode::Success)
+    );
+    c1.subscribe("should/not/fire").await;
+
+    // Client 2 attempts persistent CONNECT with a Will -> rejected with QuotaExceeded.
+    let mut c2_pkt = simple_connect("acme/dev2", false, Some(3600));
+    c2_pkt.will = Some(Box::new(WillMessage {
+        topic: MqttStr::from("should/not/fire"),
+        payload: Bytes::from_static(b"ghost-will"),
+        qos: QoS::AtMostOnce,
+        retain: false,
+        properties: None,
+    }));
+    let mut c2 = StreamClient::new(TcpStream::connect(addr).await.expect("tcp"));
+    assert_eq!(
+        c2.connect_pkt(c2_pkt).await,
+        (false, ReasonCode::QuotaExceeded)
+    );
+
+    // Rejected brand-new persistent session must NOT be parked, must NOT leak counters, and must NOT publish Will.
+    assert_eq!(
+        broker.metrics.sessions_persistent.load(Ordering::Relaxed),
+        0
+    );
+    assert_eq!(broker.metrics.sessions_active.load(Ordering::Relaxed), 1);
+    c1.expect_no_packet(Duration::from_millis(120)).await;
+
+    // Disconnect c1 so persistent c3 can connect, park, have namespace removed, and resume cleanly without stale lease.
+    c1.disconnect().await;
+    wait_until(|| {
+        broker
+            .security
+            .namespaces
+            .metrics("acme")
+            .is_some_and(|m| m.active_sessions == 0)
+    })
+    .await;
+
+    let mut c3 = StreamClient::new(TcpStream::connect(addr).await.expect("tcp"));
+    assert_eq!(
+        c3.connect_pkt(simple_connect("acme/dev3", false, Some(3600)))
+            .await,
+        (false, ReasonCode::Success)
+    );
+    c3.disconnect().await;
+    wait_until(|| broker.metrics.sessions_persistent.load(Ordering::Relaxed) == 1).await;
+    assert_eq!(
+        broker.metrics.sessions_persistent.load(Ordering::Relaxed),
+        1
+    );
+
+    // Delete namespace `acme`, then resume c3 -> stale lease must be cleared so re-adding `acme` starts at 0.
+    assert!(broker.security.namespaces.remove("acme"));
+    let mut c3_resumed = StreamClient::new(TcpStream::connect(addr).await.expect("tcp"));
+    assert_eq!(
+        c3_resumed
+            .connect_pkt(simple_connect("acme/dev3", false, Some(3600)))
+            .await,
+        (true, ReasonCode::Success)
+    );
+    broker
+        .security
+        .namespaces
+        .upsert(NamespaceConfig {
+            name: "acme".to_string(),
+            enabled: true,
+            mountpoint_prefix: "tenants/acme/".to_string(),
+            max_sessions: 1,
+            ..NamespaceConfig::default()
+        })
+        .expect("re-create acme");
+    assert_eq!(
+        broker
+            .security
+            .namespaces
+            .metrics("acme")
+            .expect("acme metrics")
+            .active_sessions,
+        0
+    );
+
+    let _ = shutdown_tx.send(true);
+}
+
+#[tokio::test]
+async fn test_namespace_last_will_mounted_prevents_cross_tenant_escape() {
+    let mut cfg = BrokerConfig::default();
+    cfg.security.namespaces = vec![
+        NamespaceConfig {
+            name: "tenant-a".to_string(),
+            enabled: true,
+            mountpoint_prefix: "tenants/tenant-a/".to_string(),
+            ..NamespaceConfig::default()
+        },
+        NamespaceConfig {
+            name: "tenant-b".to_string(),
+            enabled: true,
+            mountpoint_prefix: "tenants/tenant-b/".to_string(),
+            ..NamespaceConfig::default()
+        },
+    ];
+    let (broker, addr, shutdown_tx) = start_tcp_broker(cfg).await;
+
+    let mut sub_b = StreamClient::new(TcpStream::connect(addr).await.expect("tcp"));
+    assert_eq!(
+        sub_b
+            .connect_pkt(simple_connect("tenant-b/sub", true, Some(0)))
+            .await,
+        (false, ReasonCode::Success)
+    );
+    sub_b.subscribe("secret/alert").await;
+
+    let mut sub_a = StreamClient::new(TcpStream::connect(addr).await.expect("tcp"));
+    assert_eq!(
+        sub_a
+            .connect_pkt(simple_connect("tenant-a/sub", true, Some(0)))
+            .await,
+        (false, ReasonCode::Success)
+    );
+    sub_a.subscribe("#").await;
+
+    // Tenant A sets a Will attempting to target Tenant B's mounted topic and disconnects abruptly.
+    let mut pub_a_pkt = simple_connect("tenant-a/pub", true, Some(0));
+    pub_a_pkt.will = Some(Box::new(WillMessage {
+        topic: MqttStr::from("tenants/tenant-b/secret/alert"),
+        payload: Bytes::from_static(b"escape-attempt"),
+        qos: QoS::AtMostOnce,
+        retain: false,
+        properties: None,
+    }));
+    let mut pub_a = StreamClient::new(TcpStream::connect(addr).await.expect("tcp"));
+    assert_eq!(
+        pub_a.connect_pkt(pub_a_pkt).await,
+        (false, ReasonCode::Success)
+    );
+    drop(pub_a);
+
+    // Tenant A subscriber receives the Will isolated inside tenant-a; Tenant B receives NOTHING.
+    let will_for_a = sub_a.expect_publish().await;
+    assert_eq!(will_for_a.topic.as_str(), "tenants/tenant-b/secret/alert");
+    assert_eq!(&will_for_a.payload[..], b"escape-attempt");
+    sub_b.expect_no_packet(Duration::from_millis(150)).await;
+
+    drop(broker);
+    let _ = shutdown_tx.send(true);
+}
+
+struct MtlsTestBundle {
+    ca_pem: String,
+    cli_cert_pem: String,
+    cli_key_pem: String,
+    acceptor: ReloadableTlsAcceptor,
+}
+
+fn generate_mtls_bundle(dir: &std::path::Path) -> MtlsTestBundle {
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    ca_params.distinguished_name = DistinguishedName::new();
+    ca_params
+        .distinguished_name
+        .push(DnType::CommonName, "test-ca");
+    let ca_key = KeyPair::generate().expect("ca key");
+    let ca_cert = ca_params.self_signed(&ca_key).expect("ca cert");
+
+    let mut srv_params = CertificateParams::new(vec!["localhost".to_string()]).expect("srv params");
+    srv_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    let srv_key = KeyPair::generate().expect("srv key");
+    let srv_cert = srv_params
+        .signed_by(&srv_key, &ca_cert, &ca_key)
+        .expect("srv cert");
+
+    let mut cli_params = CertificateParams::default();
+    cli_params.distinguished_name = DistinguishedName::new();
+    cli_params
+        .distinguished_name
+        .push(DnType::CommonName, "cert-tenant");
+    cli_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    let cli_key = KeyPair::generate().expect("cli key");
+    let cli_cert = cli_params
+        .signed_by(&cli_key, &ca_cert, &ca_key)
+        .expect("cli cert");
+
+    let (ca_path, srv_cert_path, srv_key_path) =
+        (dir.join("ca.crt"), dir.join("srv.crt"), dir.join("srv.key"));
+    std::fs::write(&ca_path, ca_cert.pem()).expect("write ca");
+    std::fs::write(&srv_cert_path, srv_cert.pem()).expect("write srv cert");
+    std::fs::write(&srv_key_path, srv_key.serialize_pem()).expect("write srv key");
+
+    let acceptor = ReloadableTlsAcceptor::from_paths(
+        srv_cert_path.to_str().expect("utf8"),
+        srv_key_path.to_str().expect("utf8"),
+        Some(ca_path.to_str().expect("utf8")),
+    )
+    .expect("mtls acceptor");
+
+    MtlsTestBundle {
+        ca_pem: ca_cert.pem(),
+        cli_cert_pem: cli_cert.pem(),
+        cli_key_pem: cli_key.serialize_pem(),
+        acceptor,
+    }
+}
+
+#[tokio::test]
+async fn test_mtls_enhanced_auth_registers_peer_cert_and_clears_on_plain_takeover() {
+    let dir = unique_dir("p4-mtls-ea");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let bundle = generate_mtls_bundle(&dir);
+
+    let mut cfg = BrokerConfig::default();
+    cfg.security.allow_anonymous = false;
+    cfg.security.namespaces = vec![NamespaceConfig {
+        name: "cert-tenant".to_string(),
+        mountpoint_prefix: "mtls/cert-tenant/".to_string(),
+        max_sessions: 2,
+        ..NamespaceConfig::default()
+    }];
+    let broker = Broker::new(cfg);
+    broker.security.add_user("alice".into(), "secret123", false);
+
+    let tls_listener = bind_addr("127.0.0.1:0", 128).expect("bind tls");
+    let tls_addr = tls_listener.local_addr().expect("tls addr");
+    let tcp_listener = bind_addr("127.0.0.1:0", 128).expect("bind tcp");
+    let tcp_addr = tcp_listener.local_addr().expect("tcp addr");
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let b1 = Arc::clone(&broker);
+    let rx1 = shutdown_rx.clone();
+    tokio::spawn(async move {
+        let _ = serve_tls_reloadable(b1, tls_listener, bundle.acceptor, rx1).await;
+    });
+    let b2 = Arc::clone(&broker);
+    tokio::spawn(async move {
+        let _ = serve(b2, tcp_listener, shutdown_rx).await;
+    });
+
+    let connector = build_tls_connector(&ClientTlsConfig {
+        ca_cert_pem: Some(bundle.ca_pem),
+        client_cert_pem: Some(bundle.cli_cert_pem),
+        client_key_pem: Some(bundle.cli_key_pem),
+        ..ClientTlsConfig::default()
+    })
+    .expect("mtls connector");
+    let raw_tls = TcpStream::connect(tls_addr).await.expect("tls tcp");
+    let tls_stream = connector
+        .connect(ServerName::try_from("localhost").expect("sni"), raw_tls)
+        .await
+        .expect("mtls handshake");
+    let mut mtls_cli = StreamClient::new(tls_stream);
+    assert_eq!(
+        mtls_cli
+            .connect_challenge_plain("device-01", b"\0alice\0secret123")
+            .await,
+        ReasonCode::Success
+    );
+    assert_eq!(
+        broker
+            .security
+            .get_client_cert_identity("device-01")
+            .and_then(|c| c.common_name)
+            .as_deref(),
+        Some("cert-tenant")
+    );
+    assert_eq!(
+        broker
+            .security
+            .namespaces
+            .metrics("cert-tenant")
+            .expect("metrics")
+            .active_sessions,
+        1
+    );
+
+    let mut plain_cli = StreamClient::new(TcpStream::connect(tcp_addr).await.expect("tcp"));
+    assert_eq!(
+        plain_cli
+            .connect_challenge_plain("device-01", b"\0alice\0secret123")
+            .await,
+        ReasonCode::Success
+    );
+    assert_eq!(
+        broker
+            .security
+            .get_client_cert_identity("device-01")
+            .and_then(|c| c.common_name),
+        None
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = std::fs::remove_dir_all(&dir);
+}

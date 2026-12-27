@@ -1,0 +1,405 @@
+//! Cluster Backup Export & Import (`/api/v5/data/export`, `/api/v5/data/import`).
+
+use crate::api::api_error;
+use crate::auth::now_ms;
+use crate::state::MgmtState;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use axum::Json;
+use bytes::Bytes;
+use relayx_cluster::{ReplicatedAclRule, ReplicatedBanned, ReplicatedRule, ReplicatedUser};
+use relayx_core::router::Message;
+use relayx_proto::{is_valid_topic_name, MqttStr, QoS};
+use relayx_rule_engine::SchemaDefinition;
+use relayx_storage::{
+    StoredAclRule, StoredAutoSubscribeRule, StoredBanned, StoredRule, StoredTopicRewriteRule,
+    StoredUser,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::sync::Arc;
+use std::time::Instant;
+
+/// Retained message entry serialized inside a [`BrokerBackupBundle`].
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct BackupRetainedItem {
+    /// MQTT topic name.
+    pub topic: String,
+    /// UTF-8 message payload string.
+    pub payload: String,
+    /// MQTT QoS level (`0`, `1`, or `2`).
+    #[serde(default)]
+    pub qos: u8,
+}
+
+/// Complete portable snapshot of broker security, rules, routing, schemas, and retained state.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct BrokerBackupBundle {
+    /// Broker crate version that produced the export.
+    #[serde(default)]
+    pub version: String,
+    /// Export timestamp in Unix milliseconds.
+    #[serde(default)]
+    pub exported_at_ms: u64,
+    /// Source broker cluster node ID.
+    #[serde(default)]
+    pub node: String,
+    /// Exported MQTT authentication users.
+    #[serde(default)]
+    pub users: Vec<StoredUser>,
+    /// Exported MQTT authorization ACL rules.
+    #[serde(default)]
+    pub acl_rules: Vec<StoredAclRule>,
+    /// Exported banned client/user/IP entries.
+    #[serde(default)]
+    pub banned: Vec<StoredBanned>,
+    /// Exported SQL rule engine definitions.
+    #[serde(default)]
+    pub rules: Vec<StoredRule>,
+    /// Exported auto-subscribe rules.
+    #[serde(default)]
+    pub auto_subscribe: Vec<StoredAutoSubscribeRule>,
+    /// Exported topic-rewrite rules.
+    #[serde(default)]
+    pub topic_rewrite: Vec<StoredTopicRewriteRule>,
+    /// Exported payload schema registry definitions.
+    #[serde(default)]
+    pub schemas: Vec<SchemaDefinition>,
+    /// Exported retained MQTT messages.
+    #[serde(default)]
+    pub retained: Vec<BackupRetainedItem>,
+}
+
+/// EMQX v5 `POST /api/v5/data/export`: export full broker configuration & security/rule/retained state.
+pub async fn export_backup(State(state): State<Arc<MgmtState>>) -> impl IntoResponse {
+    let broker = &state.broker;
+
+    let mut users = Vec::new();
+    for u in broker.security.list_users() {
+        if let Some(uid) = u.get("user_id").and_then(|v| v.as_str()) {
+            if let Some(stored) = broker.security.get_stored_user(uid) {
+                users.push(stored);
+            }
+        }
+    }
+
+    let rules: Vec<StoredRule> = broker
+        .rules
+        .list_rules()
+        .into_iter()
+        .map(|r| StoredRule {
+            id: r.id,
+            name: r.name,
+            sql: r.sql,
+            actions: r.actions,
+            enable: r.enable,
+            description: r.description,
+        })
+        .collect();
+
+    let schemas: Vec<SchemaDefinition> = broker
+        .rules
+        .schemas
+        .list_schemas()
+        .into_iter()
+        .map(|s| SchemaDefinition {
+            name: s.name,
+            schema_type: s.schema_type,
+            source: s.source,
+            description: s.description,
+            created_at_ms: s.created_at_ms,
+            updated_at_ms: s.updated_at_ms,
+        })
+        .collect();
+
+    let retained: Vec<BackupRetainedItem> = broker
+        .retainer
+        .list_retained()
+        .into_iter()
+        .map(|m| BackupRetainedItem {
+            topic: m.topic,
+            payload: m.payload,
+            qos: m.qos,
+        })
+        .collect();
+
+    let bundle = BrokerBackupBundle {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        exported_at_ms: now_ms(),
+        node: broker.cluster.config.node_id.clone(),
+        users,
+        acl_rules: broker.security.list_acl_rules(),
+        banned: broker.security.list_banned(),
+        rules,
+        auto_subscribe: broker.security.auto_subscribe.list_rules(),
+        topic_rewrite: broker.security.topic_rewrite.list_rules(),
+        schemas,
+        retained,
+    };
+
+    state.record_audit(
+        "data.export",
+        &bundle.node,
+        "ok",
+        json!({
+            "users": bundle.users.len(),
+            "acl_rules": bundle.acl_rules.len(),
+            "rules": bundle.rules.len(),
+            "retained": bundle.retained.len(),
+        }),
+    );
+
+    (StatusCode::OK, Json(json!(bundle)))
+}
+
+/// EMQX v5 `POST /api/v5/data/import`: restore users, ACLs, banned, rules, routing, schemas, and retained state.
+/// Supports both `BrokerBackupBundle` JSON (from `/api/v5/data/export`) and CRC32-verified
+/// `StorageBackup` JSON (from `Broker::export_backup_json()`).
+pub async fn import_backup(
+    State(state): State<Arc<MgmtState>>,
+    Json(raw): Json<Value>,
+) -> impl IntoResponse {
+    if raw.get("snapshot").is_some() && raw.get("crc32").is_some() {
+        return import_storage_backup_crc32(&state, &raw);
+    }
+
+    let bundle: BrokerBackupBundle = match serde_json::from_value(raw) {
+        Ok(b) => b,
+        Err(e) => return api_error(StatusCode::BAD_REQUEST, "BAD_BACKUP", e.to_string()),
+    };
+
+    let broker = &state.broker;
+    let clustered = broker.cluster.config.enabled;
+    let mut errors: Vec<String> = Vec::new();
+
+    let (users_imported, acls_imported, banned_imported) = import_security_section(
+        broker,
+        clustered,
+        bundle.users,
+        bundle.acl_rules,
+        bundle.banned,
+    );
+    let (rules_imported, auto_sub_imported, rewrite_imported, schemas_imported) =
+        import_rules_and_routing(
+            broker,
+            clustered,
+            bundle.rules,
+            bundle.auto_subscribe,
+            bundle.topic_rewrite,
+            bundle.schemas,
+            &mut errors,
+        );
+    let retained_imported = import_retained_messages(broker, bundle.retained, &mut errors);
+
+    let summary = json!({
+        "users": users_imported,
+        "acl_rules": acls_imported,
+        "banned": banned_imported,
+        "rules": rules_imported,
+        "auto_subscribe": auto_sub_imported,
+        "topic_rewrite": rewrite_imported,
+        "schemas": schemas_imported,
+        "retained": retained_imported,
+    });
+    state.record_audit("data.import", "broker", "ok", summary.clone());
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "imported": summary,
+            "errors": errors,
+        })),
+    )
+}
+
+fn import_storage_backup_crc32(state: &MgmtState, raw: &Value) -> (StatusCode, Json<Value>) {
+    let json_str = match serde_json::to_string(raw) {
+        Ok(s) => s,
+        Err(e) => return api_error(StatusCode::BAD_REQUEST, "BAD_BACKUP", e.to_string()),
+    };
+    match state.broker.import_backup_json(&json_str) {
+        Ok(snap) => {
+            let summary = json!({
+                "users": snap.users.len(),
+                "acl_rules": snap.acl_rules.len(),
+                "banned": snap.banned.len(),
+                "rules": snap.rules.len(),
+                "retained": snap.retained.len(),
+                "format": "storage_backup_crc32",
+            });
+            state.record_audit("data.import", "broker", "ok", summary.clone());
+            (
+                StatusCode::OK,
+                Json(json!({ "imported": summary, "errors": [] })),
+            )
+        }
+        Err(e) => api_error(StatusCode::BAD_REQUEST, "BAD_BACKUP", e.to_string()),
+    }
+}
+
+fn import_security_section(
+    broker: &relayx_core::Broker,
+    clustered: bool,
+    users: Vec<StoredUser>,
+    acl_rules: Vec<StoredAclRule>,
+    banned: Vec<StoredBanned>,
+) -> (usize, usize, usize) {
+    let mut users_imported = 0usize;
+    for u in users {
+        if u.username.trim().is_empty() {
+            continue;
+        }
+        broker.security.upsert_stored_user(u.clone());
+        if clustered {
+            broker.cluster.replicate_user_put(ReplicatedUser {
+                username: u.username,
+                password_hash: u.password_hash,
+                salt: u.salt,
+                is_superuser: u.is_superuser,
+            });
+        }
+        users_imported += 1;
+    }
+
+    let mut acls_imported = 0usize;
+    for r in acl_rules {
+        if r.id.trim().is_empty() || r.topic.trim().is_empty() {
+            continue;
+        }
+        broker.security.add_acl_rule(r.clone());
+        if clustered {
+            broker.cluster.replicate_acl_put(ReplicatedAclRule {
+                id: r.id,
+                permission: r.permission,
+                action: r.action,
+                username: r.username,
+                clientid: r.clientid,
+                ipaddr: r.ipaddr,
+                topic: r.topic,
+            });
+        }
+        acls_imported += 1;
+    }
+
+    let mut banned_imported = 0usize;
+    for b in banned {
+        if b.who.trim().is_empty() {
+            continue;
+        }
+        broker.security.ban(
+            b.as_type.clone(),
+            b.who.clone(),
+            b.reason.clone(),
+            b.until_ms,
+        );
+        if clustered {
+            let key = format!("{}:{}", b.as_type, b.who);
+            broker.cluster.replicate_banned_put(
+                key,
+                ReplicatedBanned {
+                    who: b.who,
+                    as_type: b.as_type,
+                    reason: b.reason,
+                    until_ms: b.until_ms,
+                },
+            );
+        }
+        banned_imported += 1;
+    }
+
+    (users_imported, acls_imported, banned_imported)
+}
+
+fn import_rules_and_routing(
+    broker: &relayx_core::Broker,
+    clustered: bool,
+    rules: Vec<StoredRule>,
+    auto_subscribe: Vec<StoredAutoSubscribeRule>,
+    topic_rewrite: Vec<StoredTopicRewriteRule>,
+    schemas: Vec<SchemaDefinition>,
+    errors: &mut Vec<String>,
+) -> (usize, usize, usize, usize) {
+    let mut rules_imported = 0usize;
+    for rule in rules {
+        match broker.rules.create_or_update_rule(rule.clone()) {
+            Ok(_) => {
+                if clustered {
+                    let actions_json: Vec<String> = rule
+                        .actions
+                        .iter()
+                        .filter_map(|v| serde_json::to_string(v).ok())
+                        .collect();
+                    broker.cluster.replicate_rule_put(ReplicatedRule {
+                        id: rule.id,
+                        name: rule.name,
+                        sql: rule.sql,
+                        actions_json,
+                        enable: rule.enable,
+                        description: rule.description,
+                    });
+                }
+                rules_imported += 1;
+            }
+            Err(e) => errors.push(format!("rule '{}': {}", rule.id, e)),
+        }
+    }
+
+    let mut auto_sub_imported = 0usize;
+    for a in auto_subscribe {
+        if !a.topic.trim().is_empty() {
+            broker.security.auto_subscribe.add_rule(a);
+            auto_sub_imported += 1;
+        }
+    }
+
+    let mut rewrite_imported = 0usize;
+    for rw in topic_rewrite {
+        match broker.security.topic_rewrite.add_rule(rw.clone()) {
+            Ok(()) => rewrite_imported += 1,
+            Err(e) => errors.push(format!("topic_rewrite '{}': {}", rw.source_topic, e)),
+        }
+    }
+
+    let mut schemas_imported = 0usize;
+    for sch in schemas {
+        let name = sch.name.clone();
+        match broker.rules.schemas.upsert_schema(sch) {
+            Ok(_) => schemas_imported += 1,
+            Err(e) => errors.push(format!("schema '{}': {}", name, e)),
+        }
+    }
+
+    (
+        rules_imported,
+        auto_sub_imported,
+        rewrite_imported,
+        schemas_imported,
+    )
+}
+
+fn import_retained_messages(
+    broker: &relayx_core::Broker,
+    retained: Vec<BackupRetainedItem>,
+    errors: &mut Vec<String>,
+) -> usize {
+    let mut retained_imported = 0usize;
+    for ret in retained {
+        if !is_valid_topic_name(&ret.topic) {
+            errors.push(format!("retained invalid topic '{}'", ret.topic));
+            continue;
+        }
+        let msg = Arc::new(Message {
+            topic: MqttStr::from(ret.topic),
+            payload: Bytes::from(ret.payload.into_bytes()),
+            qos: QoS::from_u8(ret.qos).unwrap_or(QoS::AtMostOnce),
+            retain: true,
+            sender_session_id: 0,
+            properties: None,
+            created_at: Instant::now(),
+        });
+        broker.publish_from_client(msg, "backup_import", None);
+        retained_imported += 1;
+    }
+    retained_imported
+}

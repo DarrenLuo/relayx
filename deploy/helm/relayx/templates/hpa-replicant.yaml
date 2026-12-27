@@ -1,0 +1,46 @@
+{{- if and .Values.replicant.enabled .Values.replicant.autoscaling.enabled }}
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ include "relayx.fullname" . }}-replicant
+  labels:
+    {{- include "relayx.labels" . | nindent 4 }}
+    app.kubernetes.io/role: replicant
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ include "relayx.fullname" . }}-replicant
+  minReplicas: {{ .Values.replicant.autoscaling.minReplicas }}
+  maxReplicas: {{ .Values.replicant.autoscaling.maxReplicas }}
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 300
+      policies:
+        - type: Percent
+          value: 25
+          periodSeconds: 60
+    scaleUp:
+      stabilizationWindowSeconds: 30
+      policies:
+        - type: Percent
+          value: 100
+          periodSeconds: 30
+  metrics:
+    {{- if .Values.replicant.autoscaling.targetCPUUtilizationPercentage }}
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.replicant.autoscaling.targetCPUUtilizationPercentage }}
+    {{- end }}
+    {{- if .Values.replicant.autoscaling.targetMemoryUtilizationPercentage }}
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.replicant.autoscaling.targetMemoryUtilizationPercentage }}
+    {{- end }}
+{{- end }}

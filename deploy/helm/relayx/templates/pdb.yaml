@@ -1,0 +1,31 @@
+{{- if .Values.pdb.core.enabled }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "relayx.fullname" . }}-core
+  labels:
+    {{- include "relayx.labels" . | nindent 4 }}
+    app.kubernetes.io/role: core
+spec:
+  minAvailable: {{ .Values.pdb.core.minAvailable }}
+  selector:
+    matchLabels:
+      {{- include "relayx.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/role: core
+{{- end }}
+{{- if and .Values.replicant.enabled .Values.pdb.replicant.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "relayx.fullname" . }}-replicant
+  labels:
+    {{- include "relayx.labels" . | nindent 4 }}
+    app.kubernetes.io/role: replicant
+spec:
+  minAvailable: {{ .Values.pdb.replicant.minAvailable }}
+  selector:
+    matchLabels:
+      {{- include "relayx.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/role: replicant
+{{- end }}

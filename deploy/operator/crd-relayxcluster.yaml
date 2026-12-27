@@ -1,0 +1,133 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: relayxclusters.apps.relayx.io
+  labels:
+    app.kubernetes.io/name: relayx-operator
+    app.kubernetes.io/part-of: relayx
+spec:
+  group: apps.relayx.io
+  names:
+    kind: RelayXCluster
+    listKind: RelayXClusterList
+    plural: relayxclusters
+    singular: relayxcluster
+    shortNames:
+      - rx
+      - rxc
+  scope: Namespaced
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: Phase
+          type: string
+          jsonPath: .status.phase
+        - name: Cores
+          type: integer
+          jsonPath: .status.ready_cores
+        - name: Replicants
+          type: integer
+          jsonPath: .status.ready_replicants
+        - name: Version
+          type: string
+          jsonPath: .status.current_version
+        - name: Leader
+          type: string
+          jsonPath: .status.raft_leader
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
+      schema:
+        openAPIV3Schema:
+          type: object
+          required:
+            - spec
+          properties:
+            spec:
+              type: object
+              required:
+                - image
+              properties:
+                name:
+                  type: string
+                  description: Optional cluster name override (defaults to metadata.name).
+                namespace:
+                  type: string
+                  description: Optional namespace override (defaults to metadata.namespace).
+                image:
+                  type: string
+                  description: RelayX container image (e.g. relayx/relayx:0.2.0).
+                core_replicas:
+                  type: integer
+                  minimum: 1
+                  default: 3
+                  description: Number of Core OpenRaft StatefulSet replicas (odd count recommended).
+                replicant_replicas:
+                  type: integer
+                  minimum: 0
+                  default: 2
+                  description: Number of stateless Replicant Deployment replicas.
+                storage_size:
+                  type: string
+                  default: 20Gi
+                  description: PersistentVolumeClaim storage size per Core OpenRaft pod.
+                tls_secret:
+                  type: string
+                  nullable: true
+                  description: Optional TLS Secret mounted at /etc/relayx/tls for inter-node mTLS.
+                upgrade_strategy:
+                  type: string
+                  enum:
+                    - RollingUpdate
+                    - OnDelete
+                  default: RollingUpdate
+                mqtt_port:
+                  type: integer
+                  default: 1883
+                cluster_port:
+                  type: integer
+                  default: 5369
+                management_port:
+                  type: integer
+                  default: 18083
+                extra_config:
+                  type: object
+                  additionalProperties:
+                    type: string
+            status:
+              type: object
+              properties:
+                phase:
+                  type: string
+                ready_cores:
+                  type: integer
+                ready_replicants:
+                  type: integer
+                raft_leader:
+                  type: string
+                  nullable: true
+                current_version:
+                  type: string
+                observed_voters:
+                  type: array
+                  items:
+                    type: string
+                conditions:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      type:
+                        type: string
+                      status:
+                        type: string
+                      reason:
+                        type: string
+                      message:
+                        type: string
+                      last_transition_time_ms:
+                        type: integer

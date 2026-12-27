@@ -1,0 +1,600 @@
+//! Central Broker facade mirroring `emqx_broker.erl` with full enterprise integration:
+//! - Core+Replicant clustering (`relayx-cluster`)
+//! - Security AuthN/AuthZ/Banned/Limiter (`relayx-security`)
+//! - Crash-safe WAL persistence (`relayx-storage`)
+//! - SQL Rule Engine & Bridges (`relayx-rule-engine`, `relayx-bridges`)
+//! - `$SYS/brokers/{node}/...` system topics and OpenTelemetry tracing/metrics.
+
+mod backup;
+mod cluster_cb;
+mod enterprise;
+mod events;
+mod gateway_bridge;
+mod lifecycle;
+mod mq_streams;
+mod pipelines;
+mod plugin_auth_bridge;
+mod publish;
+mod storage_init;
+
+pub use publish::{PublishOrigin, RuleEvalPolicy};
+
+use self::enterprise::ClusterLinkInboundBridge;
+use self::mq_streams::{wire_mq_dlq_callback, MqStreamBridge};
+use self::plugin_auth_bridge::GrpcPluginAuthBridge;
+use self::storage_init::{hydrate_from_all_stores, open_all_durable_stores};
+use crate::cm::ConnectionManager;
+use crate::config::BrokerConfig;
+use crate::delayed::DelayedManager;
+use crate::exclusive::ExclusiveRegistry;
+use crate::listener_mgr::ListenerManager;
+use crate::metrics::BrokerMetrics;
+use crate::otel::OtelTracer;
+use crate::retainer::Retainer;
+use crate::router::{Delivery, Message, Router, SessionId};
+use crate::tls::ReloadableTlsAcceptor;
+use crate::trace::TraceManager;
+use ahash::RandomState;
+use bytes::Bytes;
+use dashmap::DashMap;
+use parking_lot::RwLock;
+use relayx_bridges::{BridgeManager, BridgeMessage};
+use relayx_cluster::{parse_queue_topic, parse_stream_topic, ClusterCallbacks, ClusterEngine};
+use relayx_exhook::{ExHookManager, PluginManager};
+use relayx_gateway::{
+    A2aRegistry, ExtSubManager, GatewayBridge, GatewayClientInfo, GatewayManager,
+};
+use relayx_proto::{parse_exclusive_filter, MqttStr, QoS, ReasonCode, SubOptions};
+use relayx_rule_engine::RuleEngine;
+use relayx_security::SecurityEngine;
+use relayx_storage::{
+    DurableSessionStore, DurableTimerStore, FileTransferManager, LsmDurableStore,
+    SegmentedDurableStorage, StorageBackend,
+};
+use serde::Serialize;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, watch};
+
+/// Serializable view of an active subscription for `/api/v5/subscriptions`.
+#[derive(Debug, Clone, Serialize)]
+pub struct SubscriptionView {
+    /// Subscribed MQTT client identifier.
+    pub clientid: String,
+    /// Subscription topic filter.
+    pub topic: String,
+    /// Maximum granted QoS (`0`, `1`, `2`).
+    pub qos: u8,
+    /// MQTT 5.0 No-Local flag (`0` or `1`).
+    pub nl: u8,
+    /// MQTT 5.0 Retain-As-Published flag (`0` or `1`).
+    pub rap: u8,
+    /// MQTT 5.0 Retain-Handling option (`0`, `1`, or `2`).
+    pub rh: u8,
+    /// Cluster node identifier hosting this subscription.
+    pub node: String,
+}
+
+pub(super) struct GatewaySessionState {
+    pub(super) session_id: SessionId,
+    pub(super) _info: Option<GatewayClientInfo>,
+    pub(super) subs: DashMap<String, tokio::task::JoinHandle<()>, RandomState>,
+}
+
+/// Central MQTT broker instance coordinating routing, sessions, clustering, security,
+/// persistence, SQL rules, data bridges, gateways, ExHook/plugins, and telemetry.
+pub struct Broker {
+    /// Static startup configuration snapshot.
+    pub config: BrokerConfig,
+    pub(super) runtime_config: RwLock<BrokerConfig>,
+    /// Hybrid exact-map + wildcard trie + shared subscription topic router.
+    pub router: Router,
+    /// Retained message store with expiry support.
+    pub retainer: Retainer,
+    /// `$delayed/{DelayInterval}/{Topic}` timer registry.
+    pub delayed: DelayedManager,
+    /// `$exclusive/{TopicFilter}` single-owner lock registry.
+    pub exclusive: ExclusiveRegistry,
+    /// Live client/topic/IP event tracer.
+    pub trace: TraceManager,
+    /// OpenTelemetry OTLP/HTTP distributed tracer and metrics exporter.
+    pub otel: OtelTracer,
+    /// Active connection & parked persistent session manager.
+    pub cm: ConnectionManager,
+    /// Dynamic runtime listener lifecycle manager (TCP, TLS, WS, WSS, QUIC).
+    pub listeners: Arc<ListenerManager>,
+    /// Lock-free atomic broker metrics.
+    pub metrics: BrokerMetrics,
+    /// Core+Replicant Raft clustering engine.
+    pub cluster: Arc<ClusterEngine>,
+    /// Authentication, ACL, rate limiting, namespaces, and overload protection engine.
+    pub security: Arc<SecurityEngine>,
+    /// SQL rule engine, schema validation, and message transformations.
+    pub rules: Arc<RuleEngine>,
+    /// Outbound/inbound external data bridges manager.
+    pub bridges: Arc<BridgeManager>,
+    /// Multi-protocol IoT gateway manager (QUIC, MQTT-SN, CoAP, STOMP, LwM2M, automotive, etc.).
+    pub gateways: Arc<GatewayManager>,
+    /// Agent-to-Agent (A2A) agent card registry (`$a2a/v1/...`).
+    pub a2a: Arc<A2aRegistry>,
+    /// External subscriptions manager (`emqx_extsub`).
+    pub extsub: Arc<ExtSubManager>,
+    /// External gRPC/HTTP hook manager.
+    pub exhook: Arc<ExHookManager>,
+    /// Native/bytecode plugin manager.
+    pub plugins: Arc<PluginManager>,
+    /// Chunked `$file/` MQTT file transfer storage manager.
+    pub file_transfer: Arc<FileTransferManager>,
+    /// Optional trait-object WAL persistence backend.
+    pub storage: Option<Arc<dyn StorageBackend>>,
+    /// Optional segmented durable storage engine (when `data_dir` is configured).
+    pub durable_storage: Option<Arc<SegmentedDurableStorage>>,
+    /// Optional crash-safe delayed publish timer store (when `data_dir` is configured).
+    pub durable_timers: Option<Arc<DurableTimerStore>>,
+    /// Optional crash-safe offline persistent session & inflight store (when `data_dir` is configured).
+    pub durable_sessions: Option<Arc<DurableSessionStore>>,
+    /// Optional pure-Rust `fjall` LSM-Tree durable store (`<data_dir>/lsm` when `data_dir` is configured).
+    pub lsm_store: Option<Arc<LsmDurableStore>>,
+    pub(super) subscriptions: DashMap<(MqttStr, MqttStr), SubOptions, RandomState>,
+    pub(super) gateway_sessions: DashMap<String, Arc<GatewaySessionState>, RandomState>,
+    mq_streams: MqStreamBridge,
+    pub(super) accepting: AtomicBool,
+    pub(super) shutting_down: AtomicBool,
+    pub(super) tls_acceptor: RwLock<Option<ReloadableTlsAcceptor>>,
+    pub(super) a2a_sweeper_stop: watch::Sender<bool>,
+    pub(super) self_weak: OnceLock<Weak<Self>>,
+    started_at: Instant,
+}
+
+impl Broker {
+    /// Construct a new `Broker` (infallible convenience wrapper around [`Broker::try_new`]).
+    /// Storage or cluster initialization errors are logged and surfaced on `cluster.start()`.
+    pub fn new(config: BrokerConfig) -> Arc<Self> {
+        Self::build_inner(config, false).expect("infallible broker init")
+    }
+
+    /// Fallible production constructor validating durable storage, Raft WAL, and inter-node mTLS
+    /// immediately on startup.
+    pub fn try_new(config: BrokerConfig) -> std::io::Result<Arc<Self>> {
+        Self::build_inner(config, true)
+    }
+
+    fn build_inner(mut config: BrokerConfig, strict: bool) -> std::io::Result<Arc<Self>> {
+        if config.security.node_name == "relayx@127.0.0.1"
+            && config.cluster.node_id != "relayx@127.0.0.1"
+        {
+            config.security.node_name = config.cluster.node_id.clone();
+        }
+        let opened = open_all_durable_stores(&config, strict)?;
+        let durable_storage = opened.durable_storage;
+        let storage = opened.storage;
+        let durable_timers = opened.durable_timers;
+        let durable_sessions = opened.durable_sessions;
+        let lsm_store = opened.lsm_store;
+
+        let security = SecurityEngine::new(config.security.clone(), storage.clone());
+        let rules = RuleEngine::new(storage.clone());
+        let bridges = BridgeManager::new();
+        let gateways = GatewayManager::new();
+        let a2a = Arc::new(A2aRegistry::new());
+        let extsub = Arc::new(ExtSubManager::new());
+        let (a2a_sweeper_stop, a2a_sweeper_rx) = watch::channel(false);
+        let cluster = init_cluster_engine(&config, strict)?;
+        let exhook = Arc::new(ExHookManager::new(config.cluster.node_id.clone()));
+        let plugins = Arc::new(PluginManager::new(Arc::clone(&exhook)));
+        let file_transfer = init_file_transfer(&config, strict)?;
+        let otel = OtelTracer::new(config.otel.clone());
+
+        let broker = Arc::new(Self {
+            runtime_config: RwLock::new(config.clone()),
+            config,
+            router: Router::new(),
+            retainer: Retainer::new(),
+            delayed: DelayedManager::with_timer_store(
+                100_000,
+                storage.clone(),
+                durable_timers.clone(),
+            ),
+            exclusive: ExclusiveRegistry::new(),
+            trace: TraceManager::new(),
+            otel,
+            cm: ConnectionManager::new(),
+            listeners: Arc::new(ListenerManager::new()),
+            metrics: BrokerMetrics::default(),
+            cluster,
+            security,
+            rules,
+            bridges,
+            gateways,
+            a2a,
+            extsub,
+            exhook,
+            plugins,
+            file_transfer,
+            storage,
+            durable_storage,
+            durable_timers,
+            durable_sessions,
+            lsm_store,
+            subscriptions: DashMap::with_hasher(RandomState::new()),
+            gateway_sessions: DashMap::with_hasher(RandomState::new()),
+            mq_streams: MqStreamBridge::new(),
+            accepting: AtomicBool::new(true),
+            shutting_down: AtomicBool::new(false),
+            tls_acceptor: RwLock::new(None),
+            a2a_sweeper_stop,
+            self_weak: OnceLock::new(),
+            started_at: Instant::now(),
+        });
+        let _ = broker.self_weak.set(Arc::downgrade(&broker));
+        broker.listeners.attach_broker(Arc::downgrade(&broker));
+
+        wire_subsystem_callbacks(&broker);
+        if tokio::runtime::Handle::try_current().is_ok() {
+            drop(
+                broker
+                    .a2a
+                    .spawn_expiry_sweeper(Duration::from_secs(5), a2a_sweeper_rx),
+            );
+        }
+        hydrate_from_all_stores(&broker);
+        Ok(broker)
+    }
+
+    /// Return broker process uptime in whole seconds.
+    pub fn uptime_secs(&self) -> u64 {
+        self.started_at.elapsed().as_secs()
+    }
+
+    /// Return the optional disk-backed `fjall` LSM-Tree durable store (`<data_dir>/lsm`), if configured.
+    pub fn lsm_store(&self) -> Option<Arc<LsmDurableStore>> {
+        self.lsm_store.clone()
+    }
+
+    /// Read current runtime broker configuration (for `/api/v5/configs`).
+    pub fn get_config(&self) -> BrokerConfig {
+        self.runtime_config.read().clone()
+    }
+
+    /// Hot-update runtime configuration fields from JSON patch (for `/api/v5/configs`).
+    pub fn update_config(&self, patch: serde_json::Value) -> Result<BrokerConfig, String> {
+        let mut cfg = self.runtime_config.write();
+        let mut current = serde_json::to_value(&*cfg).map_err(|e| e.to_string())?;
+        if let (Some(dst), Some(src)) = (current.as_object_mut(), patch.as_object()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        } else {
+            return Err("config patch must be a JSON object".to_string());
+        }
+        let updated: BrokerConfig = serde_json::from_value(current).map_err(|e| e.to_string())?;
+        *cfg = updated.clone();
+        Ok(updated)
+    }
+
+    /// Subscribe a client, enforcing `$exclusive/{TopicFilter}` single-client ownership
+    /// and recording the subscription for `/api/v5/subscriptions`.
+    pub fn subscribe_client(
+        &self,
+        client_id: &MqttStr,
+        filter: &MqttStr,
+        session_id: SessionId,
+        opts: SubOptions,
+        tx: mpsc::Sender<Delivery>,
+    ) -> Result<bool, ReasonCode> {
+        if let Some(qname) = parse_queue_topic(filter.as_str()) {
+            if self.cluster.mq.get_queue(qname).is_none() {
+                return Err(ReasonCode::TopicFilterInvalid);
+            }
+            let is_new = self
+                .mq_streams
+                .register_queue_consumer(qname, client_id, session_id, opts, tx);
+            if is_new {
+                self.metrics
+                    .subscriptions_active
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            self.subscriptions
+                .insert((client_id.clone(), filter.clone()), opts);
+            self.dispatch_queue_leases(qname);
+            return Ok(is_new);
+        }
+        if let Some(sname) = parse_stream_topic(filter.as_str()) {
+            if self.cluster.streams.get_stream(sname).is_none() {
+                return Err(ReasonCode::TopicFilterInvalid);
+            }
+        }
+        if let Some(inner) = parse_exclusive_filter(filter.as_str()) {
+            if !self.exclusive.try_acquire(inner, client_id.as_str()) {
+                return Err(ReasonCode::TopicFilterInvalid);
+            }
+        }
+        let is_new = self.subscribe(filter, session_id, opts, tx);
+        self.subscriptions
+            .insert((client_id.clone(), filter.clone()), opts);
+        Ok(is_new)
+    }
+
+    /// Unsubscribe a client, releasing any `$exclusive/` lock, `$q/` consumer, and subscription records.
+    pub fn unsubscribe_client(
+        &self,
+        client_id: &MqttStr,
+        filter: &str,
+        session_id: SessionId,
+    ) -> bool {
+        let key = (client_id.clone(), MqttStr::from(filter));
+        self.subscriptions.remove(&key);
+        if let Some(qname) = parse_queue_topic(filter) {
+            let removed = self.mq_streams.remove_queue_consumer(qname, session_id);
+            if removed {
+                self.metrics
+                    .subscriptions_active
+                    .fetch_sub(1, Ordering::Relaxed);
+            }
+            return removed;
+        }
+        if let Some(inner) = parse_exclusive_filter(filter) {
+            self.exclusive.release(inner, client_id.as_str());
+        }
+        self.unsubscribe(filter, session_id)
+    }
+
+    /// Remove tracked subscription metadata, `$q/` consumers, and exclusive locks for a destroyed session.
+    pub fn remove_client_subscription_records(&self, client_id: &MqttStr, filters: &[MqttStr]) {
+        for f in filters {
+            let key = (client_id.clone(), f.clone());
+            self.subscriptions.remove(&key);
+            if let Some(inner) = parse_exclusive_filter(f.as_str()) {
+                self.exclusive.release(inner, client_id.as_str());
+            }
+        }
+        self.mq_streams.remove_client_consumers(client_id.as_str());
+        self.exclusive.release_all_for_client(client_id.as_str());
+    }
+
+    /// List all active subscriptions on this node (for `/api/v5/subscriptions`).
+    pub fn list_subscriptions(&self) -> Vec<SubscriptionView> {
+        let node = &self.cluster.config.node_id;
+        let mut out: Vec<SubscriptionView> = self
+            .subscriptions
+            .iter()
+            .map(|e| {
+                let (cid, filter) = e.key();
+                let opts = *e.value();
+                SubscriptionView {
+                    clientid: cid.as_str().to_string(),
+                    topic: filter.as_str().to_string(),
+                    qos: opts.qos.as_u8(),
+                    nl: opts.no_local as u8,
+                    rap: opts.retain_as_published as u8,
+                    rh: opts.retain_handling,
+                    node: node.clone(),
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| a.clientid.cmp(&b.clientid).then(a.topic.cmp(&b.topic)));
+        out
+    }
+
+    /// List active subscriptions for a single `client_id`.
+    pub fn list_client_subscriptions(&self, client_id: &str) -> Vec<SubscriptionView> {
+        let node = &self.cluster.config.node_id;
+        self.subscriptions
+            .iter()
+            .filter(|e| e.key().0.as_str() == client_id)
+            .map(|e| {
+                let opts = *e.value();
+                SubscriptionView {
+                    clientid: e.key().0.as_str().to_string(),
+                    topic: e.key().1.as_str().to_string(),
+                    qos: opts.qos.as_u8(),
+                    nl: opts.no_local as u8,
+                    rap: opts.retain_as_published as u8,
+                    rh: opts.retain_handling,
+                    node: node.clone(),
+                }
+            })
+            .collect()
+    }
+
+    /// Register a route in the local router and replicate to cluster routing tables if enabled.
+    pub fn subscribe(
+        &self,
+        filter: &MqttStr,
+        session_id: SessionId,
+        opts: SubOptions,
+        tx: mpsc::Sender<Delivery>,
+    ) -> bool {
+        let is_new = self.router.subscribe(filter, session_id, opts, tx);
+        if is_new {
+            self.metrics
+                .subscriptions_active
+                .fetch_add(1, Ordering::Relaxed);
+            if self.cluster.config.enabled {
+                let cluster_filter =
+                    parse_exclusive_filter(filter.as_str()).unwrap_or(filter.as_str());
+                self.cluster.on_local_subscribe(cluster_filter);
+            }
+        }
+        is_new
+    }
+
+    /// Unregister a route from the local router and cluster routing tables if enabled.
+    pub fn unsubscribe(&self, filter: &str, session_id: SessionId) -> bool {
+        let existed = self.router.unsubscribe(filter, session_id);
+        if existed {
+            self.metrics
+                .subscriptions_active
+                .fetch_sub(1, Ordering::Relaxed);
+            if self.cluster.config.enabled {
+                let cluster_filter = parse_exclusive_filter(filter).unwrap_or(filter);
+                self.cluster.on_local_unsubscribe(cluster_filter);
+            }
+        }
+        existed
+    }
+
+    /// Kick a client either on this node or on any remote node in the cluster.
+    pub async fn kick_client(&self, client_id: &str) -> bool {
+        if self.cm.kick_local(client_id).await {
+            return true;
+        }
+        if self.cluster.config.enabled {
+            return self.cluster.kick_client_cluster(client_id).await;
+        }
+        false
+    }
+}
+
+fn init_cluster_engine(config: &BrokerConfig, strict: bool) -> std::io::Result<Arc<ClusterEngine>> {
+    let cluster_cfg = config.to_cluster_config();
+    let cluster_opts = config.to_cluster_options();
+    match ClusterEngine::open_with_options(cluster_cfg.clone(), cluster_opts.clone()) {
+        Ok(c) => Ok(c),
+        Err(e) if strict => Err(e),
+        Err(e) => {
+            tracing::error!("ClusterEngine initialization error: {}", e);
+            Ok(ClusterEngine::with_options(cluster_cfg, cluster_opts))
+        }
+    }
+}
+
+fn init_file_transfer(
+    config: &BrokerConfig,
+    strict: bool,
+) -> std::io::Result<Arc<FileTransferManager>> {
+    match FileTransferManager::new(config.file_transfer.clone()) {
+        Ok(ft) => Ok(Arc::new(ft)),
+        Err(err) if strict => Err(std::io::Error::other(err.to_string())),
+        Err(err) => {
+            tracing::error!("FileTransferManager initialization error: {}", err);
+            let mut disabled = config.file_transfer.clone();
+            disabled.enabled = false;
+            Ok(Arc::new(
+                FileTransferManager::new(disabled)
+                    .map_err(|e| std::io::Error::other(e.to_string()))?,
+            ))
+        }
+    }
+}
+
+fn wire_subsystem_callbacks(broker: &Arc<Broker>) {
+    broker
+        .security
+        .set_plugin_auth_hook(Arc::new(GrpcPluginAuthBridge::new(
+            Arc::clone(broker.bridges.plugin_registry()),
+            Arc::downgrade(&broker.security),
+        )));
+    let weak_cb = Arc::downgrade(broker) as Weak<dyn ClusterCallbacks>;
+    broker.cluster.set_callbacks(weak_cb);
+    wire_mq_dlq_callback(broker);
+    broker
+        .cluster
+        .cluster_links
+        .set_inbound_callback(Arc::new(ClusterLinkInboundBridge {
+            broker: Arc::downgrade(broker),
+        }));
+    let weak_gw = Arc::downgrade(broker) as Weak<dyn GatewayBridge>;
+    broker.gateways.set_weak_bridge(weak_gw.clone());
+    broker.extsub.set_weak_bridge(weak_gw);
+
+    let weak_metrics = Arc::downgrade(broker);
+    broker.otel.attach_metrics_provider(Arc::new(move || {
+        weak_metrics
+            .upgrade()
+            .map(|b| b.metrics.snapshot())
+            .unwrap_or_default()
+    }));
+
+    let weak_ft = Arc::downgrade(broker);
+    broker
+        .file_transfer
+        .set_completed_hook(Arc::new(move |info| {
+            let Some(b) = weak_ft.upgrade() else { return };
+            if !b.router.has_sys_subscribers() {
+                return;
+            }
+            let topic = format!(
+                "$SYS/brokers/{}/file_transfer/completed",
+                b.cluster.config.node_id
+            );
+            let payload = serde_json::to_vec(&info).unwrap_or_default();
+            let msg = Arc::new(Message {
+                topic: MqttStr::from(topic),
+                payload: Bytes::from(payload),
+                qos: QoS::AtMostOnce,
+                retain: false,
+                sender_session_id: 0,
+                properties: None,
+                created_at: Instant::now(),
+            });
+            b.router.dispatch_local_regular(&msg);
+        }));
+
+    wire_rule_and_bridge_callbacks(broker);
+}
+
+fn wire_rule_and_bridge_callbacks(broker: &Arc<Broker>) {
+    let weak_broker = Arc::downgrade(broker);
+    broker.rules.set_republish_callback(Arc::new(move |cmd| {
+        if let Some(b) = weak_broker.upgrade() {
+            let msg = Arc::new(Message {
+                topic: MqttStr::from(cmd.topic),
+                payload: Bytes::from(cmd.payload),
+                qos: QoS::from_u8(cmd.qos).unwrap_or(QoS::AtMostOnce),
+                retain: cmd.retain,
+                sender_session_id: 0,
+                properties: None,
+                created_at: Instant::now(),
+            });
+            b.publish_with_options(
+                msg,
+                Some("rule_engine"),
+                None,
+                PublishOrigin::Local,
+                RuleEvalPolicy::Skip,
+            );
+        }
+    }));
+
+    let weak_for_bridge_action = Arc::downgrade(broker);
+    broker.rules.set_bridge_callback(Arc::new(move |cmd| {
+        if let Some(b) = weak_for_bridge_action.upgrade() {
+            let mut bmsg = BridgeMessage::new(cmd.topic, cmd.payload);
+            bmsg.qos = cmd.qos;
+            bmsg.retain = cmd.retain;
+            bmsg.client_id = cmd.client_id;
+            bmsg.username = cmd.username;
+            bmsg.metadata = cmd.output;
+            let _ = b.bridges.send_to_bridge(&cmd.bridge_name, bmsg);
+        }
+    }));
+
+    let weak_for_ingress = Arc::downgrade(broker);
+    broker.bridges.set_ingress_callback(Arc::new(move |bmsg| {
+        if let Some(b) = weak_for_ingress.upgrade() {
+            let msg = Arc::new(Message {
+                topic: MqttStr::from(bmsg.topic),
+                payload: Bytes::from(bmsg.payload),
+                qos: QoS::from_u8(bmsg.qos).unwrap_or(QoS::AtMostOnce),
+                retain: bmsg.retain,
+                sender_session_id: 0,
+                properties: None,
+                created_at: Instant::now(),
+            });
+            let cid = if bmsg.client_id.is_empty() {
+                "bridge_ingress"
+            } else {
+                bmsg.client_id.as_str()
+            };
+            b.publish_with_options(
+                msg,
+                Some(cid),
+                bmsg.username.as_deref(),
+                PublishOrigin::Local,
+                RuleEvalPolicy::Evaluate,
+            );
+        }
+    }));
+}

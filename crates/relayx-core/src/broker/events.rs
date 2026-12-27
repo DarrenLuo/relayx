@@ -1,0 +1,309 @@
+//! `$SYS` system topic publisher, client lifecycle event fan-out, and fallback HTTP `/stats` server.
+
+use super::Broker;
+use crate::cm::{now_epoch_ms, ClientInfoView};
+use crate::router::Message;
+use crate::trace::TraceRecord;
+use bytes::Bytes;
+use relayx_exhook::{HookClientInfo, HookPoint};
+use relayx_proto::{MqttStr, QoS};
+use relayx_rule_engine::EmqxEvent;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+
+struct LifecycleListeners {
+    sys: bool,
+    rules: bool,
+    trace: bool,
+    exhook: bool,
+    otel: bool,
+}
+
+impl LifecycleListeners {
+    #[inline]
+    fn any(&self) -> bool {
+        self.sys || self.rules || self.trace || self.exhook || self.otel
+    }
+}
+
+impl Broker {
+    /// Emit `$SYS/brokers/{node}/clients/{clientid}/connected` + trace + `$events/client_connected`
+    /// + ExHook + OTel. Guarded by zero-overhead atomic checks (~1ns when none are active).
+    #[inline]
+    pub fn emit_client_connected(&self, info: &ClientInfoView) {
+        self.emit_client_connected_with_duration(info, Duration::ZERO);
+    }
+
+    /// Emit client-connected lifecycle events with a measured handshake duration for OTel tracing.
+    #[inline]
+    pub fn emit_client_connected_with_duration(
+        &self,
+        info: &ClientInfoView,
+        connect_duration: Duration,
+    ) {
+        let listeners = LifecycleListeners {
+            sys: self.router.has_sys_subscribers(),
+            rules: self.rules.has_enabled_rules(),
+            trace: self.trace.is_active(),
+            exhook: self.exhook.has_hook(HookPoint::ClientConnected),
+            otel: self.otel.is_enabled(),
+        };
+        if !listeners.any() {
+            return;
+        }
+        self.emit_client_connected_slow(info, listeners, connect_duration);
+    }
+
+    #[cold]
+    fn emit_client_connected_slow(
+        &self,
+        info: &ClientInfoView,
+        listeners: LifecycleListeners,
+        connect_duration: Duration,
+    ) {
+        if listeners.otel {
+            self.otel.record_connect_with_duration(
+                &info.clientid,
+                &info.ip_address,
+                info.proto_ver,
+                info.transport,
+                connect_duration,
+            );
+        }
+        if listeners.exhook {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let exhook = Arc::clone(&self.exhook);
+                let ci = HookClientInfo {
+                    node: info.node.clone(),
+                    clientid: info.clientid.clone(),
+                    username: info.username.clone().unwrap_or_default(),
+                    peerhost: info.ip_address.clone(),
+                    protocol: info.transport.to_string(),
+                    anonymous: info.username.is_none(),
+                    ..Default::default()
+                };
+                handle.spawn(async move {
+                    exhook.on_client_connected(ci).await;
+                });
+            }
+        }
+        if listeners.trace {
+            let detail = format!(
+                "transport={} proto_ver={} clean_start={}",
+                info.transport, info.proto_ver, info.clean_start
+            );
+            self.trace.record(TraceRecord {
+                clientid: &info.clientid,
+                peer_ip: Some(&info.ip_address),
+                topic: None,
+                event: "client.connected",
+                qos: None,
+                payload: None,
+                detail: Some(&detail),
+            });
+        }
+        if listeners.sys {
+            let payload = serde_json::to_vec(&serde_json::json!({
+                "clientid": info.clientid,
+                "username": info.username,
+                "ipaddress": info.ip_address,
+                "proto_ver": info.proto_ver,
+                "clean_start": info.clean_start,
+                "keepalive": info.keepalive,
+                "transport": info.transport,
+                "connected_at": info.connected_at,
+                "node": info.node,
+            }))
+            .unwrap_or_default();
+            let topic = format!(
+                "$SYS/brokers/{}/clients/{}/connected",
+                self.cluster.config.node_id, info.clientid
+            );
+            self.dispatch_sys_json(topic, payload);
+        }
+        if listeners.rules && self.rules.has_event_rules() {
+            self.rules.evaluate_event(&EmqxEvent::ClientConnected {
+                client_id: info.clientid.clone(),
+                username: info.username.clone(),
+                peername: info.ip_address.clone(),
+                proto_name: "MQTT".to_string(),
+                proto_ver: info.proto_ver,
+                keepalive: info.keepalive,
+                clean_start: info.clean_start,
+                node: info.node.clone(),
+            });
+        }
+    }
+
+    /// Emit `$SYS/brokers/{node}/clients/{clientid}/disconnected` + trace + `$events/client_disconnected`
+    /// + ExHook, and update Overload Protection & Flapping Detection / AuthZ cache cleanup.
+    #[inline]
+    pub fn emit_client_disconnected(
+        &self,
+        client_id: &str,
+        username: Option<&str>,
+        peer_ip: &str,
+        reason: &str,
+    ) {
+        self.security.overload.dec_connections();
+        self.security.on_client_disconnected(client_id);
+        let listeners = LifecycleListeners {
+            sys: self.router.has_sys_subscribers(),
+            rules: self.rules.has_enabled_rules(),
+            trace: self.trace.is_active(),
+            exhook: self.exhook.has_hook(HookPoint::ClientDisconnected),
+            otel: false,
+        };
+        if !listeners.any() {
+            return;
+        }
+        self.emit_client_disconnected_slow(client_id, username, peer_ip, reason, listeners);
+    }
+
+    #[cold]
+    fn emit_client_disconnected_slow(
+        &self,
+        client_id: &str,
+        username: Option<&str>,
+        peer_ip: &str,
+        reason: &str,
+        listeners: LifecycleListeners,
+    ) {
+        if listeners.exhook {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let exhook = Arc::clone(&self.exhook);
+                let ci = HookClientInfo {
+                    node: self.cluster.config.node_id.clone(),
+                    clientid: client_id.to_string(),
+                    username: username.unwrap_or("").to_string(),
+                    peerhost: peer_ip.to_string(),
+                    anonymous: username.is_none(),
+                    ..Default::default()
+                };
+                let rsn = reason.to_string();
+                handle.spawn(async move {
+                    exhook.on_client_disconnected(ci, rsn).await;
+                });
+            }
+        }
+        if listeners.trace {
+            let detail = format!("reason={}", reason);
+            self.trace.record(TraceRecord {
+                clientid: client_id,
+                peer_ip: Some(peer_ip),
+                topic: None,
+                event: "client.disconnected",
+                qos: None,
+                payload: None,
+                detail: Some(&detail),
+            });
+        }
+        if listeners.sys {
+            let payload = serde_json::to_vec(&serde_json::json!({
+                "clientid": client_id,
+                "username": username,
+                "ipaddress": peer_ip,
+                "reason": reason,
+                "disconnected_at": now_epoch_ms(),
+                "node": self.cluster.config.node_id,
+            }))
+            .unwrap_or_default();
+            let topic = format!(
+                "$SYS/brokers/{}/clients/{}/disconnected",
+                self.cluster.config.node_id, client_id
+            );
+            self.dispatch_sys_json(topic, payload);
+        }
+        if listeners.rules && self.rules.has_event_rules() {
+            self.rules.evaluate_event(&EmqxEvent::ClientDisconnected {
+                client_id: client_id.to_string(),
+                username: username.map(str::to_string),
+                peername: peer_ip.to_string(),
+                reason: reason.to_string(),
+                node: self.cluster.config.node_id.clone(),
+            });
+        }
+    }
+
+    fn dispatch_sys_json(&self, topic: String, payload: Vec<u8>) {
+        let msg = Arc::new(Message {
+            topic: MqttStr::from(topic),
+            payload: Bytes::from(payload),
+            qos: QoS::AtMostOnce,
+            retain: false,
+            sender_session_id: 0,
+            properties: None,
+            created_at: Instant::now(),
+        });
+        self.router.dispatch_local_regular(&msg);
+    }
+
+    /// Periodically publish `$SYS/brokers/{node}/...` system topics (mirrors `emqx_sys`).
+    pub fn spawn_sys_publisher(self: &Arc<Self>, mut shutdown_rx: watch::Receiver<bool>) {
+        let secs = self.config.sys_interval_secs;
+        if secs == 0 {
+            return;
+        }
+        let broker = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(secs));
+            let node = broker.cluster.config.node_id.clone();
+            loop {
+                tokio::select! {
+                    _ = interval.tick() => {
+                        let snap = broker.metrics.snapshot();
+                        let entries = [
+                            (format!("$SYS/brokers/{}/uptime", node), format!("{} seconds", broker.uptime_secs())),
+                            (format!("$SYS/brokers/{}/version", node), env!("CARGO_PKG_VERSION").to_string()),
+                            (format!("$SYS/brokers/{}/stats/connections/count", node), snap.connections_active.to_string()),
+                            (format!("$SYS/brokers/{}/stats/subscriptions/count", node), snap.subscriptions_active.to_string()),
+                            (format!("$SYS/brokers/{}/metrics/messages/received", node), snap.messages_received.to_string()),
+                            (format!("$SYS/brokers/{}/metrics/messages/sent", node), snap.messages_sent.to_string()),
+                        ];
+                        for (topic, val) in entries {
+                            broker.dispatch_sys_json(topic, val.into_bytes());
+                        }
+                    }
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /// Lightweight fallback HTTP `/stats` JSON server (superseded when `relayx-mgmt` serves `:18083`).
+    pub fn spawn_stats_server(self: &Arc<Self>, addr: String) {
+        let broker = Arc::clone(self);
+        tokio::spawn(async move {
+            let Ok(listener) = TcpListener::bind(&addr).await else {
+                tracing::warn!("Failed to bind stats HTTP server on {}", addr);
+                return;
+            };
+            tracing::info!("Stats HTTP endpoint listening on http://{}/stats", addr);
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    continue;
+                };
+                let broker_c = Arc::clone(&broker);
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 512];
+                    let _ = sock.read(&mut req_buf).await;
+                    let body = serde_json::to_string_pretty(&broker_c.metrics.snapshot())
+                        .unwrap_or_else(|_| "{}".to_string());
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+    }
+}

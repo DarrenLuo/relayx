@@ -1,0 +1,301 @@
+//! Enterprise cluster operations on [`ClusterEngine`]:
+//! - Dynamic OpenRaft §6 voter membership (`add_raft_voter`, `remove_raft_voter`)
+//! - Raft-replicated live cluster configuration (`replicate_cluster_config`)
+//! - Automatic connection rebalance (`collect_cluster_loads`, `start_rebalance`)
+//! - Linearizable OpenRaft command proposal and strict leader link lookup.
+
+use super::{ClusterCallbacks, ClusterEngine, PeerLink};
+use crate::error::ClusterError;
+use crate::protocol::{ClusterFrame, NodeInfo, NodeRole, SessionTransfer};
+use crate::raft::{ApplyOutcome, RaftCommand};
+use crate::rebalance::{compute_rebalance_plan, NodeLoad, RebalanceConfig, RebalanceStatus};
+use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
+
+const VOTER_CHANGE_TIMEOUT: Duration = Duration::from_secs(5);
+
+impl ClusterEngine {
+    /// Dynamically add a Core voting node via OpenRaft §6 (`add_learner` + `change_membership`).
+    ///
+    /// Rejects non-Core nodes ([`ClusterError::NotCoreNode`]), Follower Cores
+    /// ([`ClusterError::NotLeader`]), and overlapping uncommitted membership changes
+    /// ([`ClusterError::ConfChangeInProgress`]). Waits for quorum commit and returns the committed
+    /// Raft log index.
+    pub async fn add_raft_voter(
+        self: &Arc<Self>,
+        node_id: String,
+        cluster_addr: String,
+    ) -> Result<u64, ClusterError> {
+        let Some(handle) = self.raft_handle() else {
+            return Err(ClusterError::NotCoreNode);
+        };
+        if !handle.is_leader() {
+            return Err(ClusterError::NotLeader {
+                leader_hint: handle.leader_id(),
+            });
+        }
+
+        self.register_dynamic_seed(&cluster_addr);
+        if !self.links.contains_key(&node_id) && !cluster_addr.trim().is_empty() {
+            let _ = self.dial_peer(&cluster_addr).await;
+        }
+        handle
+            .add_voter(node_id, cluster_addr, VOTER_CHANGE_TIMEOUT)
+            .await
+    }
+
+    /// Dynamically remove a Core voting node via OpenRaft §6 `change_membership`.
+    ///
+    /// Rejects non-Core nodes, Follower Cores, removing the last voter, and overlapping
+    /// uncommitted membership changes. Waits for quorum commit and returns the committed index.
+    pub async fn remove_raft_voter(self: &Arc<Self>, node_id: String) -> Result<u64, ClusterError> {
+        let Some(handle) = self.raft_handle() else {
+            return Err(ClusterError::NotCoreNode);
+        };
+        handle.remove_voter(node_id, VOTER_CHANGE_TIMEOUT).await
+    }
+
+    /// Linearizably replicate a live cluster configuration key-value patch through Core Raft
+    /// consensus and fan it out to all connected Replicants.
+    ///
+    /// Works transparently on the Core Leader (direct OpenRaft quorum commit), Follower Cores
+    /// (single-hop forward to known leader), and Replicants (forwarded to Core).
+    /// Returns the committed Raft log index on success (or `0` when clustering is disabled).
+    pub async fn replicate_cluster_config(
+        self: &Arc<Self>,
+        patch: BTreeMap<String, String>,
+    ) -> Result<u64, ClusterError> {
+        if patch.is_empty() {
+            return Ok(0);
+        }
+        if !self.config.enabled {
+            for (k, v) in patch {
+                self.replicated_config.insert(k, v);
+            }
+            return Ok(0);
+        }
+        if self.config.role == NodeRole::Core && self.is_raft_leader() {
+            return self.commit_config_patch_on_leader(patch).await;
+        }
+        let resp = self
+            .rpc_ds_write(
+                |req_id| ClusterFrame::ConfigPatchReq { req_id, patch },
+                VOTER_CHANGE_TIMEOUT,
+            )
+            .await?;
+        match resp {
+            ClusterFrame::ConfigPatchResp {
+                ok: true,
+                raft_index,
+                ..
+            } => Ok(raft_index),
+            ClusterFrame::ConfigPatchResp { error, .. } => {
+                Err(ClusterError::Operation(error.unwrap_or_else(|| {
+                    "remote Core config patch rejected".into()
+                })))
+            }
+            _ => Err(ClusterError::Operation(
+                "unexpected RPC response to ConfigPatchReq".into(),
+            )),
+        }
+    }
+
+    /// Collect live connection and session loads across the local node and all connected peers.
+    pub fn collect_cluster_loads(&self) -> Vec<NodeLoad> {
+        let local_stats = self
+            .get_callbacks()
+            .map(|cb| cb.collect_local_stats())
+            .unwrap_or_default();
+
+        let mut loads = Vec::with_capacity(self.links.len() + 1);
+        loads.push(NodeLoad {
+            node_id: self.config.node_id.clone(),
+            role: self.config.role,
+            connections: local_stats.connections,
+            sessions: local_stats.sessions,
+            mqtt_addr: self.self_info.mqtt_addr.clone(),
+            eligible: !self.eviction.is_evicting() && !self.left_cluster.load(Ordering::Acquire),
+        });
+
+        for link in self.links.iter() {
+            let stats = link.value().stats.lock().clone();
+            let info = &link.value().info;
+            loads.push(NodeLoad {
+                node_id: info.node_id.clone(),
+                role: info.role,
+                connections: stats.connections,
+                sessions: stats.sessions,
+                mqtt_addr: info.mqtt_addr.clone(),
+                eligible: !link.value().closed.load(Ordering::Acquire),
+            });
+        }
+        loads
+    }
+
+    /// Compute a cluster-wide rebalance plan from live node loads and execute all transfers
+    /// where this node is an overloaded donor.
+    pub async fn start_rebalance(
+        self: &Arc<Self>,
+        cfg: RebalanceConfig,
+    ) -> Result<RebalanceStatus, ClusterError> {
+        cfg.validate()?;
+        let loads = self.collect_cluster_loads();
+        let plan = compute_rebalance_plan(&loads, &cfg);
+        self.rebalance
+            .execute_local_donor_plan(plan, &self.config.node_id, &cfg, self)
+            .await
+    }
+
+    pub(crate) fn callbacks_snapshot(&self) -> Option<Arc<dyn ClusterCallbacks>> {
+        self.get_callbacks()
+    }
+
+    pub(crate) async fn send_evict_session_rpc(
+        &self,
+        target_node: &str,
+        session: SessionTransfer,
+        timeout: Duration,
+    ) -> Result<ClusterFrame, ClusterError> {
+        let Some(link) = self.links.get(target_node).map(|l| Arc::clone(l.value())) else {
+            return Err(ClusterError::Operation(format!(
+                "peer '{}' is not connected",
+                target_node
+            )));
+        };
+        let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
+        self.rpc_call(
+            &link,
+            req_id,
+            ClusterFrame::EvictSessionReq { req_id, session },
+            timeout,
+        )
+        .await
+        .ok_or_else(|| ClusterError::Timeout(format!("EvictSessionReq to '{}'", target_node)))
+    }
+
+    pub(crate) async fn commit_raft_command(
+        &self,
+        command: RaftCommand,
+        timeout: Duration,
+    ) -> Result<ApplyOutcome, ClusterError> {
+        let Some(handle) = self.raft_handle() else {
+            return Err(ClusterError::NotCoreNode);
+        };
+        handle
+            .propose(command, timeout)
+            .await
+            .map(|(_, outcome)| outcome)
+    }
+
+    pub(super) fn spawn_config_patch_handler(
+        self: &Arc<Self>,
+        link: &Arc<PeerLink>,
+        req_id: u64,
+        patch: BTreeMap<String, String>,
+    ) {
+        let eng = Arc::clone(self);
+        let link_c = Arc::clone(link);
+        tokio::spawn(async move {
+            let resp = eng
+                .execute_or_forward_config_patch(req_id, &link_c.info, patch)
+                .await;
+            let _ = link_c.ctrl_tx.try_send(resp);
+        });
+    }
+
+    pub(super) fn pick_strict_leader_link(
+        &self,
+        exclude_node: Option<&str>,
+    ) -> Option<Arc<PeerLink>> {
+        let leader_id = self.raft_handle()?.leader_id()?;
+        if leader_id == self.config.node_id || exclude_node == Some(leader_id.as_str()) {
+            return None;
+        }
+        self.links.get(&leader_id).map(|l| Arc::clone(l.value()))
+    }
+
+    async fn commit_config_patch_on_leader(
+        &self,
+        patch: BTreeMap<String, String>,
+    ) -> Result<u64, ClusterError> {
+        let Some(handle) = self.raft_handle() else {
+            return Err(ClusterError::NotCoreNode);
+        };
+        let (index, _) = handle
+            .propose(
+                RaftCommand::UpdateClusterConfig { patch },
+                VOTER_CHANGE_TIMEOUT,
+            )
+            .await?;
+        Ok(index)
+    }
+
+    async fn execute_or_forward_config_patch(
+        &self,
+        req_id: u64,
+        sender: &NodeInfo,
+        patch: BTreeMap<String, String>,
+    ) -> ClusterFrame {
+        if self.is_raft_leader() {
+            return match self.commit_config_patch_on_leader(patch).await {
+                Ok(raft_index) => ClusterFrame::ConfigPatchResp {
+                    req_id,
+                    ok: true,
+                    raft_index,
+                    error: None,
+                },
+                Err(err) => cfg_err_resp(req_id, err.to_string()),
+            };
+        }
+        if sender.role != NodeRole::Replicant {
+            return cfg_err_resp(req_id, "no Raft leader available for config patch".into());
+        }
+        let Some(leader_link) = self.pick_strict_leader_link(Some(sender.node_id.as_str())) else {
+            return cfg_err_resp(req_id, "no Raft leader elected".into());
+        };
+        let fwd_req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
+        let frame = ClusterFrame::ConfigPatchReq {
+            req_id: fwd_req_id,
+            patch,
+        };
+        match self
+            .rpc_call(&leader_link, fwd_req_id, frame, VOTER_CHANGE_TIMEOUT)
+            .await
+        {
+            Some(ClusterFrame::ConfigPatchResp {
+                ok,
+                raft_index,
+                error,
+                ..
+            }) => ClusterFrame::ConfigPatchResp {
+                req_id,
+                ok,
+                raft_index,
+                error,
+            },
+            _ => cfg_err_resp(req_id, "leader config patch RPC failed or timed out".into()),
+        }
+    }
+
+    fn register_dynamic_seed(&self, addr: &str) {
+        let trimmed = addr.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut dyn_seeds = self.dynamic_seeds.write();
+        if !dyn_seeds.iter().any(|s| s == trimmed) {
+            dyn_seeds.push(trimmed.to_string());
+        }
+    }
+}
+
+fn cfg_err_resp(req_id: u64, message: String) -> ClusterFrame {
+    ClusterFrame::ConfigPatchResp {
+        req_id,
+        ok: false,
+        raft_index: 0,
+        error: Some(message),
+    }
+}

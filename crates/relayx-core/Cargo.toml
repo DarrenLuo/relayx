@@ -1,0 +1,44 @@
+[package]
+name = "relayx-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ahash.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+dashmap.workspace = true
+futures-util.workspace = true
+opentelemetry.workspace = true
+opentelemetry-otlp.workspace = true
+opentelemetry_sdk.workspace = true
+parking_lot.workspace = true
+reqwest.workspace = true
+relayx-bridges = { path = "../relayx-bridges" }
+relayx-cluster = { path = "../relayx-cluster" }
+relayx-common = { workspace = true, features = ["http", "tls"] }
+relayx-exhook = { path = "../relayx-exhook" }
+relayx-gateway = { path = "../relayx-gateway" }
+relayx-proto = { path = "../relayx-proto" }
+relayx-rule-engine = { path = "../relayx-rule-engine" }
+relayx-security = { path = "../relayx-security" }
+relayx-storage = { path = "../relayx-storage" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-tungstenite.workspace = true
+toml.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
+rustls.workspace = true
+sha2.workspace = true
+tonic.workspace = true
+
+[lints]
+workspace = true

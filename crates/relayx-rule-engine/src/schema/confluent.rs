@@ -1,0 +1,485 @@
+//! Confluent Schema Registry HTTP Client & 5-Byte Magic-Byte Wire Auto-Decoder.
+//!
+//! Supports:
+//! - `GET /schemas/ids/{id}` and `GET /subjects/{subject}/versions/latest` with TTL caching
+//!   and bounded streaming response reading via [`relayx_common::http::read_bounded_body`].
+//! - 5-byte Confluent wire format (`0x00` magic byte + big-endian `u32` schema ID + payload)
+//!   encoding, parsing, and auto-decoding for Avro, Protobuf (including Confluent message-index
+//!   array prefix), and JSON schemas.
+
+use super::{
+    decode_avro_to_json, decode_protobuf_to_json, parse_proto_schema, validate_json_schema,
+    SchemaType, SchemaValidationError,
+};
+use base64::Engine as _;
+use dashmap::DashMap;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::time::{Duration, Instant};
+use thiserror::Error;
+
+/// Leading magic byte of the Confluent Schema Registry wire format (`0x00`).
+pub const CONFLUENT_MAGIC_BYTE: u8 = 0x00;
+
+const MAX_PROTO_INDEX_PATH_LEN: usize = 16;
+const MAX_CACHED_SCHEMAS: usize = 4_096;
+
+/// Typed errors returned by [`ConfluentSchemaRegistryClient`] and wire helpers.
+#[derive(Debug, Error)]
+pub enum ConfluentRegistryError {
+    /// Invalid client configuration.
+    #[error("confluent registry configuration error: {0}")]
+    Config(String),
+    /// Invalid 5-byte Confluent wire envelope or message index prefix.
+    #[error("invalid Confluent wire envelope: {0}")]
+    InvalidEnvelope(String),
+    /// Non-2xx HTTP status returned by the Schema Registry.
+    #[error("Confluent registry HTTP error {status}: {body}")]
+    Http {
+        /// HTTP status code.
+        status: u16,
+        /// Response body excerpt.
+        body: String,
+    },
+    /// Registry request timed out.
+    #[error("Confluent registry request timed out: {0}")]
+    Timeout(String),
+    /// Registry response exceeded `max_response_bytes`.
+    #[error("Confluent registry response exceeded size limit: {0}")]
+    ResponseTooLarge(String),
+    /// Underlying HTTP transport error.
+    #[error("Confluent registry transport error: {0}")]
+    Transport(String),
+    /// Malformed JSON or schema returned by the registry.
+    #[error("Confluent registry protocol error: {0}")]
+    Protocol(String),
+    /// Payload failed decoding or validation against the fetched schema.
+    #[error("payload schema decode/validation failed: {0}")]
+    Decode(String),
+}
+
+impl From<ConfluentRegistryError> for Vec<SchemaValidationError> {
+    fn from(err: ConfluentRegistryError) -> Self {
+        vec![SchemaValidationError {
+            path: String::new(),
+            message: err.to_string(),
+        }]
+    }
+}
+
+/// Configuration for [`ConfluentSchemaRegistryClient`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfluentRegistryConfig {
+    /// Base URL of Confluent Schema Registry (e.g. `http://127.0.0.1:8081`).
+    pub endpoint: String,
+    /// Optional HTTP Basic authentication username.
+    #[serde(default)]
+    pub username: Option<String>,
+    /// Optional HTTP Basic authentication password.
+    #[serde(default)]
+    pub password: Option<String>,
+    /// Optional HTTP Bearer token (takes precedence over Basic auth).
+    #[serde(default)]
+    pub bearer_token: Option<String>,
+    /// Cache TTL in milliseconds (default: 5 minutes).
+    #[serde(default = "default_cache_ttl_ms")]
+    pub cache_ttl_ms: u64,
+    /// HTTP timeout in milliseconds (default: 5 seconds).
+    #[serde(default = "default_timeout_ms")]
+    pub timeout_ms: u64,
+    /// Hard response body byte cap (default: 2 MiB).
+    #[serde(default = "default_max_response_bytes")]
+    pub max_response_bytes: usize,
+}
+
+fn default_cache_ttl_ms() -> u64 {
+    300_000
+}
+fn default_timeout_ms() -> u64 {
+    5_000
+}
+fn default_max_response_bytes() -> usize {
+    2 * 1024 * 1024
+}
+
+/// Metadata and raw schema document returned by Confluent Schema Registry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfluentSchemaRecord {
+    /// Numeric Confluent schema ID.
+    pub id: u32,
+    /// Resolved schema language (`avro`, `protobuf`, or `json`).
+    pub schema_type: SchemaType,
+    /// Raw schema document text.
+    pub schema: String,
+    /// Optional subject name associated with the lookup.
+    pub subject: Option<String>,
+    /// Optional subject version number.
+    pub version: Option<u32>,
+}
+
+/// Wrap raw serialized payload bytes with the 5-byte Confluent magic header (`0x00 || u32_be`).
+pub fn encode_confluent_wire_envelope(schema_id: u32, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5 + payload.len());
+    out.push(CONFLUENT_MAGIC_BYTE);
+    out.extend_from_slice(&schema_id.to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Parse the 5-byte Confluent wire header, returning `(schema_id, inner_payload)`.
+pub fn parse_confluent_wire_envelope(
+    payload: &[u8],
+) -> Result<(u32, &[u8]), ConfluentRegistryError> {
+    if payload.len() < 5 {
+        return Err(ConfluentRegistryError::InvalidEnvelope(format!(
+            "payload length {} is shorter than 5-byte Confluent header",
+            payload.len()
+        )));
+    }
+    if payload[0] != CONFLUENT_MAGIC_BYTE {
+        return Err(ConfluentRegistryError::InvalidEnvelope(format!(
+            "expected magic byte 0x00, got 0x{:02X}",
+            payload[0]
+        )));
+    }
+    let schema_id = u32::from_be_bytes([payload[1], payload[2], payload[3], payload[4]]);
+    Ok((schema_id, &payload[5..]))
+}
+
+/// Strip the Confluent Protobuf zigzag-varint message-index prefix following the 5-byte header.
+///
+/// Per Confluent wire spec: a leading `0x00` byte is shorthand for `[0]` (first top-level message).
+/// Otherwise, the first zigzag-varint `n` gives the number of message indices that follow.
+pub fn strip_confluent_proto_message_indexes(
+    mut data: &[u8],
+) -> Result<(Vec<usize>, &[u8]), ConfluentRegistryError> {
+    if data.is_empty() {
+        return Err(ConfluentRegistryError::InvalidEnvelope(
+            "missing Confluent Protobuf message-index prefix".into(),
+        ));
+    }
+    let count = read_zigzag_varint_i32(&mut data)?;
+    if count == 0 {
+        return Ok((vec![0], data));
+    }
+    if count < 0 || (count as usize) > MAX_PROTO_INDEX_PATH_LEN {
+        return Err(ConfluentRegistryError::InvalidEnvelope(format!(
+            "invalid Confluent Protobuf index count {}",
+            count
+        )));
+    }
+    let mut indexes = Vec::with_capacity(count as usize);
+    for _ in 0..(count as usize) {
+        let idx = read_zigzag_varint_i32(&mut data)?;
+        if idx < 0 {
+            return Err(ConfluentRegistryError::InvalidEnvelope(format!(
+                "negative Confluent Protobuf message index {}",
+                idx
+            )));
+        }
+        indexes.push(idx as usize);
+    }
+    Ok((indexes, data))
+}
+
+fn read_zigzag_varint_i32(src: &mut &[u8]) -> Result<i32, ConfluentRegistryError> {
+    let mut val: u32 = 0;
+    let mut shift = 0u32;
+    loop {
+        if src.is_empty() || shift >= 35 {
+            return Err(ConfluentRegistryError::InvalidEnvelope(
+                "truncated Confluent Protobuf index varint".into(),
+            ));
+        }
+        let b = src[0];
+        *src = &src[1..];
+        if shift == 28 && b > 0x0F {
+            return Err(ConfluentRegistryError::InvalidEnvelope(
+                "Confluent Protobuf index varint overflow".into(),
+            ));
+        }
+        val |= ((b & 0x7F) as u32) << shift;
+        if (b & 0x80) == 0 {
+            break;
+        }
+        shift += 7;
+    }
+    Ok(((val >> 1) as i32) ^ -((val & 1) as i32))
+}
+
+struct CachedSchema {
+    record: ConfluentSchemaRecord,
+    cached_at: Instant,
+}
+
+/// Async Confluent Schema Registry client with lock-free TTL caching and wire auto-decoding.
+pub struct ConfluentSchemaRegistryClient {
+    config: ConfluentRegistryConfig,
+    client: reqwest::Client,
+    by_id: DashMap<u32, CachedSchema>,
+    by_subject: DashMap<String, CachedSchema>,
+}
+
+impl ConfluentSchemaRegistryClient {
+    /// Validate configuration and construct a [`ConfluentSchemaRegistryClient`].
+    pub fn new(config: ConfluentRegistryConfig) -> Result<Self, ConfluentRegistryError> {
+        if config.endpoint.trim().is_empty() {
+            return Err(ConfluentRegistryError::Config(
+                "Confluent Schema Registry endpoint cannot be empty".into(),
+            ));
+        }
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_millis(config.timeout_ms.max(200)))
+            .build()
+            .map_err(|e| ConfluentRegistryError::Config(e.to_string()))?;
+        Ok(Self {
+            config,
+            client,
+            by_id: DashMap::new(),
+            by_subject: DashMap::new(),
+        })
+    }
+
+    /// Fetch a schema by numeric ID (`GET /schemas/ids/{id}`), serving from TTL cache when fresh.
+    pub async fn fetch_schema_by_id(
+        &self,
+        id: u32,
+    ) -> Result<ConfluentSchemaRecord, ConfluentRegistryError> {
+        let ttl = Duration::from_millis(self.config.cache_ttl_ms);
+        if let Some(hit) = self.by_id.get(&id) {
+            if hit.cached_at.elapsed() < ttl {
+                return Ok(hit.record.clone());
+            }
+        }
+
+        let url = format!(
+            "{}/schemas/ids/{}",
+            self.config.endpoint.trim_end_matches('/'),
+            id
+        );
+        let json = self.get_json(&url).await?;
+        let record = parse_registry_response(Some(id), None, &json)?;
+        if self.by_id.len() >= MAX_CACHED_SCHEMAS {
+            self.by_id.clear();
+        }
+        self.by_id.insert(
+            id,
+            CachedSchema {
+                record: record.clone(),
+                cached_at: Instant::now(),
+            },
+        );
+        Ok(record)
+    }
+
+    /// Fetch the latest version for `subject` (`GET /subjects/{subject}/versions/latest`).
+    pub async fn fetch_latest_subject_version(
+        &self,
+        subject: &str,
+    ) -> Result<ConfluentSchemaRecord, ConfluentRegistryError> {
+        let ttl = Duration::from_millis(self.config.cache_ttl_ms);
+        if let Some(hit) = self.by_subject.get(subject) {
+            if hit.cached_at.elapsed() < ttl {
+                return Ok(hit.record.clone());
+            }
+        }
+
+        let url = format!(
+            "{}/subjects/{}/versions/latest",
+            self.config.endpoint.trim_end_matches('/'),
+            relayx_common::url::percent_encode_segment(subject)
+        );
+        let json = self.get_json(&url).await?;
+        let record = parse_registry_response(None, Some(subject.to_string()), &json)?;
+        let now = Instant::now();
+        if self.by_id.len() >= MAX_CACHED_SCHEMAS {
+            self.by_id.clear();
+        }
+        if self.by_subject.len() >= MAX_CACHED_SCHEMAS {
+            self.by_subject.clear();
+        }
+        self.by_id.insert(
+            record.id,
+            CachedSchema {
+                record: record.clone(),
+                cached_at: now,
+            },
+        );
+        self.by_subject.insert(
+            subject.to_string(),
+            CachedSchema {
+                record: record.clone(),
+                cached_at: now,
+            },
+        );
+        Ok(record)
+    }
+
+    /// Decode a 5-byte Confluent wire-format payload into JSON [`Value`] using its embedded schema ID.
+    pub async fn decode_wire_payload(
+        &self,
+        payload: &[u8],
+        message_type: Option<&str>,
+    ) -> Result<(u32, Value), ConfluentRegistryError> {
+        let (schema_id, inner) = parse_confluent_wire_envelope(payload)?;
+        let record = self.fetch_schema_by_id(schema_id).await?;
+        let decoded = decode_with_record(&record, inner, message_type)?;
+        Ok((schema_id, decoded))
+    }
+
+    /// Clear all cached schemas.
+    pub fn invalidate_cache(&self) {
+        self.by_id.clear();
+        self.by_subject.clear();
+    }
+
+    /// Number of schema IDs currently cached in memory.
+    pub fn cache_len(&self) -> usize {
+        self.by_id.len()
+    }
+
+    async fn get_json(&self, url: &str) -> Result<Value, ConfluentRegistryError> {
+        let mut req = self.client.get(url).header(
+            "accept",
+            "application/vnd.schemaregistry.v1+json, application/json",
+        );
+        if let Some(tok) = &self.config.bearer_token {
+            req = req.header("authorization", format!("Bearer {}", tok));
+        } else if let Some(user) = &self.config.username {
+            let pass = self.config.password.as_deref().unwrap_or("");
+            let raw = format!("{}:{}", user, pass);
+            let b64 = base64::engine::general_purpose::STANDARD.encode(raw.as_bytes());
+            req = req.header("authorization", format!("Basic {}", b64));
+        }
+
+        let resp = req.send().await.map_err(|e| {
+            if e.is_timeout() {
+                ConfluentRegistryError::Timeout(e.to_string())
+            } else {
+                ConfluentRegistryError::Transport(e.to_string())
+            }
+        })?;
+        let status = resp.status();
+        let max_bytes = self.config.max_response_bytes.max(1024);
+        let body = relayx_common::http::read_bounded_body(resp, max_bytes)
+            .await
+            .map_err(|e| match e {
+                relayx_common::http::BoundedBodyError::TooLarge { .. } => {
+                    ConfluentRegistryError::ResponseTooLarge(e.to_string())
+                }
+                relayx_common::http::BoundedBodyError::Timeout(m) => {
+                    ConfluentRegistryError::Timeout(m)
+                }
+                relayx_common::http::BoundedBodyError::Transport(m) => {
+                    ConfluentRegistryError::Transport(m)
+                }
+            })?;
+
+        if !status.is_success() {
+            return Err(ConfluentRegistryError::Http {
+                status: status.as_u16(),
+                body: String::from_utf8_lossy(&body).into_owned(),
+            });
+        }
+
+        serde_json::from_slice(&body).map_err(|e| {
+            ConfluentRegistryError::Protocol(format!("invalid registry JSON response: {}", e))
+        })
+    }
+}
+
+fn parse_registry_response(
+    fallback_id: Option<u32>,
+    fallback_subject: Option<String>,
+    json: &Value,
+) -> Result<ConfluentSchemaRecord, ConfluentRegistryError> {
+    let schema = json
+        .get("schema")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| {
+            ConfluentRegistryError::Protocol("registry response missing 'schema' string".into())
+        })?
+        .to_string();
+    let id = json
+        .get("id")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as u32)
+        .or(fallback_id)
+        .ok_or_else(|| {
+            ConfluentRegistryError::Protocol("registry response missing numeric 'id'".into())
+        })?;
+    let schema_type = match json
+        .get("schemaType")
+        .and_then(|v| v.as_str())
+        .unwrap_or("AVRO")
+        .to_ascii_uppercase()
+        .as_str()
+    {
+        "PROTOBUF" => SchemaType::Protobuf,
+        "JSON" => SchemaType::Json,
+        _ => SchemaType::Avro,
+    };
+    let subject = json
+        .get("subject")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .or(fallback_subject);
+    let version = json
+        .get("version")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as u32);
+    Ok(ConfluentSchemaRecord {
+        id,
+        schema_type,
+        schema,
+        subject,
+        version,
+    })
+}
+
+fn decode_with_record(
+    record: &ConfluentSchemaRecord,
+    inner: &[u8],
+    message_type: Option<&str>,
+) -> Result<Value, ConfluentRegistryError> {
+    match record.schema_type {
+        SchemaType::Avro => {
+            let root: Value = serde_json::from_str(&record.schema).map_err(|e| {
+                ConfluentRegistryError::Protocol(format!("invalid Avro schema JSON: {}", e))
+            })?;
+            decode_avro_to_json(&root, inner).map_err(join_validation_errs)
+        }
+        SchemaType::Protobuf => {
+            let meta =
+                parse_proto_schema(&record.schema).map_err(ConfluentRegistryError::Protocol)?;
+            let (indexes, proto_bytes) = strip_confluent_proto_message_indexes(inner)?;
+            let resolved_name: Option<&str> = match message_type {
+                Some(explicit) => Some(explicit),
+                None => indexes
+                    .first()
+                    .and_then(|&idx| meta.messages.get(idx))
+                    .map(|m| m.name.as_str()),
+            };
+            decode_protobuf_to_json(&meta, proto_bytes, resolved_name).map_err(join_validation_errs)
+        }
+        SchemaType::Json => {
+            let schema_doc: Value = serde_json::from_str(&record.schema).map_err(|e| {
+                ConfluentRegistryError::Protocol(format!("invalid JSON schema document: {}", e))
+            })?;
+            let instance: Value = serde_json::from_slice(inner).map_err(|e| {
+                ConfluentRegistryError::Decode(format!("invalid JSON payload: {}", e))
+            })?;
+            validate_json_schema(&schema_doc, &instance).map_err(join_validation_errs)?;
+            Ok(instance)
+        }
+    }
+}
+
+fn join_validation_errs(errs: Vec<SchemaValidationError>) -> ConfluentRegistryError {
+    let joined = errs
+        .into_iter()
+        .map(|e| e.to_string())
+        .collect::<Vec<_>>()
+        .join("; ");
+    ConfluentRegistryError::Decode(joined)
+}

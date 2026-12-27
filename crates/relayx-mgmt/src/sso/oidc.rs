@@ -1,0 +1,382 @@
+//! OIDC SSO configuration, CSRF state store, and HS256/RS256 ID Token verification.
+
+use super::token::{extract_identity, validate_oidc_claims, verify_id_token};
+use crate::rbac::RbacRole;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use dashmap::DashMap;
+use parking_lot::RwLock;
+use relayx_common::time::{now_epoch_ms, now_epoch_secs};
+use relayx_common::url::{percent_encode_segment, validate_optional_http_url as validate_url};
+use relayx_security::jwks::{JwksCache, JwksConfig, RsaPublicKey};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use thiserror::Error;
+
+const DEFAULT_STATE_TTL_SECS: u64 = 300;
+const DEFAULT_MAX_PENDING_STATES: usize = 4096;
+
+/// Typed errors emitted by the OIDC SSO flow.
+#[derive(Debug, Clone, Error, PartialEq, Eq)]
+pub enum OidcError {
+    /// OIDC SSO is disabled in configuration.
+    #[error("OIDC SSO is not enabled")]
+    Disabled,
+    /// Configuration lacks required OIDC settings (issuer, client_id, or verification key).
+    #[error("OIDC SSO misconfigured: {0}")]
+    Misconfigured(String),
+    /// CSRF `state` token missing, unknown, already consumed, or expired.
+    #[error("invalid or expired OIDC state parameter")]
+    InvalidState,
+    /// ID Token structure, algorithm, signature, or claim verification failed.
+    #[error("invalid OIDC id_token: {0}")]
+    InvalidToken(String),
+}
+
+/// Configuration for Enterprise OIDC Single Sign-On (`/api/v5/sso`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OidcSsoConfig {
+    /// Whether OIDC SSO login is enabled.
+    pub enabled: bool,
+    /// Expected OIDC token issuer (`iss` claim), e.g. `https://idp.example.com`.
+    pub issuer: String,
+    /// OAuth2 / OIDC client identifier (`client_id` & default expected `aud`).
+    pub client_id: String,
+    /// Optional explicit authorization endpoint (defaults to `{issuer}/authorize`).
+    pub authorization_endpoint: Option<String>,
+    /// Remote JWKS endpoint for RS256 ID Token signature verification.
+    pub jwks_endpoint: Option<String>,
+    /// Optional HS256 shared secret for symmetric OIDC / test IdP verification.
+    pub hs256_secret: Option<String>,
+    /// Redirect URI registered with the OIDC Identity Provider.
+    pub redirect_uri: String,
+    /// Space-delimited OAuth2 scopes requested on login (default `"openid profile email"`).
+    pub scopes: String,
+    /// Claim key inside the ID Token containing role name(s) (default `"role"`).
+    pub role_claim: String,
+    /// Fallback RBAC role when `role_claim` is absent or unrecognized (default `"viewer"`).
+    pub default_role: String,
+    /// Additional accepted `aud` claim values alongside `client_id`.
+    pub allowed_audiences: Vec<String>,
+    /// CSRF `state` token validity window in seconds (default 300s).
+    pub state_ttl_secs: u64,
+    /// Maximum concurrent pending login states before oldest/expired entries are evicted.
+    pub max_pending_states: usize,
+}
+
+impl Default for OidcSsoConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            issuer: String::new(),
+            client_id: String::new(),
+            authorization_endpoint: None,
+            jwks_endpoint: None,
+            hs256_secret: None,
+            redirect_uri: "http://127.0.0.1:18083/api/v5/sso/oidc/callback".to_string(),
+            scopes: "openid profile email".to_string(),
+            role_claim: "role".to_string(),
+            default_role: "viewer".to_string(),
+            allowed_audiences: Vec::new(),
+            state_ttl_secs: DEFAULT_STATE_TTL_SECS,
+            max_pending_states: DEFAULT_MAX_PENDING_STATES,
+        }
+    }
+}
+
+/// Redacted OIDC SSO configuration view safe to return from `GET /api/v5/sso`.
+#[derive(Debug, Clone, Serialize)]
+pub struct OidcSsoConfigView {
+    /// Whether OIDC SSO login is enabled.
+    pub enabled: bool,
+    /// Expected OIDC token issuer (`iss` claim).
+    pub issuer: String,
+    /// OAuth2 / OIDC client identifier.
+    pub client_id: String,
+    /// Optional explicit authorization endpoint.
+    pub authorization_endpoint: Option<String>,
+    /// Remote JWKS endpoint for RS256 verification.
+    pub jwks_endpoint: Option<String>,
+    /// Whether an HS256 shared secret is configured (value never exposed).
+    pub has_hs256_secret: bool,
+    /// Redirect URI registered with the OIDC Identity Provider.
+    pub redirect_uri: String,
+    /// Space-delimited OAuth2 scopes requested on login.
+    pub scopes: String,
+    /// Claim key inside the ID Token containing role name(s).
+    pub role_claim: String,
+    /// Fallback RBAC role when `role_claim` is absent or unrecognized.
+    pub default_role: String,
+    /// Additional accepted `aud` claim values alongside `client_id`.
+    pub allowed_audiences: Vec<String>,
+    /// CSRF `state` token validity window in seconds.
+    pub state_ttl_secs: u64,
+    /// Maximum concurrent pending login states retained in memory.
+    pub max_pending_states: usize,
+    /// Current number of active pending CSRF login states.
+    pub pending_states: usize,
+}
+
+/// Response returned by `GET /api/v5/sso/oidc/login`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OidcLoginStart {
+    /// Identity Provider authorization URL containing `state` and `nonce`.
+    pub authorize_url: String,
+    /// Single-use CSRF `state` token to pass back in the callback.
+    pub state: String,
+    /// Cryptographic `nonce` expected in the verified ID Token.
+    pub nonce: String,
+    /// Lifetime of `state` in seconds.
+    pub expires_in_secs: u64,
+}
+
+/// Request body accepted by `POST /api/v5/sso/oidc/callback`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct OidcCallbackReq {
+    /// Single-use CSRF `state` returned from `start_login`.
+    pub state: String,
+    /// Compact JWT ID Token issued by the Identity Provider.
+    pub id_token: String,
+}
+
+/// Verified user identity and mapped RBAC role extracted from an OIDC ID Token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OidcIdentity {
+    /// Immutable OIDC `sub` claim.
+    pub subject: String,
+    /// Display username (`preferred_username`, `email`, or fallback to `sub`).
+    pub username: String,
+    /// Resolved RBAC role for Dashboard API authorization.
+    pub role: RbacRole,
+}
+
+#[derive(Debug, Clone)]
+struct PendingOidcState {
+    nonce: String,
+    expires_at_secs: u64,
+}
+
+/// Thread-safe Enterprise OIDC SSO manager with bounded CSRF state store & JWKS cache.
+pub struct OidcSsoManager {
+    config: RwLock<OidcSsoConfig>,
+    jwks: RwLock<Arc<JwksCache>>,
+    pending_states: DashMap<String, PendingOidcState>,
+    seq: AtomicU64,
+}
+
+impl OidcSsoManager {
+    /// Create a new [`OidcSsoManager`] initialized with `cfg`.
+    pub fn new(cfg: OidcSsoConfig) -> Self {
+        let jwks = build_jwks_cache(&cfg);
+        Self {
+            config: RwLock::new(cfg),
+            jwks: RwLock::new(jwks),
+            pending_states: DashMap::new(),
+            seq: AtomicU64::new(1),
+        }
+    }
+
+    /// Return a redacted configuration snapshot safe for API responses.
+    pub fn config_view(&self) -> OidcSsoConfigView {
+        let cfg = self.config.read().clone();
+        OidcSsoConfigView {
+            enabled: cfg.enabled,
+            issuer: cfg.issuer,
+            client_id: cfg.client_id,
+            authorization_endpoint: cfg.authorization_endpoint,
+            jwks_endpoint: cfg.jwks_endpoint,
+            has_hs256_secret: cfg.hs256_secret.as_deref().is_some_and(|s| !s.is_empty()),
+            redirect_uri: cfg.redirect_uri,
+            scopes: cfg.scopes,
+            role_claim: cfg.role_claim,
+            default_role: cfg.default_role,
+            allowed_audiences: cfg.allowed_audiences,
+            state_ttl_secs: cfg.state_ttl_secs,
+            max_pending_states: cfg.max_pending_states,
+            pending_states: self.pending_states.len(),
+        }
+    }
+
+    /// Replace the OIDC SSO configuration atomically and rebuild the JWKS cache if endpoint changed.
+    ///
+    /// Preserves the existing `hs256_secret` when `next.hs256_secret` is `None`; pass `Some("")`
+    /// to explicitly clear the secret.
+    pub fn update_config(&self, mut next: OidcSsoConfig) -> Result<OidcSsoConfigView, OidcError> {
+        // Validate default_role and HTTP(S) URL schemes early so misconfigurations fail on PUT /api/v5/sso.
+        let _ = RbacRole::parse(&next.default_role)
+            .map_err(|e| OidcError::Misconfigured(e.to_string()))?;
+        validate_optional_http_url("issuer", &next.issuer)?;
+        validate_optional_http_url("redirect_uri", &next.redirect_uri)?;
+        if let Some(ep) = next.authorization_endpoint.as_deref() {
+            validate_optional_http_url("authorization_endpoint", ep)?;
+        }
+        if let Some(ep) = next.jwks_endpoint.as_deref() {
+            validate_optional_http_url("jwks_endpoint", ep)?;
+        }
+        next.state_ttl_secs = next.state_ttl_secs.clamp(30, 3600);
+        next.max_pending_states = next.max_pending_states.clamp(16, 65_536);
+
+        let jwks_cfg = {
+            let mut cur = self.config.write();
+            match next.hs256_secret.as_deref() {
+                None => next.hs256_secret = cur.hs256_secret.clone(),
+                Some("") => next.hs256_secret = None,
+                Some(_) => {}
+            }
+            let rebuild = cur.jwks_endpoint != next.jwks_endpoint;
+            let cfg_opt = if rebuild { Some(next.clone()) } else { None };
+            *cur = next;
+            cfg_opt
+        };
+        if let Some(cfg_for_jwks) = jwks_cfg {
+            *self.jwks.write() = build_jwks_cache(&cfg_for_jwks);
+        }
+        Ok(self.config_view())
+    }
+
+    /// Register a static RSA public key directly into the OIDC JWKS cache (useful for pinned keys & tests).
+    pub fn add_static_rsa_key(&self, key: RsaPublicKey) {
+        let jwks = Arc::clone(&self.jwks.read());
+        jwks.add_static_key(key);
+    }
+
+    /// Initiate an OIDC authorization flow: mints a bounded TTL CSRF `state` + `nonce`
+    /// and returns the Identity Provider authorize URL.
+    pub fn start_login(&self) -> Result<OidcLoginStart, OidcError> {
+        let cfg = self.config.read().clone();
+        if !cfg.enabled {
+            return Err(OidcError::Disabled);
+        }
+        if cfg.issuer.trim().is_empty() {
+            return Err(OidcError::Misconfigured("issuer is required".into()));
+        }
+        if cfg.client_id.trim().is_empty() {
+            return Err(OidcError::Misconfigured("client_id is required".into()));
+        }
+        let auth_base = resolve_authorize_endpoint(&cfg)?;
+        let now = now_epoch_secs();
+        self.evict_expired_or_excess_states(now, cfg.max_pending_states.max(16));
+
+        let state = self.generate_nonce_token("st");
+        let nonce = self.generate_nonce_token("nc");
+        let ttl = cfg.state_ttl_secs.clamp(30, 3600);
+
+        self.pending_states.insert(
+            state.clone(),
+            PendingOidcState {
+                nonce: nonce.clone(),
+                expires_at_secs: now.saturating_add(ttl),
+            },
+        );
+
+        let sep = if auth_base.contains('?') { '&' } else { '?' };
+        let authorize_url = format!(
+            "{auth_base}{sep}response_type=code&client_id={cid}&redirect_uri={redir}&scope={scope}&state={state}&nonce={nonce}",
+            cid = percent_encode_segment(&cfg.client_id),
+            redir = percent_encode_segment(&cfg.redirect_uri),
+            scope = percent_encode_segment(&cfg.scopes),
+            state = percent_encode_segment(&state),
+            nonce = percent_encode_segment(&nonce),
+        );
+
+        Ok(OidcLoginStart {
+            authorize_url,
+            state,
+            nonce,
+            expires_in_secs: ttl,
+        })
+    }
+
+    /// Complete an OIDC callback: consumes `state` (single-use), validates ID Token signature
+    /// (HS256 or RS256 via `JwksCache`), checks `iss`/`aud`/`exp`/`nbf`/`nonce`, and extracts
+    /// the mapped [`OidcIdentity`].
+    pub async fn verify_callback(&self, req: &OidcCallbackReq) -> Result<OidcIdentity, OidcError> {
+        let (cfg, jwks) = {
+            let cfg = self.config.read().clone();
+            let jwks = Arc::clone(&self.jwks.read());
+            (cfg, jwks)
+        };
+        if !cfg.enabled {
+            return Err(OidcError::Disabled);
+        }
+
+        let now = now_epoch_secs();
+        let pending = self
+            .pending_states
+            .remove(&req.state)
+            .map(|(_, v)| v)
+            .ok_or(OidcError::InvalidState)?;
+        if now >= pending.expires_at_secs {
+            return Err(OidcError::InvalidState);
+        }
+
+        let claims = verify_id_token(&req.id_token, &cfg, &jwks, now).await?;
+        validate_oidc_claims(&claims, &cfg, &pending.nonce, now)?;
+        extract_identity(&claims, &cfg)
+    }
+
+    fn evict_expired_or_excess_states(&self, now: u64, cap: usize) {
+        if self.pending_states.len() >= cap {
+            self.pending_states
+                .retain(|_, entry| entry.expires_at_secs > now);
+        }
+        while self.pending_states.len() >= cap {
+            let Some(victim) = self.pending_states.iter().next().map(|e| e.key().clone()) else {
+                break;
+            };
+            self.pending_states.remove(&victim);
+        }
+    }
+
+    fn generate_nonce_token(&self, prefix: &str) -> String {
+        let mut bytes = [0u8; 32];
+        if getrandom::getrandom(&mut bytes).is_ok() {
+            return format!("{}_{}", prefix, URL_SAFE_NO_PAD.encode(bytes));
+        }
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        let r1 = RandomState::new().build_hasher().finish();
+        let r2 = RandomState::new().build_hasher().finish();
+        let mut seed = Vec::with_capacity(48);
+        seed.extend_from_slice(prefix.as_bytes());
+        seed.extend_from_slice(&seq.to_le_bytes());
+        seed.extend_from_slice(&now_epoch_ms().to_le_bytes());
+        seed.extend_from_slice(&r1.to_le_bytes());
+        seed.extend_from_slice(&r2.to_le_bytes());
+        let digest = Sha256::digest(&seed);
+        format!("{}_{}", prefix, URL_SAFE_NO_PAD.encode(digest))
+    }
+}
+
+fn build_jwks_cache(cfg: &OidcSsoConfig) -> Arc<JwksCache> {
+    Arc::new(JwksCache::new(JwksConfig {
+        jwks_endpoint: cfg.jwks_endpoint.clone(),
+        ..JwksConfig::default()
+    }))
+}
+
+fn validate_optional_http_url(field: &str, raw: &str) -> Result<(), OidcError> {
+    validate_url(Some(raw.trim())).map_err(|e| OidcError::Misconfigured(format!("{field}: {e}")))
+}
+
+fn resolve_authorize_endpoint(cfg: &OidcSsoConfig) -> Result<String, OidcError> {
+    if let Some(ep) = cfg.authorization_endpoint.as_deref() {
+        let trimmed = ep.trim();
+        if !trimmed.is_empty() {
+            validate_optional_http_url("authorization_endpoint", trimmed)?;
+            return Ok(trimmed.to_string());
+        }
+    }
+    let iss = cfg.issuer.trim().trim_end_matches('/');
+    if iss.is_empty() {
+        return Err(OidcError::Misconfigured(
+            "issuer or authorization_endpoint is required".into(),
+        ));
+    }
+    validate_optional_http_url("issuer", iss)?;
+    Ok(format!("{}/authorize", iss))
+}

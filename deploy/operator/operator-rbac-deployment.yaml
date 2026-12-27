@@ -1,0 +1,92 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: relayx-system
+  labels:
+    app.kubernetes.io/name: relayx-operator
+    app.kubernetes.io/part-of: relayx
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: relayx-operator
+  namespace: relayx-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: relayx-operator
+rules:
+  - apiGroups: ["apps.relayx.io"]
+    resources: ["relayxclusters"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["apps.relayx.io"]
+    resources: ["relayxclusters/status"]
+    verbs: ["get", "patch", "update"]
+  - apiGroups: ["apps"]
+    resources: ["statefulsets", "deployments"]
+    verbs: ["get", "list", "watch", "create", "patch", "update", "delete"]
+  - apiGroups: [""]
+    resources: ["services", "configmaps"]
+    verbs: ["get", "list", "watch", "create", "patch", "update", "delete"]
+  - apiGroups: [""]
+    resources: ["pods", "events"]
+    verbs: ["get", "list", "watch", "create", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: relayx-operator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: relayx-operator
+subjects:
+  - kind: ServiceAccount
+    name: relayx-operator
+    namespace: relayx-system
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: relayx-operator
+  namespace: relayx-system
+  labels:
+    app.kubernetes.io/name: relayx-operator
+    app.kubernetes.io/part-of: relayx
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: relayx-operator
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: relayx-operator
+    spec:
+      serviceAccountName: relayx-operator
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: operator
+          image: relayx/relayx:0.2.0
+          imagePullPolicy: IfNotPresent
+          command: ["relayx-ctl", "operator"]
+          args: ["--poll-interval-secs", "10"]
+          env:
+            - name: RUST_LOG
+              value: "info,relayx_cluster::k8s_operator=info"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi

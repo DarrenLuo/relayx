@@ -1,0 +1,314 @@
+use super::*;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, UdpSocket};
+use tokio::sync::Mutex as AsyncMutex;
+
+#[test]
+fn test_alarm_lifecycle_and_audit_query() {
+    let alarms = AlarmManager::new("relayx@127.0.0.1", HashMap::new(), vec![], None);
+    let a = alarms.activate("high_memory", "RAM > 85%", serde_json::json!({"pct": 88}));
+    assert!(a.active);
+    assert_eq!(alarms.active_count(), 1);
+    assert!(alarms.list_history().is_empty());
+
+    let deact = alarms.deactivate("high_memory").unwrap();
+    assert!(!deact.active);
+    assert!(deact.deactivated_at_ms.is_some());
+    assert_eq!(alarms.active_count(), 0);
+    assert_eq!(alarms.list_history().len(), 1);
+
+    let audit = AuditLogger::new(vec![], None);
+    audit.record(
+        "admin",
+        "ban_client",
+        "clientid:bot1",
+        "success",
+        Some("10.0.0.2".into()),
+        serde_json::json!({"reason": "flapping"}),
+    );
+    audit.record(
+        "api-key-1",
+        "delete_rule",
+        "rules/r1",
+        "deny",
+        None,
+        serde_json::json!({}),
+    );
+
+    let denied = audit.query(&AuditFilter {
+        result: Some("deny".into()),
+        ..Default::default()
+    });
+    assert_eq!(denied.len(), 1);
+    assert_eq!(denied[0].action, "delete_rule");
+}
+
+#[test]
+fn test_rfc5424_format_and_injection_sanitization() {
+    let entry = StoredAuditEntry {
+        id: 42,
+        timestamp_ms: 1_700_000_000_123,
+        actor: "admin\r\n<134>1 forged".into(),
+        action: "ban_client".into(),
+        resource: "client]\"\\x\nline2".into(),
+        result: "deny".into(),
+        source_ip: Some("10.0.0.9".into()),
+        details: serde_json::json!({"note": "evil\r\nentry"}),
+    };
+    let line = format_rfc5424(&entry, 16, "broker-1", "relayx");
+    // facility 16 * 8 + severity 4 (warning for deny) = 132
+    assert!(line.starts_with("<132>1 2023-11-14T22:13:20.123Z broker-1 relayx - ban_client "));
+    assert!(
+        !line.contains('\r'),
+        "CR must be stripped from RFC 5424 line"
+    );
+    assert!(
+        !line.contains('\n'),
+        "LF must be stripped from RFC 5424 line"
+    );
+    assert!(
+        line.contains(r#"resource="client\]\"\\x line2""#),
+        "SD-PARAM escapes must protect ], \", and \\: {line}"
+    );
+}
+
+#[test]
+fn test_audit_export_validation_and_secret_redaction() {
+    let audit = AuditLogger::new(vec![], None);
+    assert!(audit
+        .configure_export(AuditExportConfig {
+            syslog_facility: 24,
+            ..Default::default()
+        })
+        .is_err());
+    assert!(audit
+        .configure_export(AuditExportConfig {
+            webhook_url: Some("javascript:alert(1)".into()),
+            ..Default::default()
+        })
+        .is_err());
+    assert!(audit
+        .configure_export(AuditExportConfig {
+            syslog_udp_addr: Some("bad-no-port".into()),
+            ..Default::default()
+        })
+        .is_err());
+    assert!(audit
+        .configure_export(AuditExportConfig {
+            webhook_auth_header: Some("Bearer bad\r\nX-Injected: 1".into()),
+            ..Default::default()
+        })
+        .is_err());
+
+    let st = audit
+        .configure_export(AuditExportConfig {
+            enabled: false,
+            webhook_url: Some("https://siem.example.com/ingest".into()),
+            webhook_auth_header: Some("Bearer top-secret-token".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(st.has_webhook_auth_header);
+    let json = serde_json::to_string(&st).unwrap();
+    assert!(!json.contains("top-secret-token"));
+
+    // Blank webhook_auth_header preserves stored secret
+    let st2 = audit
+        .configure_export(AuditExportConfig {
+            enabled: false,
+            webhook_url: Some("https://siem.example.com/ingest".into()),
+            webhook_auth_header: Some(String::new()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(st2.has_webhook_auth_header);
+}
+
+async fn spawn_mock_webhook_server(
+    captured: Arc<AsyncMutex<Vec<(String, serde_json::Value)>>>,
+) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let cap = Arc::clone(&captured);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let header_end = loop {
+                    let Ok(n) = sock.read(&mut chunk).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                let content_len = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while buf.len() < header_end + content_len {
+                    let Ok(n) = sock.read(&mut chunk).await else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                let body = String::from_utf8_lossy(&buf[header_end..header_end + content_len]);
+                let parsed: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+                cap.lock().await.push((head, parsed));
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    )
+                    .await;
+            });
+        }
+    });
+    (addr, handle)
+}
+
+async fn spawn_mock_udp_syslog(
+    captured: Arc<AsyncMutex<Vec<String>>>,
+) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = sock.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        while let Ok((n, _)) = sock.recv_from(&mut buf).await {
+            captured
+                .lock()
+                .await
+                .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+        }
+    });
+    (addr, handle)
+}
+
+async fn spawn_mock_tcp_syslog(
+    captured: Arc<AsyncMutex<Vec<String>>>,
+) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        while let Ok((sock, _)) = listener.accept().await {
+            let store = Arc::clone(&captured);
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(sock).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    store.lock().await.push(line);
+                }
+            });
+        }
+    });
+    (addr, handle)
+}
+
+#[tokio::test]
+async fn test_audit_exporter_live_udp_tcp_and_webhook_delivery() {
+    let udp_msgs = Arc::new(AsyncMutex::new(Vec::new()));
+    let (udp_addr, udp_task) = spawn_mock_udp_syslog(Arc::clone(&udp_msgs)).await;
+
+    let tcp_msgs = Arc::new(AsyncMutex::new(Vec::new()));
+    let (tcp_addr, tcp_task) = spawn_mock_tcp_syslog(Arc::clone(&tcp_msgs)).await;
+
+    let webhook_caps = Arc::new(AsyncMutex::new(Vec::new()));
+    let (wh_addr, wh_task) = spawn_mock_webhook_server(Arc::clone(&webhook_caps)).await;
+
+    let audit = AuditLogger::with_hostname("broker-p9", vec![], None);
+    let st = audit
+        .configure_export(AuditExportConfig {
+            enabled: true,
+            syslog_udp_addr: Some(udp_addr.to_string()),
+            syslog_tcp_addr: Some(tcp_addr.to_string()),
+            syslog_facility: 16,
+            syslog_app_name: "relayx-p9".into(),
+            webhook_url: Some(format!("http://{wh_addr}/siem")),
+            webhook_auth_header: Some("Bearer siem-secret-key".into()),
+            batch_size: 2,
+            flush_interval_ms: 50,
+        })
+        .unwrap();
+    assert!(st.enabled && st.has_webhook_auth_header);
+
+    // 1. Live self-test delivers directly to UDP, TCP, and Webhook
+    let test_res = audit.test_export().await;
+    assert!(
+        test_res.ok && test_res.passed,
+        "test_export failed: {test_res:?}"
+    );
+    assert_eq!(test_res.syslog_ok, Some(true));
+    assert_eq!(test_res.syslog_udp_ok, Some(true));
+    assert_eq!(test_res.syslog_tcp_ok, Some(true));
+    assert_eq!(test_res.webhook_ok, Some(true));
+
+    // 2. Non-blocking AuditLogger::record dispatches a batch of 2 events
+    audit.record(
+        "admin",
+        "create_user",
+        "users/alice",
+        "success",
+        Some("10.0.0.5".into()),
+        serde_json::json!({"role": "device"}),
+    );
+    audit.record(
+        "admin",
+        "ban_client",
+        "clientid/rogue",
+        "deny",
+        Some("10.0.0.6".into()),
+        serde_json::json!({"reason": "abuse"}),
+    );
+
+    // Wait briefly for bounded async worker to flush
+    for _ in 0..40 {
+        let s = audit.export_status();
+        if s.exported_syslog >= 4 && s.exported_webhook >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let final_status = audit.export_status();
+    assert!(final_status.exported_syslog >= 4, "status={final_status:?}");
+    assert!(
+        final_status.exported_webhook >= 2,
+        "status={final_status:?}"
+    );
+    assert_eq!(final_status.export_errors, 0);
+    assert_eq!(final_status.dropped_queue_full, 0);
+
+    let udp_rec = udp_msgs.lock().await;
+    assert!(udp_rec
+        .iter()
+        .any(|m| m.contains("relayx-p9") && m.contains("create_user")));
+    let tcp_rec = tcp_msgs.lock().await;
+    assert!(tcp_rec
+        .iter()
+        .any(|m| m.contains("<132>1") && m.contains("ban_client")));
+
+    let wh_rec = webhook_caps.lock().await;
+    assert!(wh_rec.iter().any(|(hdrs, body)| {
+        hdrs.to_ascii_lowercase()
+            .contains("authorization: bearer siem-secret-key")
+            && body["count"].as_u64().unwrap_or(0) >= 1
+    }));
+
+    udp_task.abort();
+    tcp_task.abort();
+    wh_task.abort();
+}

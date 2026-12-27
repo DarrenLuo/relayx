@@ -1,0 +1,378 @@
+//! Inbound cluster control-frame and RPC dispatch handlers.
+
+use crate::engine::replication::op_to_rlog;
+use crate::engine::route_sync::decode_compressed_frame;
+use crate::engine::{ClusterEngine, PeerLink};
+use crate::protocol::{ClusterFrame, NodeInfo, NodeRole, RlogEntry};
+use crate::raft::RaftCommand;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+impl ClusterEngine {
+    pub(super) async fn handle_peer_frame(
+        self: &Arc<Self>,
+        remote_id: &str,
+        link: &Arc<PeerLink>,
+        frame: ClusterFrame,
+    ) {
+        let frame = match frame {
+            ClusterFrame::CompressedFrame {
+                uncompressed_len,
+                payload,
+            } => match decode_compressed_frame(uncompressed_len, &payload) {
+                Ok(inner) => {
+                    self.sync_compression.record_decompressed_ok();
+                    inner
+                }
+                Err(err) => {
+                    self.sync_compression.record_decompression_rejected();
+                    tracing::warn!(
+                        peer = remote_id,
+                        "Rejected inbound CompressedFrame: {}",
+                        err
+                    );
+                    return;
+                }
+            },
+            other => other,
+        };
+        match frame {
+            ClusterFrame::ForwardBatch(_)
+            | ClusterFrame::ForwardReliableBatch { .. }
+            | ClusterFrame::ForwardBatchAck { .. }
+            | ClusterFrame::SharedForward { .. } => self.handle_data_frame(link, frame),
+            ClusterFrame::Heartbeat { .. }
+            | ClusterFrame::HeartbeatAck { .. }
+            | ClusterFrame::RouteDeltaPush { .. }
+            | ClusterFrame::RlogBatch { .. }
+            | ClusterFrame::RetainedPut(_)
+            | ClusterFrame::RetainedDel(_)
+            | ClusterFrame::MetadataWrite { .. }
+            | ClusterFrame::RaftRpc(_)
+            | ClusterFrame::RaftRpcReq { .. }
+            | ClusterFrame::RaftRpcResp { .. }
+            | ClusterFrame::ClusterLeave { .. } => {
+                self.handle_metadata_and_membership_frame(remote_id, link, frame)
+            }
+            ClusterFrame::RegisterClientReq { .. }
+            | ClusterFrame::UnregisterClient { .. }
+            | ClusterFrame::TakeoverReq { .. }
+            | ClusterFrame::KickClientReq { .. }
+            | ClusterFrame::EvictSessionReq { .. }
+            | ClusterFrame::RegisterClientResp { .. }
+            | ClusterFrame::TakeoverResp { .. }
+            | ClusterFrame::KickClientResp { .. }
+            | ClusterFrame::EvictSessionResp { .. } => self.handle_client_rpc_frame(link, frame),
+            ClusterFrame::DsAppendReq { .. }
+            | ClusterFrame::DsAckReq { .. }
+            | ClusterFrame::DsWriteResp { .. }
+            | ClusterFrame::DsReadReq { .. }
+            | ClusterFrame::DsTimeRangeReq { .. }
+            | ClusterFrame::DsReadResp { .. }
+            | ClusterFrame::ConfigPatchReq { .. }
+            | ClusterFrame::ConfigPatchResp { .. } => self.handle_ds_rpc_frame(link, frame),
+            ClusterFrame::Hello { .. }
+            | ClusterFrame::HelloAck { .. }
+            | ClusterFrame::DataChannelHello { .. }
+            | ClusterFrame::DataChannelHelloAck { .. }
+            | ClusterFrame::CompressedFrame { .. } => {}
+        }
+    }
+
+    fn handle_data_frame(&self, link: &Arc<PeerLink>, frame: ClusterFrame) {
+        match frame {
+            ClusterFrame::ForwardBatch(msgs) => {
+                if let Some(cb) = self.get_callbacks() {
+                    for msg in msgs {
+                        cb.on_remote_publish(msg);
+                    }
+                }
+            }
+            ClusterFrame::ForwardReliableBatch {
+                channel_id,
+                seq,
+                msgs,
+            } => {
+                let count = msgs.len() as u32;
+                let accept = link
+                    .pool
+                    .shard(channel_id as usize)
+                    .map(|s| s.accept_inbound_reliable_seq(seq))
+                    .unwrap_or(true);
+                if accept {
+                    if let Some(cb) = self.get_callbacks() {
+                        for msg in msgs {
+                            cb.on_remote_publish(msg);
+                        }
+                    }
+                }
+                let _ = link.ctrl_tx.try_send(ClusterFrame::ForwardBatchAck {
+                    channel_id,
+                    ack_seq: seq,
+                    window_credits: count,
+                });
+            }
+            ClusterFrame::ForwardBatchAck {
+                channel_id,
+                ack_seq,
+                ..
+            } => link.pool.on_reliable_ack(channel_id, ack_seq),
+            ClusterFrame::SharedForward { group, filter, msg } => {
+                if let Some(cb) = self.get_callbacks() {
+                    cb.on_remote_shared_publish(group, filter, msg);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_metadata_and_membership_frame(
+        &self,
+        remote_id: &str,
+        link: &Arc<PeerLink>,
+        frame: ClusterFrame,
+    ) {
+        match frame {
+            ClusterFrame::Heartbeat { node, stats } => {
+                *link.stats.lock() = stats;
+                self.known_peers.insert(node.node_id.clone(), node);
+                let local_stats = self
+                    .get_callbacks()
+                    .map(|cb| cb.collect_local_stats())
+                    .unwrap_or_default();
+                let _ = link.ctrl_tx.try_send(ClusterFrame::HeartbeatAck {
+                    node: self.self_info.clone(),
+                    stats: local_stats,
+                    peers: self.collect_known_peers(),
+                });
+            }
+            ClusterFrame::HeartbeatAck { node, stats, peers } => {
+                *link.stats.lock() = stats;
+                self.known_peers.insert(node.node_id.clone(), node);
+                for p in peers {
+                    if p.node_id != self.config.node_id {
+                        self.known_peers.insert(p.node_id.clone(), p);
+                    }
+                }
+            }
+            ClusterFrame::RouteDeltaPush { node_id, ops } => {
+                if self.config.role == NodeRole::Core {
+                    let entries: Vec<RlogEntry> =
+                        ops.iter().map(|op| op_to_rlog(op, &node_id)).collect();
+                    self.submit_core_rlog(entries, Some(remote_id.to_string()));
+                }
+            }
+            ClusterFrame::RlogBatch { seq, entries } => {
+                if self.mark_rlog_seq_new(seq) {
+                    for entry in entries {
+                        self.apply_rlog_locally(&entry, true);
+                    }
+                }
+            }
+            ClusterFrame::RetainedPut(msg) => {
+                if self.config.role == NodeRole::Core {
+                    self.submit_core_rlog(
+                        vec![RlogEntry::RetainedPut(msg)],
+                        Some(remote_id.to_string()),
+                    );
+                }
+            }
+            ClusterFrame::RetainedDel(topic) => {
+                if self.config.role == NodeRole::Core {
+                    self.submit_core_rlog(
+                        vec![RlogEntry::RetainedDel(topic)],
+                        Some(remote_id.to_string()),
+                    );
+                }
+            }
+            ClusterFrame::MetadataWrite { origin_node, entry } => {
+                if self.config.role == NodeRole::Core {
+                    self.submit_core_rlog(vec![entry], Some(origin_node));
+                }
+            }
+            ClusterFrame::RaftRpc(_) => {}
+            ClusterFrame::RaftRpcReq {
+                req_id, payload, ..
+            } => {
+                if let Some(handle) = self.raft_handle() {
+                    let link_c = Arc::clone(link);
+                    tokio::spawn(async move {
+                        if let Some(resp_payload) = handle.handle_rpc_payload(&payload).await {
+                            let _ = link_c.ctrl_tx.try_send(ClusterFrame::RaftRpcResp {
+                                req_id,
+                                payload: resp_payload,
+                            });
+                        }
+                    });
+                }
+            }
+            ClusterFrame::RaftRpcResp { req_id, .. } => {
+                if let Some((_, waiter)) = self.pending_rpcs.remove(&req_id) {
+                    let _ = waiter.send(frame);
+                }
+            }
+            ClusterFrame::ClusterLeave { node_id } => self.handle_cluster_leave(node_id),
+            _ => {}
+        }
+    }
+
+    fn handle_cluster_leave(&self, node_id: String) {
+        tracing::info!("Cluster peer {} announced graceful leave", node_id);
+        self.known_peers.remove(&node_id);
+        let lid = self.links.get(&node_id).map(|l| l.link_id);
+        if let Some(lid) = lid {
+            self.handle_peer_disconnect(&node_id, lid);
+        }
+        if let Some(handle) = self.raft_handle() {
+            if handle.is_leader() {
+                let _ = self
+                    .raft_write_tx
+                    .send(RaftCommand::RemoveMember { node_id });
+            }
+        }
+    }
+
+    fn handle_client_rpc_frame(self: &Arc<Self>, link: &Arc<PeerLink>, frame: ClusterFrame) {
+        match frame {
+            ClusterFrame::RegisterClientReq {
+                req_id,
+                client_id,
+                node_id,
+            } => {
+                let eng = Arc::clone(self);
+                let link_c = Arc::clone(link);
+                tokio::spawn(async move {
+                    let prev = eng.register_client_on_core(client_id, node_id).await;
+                    let _ = link_c.ctrl_tx.try_send(ClusterFrame::RegisterClientResp {
+                        req_id,
+                        previous_owner: prev,
+                    });
+                });
+            }
+            ClusterFrame::UnregisterClient { client_id, node_id } => {
+                self.core_clients
+                    .remove_if(&client_id, |_, owner| owner == &node_id);
+                if self.raft_handle().is_some_and(|h| h.is_leader()) {
+                    let _ = self
+                        .raft_write_tx
+                        .send(RaftCommand::UnregisterClient { client_id, node_id });
+                }
+            }
+            ClusterFrame::TakeoverReq {
+                req_id,
+                client_id,
+                clean_start,
+            } => self.spawn_takeover_handler(link, req_id, client_id, clean_start),
+            ClusterFrame::KickClientReq { req_id, client_id } => {
+                self.spawn_kick_handler(link, req_id, client_id);
+            }
+            ClusterFrame::EvictSessionReq { req_id, session } => {
+                self.spawn_evict_session_handler(link, req_id, session);
+            }
+            ClusterFrame::RegisterClientResp { req_id, .. }
+            | ClusterFrame::TakeoverResp { req_id, .. }
+            | ClusterFrame::KickClientResp { req_id, .. }
+            | ClusterFrame::EvictSessionResp { req_id, .. } => {
+                if let Some((_, waiter)) = self.pending_rpcs.remove(&req_id) {
+                    let _ = waiter.send(frame);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn spawn_takeover_handler(
+        self: &Arc<Self>,
+        link: &Arc<PeerLink>,
+        req_id: u64,
+        client_id: String,
+        clean_start: bool,
+    ) {
+        let eng = Arc::clone(self);
+        let link_c = Arc::clone(link);
+        tokio::spawn(async move {
+            let session = if let Some(cb) = eng.get_callbacks() {
+                cb.on_remote_takeover(client_id, clean_start).await
+            } else {
+                None
+            };
+            let _ = link_c
+                .ctrl_tx
+                .try_send(ClusterFrame::TakeoverResp { req_id, session });
+        });
+    }
+
+    fn spawn_kick_handler(self: &Arc<Self>, link: &Arc<PeerLink>, req_id: u64, client_id: String) {
+        let eng = Arc::clone(self);
+        let link_c = Arc::clone(link);
+        tokio::spawn(async move {
+            let kicked = if let Some(cb) = eng.get_callbacks() {
+                cb.on_remote_kick(client_id).await
+            } else {
+                false
+            };
+            let _ = link_c
+                .ctrl_tx
+                .try_send(ClusterFrame::KickClientResp { req_id, kicked });
+        });
+    }
+
+    fn spawn_evict_session_handler(
+        self: &Arc<Self>,
+        link: &Arc<PeerLink>,
+        req_id: u64,
+        session: crate::protocol::SessionTransfer,
+    ) {
+        let eng = Arc::clone(self);
+        let link_c = Arc::clone(link);
+        tokio::spawn(async move {
+            let client_id = session.client_id.clone();
+            let accepted = if let Some(cb) = eng.get_callbacks() {
+                cb.on_evict_receive_session(session).await
+            } else {
+                false
+            };
+            if accepted {
+                if eng.config.role == NodeRole::Core {
+                    let _ = eng
+                        .register_client_on_core(client_id, eng.config.node_id.clone())
+                        .await;
+                } else if let Some(core) = eng.pick_core_link() {
+                    let reg_id = eng.next_req_id.fetch_add(1, Ordering::Relaxed);
+                    let _ = core.ctrl_tx.try_send(ClusterFrame::RegisterClientReq {
+                        req_id: reg_id,
+                        client_id,
+                        node_id: eng.config.node_id.clone(),
+                    });
+                }
+            }
+            let _ = link_c
+                .ctrl_tx
+                .try_send(ClusterFrame::EvictSessionResp { req_id, accepted });
+        });
+    }
+
+    pub(super) fn handle_peer_disconnect(&self, dead_id: &str, expected_link_id: u64) {
+        if let Some((_, old_link)) = self
+            .links
+            .remove_if(dead_id, |_, v| v.link_id == expected_link_id)
+        {
+            old_link.close();
+            tracing::warn!("Cluster peer disconnected: {}", dead_id);
+            let purge = RlogEntry::PurgeNode(dead_id.to_string());
+            self.routes.apply_entry(&purge);
+            if self.config.role == NodeRole::Core {
+                self.core_clients.retain(|_, owner| owner != dead_id);
+                self.submit_core_rlog(vec![purge], Some(dead_id.to_string()));
+            }
+        }
+    }
+
+    pub(in super::super) fn collect_known_peers(&self) -> Vec<NodeInfo> {
+        let mut peers = vec![self.self_info.clone()];
+        for e in self.known_peers.iter() {
+            peers.push(e.value().clone());
+        }
+        peers
+    }
+}

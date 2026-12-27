@@ -1,0 +1,139 @@
+//! Lightweight async MQTT client handshake and framing helpers for benchmark tasks.
+
+use bytes::BytesMut;
+use relayx_proto::{
+    decode_packet, encode_packet, ConnectPacket, DecodeOptions, DisconnectPacket, MqttStr, Packet,
+    ProtocolVersion, QoS, ReasonCode, SubOptions, SubscribePacket,
+};
+use std::io;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+/// Parse a comma-separated host list into trimmed non-empty endpoint strings.
+pub(crate) fn parse_host_list(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Establish a TCP connection and complete an MQTT `CONNECT`/`CONNACK` handshake.
+pub(crate) async fn mqtt_connect(
+    host: &str,
+    version: ProtocolVersion,
+    client_id: &str,
+    keep_alive: u16,
+) -> io::Result<(TcpStream, BytesMut)> {
+    let mut stream = TcpStream::connect(host).await?;
+    let _ = stream.set_nodelay(true);
+
+    let mut wbuf = BytesMut::with_capacity(128);
+    encode_packet(
+        &Packet::Connect(ConnectPacket {
+            protocol_version: version,
+            clean_start: true,
+            keep_alive,
+            client_id: MqttStr::from(client_id),
+            username: None,
+            password: None,
+            will: None,
+            properties: None,
+        }),
+        version,
+        &mut wbuf,
+    );
+    stream.write_all(&wbuf).await?;
+
+    let mut rbuf = BytesMut::with_capacity(256);
+    let opts = DecodeOptions {
+        protocol_version: version,
+        max_packet_size: 1024 * 1024,
+    };
+    loop {
+        if let Some(pkt) = decode_packet(&mut rbuf, opts)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?
+        {
+            match pkt {
+                Packet::ConnAck(ack) if ack.reason_code == ReasonCode::Success => {
+                    return Ok((stream, rbuf));
+                }
+                Packet::ConnAck(ack) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("CONNACK rejected: {:?}", ack.reason_code),
+                    ));
+                }
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "expected CONNACK",
+                    ));
+                }
+            }
+        }
+        if stream.read_buf(&mut rbuf).await? == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "EOF on CONNACK",
+            ));
+        }
+    }
+}
+
+/// Send an MQTT `SUBSCRIBE` packet for `filter` and wait for `SUBACK`.
+pub(crate) async fn mqtt_subscribe(
+    stream: &mut TcpStream,
+    rbuf: &mut BytesMut,
+    version: ProtocolVersion,
+    filter: &str,
+    qos: QoS,
+) -> io::Result<()> {
+    let mut wbuf = BytesMut::with_capacity(64);
+    encode_packet(
+        &Packet::Subscribe(SubscribePacket {
+            packet_id: 1,
+            filters: vec![(
+                MqttStr::from(filter),
+                SubOptions {
+                    qos,
+                    ..Default::default()
+                },
+            )],
+            properties: None,
+        }),
+        version,
+        &mut wbuf,
+    );
+    stream.write_all(&wbuf).await?;
+
+    let opts = DecodeOptions {
+        protocol_version: version,
+        max_packet_size: 1024 * 1024,
+    };
+    loop {
+        if let Some(Packet::SubAck(_)) = decode_packet(rbuf, opts)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?
+        {
+            return Ok(());
+        }
+        if stream.read_buf(rbuf).await? == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "EOF on SUBACK",
+            ));
+        }
+    }
+}
+
+/// Encode a clean MQTT `DISCONNECT` packet into `buf`.
+pub(crate) fn encode_clean_disconnect(version: ProtocolVersion, buf: &mut BytesMut) {
+    buf.clear();
+    encode_packet(
+        &Packet::Disconnect(DisconnectPacket {
+            reason_code: ReasonCode::Success,
+            properties: None,
+        }),
+        version,
+        buf,
+    );
+}

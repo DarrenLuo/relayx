@@ -1,0 +1,48 @@
+[package]
+name = "relayx-bridges"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+amqprs.workspace = true
+async-nats.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+bytes.workspace = true
+crc32c.workspace = true
+dashmap.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+http.workspace = true
+kafka-protocol.workspace = true
+mongodb.workspace = true
+mysql_async.workspace = true
+parking_lot.workspace = true
+prost.workspace = true
+redis.workspace = true
+reqwest.workspace = true
+ring.workspace = true
+rumqttc.workspace = true
+relayx-common = { workspace = true, features = ["tls", "http"] }
+relayx-proto = { path = "../relayx-proto" }
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-postgres.workspace = true
+tokio-postgres-rustls.workspace = true
+tokio-rustls.workspace = true
+tokio-tungstenite.workspace = true
+tonic.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
+
+[lints]
+workspace = true

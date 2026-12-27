@@ -1,0 +1,639 @@
+use super::*;
+use crate::{
+    StoredAlarm, StoredAuditEntry, StoredAutoSubscribeRule, StoredBridgeConfig, StoredDelayed,
+    StoredGatewayConfig, StoredRetained, StoredTopicRewriteRule,
+};
+use std::fs::OpenOptions;
+use std::sync::atomic::AtomicU64;
+use std::thread;
+use std::time::Duration;
+
+static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn temp_dir(label: &str) -> PathBuf {
+    let id = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir =
+        std::env::temp_dir().join(format!("relayx-ds-{}-{}-{}", label, std::process::id(), id));
+    let _ = fs::remove_dir_all(&dir);
+    dir
+}
+
+fn populate_enterprise_state(store: &SegmentedDurableStorage) {
+    for i in 0..10u64 {
+        store
+            .append(&WalOp::PutRetained(StoredRetained {
+                topic: format!("sensors/{i}/temp"),
+                payload: format!("{{\"v\":{i}}}").into_bytes(),
+                qos: 1,
+                message_expiry_interval: Some(60),
+                content_type: Some("application/json".into()),
+                stored_at_ms: 1000 + i,
+            }))
+            .unwrap();
+    }
+    let ops = [
+        WalOp::PutDelayed(StoredDelayed {
+            id: "del-1".into(),
+            topic: "jobs/run".into(),
+            payload: b"go".to_vec(),
+            qos: 1,
+            retain: false,
+            publish_at_ms: 9000,
+            created_at_ms: 1000,
+            from_client_id: Some("cli-1".into()),
+        }),
+        WalOp::PutAlarm(StoredAlarm {
+            name: "high_cpu".into(),
+            node: "n1".into(),
+            message: "CPU > 90%".into(),
+            details: serde_json::json!({"pct": 95}),
+            activated_at_ms: 2000,
+            deactivated_at_ms: None,
+            active: true,
+        }),
+        WalOp::DeactivateAlarm {
+            name: "high_cpu".into(),
+            deactivated_at_ms: 3000,
+        },
+        WalOp::AppendAudit(StoredAuditEntry {
+            id: 1,
+            timestamp_ms: 2500,
+            actor: "admin".into(),
+            action: "create_user".into(),
+            resource: "users/alice".into(),
+            result: "success".into(),
+            source_ip: Some("127.0.0.1".into()),
+            details: serde_json::json!({}),
+        }),
+        WalOp::SetAutoSubscribes(vec![StoredAutoSubscribeRule {
+            topic: "cmd/${clientid}/#".into(),
+            qos: 1,
+            rh: 0,
+            rap: false,
+            nl: false,
+        }]),
+        WalOp::SetTopicRewrites(vec![StoredTopicRewriteRule {
+            action: "publish".into(),
+            source_topic: "x/#".into(),
+            re: "^x/(.+)$".into(),
+            dest_topic: "y/$1".into(),
+        }]),
+        WalOp::PutBridge(StoredBridgeConfig {
+            id: "b1".into(),
+            kind: "webhook".into(),
+            name: "wh1".into(),
+            enable: true,
+            config: serde_json::json!({"url": "http://localhost/hook"}),
+        }),
+        WalOp::PutGateway(StoredGatewayConfig {
+            name: "coap".into(),
+            enable: true,
+            config: serde_json::json!({"port": 5683}),
+        }),
+    ];
+    for op in &ops {
+        store.append(op).unwrap();
+    }
+}
+
+#[test]
+fn test_segmented_wal_enterprise_state_and_compaction() {
+    let dir = temp_dir("state-compact");
+    let cfg = DurableStorageConfig {
+        segment_max_bytes: 512,
+        compact_ops_threshold: 0,
+        compact_interval_ms: 0,
+        group_commit_interval_ms: 1,
+        sync_on_commit: false,
+        enable_background_compaction: false,
+        ..Default::default()
+    };
+
+    {
+        let store = SegmentedDurableStorage::open_with_config(&dir, cfg.clone()).unwrap();
+        populate_enterprise_state(&store);
+        assert!(
+            store.stats().wal_segment_count > 1,
+            "expected WAL segment rotation"
+        );
+        store.compact_now().unwrap();
+        let stats_after = store.stats();
+        assert_eq!(stats_after.wal_segment_count, 1);
+        assert_eq!(stats_after.compactions_completed, 1);
+    }
+
+    let store2 = SegmentedDurableStorage::open_with_config(&dir, cfg).unwrap();
+    let snap = store2.load_snapshot().unwrap();
+    assert_eq!(snap.retained.len(), 10);
+    assert_eq!(snap.delayed["del-1"].topic, "jobs/run");
+    assert!(snap.active_alarms.is_empty());
+    assert_eq!(snap.alarm_history.len(), 1);
+    assert_eq!(snap.alarm_history[0].deactivated_at_ms, Some(3000));
+    assert_eq!(snap.audit_logs.len(), 1);
+    assert_eq!(snap.auto_subscribes.len(), 1);
+    assert_eq!(snap.topic_rewrites.len(), 1);
+    assert_eq!(snap.bridges["b1"].kind, "webhook");
+    assert_eq!(snap.gateways["coap"].name, "coap");
+
+    drop(store2);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_durable_streams_replay_cursors_and_restart() {
+    let dir = temp_dir("streams");
+    let cfg = DurableStorageConfig {
+        segment_max_bytes: 600,
+        group_commit_interval_ms: 0,
+        sync_on_commit: false,
+        enable_background_compaction: false,
+        ..Default::default()
+    };
+
+    {
+        let store = SegmentedDurableStorage::open_with_config(&dir, cfg.clone()).unwrap();
+        for i in 0..25u64 {
+            let topic = if i % 2 == 0 {
+                format!("factory/line1/sensor{}", i % 5)
+            } else {
+                format!("factory/line2/sensor{}", i % 5)
+            };
+            let seq = store
+                .append_stream_msg(StreamMessage {
+                    seq: 0,
+                    timestamp_ms: 10_000 + i * 100,
+                    topic,
+                    payload: format!("payload-{}", i).into_bytes(),
+                    qos: 1,
+                    retain: false,
+                    client_id: Some("pub1".into()),
+                    properties: None,
+                })
+                .unwrap();
+            assert_eq!(seq, i + 1);
+        }
+
+        let stats = store.stats();
+        assert!(stats.stream_segment_count > 1);
+        assert_eq!(stats.stream_message_count, 25);
+
+        let replayed = store.replay_stream("factory/line1/+", 11_000, 100).unwrap();
+        assert!(!replayed.is_empty());
+        assert!(replayed
+            .iter()
+            .all(|m| m.topic.starts_with("factory/line1/") && m.timestamp_ms >= 11_000));
+
+        let last = replayed[2].clone();
+        store
+            .checkpoint_stream_cursor(StreamCursor {
+                session_id: "sess-A".into(),
+                topic_filter: "factory/line1/+".into(),
+                last_seq: last.seq,
+                last_ts_ms: last.timestamp_ms,
+                updated_at_ms: 99_999,
+            })
+            .unwrap();
+    }
+
+    let store2 = SegmentedDurableStorage::open_with_config(&dir, cfg).unwrap();
+    assert_eq!(store2.stats().stream_message_count, 25);
+
+    let cursor = store2
+        .get_stream_cursor("sess-A", "factory/line1/+")
+        .unwrap()
+        .expect("cursor persisted");
+    let remaining = store2
+        .replay_for_session("sess-A", "factory/line1/+", 50)
+        .unwrap();
+    assert!(!remaining.is_empty());
+    assert!(remaining.iter().all(|m| m.seq > cursor.last_seq));
+
+    let next_seq = store2
+        .append_stream_msg(StreamMessage {
+            seq: 0,
+            timestamp_ms: 20_000,
+            topic: "factory/line1/sensor0".into(),
+            payload: b"after-restart".to_vec(),
+            qos: 1,
+            retain: false,
+            client_id: None,
+            properties: None,
+        })
+        .unwrap();
+    assert_eq!(next_seq, 26);
+
+    drop(store2);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_crc32_torn_tail_crash_recovery() {
+    let dir = temp_dir("crc-recovery");
+    let cfg = DurableStorageConfig {
+        group_commit_interval_ms: 0,
+        sync_on_commit: false,
+        enable_background_compaction: false,
+        ..Default::default()
+    };
+
+    {
+        let store = SegmentedDurableStorage::open_with_config(&dir, cfg.clone()).unwrap();
+        store
+            .append(&WalOp::PutRetained(StoredRetained {
+                topic: "good/1".into(),
+                payload: b"ok1".to_vec(),
+                qos: 0,
+                message_expiry_interval: None,
+                content_type: None,
+                stored_at_ms: 1,
+            }))
+            .unwrap();
+        store
+            .append(&WalOp::PutRetained(StoredRetained {
+                topic: "good/2".into(),
+                payload: b"ok2".to_vec(),
+                qos: 0,
+                message_expiry_interval: None,
+                content_type: None,
+                stored_at_ms: 2,
+            }))
+            .unwrap();
+    }
+
+    let seg = dir.join("wal-00000001.seg");
+    {
+        let mut f = OpenOptions::new().append(true).open(&seg).unwrap();
+        f.write_all(b"EMQX\x01\x00\x20\x00\x00\x00\xDE\xAD\xBE\xEFcorrupted_partial")
+            .unwrap();
+    }
+
+    let store2 = SegmentedDurableStorage::open_with_config(&dir, cfg).unwrap();
+    assert_eq!(store2.stats().corrupted_frames_skipped, 1);
+    let snap = store2.load_snapshot().unwrap();
+    assert_eq!(snap.retained.len(), 2);
+    assert_eq!(snap.retained["good/1"].payload, b"ok1");
+    assert_eq!(snap.retained["good/2"].payload, b"ok2");
+
+    store2
+        .append(&WalOp::PutRetained(StoredRetained {
+            topic: "good/3".into(),
+            payload: b"ok3".to_vec(),
+            qos: 0,
+            message_expiry_interval: None,
+            content_type: None,
+            stored_at_ms: 3,
+        }))
+        .unwrap();
+    assert_eq!(store2.load_snapshot().unwrap().retained.len(), 3);
+
+    drop(store2);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_concurrent_group_commit_and_auto_compaction() {
+    let dir = temp_dir("group-commit");
+    let cfg = DurableStorageConfig {
+        segment_max_bytes: 1024 * 1024,
+        compact_ops_threshold: 20,
+        compact_interval_ms: 50,
+        group_commit_interval_ms: 3,
+        group_commit_max_batch: 64,
+        sync_on_commit: false,
+        enable_background_compaction: true,
+        ..Default::default()
+    };
+
+    let store = Arc::new(SegmentedDurableStorage::open_with_config(&dir, cfg).unwrap());
+    let mut threads = Vec::new();
+    for t in 0..8u64 {
+        let s = Arc::clone(&store);
+        threads.push(thread::spawn(move || {
+            for i in 0..10u64 {
+                s.append(&WalOp::PutRetained(StoredRetained {
+                    topic: format!("t{}/k{}", t, i),
+                    payload: b"v".to_vec(),
+                    qos: 0,
+                    message_expiry_interval: None,
+                    content_type: None,
+                    stored_at_ms: i,
+                }))
+                .unwrap();
+            }
+        }));
+    }
+    for th in threads {
+        th.join().unwrap();
+    }
+
+    assert_eq!(store.load_snapshot().unwrap().retained.len(), 80);
+    for _ in 0..30 {
+        if store.stats().compactions_completed > 0 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        store.stats().compactions_completed >= 1,
+        "expected automatic background compaction"
+    );
+    assert!(store.stats().group_commit_batches > 0);
+
+    drop(store);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_stream_batch_retention_pruning_and_legacy_migration() {
+    let mig_dir = temp_dir("legacy-migrate");
+    {
+        let legacy = crate::WalStorage::open(&mig_dir).unwrap();
+        legacy
+            .append(&WalOp::PutRetained(StoredRetained {
+                topic: "legacy/topic".into(),
+                payload: b"from-v1".to_vec(),
+                qos: 1,
+                message_expiry_interval: None,
+                content_type: None,
+                stored_at_ms: 42,
+            }))
+            .unwrap();
+    }
+    {
+        let ds = SegmentedDurableStorage::open_with_config(
+            &mig_dir,
+            DurableStorageConfig {
+                group_commit_interval_ms: 0,
+                sync_on_commit: false,
+                enable_background_compaction: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let snap = ds.load_snapshot().unwrap();
+        assert_eq!(snap.retained["legacy/topic"].payload, b"from-v1");
+        ds.compact_now().unwrap();
+    }
+    let _ = fs::remove_dir_all(&mig_dir);
+
+    let dir = temp_dir("stream-prune");
+    let cfg = DurableStorageConfig {
+        segment_max_bytes: 350,
+        group_commit_interval_ms: 0,
+        sync_on_commit: false,
+        enable_background_compaction: false,
+        stream_retention_max_segments: 2,
+        ..Default::default()
+    };
+    let store = SegmentedDurableStorage::open_with_config(&dir, cfg).unwrap();
+    for batch_i in 0..6u64 {
+        let batch: Vec<_> = (0..3u64)
+            .map(|j| StreamMessage {
+                seq: 0,
+                timestamp_ms: 1000 + batch_i * 100 + j,
+                topic: format!("stream/b{}", batch_i),
+                payload: vec![b'x'; 120],
+                qos: 1,
+                retain: false,
+                client_id: None,
+                properties: None,
+            })
+            .collect();
+        store.append_stream_batch(batch).unwrap();
+    }
+    let before_stats = store.stats();
+    assert!(
+        before_stats.evicted_segments >= 2,
+        "expected automatic retention pruning on segment rotation, got {:?}",
+        before_stats
+    );
+    assert!(
+        before_stats.stream_segment_count <= 3,
+        "expected at most 2 closed + 1 active segment, got {}",
+        before_stats.stream_segment_count
+    );
+    store.compact_now().unwrap();
+    let after_segs = store.stats().stream_segment_count;
+    assert!(
+        after_segs <= 3,
+        "expected at most 2 closed + 1 active segment, got {}",
+        after_segs
+    );
+    drop(store);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_concurrent_compaction_and_monotonic_stream_ordering() {
+    let dir = temp_dir("concurrent-compact-stream");
+    let cfg = DurableStorageConfig {
+        segment_max_bytes: 2048,
+        compact_ops_threshold: 5,
+        compact_interval_ms: 10,
+        group_commit_interval_ms: 1,
+        sync_on_commit: false,
+        enable_background_compaction: true,
+        ..Default::default()
+    };
+    let store = Arc::new(SegmentedDurableStorage::open_with_config(&dir, cfg.clone()).unwrap());
+
+    let mut handles = Vec::new();
+    for t in 0..4u64 {
+        let s = Arc::clone(&store);
+        handles.push(thread::spawn(move || {
+            for i in 0..15u64 {
+                s.append(&WalOp::PutRetained(StoredRetained {
+                    topic: format!("c{}/k{}", t, i),
+                    payload: b"ok".to_vec(),
+                    qos: 0,
+                    message_expiry_interval: None,
+                    content_type: None,
+                    stored_at_ms: i,
+                }))
+                .unwrap();
+                if i % 5 == 0 {
+                    s.compact_now().unwrap();
+                }
+            }
+        }));
+    }
+    for t in 0..4u64 {
+        let s = Arc::clone(&store);
+        handles.push(thread::spawn(move || {
+            for i in 0..20u64 {
+                s.append_stream_msg(StreamMessage {
+                    seq: 0,
+                    timestamp_ms: 5000 + i,
+                    topic: format!("events/worker{}", t),
+                    payload: format!("{}:{}", t, i).into_bytes(),
+                    qos: 1,
+                    retain: false,
+                    client_id: None,
+                    properties: None,
+                })
+                .unwrap();
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    store
+        .append_stream_msg(StreamMessage {
+            seq: 1,
+            timestamp_ms: 4000,
+            topic: "events/explicit".into(),
+            payload: b"ooo".to_vec(),
+            qos: 1,
+            retain: false,
+            client_id: None,
+            properties: None,
+        })
+        .unwrap();
+
+    let replayed = store.replay_stream_from_seq("events/#", 40, 200).unwrap();
+    assert_eq!(replayed.len(), 40);
+    for w in replayed.windows(2) {
+        assert!(
+            w[0].seq < w[1].seq,
+            "replayed stream must be strictly ordered by seq"
+        );
+    }
+    assert_eq!(store.load_snapshot().unwrap().retained.len(), 60);
+
+    drop(store);
+    let store2 = SegmentedDurableStorage::open_with_config(&dir, cfg).unwrap();
+    assert_eq!(store2.load_snapshot().unwrap().retained.len(), 60);
+    drop(store2);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn verify_stream_ttl_eviction() {
+    let ttl_dir = temp_dir("stream-ttl");
+    let ttl_cfg = DurableStorageConfig {
+        segment_max_bytes: 300,
+        group_commit_interval_ms: 0,
+        sync_mode: SyncMode::OsBuffered,
+        max_disk_bytes: 0,
+        stream_retention_max_segments: 0,
+        stream_retention_ms: 5_000,
+        enable_background_compaction: false,
+        ..Default::default()
+    };
+    let ttl_store = SegmentedDurableStorage::open_with_config(&ttl_dir, ttl_cfg).unwrap();
+    let old_ts = now_ms().saturating_sub(60_000);
+    for (topic, ts, fill) in [("ttl/old", old_ts, b'O'), ("ttl/new", now_ms(), b'N')] {
+        for i in 0..4u64 {
+            ttl_store
+                .append_stream_msg(StreamMessage {
+                    seq: 0,
+                    timestamp_ms: ts + i,
+                    topic: topic.into(),
+                    payload: vec![fill; 120],
+                    qos: 0,
+                    retain: false,
+                    client_id: None,
+                    properties: None,
+                })
+                .unwrap();
+        }
+    }
+    assert!(
+        ttl_store.stats().evicted_segments >= 1,
+        "expected expired sealed stream segment to be evicted by stream_retention_ms"
+    );
+    let fresh = ttl_store.replay_stream("ttl/#", 0, 100).unwrap();
+    assert!(fresh.iter().any(|m| m.topic == "ttl/new"));
+    assert!(fresh.iter().all(|m| m.topic != "ttl/old"));
+    drop(ttl_store);
+    let _ = fs::remove_dir_all(&ttl_dir);
+}
+
+fn verify_backup_and_restore(store: &SegmentedDurableStorage, dir: &Path) {
+    for i in 0..5u64 {
+        store
+            .append(&WalOp::PutRetained(StoredRetained {
+                topic: format!("backup/key{i}"),
+                payload: format!("important-state-{i}").into_bytes(),
+                qos: 1,
+                message_expiry_interval: None,
+                content_type: None,
+                stored_at_ms: 12345 + i,
+            }))
+            .unwrap();
+    }
+    let backup_json = store.export_backup_json().unwrap();
+    assert!(
+        StorageBackup::parse_and_verify(&backup_json.replace("backup/key0", "backup/bad0"))
+            .is_err()
+    );
+
+    let backup_file = dir.join("export.json");
+    assert!(store.export_snapshot_file(&backup_file).unwrap() > 0);
+
+    let restore_dir = temp_dir("restore-target");
+    let restore_cfg = DurableStorageConfig {
+        group_commit_interval_ms: 0,
+        sync_mode: SyncMode::OsBuffered,
+        enable_background_compaction: false,
+        ..Default::default()
+    };
+    let restore_store =
+        SegmentedDurableStorage::open_with_config(&restore_dir, restore_cfg.clone()).unwrap();
+    let restored = restore_store.import_snapshot_file(&backup_file).unwrap();
+    assert_eq!(restored.retained.len(), 5);
+    assert_eq!(
+        restored.retained["backup/key0"].payload,
+        b"important-state-0"
+    );
+    drop(restore_store);
+
+    let reopened = SegmentedDurableStorage::open_with_config(&restore_dir, restore_cfg).unwrap();
+    assert_eq!(
+        reopened.load_snapshot().unwrap().retained["backup/key0"].payload,
+        b"important-state-0"
+    );
+    drop(reopened);
+    let _ = fs::remove_dir_all(&restore_dir);
+}
+
+#[test]
+fn test_disk_quota_eviction_stream_ttl_and_backup_restore() {
+    let dir = temp_dir("quota-ttl-backup");
+    let cfg = DurableStorageConfig {
+        segment_max_bytes: 400,
+        group_commit_interval_ms: 0,
+        sync_mode: SyncMode::PeriodicMs(50),
+        max_disk_bytes: 1_200,
+        stream_retention_max_segments: 0,
+        stream_retention_ms: 0,
+        enable_background_compaction: false,
+        ..Default::default()
+    };
+    let store = SegmentedDurableStorage::open_with_config(&dir, cfg).unwrap();
+    for i in 0..20u64 {
+        store
+            .append_stream_msg(StreamMessage {
+                seq: 0,
+                timestamp_ms: now_ms(),
+                topic: format!("quota/t{}", i % 3),
+                payload: vec![b'A'; 180],
+                qos: 1,
+                retain: false,
+                client_id: None,
+                properties: None,
+            })
+            .unwrap();
+    }
+    let st = store.stats();
+    assert!(st.evicted_segments > 0);
+    assert!(st.disk_used_bytes <= 2_400);
+    assert_eq!(st.sync_mode, SyncMode::PeriodicMs(50));
+
+    verify_stream_ttl_eviction();
+    verify_backup_and_restore(&store, &dir);
+
+    drop(store);
+    let _ = fs::remove_dir_all(&dir);
+}

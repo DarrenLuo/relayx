@@ -1,0 +1,214 @@
+# Default values for relayx Helm Chart (3-Core Raft + auto-scaling Replicant cluster)
+image:
+  repository: relayx
+  tag: "0.2.0"
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+cluster:
+  name: "relayxcl"
+  port: 5369
+  discoveryType: "a" # "a" or "srv"
+  sharedDispatchStrategy: "round_robin" # round_robin | local | random | sticky | hash_clientid | hash_topic
+  heartbeatIntervalSecs: 2
+  peerTimeoutSecs: 10
+  # Inter-node mTLS secret containing ca.crt, tls.crt, tls.key
+  mtls:
+    enabled: false
+    existingSecret: ""
+    verifyPeer: true
+    mountPath: "/etc/relayx/cluster-tls"
+
+# MQTT / Dashboard TLS secret (tls.crt, tls.key, optional ca.crt for client mTLS)
+tls:
+  enabled: false
+  existingSecret: ""
+  clientMtls: false
+  mountPath: "/etc/relayx/tls"
+
+# Core nodes: authoritative Raft consensus + durable WAL storage (odd replica count: 3 or 5)
+core:
+  replicas: 3
+  terminationGracePeriodSeconds: 60
+  preStopSleepSeconds: 5
+  resources:
+    requests:
+      cpu: "500m"
+      memory: "512Mi"
+    limits:
+      cpu: "2000m"
+      memory: "2Gi"
+  persistence:
+    enabled: true
+    storageClassName: ""
+    accessModes:
+      - ReadWriteOnce
+    size: 20Gi
+    mountPath: "/var/lib/relayx/data"
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  podAntiAffinity: "soft" # "hard" | "soft" | "none"
+
+# Replicant nodes: stateless horizontally auto-scaling MQTT edge fleet
+replicant:
+  enabled: true
+  replicas: 2
+  terminationGracePeriodSeconds: 60
+  preStopSleepSeconds: 5
+  autoscaling:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 20
+    targetCPUUtilizationPercentage: 70
+    targetMemoryUtilizationPercentage: 80
+  resources:
+    requests:
+      cpu: "500m"
+      memory: "256Mi"
+    limits:
+      cpu: "4000m"
+      memory: "4Gi"
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+
+# Broker tuning & security configuration rendered into /etc/relayx/relayx.toml
+config:
+  logLevel: "info"
+  wsPath: "/mqtt"
+  sysIntervalSecs: 10
+  maxPacketSize: 1048576
+  maxInflight: 32
+  maxMqueueLen: 1000
+  channelCapacity: 4096
+  proxyProtocol: false
+  dashboard:
+    enforceAuth: true
+    existingAuthSecret: "" # Secret with keys: admin-user, admin-password, jwt-secret
+    adminUser: "admin"
+    adminPassword: "change-me-in-prod"
+    jwtSecret: "change-me-jwt-secret-in-prod"
+  security:
+    allowAnonymous: false
+    aclNomatchAllow: false
+    maxConnRate: 10000
+    maxClientMsgRate: 1000
+    flapping:
+      enabled: true
+      maxCount: 15
+      windowTimeSecs: 60
+      banTimeSecs: 300
+    overload:
+      enabled: true
+      maxConnections: 200000
+      highWatermarkPct: 85
+      lowWatermarkPct: 70
+    slowSubs:
+      enabled: true
+      thresholdMs: 500
+      topK: 1000
+  gateways:
+    quic:
+      enabled: true
+      port: 14567
+      enable0rtt: true
+    mqttsn:
+      enabled: false
+      port: 1884
+    coap:
+      enabled: false
+      port: 5683
+    lwm2m:
+      enabled: false
+      port: 5684
+    stomp:
+      enabled: false
+      port: 61613
+    jt808:
+      enabled: false
+      port: 6207
+    exproto:
+      enabled: false
+      port: 7993
+    gbt32960:
+      enabled: false
+      port: 7329
+    ocpp:
+      enabled: false
+      port: 33033
+    nats:
+      enabled: false
+      port: 4222
+  otel:
+    enabled: false
+    endpoint: "http://otel-collector.monitoring.svc.cluster.local:4318/v1/traces"
+    serviceName: "relayx"
+    sampleRatio: 0.1
+    batchSize: 256
+    flushIntervalMs: 2000
+  # Optional multi-cluster Cluster Links (list of { name, remoteAddr, topics })
+  clusterLinks: []
+
+service:
+  type: LoadBalancer
+  annotations: {}
+  ports:
+    mqtt: 1883
+    mqttTls: 8883
+    ws: 8083
+    wss: 8084
+    dashboard: 18083
+  # Optional separate UDP LoadBalancer service for QUIC / MQTT-SN / CoAP / LwM2M
+  udpService:
+    enabled: true
+    type: LoadBalancer
+    annotations: {}
+  dashboardService:
+    type: ClusterIP
+    annotations: {}
+
+pdb:
+  core:
+    enabled: true
+    minAvailable: 2
+  replicant:
+    enabled: true
+    minAvailable: 1
+
+serviceMonitor:
+  enabled: true
+  namespace: ""
+  interval: 15s
+  scrapeTimeout: 10s
+  labels: {}
+
+networkPolicy:
+  enabled: true
+  allowMonitoringNamespaceSelector:
+    kubernetes.io/metadata.name: monitoring
+  allowDashboardCidrs:
+    - 10.0.0.0/8
+    - 172.16.0.0/12
+    - 192.168.0.0/16
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 1000
+  fsGroup: 1000
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL

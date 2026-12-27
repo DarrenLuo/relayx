@@ -1,0 +1,10 @@
+apiVersion: 1
+providers:
+  - name: relayx
+    orgId: 1
+    folder: relayx
+    type: file
+    disableDeletion: false
+    updateIntervalSeconds: 30
+    options:
+      path: /var/lib/grafana/dashboards

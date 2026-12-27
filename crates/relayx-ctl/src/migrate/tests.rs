@@ -1,0 +1,207 @@
+use super::render::escape_toml_str;
+use super::*;
+
+#[test]
+fn test_parse_durations_and_sizes() {
+    assert_eq!(parse_duration_secs("15s"), Some(15));
+    assert_eq!(parse_duration_secs("5m"), Some(300));
+    assert_eq!(parse_duration_secs("2h"), Some(7200));
+    assert_eq!(parse_duration_secs("1d"), Some(86400));
+    assert_eq!(parse_duration_ms("500ms"), Some(500));
+    assert_eq!(parse_size_bytes("1MB"), Some(1024 * 1024));
+    assert_eq!(parse_size_bytes("64KB"), Some(65536));
+    assert_eq!(parse_size_bytes("512B"), Some(512));
+}
+
+#[test]
+fn test_escape_toml_str_handles_newlines_tabs_and_control_chars() {
+    let sample =
+        "node { name = \"\"\"core1\nline2\t\x01\"\"\" }\nsecurity { jwt_secret = \"a\rb\\c\\\"d\" }\n";
+    let report = migrate_hocon_to_toml(sample).unwrap();
+    let parsed: toml::Value = toml::from_str(&report.toml).expect("escaped TOML must parse");
+    assert_eq!(
+        parsed["cluster"]["node_id"].as_str(),
+        Some("core1\nline2\t\x01")
+    );
+    let esc = escape_toml_str("line1\nline2\r\t\"\\\x07\x7F");
+    let check: toml::Value = toml::from_str(&format!("v = \"{}\"\n", esc)).expect("valid TOML");
+    assert_eq!(check["v"].as_str(), Some("line1\nline2\r\t\"\\\x07\x7F"));
+}
+
+#[test]
+fn test_migrate_utf8_bom_hocon_file() {
+    let bom_sample = "\u{FEFF}node {\n  name = \"emqx@bom-core1\"\n  role = core\n}\n\
+        listeners.tcp.default.bind = \"0.0.0.0:1883\"\n\
+        gateway.lwm2m.enable = true\n\
+        gateway.lwm2m.listeners.udp.default.bind = \"0.0.0.0:5684\"\n";
+    let report = migrate_hocon_to_toml(bom_sample).expect("BOM-prefixed HOCON must parse");
+    let parsed: toml::Value = toml::from_str(&report.toml).expect("valid TOML from BOM input");
+    assert_eq!(
+        parsed["cluster"]["node_id"].as_str(),
+        Some("emqx@bom-core1")
+    );
+    assert_eq!(parsed["listen_addr"].as_str(), Some("0.0.0.0:1883"));
+    assert_eq!(
+        parsed["gateways"]["lwm2m"]["listen_addr"].as_str(),
+        Some("0.0.0.0:5684")
+    );
+    assert!(
+        report.warnings.is_empty(),
+        "BOM must not leak into an unsupported key warning: {:?}",
+        report.warnings
+    );
+}
+
+const FULL_EMQX_V5_HOCON_SAMPLE: &str = r#"
+    # EMQX v5 production sample config
+    node {
+      name = "emqx@core1.internal"
+      role = core
+      data_dir = "/var/lib/emqx"
+      cookie = "emqxsecretcookie"
+    }
+    cluster {
+      name = emqxcl
+      discovery_strategy = static
+      static {
+        seeds = ["emqx@core1.internal", "emqx@core2.internal"]
+      }
+    }
+    listeners.tcp.default {
+      bind = "0.0.0.0:1883"
+      proxy_protocol = true
+      max_conn_rate = 5000
+    }
+    listeners.ssl.default {
+      bind = "8883"
+      ssl_options {
+        certfile = "/etc/certs/server.pem"
+        keyfile = "/etc/certs/server.key"
+        cacertfile = "/etc/certs/ca.pem"
+      }
+    }
+    listeners.ws.default.bind = 8083
+    listeners.ws.default.websocket.mqtt_path = "/mqtt"
+    listeners.quic.default.bind = "0.0.0.0:14567"
+
+    dashboard {
+      listeners.http.bind = 18083
+      default_username = "admin"
+    }
+
+    mqtt {
+      max_packet_size = 2MB
+      max_inflight = 64
+      max_mqueue_len = 2000
+      max_topic_alias = 65535
+      keepalive_multiplier = 1.5
+      retry_interval = 30s
+      idle_timeout = 15s
+    }
+
+    // Authentication array with HTTP URL containing "//" inside quotes!
+    authentication = [
+      {
+        mechanism = password_based
+        backend = http
+        url = "http://auth.svc:8080/mqtt/auth"
+      },
+      {
+        mechanism = jwt
+        secret = "my-hs256-secret"
+      }
+    ]
+
+    authorization {
+      no_match = deny
+      sources = [
+        { type = http, url = "http://auth.svc:8080/mqtt/acl" }
+      ]
+    }
+
+    flapping_detect {
+      enable = true
+      max_count = 20
+      window_time = 1m
+      ban_time = 5m
+    }
+
+    overload_protection {
+      enable = true
+      max_connections = 100000
+    }
+
+    gateway.mqttsn {
+      enable = true
+      listeners.udp.default.bind = "0.0.0.0:1884"
+    }
+    gateway.coap.enable = true
+    gateway.coap.listeners.udp.default.bind = "0.0.0.0:5683"
+
+    some_unknown_plugin.knob = "foo"
+    "#;
+
+#[test]
+fn test_migrate_full_emqx_v5_hocon_to_valid_toml() {
+    let report = migrate_hocon_to_toml(FULL_EMQX_V5_HOCON_SAMPLE).unwrap();
+    // Output must parse as strictly valid TOML!
+    let parsed: toml::Value = toml::from_str(&report.toml).expect("valid TOML output");
+    assert_eq!(parsed["listen_addr"].as_str(), Some("0.0.0.0:1883"));
+    assert_eq!(parsed["tls_listen_addr"].as_str(), Some("0.0.0.0:8883"));
+    assert_eq!(parsed["ws_listen_addr"].as_str(), Some("0.0.0.0:8083"));
+    assert_eq!(parsed["stats_addr"].as_str(), Some("0.0.0.0:18083"));
+    assert_eq!(
+        parsed["max_packet_size"].as_integer(),
+        Some(2 * 1024 * 1024)
+    );
+    assert_eq!(parsed["proxy_protocol"].as_bool(), Some(true));
+    assert_eq!(parsed["cluster"]["enabled"].as_bool(), Some(true));
+    assert_eq!(
+        parsed["cluster"]["node_id"].as_str(),
+        Some("emqx@core1.internal")
+    );
+    assert_eq!(
+        parsed["cluster"]["seeds"][0].as_str(),
+        Some("core1.internal:5369")
+    );
+    assert_eq!(parsed["security"]["allow_anonymous"].as_bool(), Some(false));
+    assert_eq!(
+        parsed["security"]["acl_nomatch_allow"].as_bool(),
+        Some(false)
+    );
+    assert_eq!(
+        parsed["security"]["http_auth_url"].as_str(),
+        Some("http://auth.svc:8080/mqtt/auth")
+    );
+    assert_eq!(
+        parsed["security"]["jwt_secret"].as_str(),
+        Some("my-hs256-secret")
+    );
+    assert_eq!(
+        parsed["security"]["flapping"]["window_time_secs"].as_integer(),
+        Some(60)
+    );
+    assert_eq!(
+        parsed["security"]["flapping"]["ban_time_secs"].as_integer(),
+        Some(300)
+    );
+    assert_eq!(
+        parsed["gateways"]["quic"]["listen_addr"].as_str(),
+        Some("0.0.0.0:14567")
+    );
+    assert_eq!(
+        parsed["gateways"]["mqttsn"]["listen_addr"].as_str(),
+        Some("0.0.0.0:1884")
+    );
+    assert_eq!(
+        parsed["gateways"]["coap"]["listen_addr"].as_str(),
+        Some("0.0.0.0:5683")
+    );
+
+    // Unsupported key warning captured!
+    assert!(report
+        .warnings
+        .iter()
+        .any(|w| w.contains("some_unknown_plugin.knob")));
+    assert!(report.warnings.iter().any(|w| w.contains("node.cookie")));
+}

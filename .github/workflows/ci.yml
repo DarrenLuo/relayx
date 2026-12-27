@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTDOCFLAGS: "-D warnings"
+
+jobs:
+  check:
+    name: Format, Clippy, Docs, Tests & Release Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy (warnings & readability limits as errors)
+        run: cargo clippy --workspace --all-targets -- -D warnings -D clippy::too_many_lines -D clippy::cognitive_complexity
+
+      - name: Check Rustdoc
+        run: cargo doc --workspace --no-deps
+
+      - name: Run full workspace tests
+        run: cargo test --workspace
+
+      - name: Release build verification
+        run: cargo build --release --workspace

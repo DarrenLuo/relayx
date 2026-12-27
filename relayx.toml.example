@@ -1,0 +1,315 @@
+# Example production configuration for relayx (EMQX Enterprise Rust Replacement)
+listen_addr = "0.0.0.0:1883"
+ws_listen_addr = "0.0.0.0:8083"
+ws_path = "/mqtt"
+stats_addr = "0.0.0.0:18083"
+data_dir = "./data"
+sys_interval_secs = 10
+max_packet_size = 1048576
+max_inflight = 128
+max_mqueue_len = 1000
+mqueue_store_qos0 = true
+channel_capacity = 4096
+graceful_shutdown_timeout_secs = 30
+proxy_protocol = false
+
+# EMQX-style slow-consumer backpressure & memory protection
+[force_shutdown]
+enable = true
+max_mailbox_size = 4096
+max_heap_size = 33554432
+
+# Optional TLS / mTLS & WSS listeners (supports SIGHUP / API hot certificate reload):
+# tls_listen_addr = "0.0.0.0:8883"
+# wss_listen_addr = "0.0.0.0:8084"
+# tls_cert_path = "/etc/relayx/server.crt"
+# tls_key_path = "/etc/relayx/server.key"
+# tls_ca_cert_path = "/etc/relayx/ca.crt"
+
+[storage]
+segment_max_bytes = 16777216
+compact_ops_threshold = 10000
+compact_interval_ms = 30000
+group_commit_interval_ms = 2
+group_commit_max_batch = 256
+# Sync mode: "always" | "os_buffered" | { periodic_ms = 100 }
+sync_mode = "always"
+# Maximum disk usage quota in bytes (default 1 GiB; 0 = unlimited)
+max_disk_bytes = 1073741824
+# Durable stream retention TTL in milliseconds (0 = unlimited)
+stream_retention_ms = 0
+stream_retention_max_segments = 64
+
+[cluster]
+enabled = true
+cluster_name = "relayxcl"
+node_id = "relayx@core1"
+role = "core" # "core" or "replicant"
+bind_addr = "0.0.0.0:5369"
+advertise_addr = "core1:5369"
+seeds = ["core1:5369"]
+# Optional DNS discovery (A or SRV) and Multi-Core Raft consensus group:
+# discovery_dns = "relayx-headless.default.svc.cluster.local"
+# discovery_dns_port = 5369
+# discovery_dns_type = "a" # "a" or "srv"
+# core_voters = ["relayx@core1", "relayx@core2", "relayx@core3"]
+# Crash-safe Raft WAL, HardState & Snapshot persistence (Core nodes):
+# raft_data_dir = "./data/raft"
+raft_fsync = true
+# Sharded Multi-Raft fjall LSM Durable Storage (defaults to <data_dir>/multi_raft_ds):
+# multi_raft_ds_dir = "./data/multi_raft_ds"
+# multi_raft_ds_shards = 16
+shared_dispatch_strategy = "round_robin" # round_robin | local | random | sticky | hash_clientid | hash_topic
+heartbeat_interval_secs = 2
+peer_timeout_secs = 10
+
+# Optional inter-node mutual TLS (mTLS) across cluster control & 4 sharded data channels:
+# [cluster.tls]
+# cert_path = "/etc/relayx/cluster-node.crt"
+# key_path = "/etc/relayx/cluster-node.key"
+# ca_cert_path = "/etc/relayx/cluster-ca.crt"
+# verify_peer = true
+# server_name = "relayx.cluster.local"
+
+# Optional Multi-Cluster Links (WAN MQTT 5.0 cross-cluster federation with loop prevention & disk spill buffer):
+# [[cluster.links]]
+# name = "eu-west-cluster"
+# remote_addr = "eu-west.mqtt.example.com:8883"
+# topics = ["factory/#", "global/alerts/+"]
+# client_id = "cluster-link-us-east-to-eu-west"
+# username = "cluster_bridge"
+# password = "secret"
+# reconnect_ms = 1000
+# clean_start = false
+# session_expiry_interval = 3600
+# max_buffer_messages = 10000
+# buffer_dir = "./data/link_buffers/eu-west"
+
+# OpenTelemetry OTLP/HTTP distributed tracing & periodic /v1/metrics export (disabled by default; ~1ns atomic bypass when off):
+[otel]
+enabled = false
+service_name = "relayx"
+endpoint = "http://127.0.0.1:4318/v1/traces"
+sample_ratio = 1.0
+batch_size = 128
+flush_interval_ms = 1000
+max_queue_size = 4096
+export_timeout_secs = 5
+metrics_enabled = false
+# metrics_endpoint = "http://127.0.0.1:4318/v1/metrics"
+metrics_interval_ms = 15000
+
+# MQTT `$file/{file_id}/{init|offset|fin}` chunked binary file transfer storage:
+[file_transfer]
+enabled = false
+root_dir = "./data/file_transfer"
+max_file_size_bytes = 67108864
+max_concurrent_transfers = 256
+transfer_ttl_secs = 3600
+
+[security]
+allow_anonymous = true
+acl_nomatch_allow = true
+max_conn_rate = 0
+max_client_msg_rate = 0
+# jwt_secret = "change-me-in-production"
+# http_auth_url = "http://auth-service:8080/mqtt/auth"
+# http_authz_url = "http://auth-service:8080/mqtt/acl"
+# redis_auth_url = "redis://127.0.0.1:6379/0"
+# mountpoint = "tenants/${username}/"
+
+# Optional pure-Rust PostgreSQL Wire v3 AuthN/AuthZ backend:
+# [security.pg_auth]
+# enabled = true
+# host = "127.0.0.1"
+# port = 5432
+# database = "mqtt"
+# username = "emqx"
+# password = "secret"
+# ssl = true
+# ca_cert_path = "/etc/relayx/pg-ca.crt"
+# pool_size = 8
+# timeout_ms = 5000
+# authn_query = "SELECT password_hash, salt, is_superuser FROM mqtt_user WHERE username = $1 LIMIT 1"
+# authz_query = "SELECT action, permission, topic FROM mqtt_acl WHERE username = $1 OR clientid = $2"
+
+# Optional pure-Rust MySQL 4.1 Wire Protocol AuthN/AuthZ backend:
+# [security.mysql_auth]
+# enabled = true
+# host = "127.0.0.1"
+# port = 3306
+# database = "mqtt"
+# username = "emqx"
+# password = "secret"
+# ssl = true
+# pool_size = 8
+# timeout_ms = 5000
+# authn_query = "SELECT password_hash, salt, is_superuser FROM mqtt_user WHERE username = ? LIMIT 1"
+# authz_query = "SELECT action, permission, topic FROM mqtt_acl WHERE username = ? OR clientid = ?"
+
+# Optional RS256 JWT verification via remote JWKS endpoint with auto-rotation:
+# [security.jwks]
+# jwks_endpoint = "https://auth.example.com/.well-known/jwks.json"
+# refresh_interval_secs = 300
+# negative_cache_ttl_secs = 60
+# min_refresh_gap_secs = 10
+
+# Production token-bucket rate limiter (listener connections + per-client msg/byte rates):
+[security.rate_limit.listener]
+enabled = false
+max_conn_rate = 1000
+burst = 2000
+
+[security.rate_limit.client]
+enabled = false
+max_msg_rate = 100
+msg_burst = 200
+max_byte_rate = 1048576
+byte_burst = 2097152
+
+[security.flapping]
+enabled = false
+max_count = 15
+window_time_secs = 60
+ban_time_secs = 300
+
+[security.overload]
+enabled = false
+max_connections = 0
+high_watermark_pct = 85
+low_watermark_pct = 70
+
+[security.slow_subs]
+enabled = false
+threshold_ms = 500
+top_k = 1000
+
+# Optional Multi-Tenant Hard Namespace Isolation (per-tenant quotas, rate limits & mountpoints):
+# [[security.namespaces]]
+# name = "tenant-a"
+# enabled = true
+# mountpoint_prefix = "tenants/tenant-a/"
+# max_sessions = 10000
+# max_messages_per_sec = 5000
+# max_bytes_per_sec = 10485760
+# allow_anonymous = false
+
+# Optional X.509 peer certificate revocation checking (local PEM/DER CRL + HTTP OCSP):
+# [security.revocation]
+# enabled = true
+# crl_path = "/etc/relayx/ca.crl.pem"
+# fail_closed = false
+# [security.revocation.ocsp]
+# enabled = false
+# responder_url = "http://ocsp.example.com"
+# cache_ttl_secs = 300
+# timeout_ms = 3000
+
+# Optional ClientInfo attribute-based authenticator (`emqx_auth_cinfo`):
+# [security.cinfo_auth]
+# enabled = true
+# default_action = "ignore" # "allow" | "deny" | "ignore"
+
+# Optional pure-Rust LDAP v3 / LDAPS / StartTLS AuthN & AuthZ backend with connection pool & RFC 2696 paging:
+# [security.ldap_auth]
+# enabled = true
+# server = "127.0.0.1:389"
+# use_starttls = false
+# pool_size = 8
+# pool_idle_timeout_secs = 60
+# page_size = 100
+# bind_dn = "cn=admin,dc=example,dc=com"
+# bind_password = "secret"
+# base_dn = "ou=users,dc=example,dc=com"
+# filter = "(uid=${username})"
+# mode = "hash" # "hash" or "bind"
+
+# Optional Multi-Protocol Gateways (uncomment to enable on startup, or manage live via /api/v5/gateways):
+# [gateways.quic]
+# listen_addr = "0.0.0.0:14567"
+# enable_0rtt = true
+# max_concurrent_bidi_streams = 128
+# max_idle_timeout_ms = 60000
+# max_connections = 10000
+# zero_rtt_qos0_only = true
+#
+# [gateways.mqttsn]
+# listen_addr = "0.0.0.0:1884"
+#
+# [gateways.coap]
+# listen_addr = "0.0.0.0:5683"
+#
+# [gateways.lwm2m]
+# listen_addr = "0.0.0.0:5684"
+# mountpoint = "lwm2m/"
+# default_lifetime_secs = 86400
+#
+# [gateways.exproto]
+# listen_addr = "0.0.0.0:7993"
+# transport = "tcp" # "tcp" or "udp"
+# handler_url = "http://127.0.0.1:9001/exproto"
+# handler_protocol = "http_json" # "http_json" or "grpc_compat"
+# max_buffer_bytes = 65536
+# max_connections = 10000
+#
+# [gateways.stomp]
+# listen_addr = "0.0.0.0:61613"
+#
+# [gateways.jt808]
+# listen_addr = "0.0.0.0:6207"
+#
+# [gateways.gbt32960]
+# listen_addr = "0.0.0.0:7329"
+# mountpoint = "gbt32960/"
+# idle_timeout_secs = 120
+# max_connections = 10000
+#
+# [gateways.ocpp]
+# listen_addr = "0.0.0.0:33033"
+# mountpoint = "ocpp/"
+# subprotocol = "ocpp1.6" # "ocpp1.6" or "ocpp2.0.1"
+# heartbeat_interval_secs = 60
+#
+# [gateways.nats]
+# listen_addr = "0.0.0.0:4222"
+# server_id = "relayx-nats"
+# max_payload_bytes = 1048576
+# max_subscriptions_per_conn = 1024
+
+# ---------------------------------------------------------------------------
+# Runtime API Examples (Data Bridges, ExHook, Plugins, Schemas, AI Completion)
+# ---------------------------------------------------------------------------
+# 1. Kafka Producer & Consumer Source Bridge (POST /api/v5/bridges):
+#    Supports dynamic Metadata + leader routing, TLS, SASL PLAIN/SCRAM-SHA-256, Snappy, & KafkaSource:
+#    { "kind": "kafka", "name": "telemetry_kafka", "config": {
+#        "bootstrap_brokers": ["kafka1:9092", "kafka2:9092"], "topic": "iot-telemetry",
+#        "discover_metadata": true, "compression": "snappy",
+#        "sasl": { "mechanism": "scram_sha256", "username": "emqx", "password": "secret" },
+#        "tls": { "ca_cert_path": "/etc/relayx/kafka-ca.crt" }
+#    }}
+#
+# 2. Enterprise Data Bridges (POST /api/v5/bridges):
+#    Native pure-Rust sinks for `timescaledb` (PG Wire v3), `mysql` (MySQL 4.1 Wire),
+#    `elasticsearch` (NDJSON `_bulk`), `tdengine` (REST SQL/Line Protocol),
+#    `rabbitmq` (AMQP 0-9-1 Publisher Confirms), `nats` (Core/JetStream), and `s3_aggregator` (SigV4).
+#    { "kind": "timescaledb", "name": "pg_telemetry", "config": {
+#        "mode": "wire", "wire": {
+#            "host": "127.0.0.1", "port": 5432, "database": "tsdb",
+#            "username": "postgres", "password": "secret", "ssl_mode": "prefer",
+#            "sql": "INSERT INTO metrics(topic, client_id, payload) VALUES ($1, $2, $3)",
+#            "params": ["${topic}", "${clientid}", "${payload}"]
+#        }
+#    }}
+#
+# 3. ExHook Server with Circuit Breaker & Safe In-Process Plugins (/api/v5/exhook, /api/v5/plugins):
+#    { "name": "auth_hook", "url": "https://hooks.internal:9443", "enable": true,
+#      "failed_action": "deny", "failure_threshold": 5, "reset_timeout_ms": 30000,
+#      "tls": { "enable": true, "ca_cert_path": "/etc/relayx/hooks-ca.crt" } }
+#
+# 4. Binary Protobuf / Avro & Confluent Wire-Format Schema Decode (/api/v5/message_transforms):
+#    Decodes raw or Confluent 5-byte-framed binary payloads into JSON before SQL Rule evaluation:
+#    { "operation": { "type": "decode_schema", "schema_name": "sensor_proto", "message_type": "Reading" } }
+#
+# 5. Native LLM / AI Completion Rule Action (POST /api/v5/rules):
+#    Invoke OpenAI-compatible or Anthropic models asynchronously from SQL rules with circuit-breaker
+#    protection and republish completions onto an MQTT output topic.

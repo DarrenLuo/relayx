@@ -1,0 +1,33 @@
+[package]
+name = "relayx-cluster"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ahash.workspace = true
+async-trait.workspace = true
+bincode.workspace = true
+bytes.workspace = true
+crc32fast.workspace = true
+dashmap.workspace = true
+fjall.workspace = true
+flate2.workspace = true
+openraft.workspace = true
+parking_lot.workspace = true
+relayx-common = { workspace = true, features = ["tls"] }
+relayx-proto = { path = "../relayx-proto" }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
+
+[lints]
+workspace = true

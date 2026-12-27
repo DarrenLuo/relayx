@@ -1,0 +1,192 @@
+# Production-grade 5-node relayx cluster (3 Core Raft + 2 Stateless Replicants)
+# with pre-provisioned Prometheus alerting & Grafana observability dashboard.
+# Usage: docker compose -f deploy/docker-compose.prod.yml up -d --build
+
+services:
+  core1:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: relayx:latest
+    hostname: core1
+    command:
+      - "--listen=0.0.0.0:1883"
+      - "--ws-listen=0.0.0.0:8083"
+      - "--stats-addr=0.0.0.0:18083"
+      - "--data-dir=/var/lib/relayx/data"
+      - "--raft-data-dir=/var/lib/relayx/data/raft"
+      - "--cluster"
+      - "--role=core"
+      - "--node-id=relayx@core1"
+      - "--cluster-bind=0.0.0.0:5369"
+      - "--cluster-advertise=core1:5369"
+      - "--seeds=core1:5369,core2:5369,core3:5369"
+      - "--core-voters=relayx@core1,relayx@core2,relayx@core3"
+      - "--sys-interval=10"
+    environment:
+      RELAYX_DASHBOARD_AUTH: "false"
+      RELAYX_DASHBOARD_USER: "admin"
+      RELAYX_DASHBOARD_PASSWORD: "${RELAYX_DASHBOARD_PASSWORD:-public}"
+    ports:
+      - "18083:18083"
+      - "1883:1883"
+      - "8083:8083"
+    volumes:
+      - core1-data:/var/lib/relayx/data
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/relayx-ctl", "--url", "http://127.0.0.1:18083", "status"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    networks: [emqx-net]
+
+  core2:
+    image: relayx:latest
+    hostname: core2
+    depends_on: [core1]
+    command:
+      - "--listen=0.0.0.0:1883"
+      - "--ws-listen=0.0.0.0:8083"
+      - "--stats-addr=0.0.0.0:18083"
+      - "--data-dir=/var/lib/relayx/data"
+      - "--raft-data-dir=/var/lib/relayx/data/raft"
+      - "--cluster"
+      - "--role=core"
+      - "--node-id=relayx@core2"
+      - "--cluster-bind=0.0.0.0:5369"
+      - "--cluster-advertise=core2:5369"
+      - "--seeds=core1:5369,core2:5369,core3:5369"
+      - "--core-voters=relayx@core1,relayx@core2,relayx@core3"
+      - "--sys-interval=10"
+    volumes:
+      - core2-data:/var/lib/relayx/data
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/relayx-ctl", "--url", "http://127.0.0.1:18083", "status"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    networks: [emqx-net]
+
+  core3:
+    image: relayx:latest
+    hostname: core3
+    depends_on: [core1]
+    command:
+      - "--listen=0.0.0.0:1883"
+      - "--ws-listen=0.0.0.0:8083"
+      - "--stats-addr=0.0.0.0:18083"
+      - "--data-dir=/var/lib/relayx/data"
+      - "--raft-data-dir=/var/lib/relayx/data/raft"
+      - "--cluster"
+      - "--role=core"
+      - "--node-id=relayx@core3"
+      - "--cluster-bind=0.0.0.0:5369"
+      - "--cluster-advertise=core3:5369"
+      - "--seeds=core1:5369,core2:5369,core3:5369"
+      - "--core-voters=relayx@core1,relayx@core2,relayx@core3"
+      - "--sys-interval=10"
+    volumes:
+      - core3-data:/var/lib/relayx/data
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/relayx-ctl", "--url", "http://127.0.0.1:18083", "status"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    networks: [emqx-net]
+
+  rep1:
+    image: relayx:latest
+    hostname: rep1
+    depends_on: [core1, core2, core3]
+    command:
+      - "--listen=0.0.0.0:1883"
+      - "--ws-listen=0.0.0.0:8083"
+      - "--stats-addr=0.0.0.0:18083"
+      - "--cluster"
+      - "--role=replicant"
+      - "--node-id=relayx@rep1"
+      - "--cluster-bind=0.0.0.0:5369"
+      - "--cluster-advertise=rep1:5369"
+      - "--seeds=core1:5369,core2:5369,core3:5369"
+      - "--sys-interval=10"
+    ports:
+      - "1884:1883"
+      - "18084:18083"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/relayx-ctl", "--url", "http://127.0.0.1:18083", "status"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    networks: [emqx-net]
+
+  rep2:
+    image: relayx:latest
+    hostname: rep2
+    depends_on: [core1, core2, core3]
+    command:
+      - "--listen=0.0.0.0:1883"
+      - "--ws-listen=0.0.0.0:8083"
+      - "--stats-addr=0.0.0.0:18083"
+      - "--cluster"
+      - "--role=replicant"
+      - "--node-id=relayx@rep2"
+      - "--cluster-bind=0.0.0.0:5369"
+      - "--cluster-advertise=rep2:5369"
+      - "--seeds=core1:5369,core2:5369,core3:5369"
+      - "--sys-interval=10"
+    ports:
+      - "1885:1883"
+      - "18085:18083"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/relayx-ctl", "--url", "http://127.0.0.1:18083", "status"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    networks: [emqx-net]
+
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus/alerts.yaml:/etc/prometheus/alerts.yaml:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "9090:9090"
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.retention.time=15d"
+    depends_on: [core1, core2, core3, rep1, rep2]
+    restart: unless-stopped
+    networks: [emqx-net]
+
+  grafana:
+    image: grafana/grafana:11.2.0
+    environment:
+      GF_SECURITY_ADMIN_USER: "admin"
+      GF_SECURITY_ADMIN_PASSWORD: "${GRAFANA_ADMIN_PASSWORD:-admin}"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/relayx-dashboard.json:/var/lib/grafana/dashboards/relayx-dashboard.json:ro
+      - grafana-data:/var/lib/grafana
+    ports:
+      - "3000:3000"
+    depends_on: [prometheus]
+    restart: unless-stopped
+    networks: [emqx-net]
+
+volumes:
+  core1-data:
+  core2-data:
+  core3-data:
+  prometheus-data:
+  grafana-data:
+
+networks:
+  emqx-net:
+    driver: bridge

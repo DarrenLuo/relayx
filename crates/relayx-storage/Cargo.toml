@@ -1,0 +1,23 @@
+[package]
+name = "relayx-storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+crc32fast.workspace = true
+dashmap.workspace = true
+fjall.workspace = true
+hex.workspace = true
+parking_lot.workspace = true
+relayx-common.workspace = true
+relayx-proto = { path = "../relayx-proto" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

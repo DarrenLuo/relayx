@@ -1,0 +1,246 @@
+{
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": { "type": "grafana", "uid": "-- Grafana --" },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      }
+    ]
+  },
+  "description": "Production Observability Dashboard for relayx Distributed Core+Replicant MQTT Cluster",
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "liveNow": false,
+  "panels": [
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "color": { "mode": "thresholds" }, "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 4, "w": 4, "x": 0, "y": 0 },
+      "id": 1,
+      "options": { "colorMode": "value", "graphMode": "area", "reduceOptions": { "calcs": ["lastNotNull"] } },
+      "targets": [{ "expr": "sum(emqx_connections_count)", "legendFormat": "Connections", "refId": "A" }],
+      "title": "Cluster Connections",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "color": { "mode": "thresholds" }, "unit": "ops" }, "overrides": [] },
+      "gridPos": { "h": 4, "w": 4, "x": 4, "y": 0 },
+      "id": 2,
+      "options": { "colorMode": "value", "graphMode": "area", "reduceOptions": { "calcs": ["lastNotNull"] } },
+      "targets": [{ "expr": "sum(rate(emqx_messages_received_total[1m]))", "legendFormat": "In TPS", "refId": "A" }],
+      "title": "Inbound TPS",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "color": { "mode": "thresholds" }, "unit": "ops" }, "overrides": [] },
+      "gridPos": { "h": 4, "w": 4, "x": 8, "y": 0 },
+      "id": 3,
+      "options": { "colorMode": "value", "graphMode": "area", "reduceOptions": { "calcs": ["lastNotNull"] } },
+      "targets": [{ "expr": "sum(rate(emqx_messages_sent_total[1m]))", "legendFormat": "Out TPS", "refId": "A" }],
+      "title": "Outbound TPS",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "color": { "mode": "thresholds" }, "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 4, "w": 4, "x": 12, "y": 0 },
+      "id": 4,
+      "options": { "colorMode": "value", "graphMode": "none", "reduceOptions": { "calcs": ["lastNotNull"] } },
+      "targets": [{ "expr": "sum(emqx_subscriptions_count)", "legendFormat": "Subs", "refId": "A" }],
+      "title": "Active Subscriptions",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "red", "value": null }, { "color": "green", "value": 1 }] }
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 4, "x": 16, "y": 0 },
+      "id": 5,
+      "options": { "colorMode": "background", "graphMode": "none", "reduceOptions": { "calcs": ["lastNotNull"] } },
+      "targets": [{ "expr": "sum(emqx_cluster_raft_is_leader)", "legendFormat": "Leaders", "refId": "A" }],
+      "title": "Raft Leaders Active",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "red", "value": 1 }] }
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 4, "x": 20, "y": 0 },
+      "id": 6,
+      "options": { "colorMode": "background", "graphMode": "none", "reduceOptions": { "calcs": ["lastNotNull"] } },
+      "targets": [{ "expr": "sum(emqx_alarms_active)", "legendFormat": "Alarms", "refId": "A" }],
+      "title": "Active Alarms",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "id": 7,
+      "targets": [
+        { "expr": "sum by (node) (rate(emqx_messages_received_total[1m]))", "legendFormat": "{{node}} in", "refId": "A" },
+        { "expr": "sum by (node) (rate(emqx_messages_sent_total[1m]))", "legendFormat": "{{node}} out", "refId": "B" },
+        { "expr": "sum by (node) (rate(emqx_messages_dropped_total[1m]))", "legendFormat": "{{node}} dropped", "refId": "C" }
+      ],
+      "title": "Message Throughput (In / Out / Dropped TPS)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "id": 8,
+      "targets": [
+        { "expr": "sum(rate(emqx_messages_qos0_received_total[1m]))", "legendFormat": "QoS 0", "refId": "A" },
+        { "expr": "sum(rate(emqx_messages_qos1_received_total[1m]))", "legendFormat": "QoS 1", "refId": "B" },
+        { "expr": "sum(rate(emqx_messages_qos2_received_total[1m]))", "legendFormat": "QoS 2", "refId": "C" }
+      ],
+      "title": "QoS 0 / 1 / 2 Inbound Rate",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
+      "id": 9,
+      "targets": [
+        { "expr": "emqx_connections_count", "legendFormat": "{{node}} connections", "refId": "A" },
+        { "expr": "emqx_sessions_count", "legendFormat": "{{node}} sessions", "refId": "B" }
+      ],
+      "title": "Connections & Sessions per Node",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
+      "id": 10,
+      "targets": [
+        { "expr": "sum by (node) (rate(emqx_cluster_forward_sent_total[1m]))", "legendFormat": "{{node}} forwarded/s", "refId": "A" },
+        { "expr": "sum by (node) (rate(emqx_cluster_forward_dropped_total[1m]))", "legendFormat": "{{node}} fwd-dropped/s", "refId": "B" },
+        { "expr": "emqx_cluster_peers_count", "legendFormat": "{{node}} peers", "refId": "C" }
+      ],
+      "title": "Cross-Node Cluster Forwarding & Peers",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "ms" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 20 },
+      "id": 11,
+      "targets": [
+        { "expr": "emqx_slow_subs_max_latency_ms", "legendFormat": "{{node}} slow-sub max latency", "refId": "A" }
+      ],
+      "title": "Slow Subscriber Peak Delivery Latency (ms)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "bytes" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 20 },
+      "id": 12,
+      "targets": [
+        { "expr": "emqx_storage_disk_bytes", "legendFormat": "{{node}} WAL/durable disk", "refId": "A" },
+        { "expr": "rate(emqx_bytes_received_total[1m])", "legendFormat": "{{node}} bytes in/s", "refId": "B" },
+        { "expr": "rate(emqx_bytes_sent_total[1m])", "legendFormat": "{{node}} bytes out/s", "refId": "C" }
+      ],
+      "title": "Storage Disk Usage & Network Bandwidth",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 20 },
+      "id": 13,
+      "targets": [
+        { "expr": "emqx_cluster_raft_term", "legendFormat": "{{node}} raft term", "refId": "A" },
+        { "expr": "emqx_bridges_circuit_open", "legendFormat": "{{node}} open bridge circuits", "refId": "B" },
+        { "expr": "emqx_overload_active", "legendFormat": "{{node}} overload shedding", "refId": "C" }
+      ],
+      "title": "Raft Term, Bridge Circuit Breakers & Overload",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 28 },
+      "id": 14,
+      "targets": [
+        { "expr": "sum by (node) (rate(emqx_client_auth_success_total[1m]))", "legendFormat": "{{node}} auth ok/s", "refId": "A" },
+        { "expr": "sum by (node) (rate(emqx_client_auth_failed_total[1m]))", "legendFormat": "{{node}} auth failed/s", "refId": "B" },
+        { "expr": "sum by (node) (rate(emqx_client_acl_deny_total[1m]))", "legendFormat": "{{node}} acl deny/s", "refId": "C" }
+      ],
+      "title": "Security: AuthN Success / Failures & ACL Denials",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 36 },
+      "id": 15,
+      "targets": [
+        { "expr": "emqx_cluster_links_connected", "legendFormat": "{{node}} links connected", "refId": "A" },
+        { "expr": "emqx_cluster_links_count", "legendFormat": "{{node}} links configured", "refId": "B" },
+        { "expr": "sum by (node) (rate(emqx_otel_spans_exported_total[1m]))", "legendFormat": "{{node}} OTel spans/s", "refId": "C" },
+        { "expr": "sum by (node) (rate(emqx_otel_spans_dropped_total[1m]))", "legendFormat": "{{node}} OTel dropped/s", "refId": "D" }
+      ],
+      "title": "Multi-Cluster Links & OpenTelemetry OTLP",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 36 },
+      "id": 16,
+      "targets": [
+        { "expr": "emqx_namespaces_count", "legendFormat": "{{node}} namespaces", "refId": "A" },
+        { "expr": "emqx_plugins_active", "legendFormat": "{{node}} active plugins", "refId": "B" },
+        { "expr": "sum by (node) (rate(emqx_namespaces_rate_limited_total[1m]))", "legendFormat": "{{node}} ns rate-limited/s", "refId": "C" },
+        { "expr": "sum by (node) (rate(emqx_file_transfer_completed_total[1m]))", "legendFormat": "{{node}} files completed/s", "refId": "D" }
+      ],
+      "title": "Namespaces, Sandboxed Plugins & File Transfer",
+      "type": "timeseries"
+    }
+  ],
+  "refresh": "5s",
+  "schemaVersion": 39,
+  "tags": ["relayx", "mqtt", "iot", "emqx"],
+  "templating": {
+    "list": [
+      {
+        "current": { "selected": false, "text": "Prometheus", "value": "Prometheus" },
+        "hide": 0,
+        "includeAll": false,
+        "name": "DS_PROMETHEUS",
+        "query": "prometheus",
+        "refresh": 1,
+        "type": "datasource"
+      }
+    ]
+  },
+  "time": { "from": "now-15m", "to": "now" },
+  "timezone": "browser",
+  "title": "relayx Production Cluster Overview",
+  "uid": "relayx-prod-v2",
+  "version": 1
+}

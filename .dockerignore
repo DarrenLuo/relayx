@@ -1,0 +1,6 @@
+target/
+.git/
+scripts/
+dashboard/node_modules/
+*.json
+*.log

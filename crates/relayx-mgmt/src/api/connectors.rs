@@ -1,0 +1,519 @@
+//! Three-Layer EMQX v5 Data Integration Resource API:
+//! Connectors (`/api/v5/connectors`), Outbound Actions (`/api/v5/actions`), and Inbound Sources (`/api/v5/sources`).
+
+use crate::api::{api_error, paginated_json, percent_decode, PaginationQuery};
+use crate::state::MgmtState;
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use axum::Json;
+use relayx_bridges::{
+    ActionConfig, BridgeError, ConnectorConfig, ConnectorKind, ConnectorView, OAuth2Config,
+    SourceConfig,
+};
+use relayx_security::SecretVault;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+const CONNECTOR_SECRET_FIELDS: &[&str] = &[
+    "password",
+    "secret",
+    "secret_key",
+    "secret_access_key",
+    "api_key",
+    "token",
+    "access_token",
+    "client_secret",
+    "bearer_token",
+    "sasl_password",
+];
+
+/// Query parameters for `DELETE /api/v5/connectors/{name}`.
+#[derive(Debug, Default, Deserialize)]
+pub struct DeleteConnectorQuery {
+    /// When `true`, cascade-delete dependent Actions and Sources referencing this connector.
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// Partial or full update request body for `PUT /api/v5/connectors/{name}`.
+#[derive(Debug, Deserialize)]
+pub struct UpdateConnectorReq {
+    /// Optional replacement connector protocol kind (accepts `"kind"` or `"type"`).
+    #[serde(default, alias = "type")]
+    pub kind: Option<ConnectorKind>,
+    /// Optional enable/disable flag.
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    /// Optional replacement protocol config JSON.
+    #[serde(default)]
+    pub config: Option<Value>,
+    /// Optional replacement OAuth 2.0 `client_credentials` configuration.
+    #[serde(default)]
+    pub oauth2: Option<OAuth2Config>,
+    /// Optional updated description.
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+/// Partial or full update request body for `PUT /api/v5/actions/{name}`.
+#[derive(Debug, Deserialize)]
+pub struct UpdateActionReq {
+    /// Optional referenced connector name.
+    #[serde(default)]
+    pub connector: Option<String>,
+    /// Optional enable/disable flag.
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    /// Optional action-specific parameter JSON.
+    #[serde(default)]
+    pub parameters: Option<Value>,
+    /// Optional MQTT topic filters feeding this action.
+    #[serde(default)]
+    pub topics: Option<Vec<String>>,
+    /// Optional updated description.
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+/// Partial or full update request body for `PUT /api/v5/sources/{name}`.
+#[derive(Debug, Deserialize)]
+pub struct UpdateSourceReq {
+    /// Optional referenced connector name.
+    #[serde(default)]
+    pub connector: Option<String>,
+    /// Optional enable/disable flag.
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    /// Optional source-specific parameter JSON.
+    #[serde(default)]
+    pub parameters: Option<Value>,
+    /// Optional updated description.
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+fn connector_view_json(view: &ConnectorView) -> Value {
+    let mut val = serde_json::to_value(view).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("type".to_string(), json!(view.kind.as_str()));
+    }
+    val
+}
+
+fn encrypt_connector_secrets(
+    vault: &SecretVault,
+    cfg: &mut ConnectorConfig,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    if !vault.is_enabled() {
+        return Ok(());
+    }
+    let aad_prefix = format!("connector:{}", cfg.name);
+    vault
+        .encrypt_json_fields(&mut cfg.config, CONNECTOR_SECRET_FIELDS, &aad_prefix)
+        .map_err(|e| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "VAULT_ERROR",
+                format!("Failed to encrypt connector secrets: {e}"),
+            )
+        })?;
+    if let Some(ref mut oauth2) = cfg.oauth2 {
+        let aad = format!("{aad_prefix}:oauth2:client_secret");
+        oauth2.client_secret = vault
+            .encrypt_if_needed(&oauth2.client_secret, &aad)
+            .map_err(|e| {
+                api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "VAULT_ERROR",
+                    format!("Failed to encrypt connector OAuth2 client_secret: {e}"),
+                )
+            })?;
+    }
+    Ok(())
+}
+
+fn map_bridge_error(err: BridgeError) -> (StatusCode, Json<Value>) {
+    let msg = err.to_string();
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("not found") {
+        api_error(StatusCode::NOT_FOUND, "NOT_FOUND", msg)
+    } else if lower.contains("already exists")
+        || lower.contains("cannot be deleted while referenced")
+        || lower.contains("cannot change kind")
+    {
+        api_error(StatusCode::CONFLICT, "CONFLICT", msg)
+    } else {
+        api_error(StatusCode::BAD_REQUEST, "BAD_REQUEST", msg)
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Connectors
+// ----------------------------------------------------------------------------
+
+/// List all registered connectors (`GET /api/v5/connectors`).
+pub async fn list_connectors(
+    State(state): State<Arc<MgmtState>>,
+    Query(p): Query<PaginationQuery>,
+) -> Json<Value> {
+    let items: Vec<Value> = state
+        .broker
+        .bridges
+        .resources()
+        .list_connectors()
+        .iter()
+        .map(connector_view_json)
+        .collect();
+    Json(paginated_json(items, p.page, p.limit))
+}
+
+/// Create a reusable external connector (`POST /api/v5/connectors`).
+pub async fn create_connector(
+    State(state): State<Arc<MgmtState>>,
+    Json(mut cfg): Json<ConnectorConfig>,
+) -> impl IntoResponse {
+    if let Err(err) = encrypt_connector_secrets(&state.broker.security.vault, &mut cfg) {
+        return err;
+    }
+    let name = cfg.name.clone();
+    let kind = cfg.kind.as_str().to_string();
+    match state.broker.bridges.resources().create_connector(cfg) {
+        Ok(view) => {
+            state.record_audit("connector.create", &name, "ok", json!({ "kind": kind }));
+            (StatusCode::CREATED, Json(connector_view_json(&view)))
+        }
+        Err(err) => map_bridge_error(err),
+    }
+}
+
+/// Retrieve a single connector by name (`GET /api/v5/connectors/{name}`).
+pub async fn get_connector(
+    State(state): State<Arc<MgmtState>>,
+    Path(name): Path<String>,
+) -> impl IntoResponse {
+    let name = percent_decode(&name);
+    match state.broker.bridges.resources().get_connector(&name) {
+        Some(view) => (StatusCode::OK, Json(connector_view_json(&view))),
+        None => api_error(
+            StatusCode::NOT_FOUND,
+            "NOT_FOUND",
+            format!("Connector '{}' not found", name),
+        ),
+    }
+}
+
+/// Update an existing connector (`PUT /api/v5/connectors/{name}`).
+pub async fn update_connector(
+    State(state): State<Arc<MgmtState>>,
+    Path(name): Path<String>,
+    Json(req): Json<UpdateConnectorReq>,
+) -> impl IntoResponse {
+    let name = percent_decode(&name);
+    let resources = state.broker.bridges.resources();
+    let Some(existing) = resources.get_connector(&name) else {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            "NOT_FOUND",
+            format!("Connector '{}' not found", name),
+        );
+    };
+
+    if req.kind.is_none()
+        && req.config.is_none()
+        && req.oauth2.is_none()
+        && req.description.is_none()
+    {
+        if let Some(enabled) = req.enabled {
+            return match resources.set_connector_enabled(&name, enabled) {
+                Ok(view) => {
+                    state.record_audit(
+                        "connector.update",
+                        &name,
+                        "ok",
+                        json!({ "enabled": enabled }),
+                    );
+                    (StatusCode::OK, Json(connector_view_json(&view)))
+                }
+                Err(err) => map_bridge_error(err),
+            };
+        }
+    }
+
+    let mut next = ConnectorConfig {
+        name: name.clone(),
+        kind: req.kind.unwrap_or(existing.kind),
+        enabled: req.enabled.unwrap_or(existing.enabled),
+        config: req.config.unwrap_or(existing.config),
+        oauth2: req.oauth2,
+        description: req.description.unwrap_or(existing.description),
+    };
+    if let Err(err) = encrypt_connector_secrets(&state.broker.security.vault, &mut next) {
+        return err;
+    }
+    match resources.update_connector(&name, next) {
+        Ok(view) => {
+            state.record_audit("connector.update", &name, "ok", json!({}));
+            (StatusCode::OK, Json(connector_view_json(&view)))
+        }
+        Err(err) => map_bridge_error(err),
+    }
+}
+
+/// Delete a connector (`DELETE /api/v5/connectors/{name}?force=false|true`).
+pub async fn delete_connector(
+    State(state): State<Arc<MgmtState>>,
+    Path(name): Path<String>,
+    Query(q): Query<DeleteConnectorQuery>,
+) -> impl IntoResponse {
+    let name = percent_decode(&name);
+    match state
+        .broker
+        .bridges
+        .resources()
+        .delete_connector(&name, q.force)
+    {
+        Ok(true) => {
+            state.record_audit("connector.delete", &name, "ok", json!({ "force": q.force }));
+            (StatusCode::NO_CONTENT, Json(json!({})))
+        }
+        Ok(false) => api_error(
+            StatusCode::NOT_FOUND,
+            "NOT_FOUND",
+            format!("Connector '{}' not found", name),
+        ),
+        Err(err) => map_bridge_error(err),
+    }
+}
+
+/// Run a live connectivity and OAuth 2.0 health probe (`POST /api/v5/connectors/{name}/probe`).
+pub async fn probe_connector(
+    State(state): State<Arc<MgmtState>>,
+    Path(name): Path<String>,
+) -> impl IntoResponse {
+    let name = percent_decode(&name);
+    match state
+        .broker
+        .bridges
+        .resources()
+        .probe_connector(&name)
+        .await
+    {
+        Ok(res) => {
+            state.record_audit(
+                "connector.probe",
+                &name,
+                if res.ok { "ok" } else { "error" },
+                json!({ "status": res.status, "latency_ms": res.latency_ms }),
+            );
+            (StatusCode::OK, Json(json!(res)))
+        }
+        Err(err) => map_bridge_error(err),
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Actions (Outbound Sinks)
+// ----------------------------------------------------------------------------
+
+/// List all registered outbound actions (`GET /api/v5/actions`).
+pub async fn list_actions(
+    State(state): State<Arc<MgmtState>>,
+    Query(p): Query<PaginationQuery>,
+) -> Json<Value> {
+    Json(paginated_json(
+        state.broker.bridges.resources().list_actions(),
+        p.page,
+        p.limit,
+    ))
+}
+
+/// Create an outbound action bound to a connector (`POST /api/v5/actions`).
+pub async fn create_action(
+    State(state): State<Arc<MgmtState>>,
+    Json(cfg): Json<ActionConfig>,
+) -> impl IntoResponse {
+    let name = cfg.name.clone();
+    let connector = cfg.connector.clone();
+    match state.broker.bridges.resources().create_action(cfg) {
+        Ok(view) => {
+            state.record_audit(
+                "action.create",
+                &name,
+                "ok",
+                json!({ "connector": connector }),
+            );
+            (StatusCode::CREATED, Json(json!(view)))
+        }
+        Err(err) => map_bridge_error(err),
+    }
+}
+
+/// Retrieve a single outbound action (`GET /api/v5/actions/{name}`).
+pub async fn get_action(
+    State(state): State<Arc<MgmtState>>,
+    Path(name): Path<String>,
+) -> impl IntoResponse {
+    let name = percent_decode(&name);
+    match state.broker.bridges.resources().get_action(&name) {
+        Some(view) => (StatusCode::OK, Json(json!(view))),
+        None => api_error(
+            StatusCode::NOT_FOUND,
+            "NOT_FOUND",
+            format!("Action '{}' not found", name),
+        ),
+    }
+}
+
+/// Update an existing outbound action (`PUT /api/v5/actions/{name}`).
+pub async fn update_action(
+    State(state): State<Arc<MgmtState>>,
+    Path(name): Path<String>,
+    Json(req): Json<UpdateActionReq>,
+) -> impl IntoResponse {
+    let name = percent_decode(&name);
+    let resources = state.broker.bridges.resources();
+    let Some(existing) = resources.get_action(&name) else {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            "NOT_FOUND",
+            format!("Action '{}' not found", name),
+        );
+    };
+    let next = ActionConfig {
+        name: name.clone(),
+        connector: req.connector.unwrap_or(existing.connector),
+        enabled: req.enabled.unwrap_or(existing.enabled),
+        parameters: req.parameters.unwrap_or(existing.parameters),
+        topics: req.topics.unwrap_or(existing.topics),
+        description: req.description.unwrap_or(existing.description),
+    };
+    match resources.update_action(&name, next) {
+        Ok(view) => {
+            state.record_audit("action.update", &name, "ok", json!({}));
+            (StatusCode::OK, Json(json!(view)))
+        }
+        Err(err) => map_bridge_error(err),
+    }
+}
+
+/// Delete an outbound action (`DELETE /api/v5/actions/{name}`).
+pub async fn delete_action(
+    State(state): State<Arc<MgmtState>>,
+    Path(name): Path<String>,
+) -> impl IntoResponse {
+    let name = percent_decode(&name);
+    if state.broker.bridges.resources().delete_action(&name) {
+        state.record_audit("action.delete", &name, "ok", json!({}));
+        (StatusCode::NO_CONTENT, Json(json!({})))
+    } else {
+        api_error(
+            StatusCode::NOT_FOUND,
+            "NOT_FOUND",
+            format!("Action '{}' not found", name),
+        )
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Sources (Inbound Ingress)
+// ----------------------------------------------------------------------------
+
+/// List all registered inbound sources (`GET /api/v5/sources`).
+pub async fn list_sources(
+    State(state): State<Arc<MgmtState>>,
+    Query(p): Query<PaginationQuery>,
+) -> Json<Value> {
+    Json(paginated_json(
+        state.broker.bridges.resources().list_sources(),
+        p.page,
+        p.limit,
+    ))
+}
+
+/// Create an inbound source bound to an ingress-capable connector (`POST /api/v5/sources`).
+pub async fn create_source(
+    State(state): State<Arc<MgmtState>>,
+    Json(cfg): Json<SourceConfig>,
+) -> impl IntoResponse {
+    let name = cfg.name.clone();
+    let connector = cfg.connector.clone();
+    match state.broker.bridges.resources().create_source(cfg) {
+        Ok(view) => {
+            state.record_audit(
+                "source.create",
+                &name,
+                "ok",
+                json!({ "connector": connector }),
+            );
+            (StatusCode::CREATED, Json(json!(view)))
+        }
+        Err(err) => map_bridge_error(err),
+    }
+}
+
+/// Retrieve a single inbound source (`GET /api/v5/sources/{name}`).
+pub async fn get_source(
+    State(state): State<Arc<MgmtState>>,
+    Path(name): Path<String>,
+) -> impl IntoResponse {
+    let name = percent_decode(&name);
+    match state.broker.bridges.resources().get_source(&name) {
+        Some(view) => (StatusCode::OK, Json(json!(view))),
+        None => api_error(
+            StatusCode::NOT_FOUND,
+            "NOT_FOUND",
+            format!("Source '{}' not found", name),
+        ),
+    }
+}
+
+/// Update an existing inbound source (`PUT /api/v5/sources/{name}`).
+pub async fn update_source(
+    State(state): State<Arc<MgmtState>>,
+    Path(name): Path<String>,
+    Json(req): Json<UpdateSourceReq>,
+) -> impl IntoResponse {
+    let name = percent_decode(&name);
+    let resources = state.broker.bridges.resources();
+    let Some(existing) = resources.get_source(&name) else {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            "NOT_FOUND",
+            format!("Source '{}' not found", name),
+        );
+    };
+    let next = SourceConfig {
+        name: name.clone(),
+        connector: req.connector.unwrap_or(existing.connector),
+        enabled: req.enabled.unwrap_or(existing.enabled),
+        parameters: req.parameters.unwrap_or(existing.parameters),
+        description: req.description.unwrap_or(existing.description),
+    };
+    match resources.update_source(&name, next) {
+        Ok(view) => {
+            state.record_audit("source.update", &name, "ok", json!({}));
+            (StatusCode::OK, Json(json!(view)))
+        }
+        Err(err) => map_bridge_error(err),
+    }
+}
+
+/// Delete an inbound source (`DELETE /api/v5/sources/{name}`).
+pub async fn delete_source(
+    State(state): State<Arc<MgmtState>>,
+    Path(name): Path<String>,
+) -> impl IntoResponse {
+    let name = percent_decode(&name);
+    if state.broker.bridges.resources().delete_source(&name) {
+        state.record_audit("source.delete", &name, "ok", json!({}));
+        (StatusCode::NO_CONTENT, Json(json!({})))
+    } else {
+        api_error(
+            StatusCode::NOT_FOUND,
+            "NOT_FOUND",
+            format!("Source '{}' not found", name),
+        )
+    }
+}

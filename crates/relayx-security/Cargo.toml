@@ -1,0 +1,50 @@
+[package]
+name = "relayx-security"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+base64.workspace = true
+dashmap.workspace = true
+der.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+hmac.workspace = true
+ipnet.workspace = true
+ldap3.workspace = true
+mongodb.workspace = true
+mysql_async.workspace = true
+parking_lot.workspace = true
+redis.workspace = true
+regex-automata.workspace = true
+reqwest.workspace = true
+ring.workspace = true
+relayx-common = { workspace = true, features = ["tls", "http"] }
+relayx-proto = { path = "../relayx-proto" }
+relayx-storage = { path = "../relayx-storage" }
+rustls.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-postgres.workspace = true
+tokio-postgres-rustls.workspace = true
+tracing.workspace = true
+x509-cert.workspace = true
+x509-ocsp.workspace = true
+x509-parser.workspace = true
+
+[dev-dependencies]
+bytes.workspace = true
+md-5.workspace = true
+rcgen.workspace = true
+sha1.workspace = true
+tokio-rustls.workspace = true
