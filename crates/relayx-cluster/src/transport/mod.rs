@@ -16,9 +16,46 @@ use crate::route_table::fnv1a_hash;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::Notify;
+
+const MAX_FRAME_BYTES: usize = crate::engine::MAX_CLUSTER_FRAME_SIZE;
+const MAX_BATCH_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SHARED_ITEMS: usize = 4096;
+const MAX_SHARED_BYTES: usize = 32 * 1024 * 1024;
+// bincode fixed-width discriminant and vector length, plus shard and sequence for reliable frames.
+const QOS0_HEADER: usize = 4 + 8;
+const RELIABLE_HEADER: usize = QOS0_HEADER + 2 + 8;
+
+// Account for every serialized field without walking multi-MiB byte vectors on the hot path.
+// The wire-size regression test compares this calculation to the actual bincode encoding.
+fn message_bytes(msg: &ForwardedMessage) -> usize {
+    let string = |s: &String| 8 + s.len();
+    string(&msg.topic) + 8 + msg.payload.len() + 2 + string(&msg.sender_node)
+        + 5 // Option tags
+        + msg.sender_client_id.as_ref().map_or(0, string)
+        + msg.message_expiry_interval.map_or(0, |_| 4)
+        + msg.content_type.as_ref().map_or(0, string)
+        + msg.response_topic.as_ref().map_or(0, string)
+        + msg.correlation_data.as_ref().map_or(0, |b| 8 + b.len())
+        + 8 + msg.user_properties.iter().map(|(k,v)| string(k) + string(v)).sum::<usize>()
+}
+
+fn batch_len<'a>(
+    msgs: impl Iterator<Item = &'a ForwardedMessage>,
+    limit: usize,
+    header: usize,
+) -> usize {
+    let mut bytes = header;
+    msgs.take(limit)
+        .take_while(|m| {
+            let first = bytes == header;
+            bytes += message_bytes(m);
+            bytes <= MAX_BATCH_BYTES || (first && bytes <= MAX_FRAME_BYTES)
+        })
+        .count()
+}
 
 /// Default number of parallel topic-hashed TCP/mTLS data channels per remote peer.
 pub const DEFAULT_DATA_CHANNELS: usize = 4;
@@ -59,6 +96,8 @@ impl Default for TransportConfig {
 /// Atomic transport observability counters shared across the cluster engine.
 #[derive(Debug, Default)]
 pub struct TransportMetrics {
+    /// Shared forwards rejected by the bounded per-peer queue.
+    pub shared_dropped: AtomicU64,
     /// Total QoS 0 messages enqueued for cross-node forwarding.
     pub qos0_enqueued: AtomicU64,
     /// Total QoS 0 messages shed due to per-shard queue saturation.
@@ -80,6 +119,9 @@ pub struct TransportMetrics {
 /// Serializable point-in-time snapshot of [`TransportMetrics`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TransportMetricsView {
+    /// Shared forwards rejected by the bounded per-peer queue.
+    #[serde(default)]
+    pub shared_dropped: u64,
     /// Total QoS 0 messages enqueued for forwarding.
     pub qos0_enqueued: u64,
     /// Total QoS 0 messages dropped on overflow.
@@ -104,6 +146,7 @@ impl TransportMetrics {
     /// Capture a point-in-time [`TransportMetricsView`] including `active_data_channels`.
     pub fn snapshot(&self, active_data_channels: usize) -> TransportMetricsView {
         TransportMetricsView {
+            shared_dropped: self.shared_dropped.load(Ordering::Relaxed),
             qos0_enqueued: self.qos0_enqueued.load(Ordering::Relaxed),
             qos0_dropped: self.qos0_dropped.load(Ordering::Relaxed),
             qos12_enqueued: self.qos12_enqueued.load(Ordering::Relaxed),
@@ -180,7 +223,8 @@ pub struct DataChannelShard {
     credit_notify: Notify,
     writer_gen: AtomicU64,
     stream_attached: AtomicBool,
-    last_recv_reliable_seq: AtomicU64,
+    last_recv_reliable_seq: Mutex<u64>,
+    writer_changed: Notify,
     closed: AtomicBool,
 }
 
@@ -198,7 +242,8 @@ impl DataChannelShard {
             credit_notify: Notify::new(),
             writer_gen: AtomicU64::new(0),
             stream_attached: AtomicBool::new(false),
-            last_recv_reliable_seq: AtomicU64::new(0),
+            last_recv_reliable_seq: Mutex::new(0),
+            writer_changed: Notify::new(),
             closed: AtomicBool::new(false),
         }
     }
@@ -215,10 +260,33 @@ impl DataChannelShard {
 
     /// Claim ownership of the writer loop for this shard, returning a new generation token.
     pub fn claim_writer_generation(&self) -> u64 {
+        // Fence delivery and popping together. The old socket need not exit first.
+        let _inbound = self.last_recv_reliable_seq.lock();
+        let mut st = self.reliable.lock();
+        self.requeue_locked(&mut st);
         let gen = self.writer_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        self.mark_stream_attached(!self.closed.load(Ordering::Acquire));
+        self.writer_changed.notify_waiters();
         self.work_notify.notify_waiters();
         self.credit_notify.notify_waiters();
         gen
+    }
+
+    pub(crate) async fn writer_cancelled(&self, gen: u64) {
+        let changed = self.writer_changed.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        if self.is_current_writer(gen) {
+            changed.await;
+        }
+    }
+
+    pub(crate) fn release_writer(&self, gen: u64) {
+        let mut st = self.reliable.lock();
+        if self.is_current_writer(gen) {
+            self.mark_stream_attached(false);
+            self.requeue_locked(&mut st);
+        }
     }
 
     /// Return `true` if `gen` still matches the active writer generation and the shard is open.
@@ -230,16 +298,32 @@ impl DataChannelShard {
     /// Permanently close this shard and wake all waiting producers and writers.
     pub fn close(&self) {
         self.closed.store(true, Ordering::Release);
+        self.writer_changed.notify_waiters();
         self.stream_attached.store(false, Ordering::Release);
         self.work_notify.notify_waiters();
         self.space_notify.notify_waiters();
         self.credit_notify.notify_waiters();
     }
 
+    fn fits_frame(&self, msg: &ForwardedMessage) -> bool {
+        let (header, drops) = if msg.qos == 0 {
+            (QOS0_HEADER, &self.metrics.qos0_dropped)
+        } else {
+            (RELIABLE_HEADER, &self.metrics.qos12_overflow_dropped)
+        };
+        let bytes = header + message_bytes(msg);
+        if bytes <= MAX_FRAME_BYTES {
+            return true;
+        }
+        drops.fetch_add(1, Ordering::Relaxed);
+        tracing::warn!(bytes, qos = msg.qos, "Dropping oversized cluster publish");
+        false
+    }
+
     /// Synchronous enqueue used on the broker hot publish path.
     /// Never drops QoS 1/2 messages while below `qos12_max_buffer`.
     pub fn enqueue_sync(&self, msg: ForwardedMessage) -> EnqueueOutcome {
-        if self.closed.load(Ordering::Acquire) {
+        if self.closed.load(Ordering::Acquire) || !self.fits_frame(&msg) {
             return EnqueueOutcome::Dropped;
         }
         if msg.qos == 0 {
@@ -270,6 +354,9 @@ impl DataChannelShard {
     pub async fn enqueue_async(&self, msg: ForwardedMessage) -> EnqueueOutcome {
         if msg.qos == 0 {
             return self.enqueue_sync(msg);
+        }
+        if !self.fits_frame(&msg) {
+            return EnqueueOutcome::Dropped;
         }
         let high = self.config.qos12_high_watermark.max(1);
         loop {
@@ -312,11 +399,19 @@ impl DataChannelShard {
 
     /// Record cumulative `ForwardBatchAck` from remote receiver, freeing wire window credits.
     pub fn on_reliable_ack(&self, ack_seq: u64) {
+        self.ack_for_writer(None, ack_seq);
+    }
+
+    pub(crate) fn ack_for_writer(&self, gen: Option<u64>, ack_seq: u64) {
         let (freed_msgs, below_high) = {
             let mut st = self.reliable.lock();
-            if ack_seq > st.last_acked_seq {
-                st.last_acked_seq = ack_seq;
+            if gen.is_some_and(|g| !self.is_current_writer(g))
+                || ack_seq <= st.last_acked_seq
+                || st.in_flight.back().is_none_or(|last| ack_seq > last.seq)
+            {
+                return;
             }
+            st.last_acked_seq = ack_seq;
             let mut freed = 0usize;
             while st.in_flight.front().is_some_and(|f| f.seq <= ack_seq) {
                 if let Some(done) = st.in_flight.pop_front() {
@@ -343,13 +438,17 @@ impl DataChannelShard {
     /// Requeue all unacknowledged in-flight batches for idempotent retransmission after stream drop.
     pub fn requeue_inflight_for_retransmit(&self) {
         let mut st = self.reliable.lock();
+        self.requeue_locked(&mut st);
+    }
+
+    fn requeue_locked(&self, st: &mut ReliableState) {
+        // The in-flight prefix precedes all untransmitted retries. Move it back as a prefix.
         let mut requeued_msgs = 0u64;
         while let Some(batch) = st.in_flight.pop_back() {
             requeued_msgs += batch.msgs.len() as u64;
             st.retransmit.push_front(batch);
         }
         st.in_flight_msgs = 0;
-        drop(st);
         if requeued_msgs > 0 {
             self.metrics
                 .qos12_retransmitted
@@ -359,23 +458,29 @@ impl DataChannelShard {
         }
     }
 
-    /// Receiver-side idempotent sequence filter: returns `true` iff `seq` is new and should be dispatched.
+    /// Accept only the next contiguous sequence, rejecting duplicates and gaps.
     pub fn accept_inbound_reliable_seq(&self, seq: u64) -> bool {
-        let mut cur = self.last_recv_reliable_seq.load(Ordering::Acquire);
-        loop {
-            if seq <= cur {
-                return false;
-            }
-            match self.last_recv_reliable_seq.compare_exchange_weak(
-                cur,
-                seq,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return true,
-                Err(actual) => cur = actual,
-            }
+        let mut accepted = false;
+        self.deliver_reliable(None, seq, || accepted = true);
+        accepted
+    }
+
+    /// Serialize delivery across old and new readers. ACK only after dispatch completes.
+    pub(crate) fn deliver_reliable(
+        &self,
+        gen: Option<u64>,
+        seq: u64,
+        deliver: impl FnOnce(),
+    ) -> Option<u64> {
+        let mut last = self.last_recv_reliable_seq.lock();
+        if gen.is_some_and(|g| !self.is_current_writer(g)) {
+            return None;
         }
+        if last.checked_add(1) == Some(seq) {
+            deliver();
+            *last = seq;
+        }
+        Some(*last)
     }
 
     /// Pop the next ready outbound frame (`ForwardReliableBatch` prioritized when credits available,
@@ -393,23 +498,29 @@ impl DataChannelShard {
             work_notified.as_mut().enable();
             credit_notified.as_mut().enable();
 
-            if !self.is_current_writer(writer_gen) {
-                return None;
-            }
-
-            let (reliable_frame, blocked_on_window, wake_producers) =
-                self.try_pop_reliable_frame(batch_max, window_max, high);
+            let (frame, blocked_on_window, wake_producers) = {
+                let mut st = self.reliable.lock();
+                if !self.is_current_writer(writer_gen) {
+                    return None;
+                }
+                let (reliable, blocked, wake) =
+                    self.try_pop_reliable_frame(&mut st, batch_max, window_max, high);
+                if reliable.is_some() {
+                    self.metrics
+                        .qos12_sent_batches
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                (
+                    reliable.or_else(|| self.try_pop_qos0_frame(batch_max)),
+                    blocked,
+                    wake,
+                )
+            };
             if wake_producers {
                 self.space_notify.notify_waiters();
             }
-            if let Some(frame) = reliable_frame {
-                self.metrics
-                    .qos12_sent_batches
-                    .fetch_add(1, Ordering::Relaxed);
-                return Some(frame);
-            }
-            if let Some(frame) = self.try_pop_qos0_frame(batch_max) {
-                return Some(frame);
+            if frame.is_some() {
+                return frame;
             }
 
             if blocked_on_window {
@@ -442,17 +553,47 @@ impl DataChannelShard {
         EnqueueOutcome::Enqueued
     }
 
+    // Normally the retained batch already fits. If an oversized batch could not have
+    // been written, split it before retry and shift the unsent suffix as a unit.
+    fn split_oversized_retry(&self, st: &mut ReliableState, batch_max: usize) {
+        let Some(head) = st.retransmit.front_mut() else {
+            return;
+        };
+        head.msgs.retain(|m| self.fits_frame(m));
+        let take = batch_len(head.msgs.iter(), batch_max, RELIABLE_HEADER);
+        if take < head.msgs.len() {
+            let tail = InFlightBatch {
+                seq: head.seq + 1,
+                msgs: head.msgs.split_off(take),
+            };
+            for batch in st.retransmit.iter_mut().skip(1) {
+                batch.seq += 1;
+            }
+            st.next_seq += 1;
+            st.retransmit.insert(1, tail);
+        }
+    }
+
     fn try_pop_reliable_frame(
         &self,
+        st: &mut ReliableState,
         batch_max: usize,
         window_max: usize,
         high: usize,
     ) -> (Option<ClusterFrame>, bool, bool) {
-        let mut st = self.reliable.lock();
         if st.retransmit.is_empty() && st.pending.is_empty() {
             return (None, false, false);
         }
         if st.in_flight_msgs >= window_max {
+            return (None, true, false);
+        }
+        self.split_oversized_retry(st, batch_max);
+        if st.in_flight_msgs != 0
+            && st
+                .retransmit
+                .front()
+                .is_some_and(|b| b.msgs.len() > window_max - st.in_flight_msgs)
+        {
             return (None, true, false);
         }
         if let Some(re_batch) = st.retransmit.pop_front() {
@@ -467,13 +608,8 @@ impl DataChannelShard {
         }
 
         let allowance = (window_max - st.in_flight_msgs).min(batch_max).max(1);
-        let take = st.pending.len().min(allowance);
-        let mut msgs = Vec::with_capacity(take);
-        for _ in 0..take {
-            if let Some(m) = st.pending.pop_front() {
-                msgs.push(m);
-            }
-        }
+        let take = batch_len(st.pending.iter(), allowance, RELIABLE_HEADER);
+        let msgs: Vec<_> = st.pending.drain(..take).collect();
         let seq = st.next_seq;
         st.next_seq += 1;
         st.in_flight_msgs += msgs.len();
@@ -495,21 +631,24 @@ impl DataChannelShard {
         if q.is_empty() {
             return None;
         }
-        let take = q.len().min(batch_max);
-        let mut msgs = Vec::with_capacity(take);
-        for _ in 0..take {
-            if let Some(m) = q.pop_front() {
-                msgs.push(m);
-            }
-        }
-        Some(ClusterFrame::ForwardBatch(msgs))
+        let take = batch_len(q.iter(), batch_max, QOS0_HEADER);
+        Some(ClusterFrame::ForwardBatch(q.drain(..take).collect()))
     }
+}
+
+#[derive(Default)]
+struct SharedQueue {
+    frames: VecDeque<(ClusterFrame, usize)>,
+    bytes: usize,
+    closed: bool,
 }
 
 /// Sharded multi-channel pool for a single remote peer (default `4` topic-hashed shards).
 pub struct ShardedPeerPool {
     shards: Vec<Arc<DataChannelShard>>,
-    active_streams: AtomicUsize,
+    shared: Mutex<SharedQueue>,
+    shared_ready: Notify,
+    metrics: Arc<TransportMetrics>,
 }
 
 impl ShardedPeerPool {
@@ -526,7 +665,9 @@ impl ShardedPeerPool {
         }
         Self {
             shards,
-            active_streams: AtomicUsize::new(0),
+            shared: Mutex::default(),
+            shared_ready: Notify::new(),
+            metrics,
         }
     }
 
@@ -567,21 +708,56 @@ impl ShardedPeerPool {
         }
     }
 
-    /// Track stream attachment transitions for `channel_id` and maintain `active_stream_count()`.
-    pub fn mark_stream_state(&self, channel_id: u16, attached: bool) {
-        if let Some(s) = self.shards.get(channel_id as usize) {
-            let prev = s.stream_attached.swap(attached, Ordering::AcqRel);
-            if !prev && attached {
-                self.active_streams.fetch_add(1, Ordering::Release);
-            } else if prev && !attached {
-                self.active_streams.fetch_sub(1, Ordering::Release);
+    /// Enqueue all shared forwards on one bounded FIFO, including when control traffic is idle.
+    pub fn enqueue_shared(&self, frame: ClusterFrame) -> EnqueueOutcome {
+        let ClusterFrame::SharedForward { group, filter, msg } = &frame else {
+            return EnqueueOutcome::Dropped;
+        };
+        let bytes = 4 + 8 + group.len() + 8 + filter.len() + message_bytes(msg);
+        let mut q = self.shared.lock();
+        if q.closed || q.frames.len() >= MAX_SHARED_ITEMS || bytes > MAX_SHARED_BYTES - q.bytes {
+            self.metrics.shared_dropped.fetch_add(1, Ordering::Relaxed);
+            return EnqueueOutcome::Dropped;
+        }
+        q.bytes += bytes;
+        q.frames.push_back((frame, bytes));
+        drop(q);
+        self.shared_ready.notify_one();
+        EnqueueOutcome::Enqueued
+    }
+
+    pub(crate) async fn next_shared(&self) -> Option<ClusterFrame> {
+        loop {
+            let ready = self.shared_ready.notified();
+            tokio::pin!(ready);
+            ready.as_mut().enable();
+            {
+                let mut q = self.shared.lock();
+                if q.closed {
+                    return None;
+                }
+                if let Some((frame, bytes)) = q.frames.pop_front() {
+                    q.bytes -= bytes;
+                    return Some(frame);
+                }
             }
+            ready.await;
+        }
+    }
+
+    /// Set stream attachment for a specific shard.
+    pub fn mark_stream_state(&self, channel_id: u16, attached: bool) {
+        if let Some(s) = self.shard(channel_id as usize) {
+            s.mark_stream_attached(attached);
         }
     }
 
     /// Return the count of currently attached secondary data-channel streams.
     pub fn active_stream_count(&self) -> usize {
-        self.active_streams.load(Ordering::Acquire)
+        self.shards
+            .iter()
+            .filter(|s| s.is_stream_attached())
+            .count()
     }
 
     /// Return `true` if any shard in this pool is currently backpressured.
@@ -594,6 +770,10 @@ impl ShardedPeerPool {
         for s in &self.shards {
             s.close();
         }
-        self.active_streams.store(0, Ordering::Release);
+        *self.shared.lock() = SharedQueue {
+            closed: true,
+            ..Default::default()
+        };
+        self.shared_ready.notify_waiters();
     }
 }

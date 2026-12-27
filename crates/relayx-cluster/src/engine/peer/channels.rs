@@ -5,7 +5,7 @@ use crate::bpapi::PeerNegotiation;
 use crate::engine::{ClusterEngine, PeerLink};
 use crate::protocol::{ClusterFrame, NodeInfo, NodeStatsSummary};
 use crate::tls::{ClusterReadHalf, ClusterStream, ClusterWriteHalf};
-use crate::transport::{DataChannelShard, ShardedPeerPool};
+use crate::transport::ShardedPeerPool;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -159,21 +159,18 @@ impl ClusterEngine {
         let eng_w = Arc::clone(self);
         let rid_w = remote_id.to_string();
         let mut close_w = close_rx.clone();
+        let pool = Arc::clone(&link.pool);
         tokio::spawn(async move {
             loop {
+                let frame = tokio::select! {
+                    _ = close_w.changed() => break,
+                    control = ctrl_rx.recv() => control,
+                    shared = pool.next_shared() => shared,
+                };
+                let Some(frame) = frame else { break };
                 tokio::select! {
-                    biased;
-                    _ = close_w.changed() => {
-                        if *close_w.borrow() {
-                            break;
-                        }
-                    }
-                    maybe_frame = ctrl_rx.recv() => {
-                        let Some(frame) = maybe_frame else { break; };
-                        if write_frame(&mut wr, &frame).await.is_err() {
-                            break;
-                        }
-                    }
+                    _ = close_w.changed() => break,
+                    result = write_frame(&mut wr, &frame) => if result.is_err() { break; },
                 }
             }
             eng_w.handle_peer_disconnect(&rid_w, link_id);
@@ -297,65 +294,65 @@ impl ClusterEngine {
         };
 
         let (mut rd, mut wr) = stream.into_split();
-        let (ack_tx, mut ack_rx) = mpsc::unbounded_channel::<ClusterFrame>();
+        // A cumulative ACK supersedes older ACKs, even while the socket is stalled.
+        let (ack_tx, mut ack_rx) = watch::channel((0u64, 0u32));
         let writer_gen = shard.claim_writer_generation();
-        let mut close_r = link.close_tx.subscribe();
-        link.pool.mark_stream_state(channel_id, true);
+        let mut close = link.close_tx.subscribe();
+        let engine = Arc::clone(self);
+        let link = Arc::clone(link);
+        let remote_id = remote_id.to_string();
 
-        let link_w = Arc::clone(link);
-        let shard_w: Arc<DataChannelShard> = Arc::clone(&shard);
         tokio::spawn(async move {
-            while shard_w.is_current_writer(writer_gen) {
-                tokio::select! {
-                    biased;
-                    maybe_ack = ack_rx.recv() => {
-                        let Some(ack_frame) = maybe_ack else { break; };
-                        if write_frame(&mut wr, &ack_frame).await.is_err() {
-                            break;
+            // Keep reads and writes as independent futures. Cancel both halves together:
+            // a partial frame must never be resumed on an obsolete generation.
+            let writer = async {
+                loop {
+                    let frame = tokio::select! {
+                        biased;
+                        res = ack_rx.changed() => {
+                            if res.is_err() { break; }
+                            let (ack_seq, window_credits) = *ack_rx.borrow_and_update();
+                            ClusterFrame::ForwardBatchAck { channel_id, ack_seq, window_credits }
                         }
-                    }
-                    maybe_frame = shard_w.next_outbound_frame(writer_gen) => {
-                        let Some(frame) = maybe_frame else { break; };
-                        if write_frame(&mut wr, &frame).await.is_err() {
-                            break;
+                        frame = shard.next_outbound_frame(writer_gen) => {
+                            let Some(frame) = frame else { break; };
+                            frame
                         }
+                    };
+                    if write_frame(&mut wr, &frame).await.is_err() {
+                        break;
                     }
                 }
+            };
+            let reader = async {
+                while let Ok(frame) = read_frame(&mut rd).await {
+                    if !shard.is_current_writer(writer_gen) {
+                        break;
+                    }
+                    *link.last_seen.lock() = Instant::now();
+                    if !engine
+                        .dispatch_data_channel_frame(
+                            &remote_id,
+                            &link,
+                            (channel_id, writer_gen),
+                            &ack_tx,
+                            frame,
+                        )
+                        .await
+                    {
+                        break;
+                    }
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = close.changed() => {}
+                _ = shard.writer_cancelled(writer_gen) => {}
+                _ = reader => {}
+                _ = writer => {}
             }
-            if shard_w.is_current_writer(writer_gen) {
-                link_w.pool.mark_stream_state(channel_id, false);
-                shard_w.requeue_inflight_for_retransmit();
-            }
+            shard.release_writer(writer_gen);
             let _ = done_tx.send(());
-        });
-
-        let eng_r = Arc::clone(self);
-        let link_r = Arc::clone(link);
-        let shard_r = Arc::clone(&shard);
-        let rid_r = remote_id.to_string();
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = close_r.changed() => {
-                        if *close_r.borrow() {
-                            break;
-                        }
-                    }
-                    res = read_frame(&mut rd) => {
-                        match res {
-                            Ok(frame) => {
-                                *link_r.last_seen.lock() = Instant::now();
-                                eng_r
-                                    .dispatch_data_channel_frame(&rid_r, &link_r, &shard_r, &ack_tx, frame)
-                                    .await;
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                }
-            }
-            drop(ack_tx);
         });
 
         done_rx
@@ -365,10 +362,13 @@ impl ClusterEngine {
         self: &Arc<Self>,
         remote_id: &str,
         link: &Arc<PeerLink>,
-        shard: &Arc<DataChannelShard>,
-        ack_tx: &mpsc::UnboundedSender<ClusterFrame>,
+        (channel_id, gen): (u16, u64),
+        ack_tx: &watch::Sender<(u64, u32)>,
         frame: ClusterFrame,
-    ) {
+    ) -> bool {
+        let Some(shard) = link.pool.shard(channel_id as usize) else {
+            return false;
+        };
         match frame {
             ClusterFrame::ForwardBatch(msgs) => {
                 if let Some(cb) = self.get_callbacks() {
@@ -382,25 +382,35 @@ impl ClusterEngine {
                 seq,
                 msgs,
             } => {
+                if ch != channel_id {
+                    return false;
+                }
                 let count = msgs.len() as u32;
-                if shard.accept_inbound_reliable_seq(seq) {
+                let Some(ack_seq) = shard.deliver_reliable(Some(gen), seq, || {
                     if let Some(cb) = self.get_callbacks() {
                         for msg in msgs {
                             cb.on_remote_publish(msg);
                         }
                     }
+                }) else {
+                    return false;
+                };
+                // TCP is ordered. A gap means the sender must replay the missing prefix.
+                if ack_seq < seq {
+                    return false;
                 }
-                let _ = ack_tx.send(ClusterFrame::ForwardBatchAck {
-                    channel_id: ch,
-                    ack_seq: seq,
-                    window_credits: count,
-                });
+                ack_tx.send_replace((ack_seq, count));
             }
             ClusterFrame::ForwardBatchAck {
                 channel_id: ch,
                 ack_seq,
                 ..
-            } => link.pool.on_reliable_ack(ch, ack_seq),
+            } => {
+                if ch != channel_id {
+                    return false;
+                }
+                shard.ack_for_writer(Some(gen), ack_seq);
+            }
             ClusterFrame::SharedForward { group, filter, msg } => {
                 if let Some(cb) = self.get_callbacks() {
                     cb.on_remote_shared_publish(group, filter, msg);
@@ -408,5 +418,6 @@ impl ClusterEngine {
             }
             other => self.handle_peer_frame(remote_id, link, other).await,
         }
+        true
     }
 }

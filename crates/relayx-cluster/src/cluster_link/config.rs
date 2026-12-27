@@ -1,6 +1,6 @@
 //! Configuration, metrics, topic matching, and loop-prevention helpers for Multi-Cluster Links.
 //!
-//! Loop prevention uses two MQTT 5.0 `User-Property` headers carried across cluster hops:
+//! Loop prevention uses MQTT 5.0 `User-Property` headers carried across cluster hops:
 //! - [`ORIGIN_CLUSTER_PROP`]: the name of the cluster that originally published the message.
 //! - [`CLUSTER_HOPS_PROP`]: comma-separated list of cluster names that have already forwarded
 //!   the message (prevents both direct 2-cluster ping-pong and multi-cluster cycles `A->B->C->A`).
@@ -19,6 +19,9 @@ pub const ORIGIN_CLUSTER_PROP: &str = "x-emqx-origin-cluster";
 
 /// MQTT 5.0 User-Property carrying comma-separated visited cluster names for cycle prevention.
 pub const CLUSTER_HOPS_PROP: &str = "x-emqx-cluster-hops";
+
+/// Monotonic traversal count, including repeat visits through misconfigured aliases.
+pub const CLUSTER_HOP_COUNT_PROP: &str = "x-relayx-hop-count";
 
 /// Default maximum cluster hops allowed before a message is dropped as a loop.
 pub const DEFAULT_MAX_CLUSTER_HOPS: usize = 8;
@@ -49,6 +52,9 @@ fn default_max_buffer_messages() -> usize {
 pub struct ClusterLinkConfig {
     /// Unique link identifier (typically the remote cluster's logical name).
     pub name: String,
+    /// Logical remote cluster name for loop detection. Defaults to the link name.
+    #[serde(default)]
+    pub remote_cluster_name: Option<String>,
     /// Remote cluster MQTT 5.0 TCP/TLS endpoint (`host:port`).
     pub remote_addr: String,
     /// Topic filters or prefixes forwarded across this link (e.g. `"factory/#"` or `"telemetry/"`).
@@ -86,6 +92,7 @@ impl Default for ClusterLinkConfig {
     fn default() -> Self {
         Self {
             name: String::new(),
+            remote_cluster_name: None,
             remote_addr: String::new(),
             topics: Vec::new(),
             client_id: String::new(),
@@ -102,6 +109,10 @@ impl Default for ClusterLinkConfig {
 }
 
 impl ClusterLinkConfig {
+    pub(super) fn target_cluster(&self) -> &str {
+        self.remote_cluster_name.as_deref().unwrap_or(&self.name)
+    }
+
     /// Validate required fields before registering or starting a Cluster Link.
     pub fn validate(&self) -> Result<(), ClusterError> {
         if self.name.trim().is_empty() {
@@ -112,6 +123,11 @@ impl ClusterLinkConfig {
         if self.name.contains(',') {
             return Err(ClusterError::InvalidConfig(
                 "cluster link name cannot contain ','".to_string(),
+            ));
+        }
+        if self.target_cluster().trim().is_empty() || self.target_cluster().contains(',') {
+            return Err(ClusterError::InvalidConfig(
+                "invalid remote cluster name".into(),
             ));
         }
         if self.remote_addr.trim().is_empty() {
@@ -216,23 +232,30 @@ pub fn topic_matches_any(patterns: &[String], topic: &str) -> bool {
         .any(|pat| topic_matches_link_pattern(pat, topic))
 }
 
-/// Returns `true` if forwarding `msg` to `target_cluster` would create a routing loop.
-pub fn would_loop_to_target(msg: &ForwardedMessage, target_cluster: &str) -> bool {
-    let mut hop_count = 0usize;
-    for (k, v) in &msg.user_properties {
-        if k == ORIGIN_CLUSTER_PROP && v == target_cluster {
-            return true;
-        }
-        if k == CLUSTER_HOPS_PROP {
-            for hop in v.split(',').filter(|s| !s.is_empty()) {
-                hop_count += 1;
-                if hop == target_cluster {
-                    return true;
-                }
+// Use the larger count across legacy lists and explicit counters. Never let a
+// duplicate or malformed property reset a message's remaining traversal budget.
+fn hop_count(msg: &ForwardedMessage) -> usize {
+    let mut visited = 0;
+    let mut count = 0;
+    for (key, value) in &msg.user_properties {
+        match key.as_str() {
+            CLUSTER_HOPS_PROP => visited += value.split(',').filter(|s| !s.is_empty()).count(),
+            CLUSTER_HOP_COUNT_PROP => {
+                count = count.max(value.parse().unwrap_or(DEFAULT_MAX_CLUSTER_HOPS))
             }
+            _ => {}
         }
     }
-    hop_count >= DEFAULT_MAX_CLUSTER_HOPS
+    count.max(visited)
+}
+
+/// Returns `true` if forwarding `msg` to `target_cluster` would create a routing loop.
+pub fn would_loop_to_target(msg: &ForwardedMessage, target_cluster: &str) -> bool {
+    hop_count(msg) >= DEFAULT_MAX_CLUSTER_HOPS
+        || msg.user_properties.iter().any(|(k, v)| {
+            (k == ORIGIN_CLUSTER_PROP && v == target_cluster)
+                || (k == CLUSTER_HOPS_PROP && v.split(',').any(|hop| hop.trim() == target_cluster))
+        })
 }
 
 /// Returns `true` if an inbound message from a remote link originated from or already visited `local_cluster`.
@@ -242,6 +265,11 @@ pub fn is_inbound_loop(msg: &ForwardedMessage, local_cluster: &str) -> bool {
 
 /// Stamp `ORIGIN_CLUSTER_PROP` (if absent) and append `cluster_name` to `CLUSTER_HOPS_PROP`.
 pub fn stamp_cluster_hop(msg: &mut ForwardedMessage, cluster_name: &str) {
+    let count = hop_count(msg).saturating_add(1);
+    msg.user_properties
+        .retain(|(k, _)| k != CLUSTER_HOP_COUNT_PROP);
+    msg.user_properties
+        .push((CLUSTER_HOP_COUNT_PROP.into(), count.to_string()));
     let has_origin = msg
         .user_properties
         .iter()

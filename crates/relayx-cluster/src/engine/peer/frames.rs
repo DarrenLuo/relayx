@@ -94,21 +94,21 @@ impl ClusterEngine {
                 msgs,
             } => {
                 let count = msgs.len() as u32;
-                let accept = link
-                    .pool
-                    .shard(channel_id as usize)
-                    .map(|s| s.accept_inbound_reliable_seq(seq))
-                    .unwrap_or(true);
-                if accept {
+                let Some(shard) = link.pool.shard(channel_id as usize) else {
+                    return;
+                };
+                let Some(ack_seq) = shard.deliver_reliable(None, seq, || {
                     if let Some(cb) = self.get_callbacks() {
                         for msg in msgs {
                             cb.on_remote_publish(msg);
                         }
                     }
-                }
+                }) else {
+                    return;
+                };
                 let _ = link.ctrl_tx.try_send(ClusterFrame::ForwardBatchAck {
                     channel_id,
-                    ack_seq: seq,
+                    ack_seq,
                     window_credits: count,
                 });
             }

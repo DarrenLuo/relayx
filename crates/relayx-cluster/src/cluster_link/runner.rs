@@ -5,7 +5,7 @@
 //! - Performs MQTT 5.0 `CONNECT`/`CONNACK` (honoring `clean_start` and `session_expiry_interval`)
 //!   and `SUBSCRIBE` (`no_local = true`)
 //! - Drains buffered and live outbound messages in strict FIFO order from [`LinkSpillBuffer`]
-//!   with at-least-once pop-after-flush semantics so socket drops never lose queued messages
+//!   with a bounded acknowledgment window and ordered spill commits
 //! - Enforces inbound loop prevention before delivering remote messages to local callbacks
 //! - Enforces WAN write and keepalive liveness timeouts with capped exponential backoff reconnect.
 
@@ -22,6 +22,7 @@ use relayx_proto::{
     DisconnectPacket, MqttStr, Packet, ProtocolVersion, PubAckPacket, PubCompPacket, PubRecPacket,
     PubRelPacket, PublishPacket, PublishProperties, QoS, ReasonCode, SubOptions, SubscribePacket,
 };
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -35,8 +36,121 @@ const LINK_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const LINK_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const LINK_LIVENESS_TIMEOUT: Duration = Duration::from_secs((LINK_KEEP_ALIVE_SECS as u64) * 2);
 const LINK_MAX_PACKET_SIZE: usize = 4 * 1024 * 1024;
-/// Packet ID `1` is reserved for the initial post-CONNACK `SUBSCRIBE` packet.
-const INITIAL_PUBLISH_PACKET_ID: u16 = 2;
+const MAX_INFLIGHT: usize = 64;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Awaiting {
+    Ack,
+    Receipt,
+    Completion,
+}
+
+struct InFlight {
+    sequence: u64,
+    awaiting: Awaiting,
+    sent: bool,
+}
+
+// Retain this state across socket replacements. Each slot indexes the same
+// message in the spill FIFO. None means settled behind an earlier pending ACK.
+#[derive(Default)]
+struct DeliveryState {
+    inflight: HashMap<u16, InFlight>,
+    slots: VecDeque<Option<u16>>,
+    first_sequence: u64,
+    inbound_qos2: HashSet<u16>,
+    last_pid: u16,
+    window: usize,
+}
+
+impl DeliveryState {
+    fn next_pid(&mut self) -> u16 {
+        loop {
+            self.last_pid = self.last_pid.wrapping_add(1).max(1);
+            if !self.inflight.contains_key(&self.last_pid) {
+                return self.last_pid;
+            }
+        }
+    }
+
+    fn resume(&mut self, ack: &ConnAckPacket) {
+        let receive_max = ack
+            .properties
+            .as_ref()
+            .and_then(|p| p.receive_maximum)
+            .unwrap_or(u16::MAX);
+        self.window = usize::from(receive_max).clamp(1, MAX_INFLIGHT);
+        if !ack.session_present {
+            self.inbound_qos2.clear();
+        }
+        for entry in self.inflight.values_mut() {
+            entry.sent = false;
+            if !ack.session_present && entry.awaiting == Awaiting::Completion {
+                entry.awaiting = Awaiting::Receipt;
+            }
+        }
+    }
+
+    fn next_offset(&self) -> Option<usize> {
+        if self.inflight.values().filter(|e| e.sent).count() >= self.window {
+            return None;
+        }
+        self.slots
+            .iter()
+            .position(|slot| slot.is_some_and(|pid| !self.inflight[&pid].sent))
+            .or_else(|| (self.slots.len() < MAX_INFLIGHT).then_some(self.slots.len()))
+    }
+
+    fn track(&mut self, qos: u8) -> u16 {
+        let pid = self.next_pid();
+        self.inflight.insert(
+            pid,
+            InFlight {
+                sequence: self.first_sequence + self.slots.len() as u64,
+                awaiting: if qos == 2 {
+                    Awaiting::Receipt
+                } else {
+                    Awaiting::Ack
+                },
+                sent: true,
+            },
+        );
+        self.slots.push_back(Some(pid));
+        pid
+    }
+
+    fn commit_prefix(&mut self, buffer: &LinkSpillBuffer) -> io::Result<()> {
+        while self.slots.front() == Some(&None) {
+            if !buffer.pop_committed() {
+                return Err(io::Error::other("could not persist Cluster Link commit"));
+            }
+            self.slots.pop_front();
+            self.first_sequence += 1;
+        }
+        Ok(())
+    }
+
+    fn settle(
+        &mut self,
+        ctx: &RunnerContext,
+        pid: u16,
+        phase: Awaiting,
+        code: ReasonCode,
+    ) -> io::Result<()> {
+        if self.inflight.get(&pid).is_none_or(|e| e.awaiting != phase) {
+            return Ok(());
+        }
+        let entry = self.inflight.remove(&pid).expect("checked inflight entry");
+        self.slots[(entry.sequence - self.first_sequence) as usize] = None;
+        if code.as_u8() >= 0x80 {
+            tracing::warn!(link = %ctx.config.name, pid, ?code, "Remote rejected Cluster Link publish");
+            ctx.metrics.dropped.fetch_add(1, Ordering::Relaxed);
+        } else {
+            ctx.metrics.sent.fetch_add(1, Ordering::Relaxed);
+        }
+        self.commit_prefix(&ctx.buffer)
+    }
+}
 
 /// Control-flow directive returned after processing inbound MQTT packets.
 enum InboundAction {
@@ -58,12 +172,19 @@ pub(super) struct RunnerContext {
 pub(super) async fn run_link_loop(ctx: Arc<RunnerContext>, mut shutdown_rx: watch::Receiver<bool>) {
     let base_backoff = ctx.config.reconnect_ms.max(50);
     let mut backoff_ms = base_backoff;
+    let mut state = DeliveryState::default();
 
     loop {
         if *shutdown_rx.borrow() {
             break;
         }
-        match run_single_session(&ctx, &mut shutdown_rx).await {
+        let mut session_shutdown = shutdown_rx.clone();
+        let session = tokio::select! {
+            biased;
+            result = run_single_session(&ctx, &mut state, &mut session_shutdown) => result,
+            _ = shutdown_rx.changed() => break,
+        };
+        match session {
             Ok(SessionExit::Shutdown) => break,
             Ok(SessionExit::Disconnected) => {
                 ctx.metrics.connected.store(false, Ordering::Release);
@@ -106,16 +227,24 @@ async fn wait_backoff_or_shutdown(
 
 async fn run_single_session(
     ctx: &RunnerContext,
+    state: &mut DeliveryState,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> io::Result<SessionExit> {
     let mut stream = connect_stream(&ctx.config.remote_addr, ctx.tls.as_deref()).await?;
     let mut read_buf = BytesMut::with_capacity(8192);
     let mut write_buf = BytesMut::with_capacity(4096);
 
-    perform_mqtt_handshake(ctx, &mut stream, &mut read_buf, &mut write_buf).await?;
+    state.commit_prefix(&ctx.buffer)?;
+    perform_mqtt_handshake(ctx, state, &mut stream, &mut read_buf, &mut write_buf).await?;
+    // A read completing the handshake may already contain subsequent packets.
+    if matches!(
+        handle_inbound_buffer(ctx, state, &mut stream, &mut read_buf, &mut write_buf).await?,
+        InboundAction::Disconnect
+    ) {
+        return Ok(SessionExit::Disconnected);
+    }
     ctx.metrics.connected.store(true, Ordering::Release);
 
-    let mut next_pid: u16 = INITIAL_PUBLISH_PACKET_ID;
     let mut last_inbound_at = tokio::time::Instant::now();
     let mut ping_interval = tokio::time::interval(Duration::from_secs(
         u64::from(LINK_KEEP_ALIVE_SECS / 2).max(5),
@@ -124,8 +253,8 @@ async fn run_single_session(
 
     let mut tmp = [0u8; 8192];
     loop {
+        let offset = state.next_offset();
         tokio::select! {
-            biased;
             res = shutdown_rx.changed() => {
                 if res.is_err() || *shutdown_rx.borrow() {
                     send_disconnect_best_effort(&mut stream, &mut write_buf).await;
@@ -140,14 +269,14 @@ async fn run_single_session(
                 last_inbound_at = tokio::time::Instant::now();
                 read_buf.extend_from_slice(&tmp[..n]);
                 if matches!(
-                    handle_inbound_buffer(ctx, &mut stream, &mut read_buf, &mut write_buf).await?,
+                    handle_inbound_buffer(ctx, state, &mut stream, &mut read_buf, &mut write_buf).await?,
                     InboundAction::Disconnect
                 ) {
                     return Ok(SessionExit::Disconnected);
                 }
             }
-            _ = ctx.buffer.wait_for_item() => {
-                drain_buffer_batch(ctx, &mut stream, &mut write_buf, &mut next_pid).await?;
+            _ = ctx.buffer.wait_for_offset(offset.unwrap_or_default()), if offset.is_some() => {
+                drain_buffer_batch(ctx, state, &mut stream, &mut write_buf).await?;
             }
             _ = ping_interval.tick() => {
                 if last_inbound_at.elapsed() >= LINK_LIVENESS_TIMEOUT {
@@ -164,17 +293,35 @@ async fn run_single_session(
 
 async fn drain_buffer_batch(
     ctx: &RunnerContext,
+    state: &mut DeliveryState,
     stream: &mut ClusterStream,
     write_buf: &mut BytesMut,
-    next_pid: &mut u16,
 ) -> io::Result<()> {
-    // Drain up to 64 messages per select iteration so inbound reads & shutdown stay responsive
-    for _ in 0..64 {
-        let Some(msg) = ctx.buffer.peek() else {
+    for _ in 0..MAX_INFLIGHT {
+        let Some(offset) = state.next_offset() else {
             break;
         };
-        send_outbound_publish(ctx, stream, write_buf, msg, next_pid).await?;
-        ctx.buffer.pop_committed();
+        let Some(msg) = ctx.buffer.peek_at(offset) else {
+            break;
+        };
+        if let Some(&Some(pid)) = state.slots.get(offset) {
+            let entry = state.inflight.get_mut(&pid).expect("pending slot");
+            entry.sent = true;
+            if entry.awaiting == Awaiting::Completion {
+                send_pubrel(stream, write_buf, pid).await?;
+            } else {
+                send_outbound_publish(stream, write_buf, msg, Some(pid), true).await?;
+            }
+        } else if msg.qos == 0 {
+            send_outbound_publish(stream, write_buf, msg, None, false).await?;
+            ctx.metrics.sent.fetch_add(1, Ordering::Relaxed);
+            state.slots.push_back(None);
+            state.commit_prefix(&ctx.buffer)?;
+        } else {
+            // Record the packet id before writing: even a failed flush may have reached the peer.
+            let pid = state.track(msg.qos);
+            send_outbound_publish(stream, write_buf, msg, Some(pid), false).await?;
+        }
     }
     Ok(())
 }
@@ -199,6 +346,7 @@ async fn connect_stream(
 
 async fn perform_mqtt_handshake(
     ctx: &RunnerContext,
+    state: &mut DeliveryState,
     stream: &mut ClusterStream,
     read_buf: &mut BytesMut,
     write_buf: &mut BytesMut,
@@ -225,10 +373,7 @@ async fn perform_mqtt_handshake(
 
     let connack = read_next_packet_timeout(stream, read_buf, LINK_HANDSHAKE_TIMEOUT).await?;
     match connack {
-        Packet::ConnAck(ConnAckPacket {
-            reason_code: ReasonCode::Success,
-            ..
-        }) => {}
+        Packet::ConnAck(ack) if ack.reason_code == ReasonCode::Success => state.resume(&ack),
         Packet::ConnAck(ack) => {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -255,12 +400,43 @@ async fn perform_mqtt_handshake(
                 )
             })
             .collect();
+        let packet_id = state.next_pid();
         let sub = Packet::Subscribe(SubscribePacket {
-            packet_id: 1,
+            packet_id,
             filters,
             properties: None,
         });
         write_packet(stream, &sub, write_buf).await?;
+        tokio::time::timeout(LINK_HANDSHAKE_TIMEOUT, async {
+            loop {
+                let packet =
+                    read_next_packet_timeout(stream, read_buf, LINK_HANDSHAKE_TIMEOUT).await?;
+                if let Packet::SubAck(ack) = packet {
+                    if ack.packet_id == packet_id
+                        && ack.return_codes.len() == ctx.config.topics.len()
+                        && ack.return_codes.iter().all(|c| c.as_u8() < 0x80)
+                    {
+                        return Ok(());
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "invalid or denied Cluster Link SUBACK",
+                    ));
+                }
+                // MQTT permits queued session traffic before SUBACK.
+                if matches!(
+                    handle_inbound_packet(ctx, state, stream, write_buf, packet).await?,
+                    InboundAction::Disconnect
+                ) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "disconnected before SUBACK",
+                    ));
+                }
+            }
+        })
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Cluster Link SUBACK timeout"))??;
     }
     Ok(())
 }
@@ -275,7 +451,7 @@ fn normalize_sub_filter(pattern: &str) -> String {
 
 fn link_sub_options() -> SubOptions {
     SubOptions {
-        qos: QoS::AtLeastOnce,
+        qos: QoS::ExactlyOnce,
         no_local: true,
         retain_as_published: true,
         retain_handling: 0,
@@ -284,21 +460,14 @@ fn link_sub_options() -> SubOptions {
 }
 
 async fn send_outbound_publish(
-    ctx: &RunnerContext,
     stream: &mut ClusterStream,
     write_buf: &mut BytesMut,
     msg: ForwardedMessage,
-    next_pid: &mut u16,
+    packet_id: Option<u16>,
+    dup: bool,
 ) -> io::Result<()> {
-    let qos = QoS::from_u8(msg.qos).unwrap_or(QoS::AtMostOnce);
-    let packet_id = if qos == QoS::AtMostOnce {
-        None
-    } else {
-        let pid = *next_pid;
-        *next_pid = if pid == u16::MAX { 1 } else { pid + 1 };
-        Some(pid)
-    };
-
+    let qos = QoS::from_u8(msg.qos)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid Cluster Link QoS"))?;
     let props = PublishProperties {
         message_expiry_interval: msg.message_expiry_interval,
         content_type: msg.content_type.as_deref().map(MqttStr::from),
@@ -313,7 +482,7 @@ async fn send_outbound_publish(
     };
 
     let pkt = Packet::Publish(PublishPacket {
-        dup: false,
+        dup,
         qos,
         retain: msg.retain,
         topic: MqttStr::from(msg.topic),
@@ -321,13 +490,25 @@ async fn send_outbound_publish(
         payload: Bytes::from(msg.payload),
         properties: Some(Box::new(props)),
     });
-    write_packet(stream, &pkt, write_buf).await?;
-    ctx.metrics.sent.fetch_add(1, Ordering::Relaxed);
-    Ok(())
+    write_packet(stream, &pkt, write_buf).await
+}
+
+async fn send_pubrel(
+    stream: &mut ClusterStream,
+    write_buf: &mut BytesMut,
+    pid: u16,
+) -> io::Result<()> {
+    let rel = Packet::PubRel(PubRelPacket {
+        packet_id: pid,
+        reason_code: ReasonCode::Success,
+        properties: None,
+    });
+    write_packet(stream, &rel, write_buf).await
 }
 
 async fn handle_inbound_buffer(
     ctx: &RunnerContext,
+    state: &mut DeliveryState,
     stream: &mut ClusterStream,
     read_buf: &mut BytesMut,
     write_buf: &mut BytesMut,
@@ -341,7 +522,7 @@ async fn handle_inbound_buffer(
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?
     {
         if matches!(
-            handle_inbound_packet(ctx, stream, write_buf, pkt).await?,
+            handle_inbound_packet(ctx, state, stream, write_buf, pkt).await?,
             InboundAction::Disconnect
         ) {
             return Ok(InboundAction::Disconnect);
@@ -352,24 +533,36 @@ async fn handle_inbound_buffer(
 
 async fn handle_inbound_packet(
     ctx: &RunnerContext,
+    state: &mut DeliveryState,
     stream: &mut ClusterStream,
     write_buf: &mut BytesMut,
     pkt: Packet,
 ) -> io::Result<InboundAction> {
     match pkt {
         Packet::Publish(pub_pkt) => {
-            ack_inbound_publish(stream, write_buf, pub_pkt.qos, pub_pkt.packet_id).await?;
-            deliver_inbound_publish(ctx, pub_pkt);
+            let (qos, pid) = (pub_pkt.qos, pub_pkt.packet_id);
+            if qos != QoS::ExactlyOnce || pid.is_some_and(|id| state.inbound_qos2.insert(id)) {
+                deliver_inbound_publish(ctx, pub_pkt);
+            }
+            ack_inbound_publish(stream, write_buf, qos, pid).await?;
+        }
+        Packet::PubAck(ack) => state.settle(ctx, ack.packet_id, Awaiting::Ack, ack.reason_code)?,
+        Packet::PubComp(comp) => {
+            state.settle(ctx, comp.packet_id, Awaiting::Completion, comp.reason_code)?
         }
         Packet::PubRec(rec) => {
-            let rel = Packet::PubRel(PubRelPacket {
-                packet_id: rec.packet_id,
-                reason_code: ReasonCode::Success,
-                properties: None,
-            });
-            write_packet(stream, &rel, write_buf).await?;
+            if rec.reason_code.as_u8() >= 0x80 {
+                state.settle(ctx, rec.packet_id, Awaiting::Receipt, rec.reason_code)?;
+            } else if let Some(entry) = state.inflight.get_mut(&rec.packet_id) {
+                if matches!(entry.awaiting, Awaiting::Receipt | Awaiting::Completion) {
+                    entry.awaiting = Awaiting::Completion;
+                    entry.sent = true;
+                    send_pubrel(stream, write_buf, rec.packet_id).await?;
+                }
+            }
         }
         Packet::PubRel(rel) => {
+            state.inbound_qos2.remove(&rel.packet_id);
             let comp = Packet::PubComp(PubCompPacket {
                 packet_id: rel.packet_id,
                 reason_code: ReasonCode::Success,
@@ -378,7 +571,6 @@ async fn handle_inbound_packet(
             write_packet(stream, &comp, write_buf).await?;
         }
         Packet::Disconnect(_) => return Ok(InboundAction::Disconnect),
-        Packet::PubAck(_) | Packet::PubComp(_) | Packet::SubAck(_) | Packet::PingResp => {}
         _ => {}
     }
     Ok(InboundAction::Continue)
@@ -420,7 +612,7 @@ fn deliver_inbound_publish(ctx: &RunnerContext, pub_pkt: PublishPacket) {
         ctx.metrics.loop_prevented.fetch_add(1, Ordering::Relaxed);
         return;
     }
-    stamp_cluster_hop(&mut msg, &ctx.config.name);
+    stamp_cluster_hop(&mut msg, ctx.config.target_cluster());
     ctx.metrics.received.fetch_add(1, Ordering::Relaxed);
 
     let cb = ctx.callback_slot.read().clone();
@@ -502,4 +694,28 @@ async fn send_disconnect_best_effort(stream: &mut ClusterStream, write_buf: &mut
         properties: None,
     });
     let _ = write_packet(stream, &pkt, write_buf).await;
+}
+
+#[test]
+fn packet_ids_wrap_without_reusing_inflight_and_window_limits_sends() {
+    let mut state = DeliveryState {
+        window: 2,
+        ..Default::default()
+    };
+    assert_eq!(state.track(1), 1);
+    state.last_pid = u16::MAX - 1;
+    assert_eq!(state.track(2), u16::MAX);
+    assert_eq!(state.next_pid(), 2);
+    assert!(state.next_offset().is_none());
+    state.resume(&ConnAckPacket {
+        session_present: true,
+        reason_code: ReasonCode::Success,
+        properties: Some(Box::new(relayx_proto::ConnAckProperties {
+            receive_maximum: Some(1),
+            ..Default::default()
+        })),
+    });
+    assert_eq!(state.next_offset(), Some(0));
+    state.inflight.get_mut(&1).unwrap().sent = true;
+    assert!(state.next_offset().is_none());
 }

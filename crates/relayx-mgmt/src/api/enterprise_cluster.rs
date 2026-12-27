@@ -23,6 +23,9 @@ pub struct UpsertClusterLinkReq {
     /// Unique link identifier (optional on `PUT` where path `{name}` takes precedence).
     #[serde(default)]
     pub name: String,
+    /// Logical remote cluster identity for loop detection (defaults to the link name).
+    #[serde(default)]
+    pub remote_cluster_name: Option<String>,
     /// Remote cluster MQTT 5.0 TCP/TLS address (`host:port`).
     pub remote_addr: String,
     /// Topic filters or prefixes forwarded across this link.
@@ -71,6 +74,7 @@ impl UpsertClusterLinkReq {
         let defaults = ClusterLinkConfig::default();
         ClusterLinkConfig {
             name,
+            remote_cluster_name: self.remote_cluster_name,
             remote_addr: self.remote_addr,
             topics: self.topics,
             client_id,
