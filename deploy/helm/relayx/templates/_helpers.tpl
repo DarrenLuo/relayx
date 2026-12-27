@@ -29,6 +29,13 @@ Headless service name for Core Raft & cluster peer DNS discovery.
 {{- end -}}
 
 {{/*
+Use the supplied dashboard Secret or the one managed by this release.
+*/}}
+{{- define "relayx.dashboardAuthSecretName" -}}
+{{- default (printf "%s-dashboard-auth" (include "relayx.fullname" .)) .Values.config.dashboard.existingAuthSecret -}}
+{{- end -}}
+
+{{/*
 Common labels.
 */}}
 {{- define "relayx.labels" -}}

@@ -65,29 +65,22 @@ spec:
                   fieldPath: status.podIP
             - name: RELAYX_DASHBOARD_AUTH
               value: {{ .Values.config.dashboard.enforceAuth | quote }}
-            {{- if .Values.config.dashboard.existingAuthSecret }}
+            {{- if or .Values.config.dashboard.enforceAuth .Values.config.dashboard.existingAuthSecret }}
             - name: RELAYX_DASHBOARD_USER
               valueFrom:
                 secretKeyRef:
-                  name: {{ .Values.config.dashboard.existingAuthSecret }}
+                  name: {{ include "relayx.dashboardAuthSecretName" . | quote }}
                   key: admin-user
             - name: RELAYX_DASHBOARD_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: {{ .Values.config.dashboard.existingAuthSecret }}
+                  name: {{ include "relayx.dashboardAuthSecretName" . | quote }}
                   key: admin-password
             - name: RELAYX_DASHBOARD_JWT_SECRET
               valueFrom:
                 secretKeyRef:
-                  name: {{ .Values.config.dashboard.existingAuthSecret }}
+                  name: {{ include "relayx.dashboardAuthSecretName" . | quote }}
                   key: jwt-secret
-            {{- else }}
-            - name: RELAYX_DASHBOARD_USER
-              value: {{ .Values.config.dashboard.adminUser | quote }}
-            - name: RELAYX_DASHBOARD_PASSWORD
-              value: {{ .Values.config.dashboard.adminPassword | quote }}
-            - name: RELAYX_DASHBOARD_JWT_SECRET
-              value: {{ .Values.config.dashboard.jwtSecret | quote }}
             {{- end }}
           ports:
             - name: mqtt

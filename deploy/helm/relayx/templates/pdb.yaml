@@ -1,4 +1,12 @@
 {{- if .Values.pdb.core.enabled }}
+{{- $quorum := add (div (int .Values.core.replicas) 2) 1 -}}
+{{- $minAvail := $quorum -}}
+{{- if not (kindIs "invalid" .Values.pdb.core.minAvailable) -}}
+  {{- $minAvail = int .Values.pdb.core.minAvailable -}}
+  {{- if lt $minAvail $quorum -}}
+    {{- fail (printf "pdb.core.minAvailable (%d) must be >= Raft quorum majority (%d) for core.replicas=%d" $minAvail $quorum (int .Values.core.replicas)) -}}
+  {{- end -}}
+{{- end -}}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
@@ -7,7 +15,7 @@ metadata:
     {{- include "relayx.labels" . | nindent 4 }}
     app.kubernetes.io/role: core
 spec:
-  minAvailable: {{ .Values.pdb.core.minAvailable }}
+  minAvailable: {{ $minAvail }}
   selector:
     matchLabels:
       {{- include "relayx.selectorLabels" . | nindent 6 }}

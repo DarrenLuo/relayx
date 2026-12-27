@@ -135,7 +135,7 @@ data:
     {{- end }}
     {{- range .Values.config.clusterLinks }}
 
-    [[cluster_links]]
+    [[cluster.links]]
     name = {{ .name | quote }}
     remote_addr = {{ .remoteAddr | quote }}
     topics = [{{- range $idx, $t := .topics }}{{- if $idx }}, {{ end }}{{ $t | quote }}{{- end }}]

@@ -95,8 +95,10 @@ config:
     enforceAuth: true
     existingAuthSecret: "" # Secret with keys: admin-user, admin-password, jwt-secret
     adminUser: "admin"
-    adminPassword: "change-me-in-prod"
-    jwtSecret: "change-me-jwt-secret-in-prod"
+    # With auth enabled and no existingAuthSecret, Helm generates random values
+    # for empty fields and reuses the release's Kubernetes Secret on upgrades.
+    adminPassword: ""
+    jwtSecret: ""
   security:
     allowAnonymous: false
     aclNomatchAllow: false
@@ -179,7 +181,8 @@ service:
 pdb:
   core:
     enabled: true
-    minAvailable: 2
+    # null uses the Raft majority, floor(core.replicas / 2) + 1 (2 of 3, 3 of 5).
+    minAvailable: null
   replicant:
     enabled: true
     minAvailable: 1
@@ -193,6 +196,7 @@ serviceMonitor:
 
 networkPolicy:
   enabled: true
+  # Set the selector to null and allowDashboardCidrs to [] to deny dashboard ingress.
   allowMonitoringNamespaceSelector:
     kubernetes.io/metadata.name: monitoring
   allowDashboardCidrs:

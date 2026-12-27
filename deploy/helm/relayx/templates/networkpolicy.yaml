@@ -73,6 +73,7 @@ spec:
         - protocol: TCP
           port: {{ .Values.config.gateways.nats.port }}
         {{- end }}
+    {{- if or .Values.networkPolicy.allowMonitoringNamespaceSelector (gt (len .Values.networkPolicy.allowDashboardCidrs) 0) }}
     # 3. Management API, Dashboard, Probes & Prometheus scraping restricted to admin CIDRs / monitoring namespace
     - from:
         {{- if .Values.networkPolicy.allowMonitoringNamespaceSelector }}
@@ -87,6 +88,7 @@ spec:
       ports:
         - protocol: TCP
           port: {{ .Values.service.ports.dashboard }}
+    {{- end }}
   egress:
     - {}
 {{- end }}

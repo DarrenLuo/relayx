@@ -13,18 +13,18 @@ channel_capacity = 4096
 graceful_shutdown_timeout_secs = 30
 proxy_protocol = false
 
-# EMQX-style slow-consumer backpressure & memory protection
-[force_shutdown]
-enable = true
-max_mailbox_size = 4096
-max_heap_size = 33554432
-
 # Optional TLS / mTLS & WSS listeners (supports SIGHUP / API hot certificate reload):
 # tls_listen_addr = "0.0.0.0:8883"
 # wss_listen_addr = "0.0.0.0:8084"
 # tls_cert_path = "/etc/relayx/server.crt"
 # tls_key_path = "/etc/relayx/server.key"
 # tls_ca_cert_path = "/etc/relayx/ca.crt"
+
+# EMQX-style slow-consumer backpressure & memory protection
+[force_shutdown]
+enable = true
+max_mailbox_size = 4096
+max_heap_size = 33554432
 
 [storage]
 segment_max_bytes = 16777216
