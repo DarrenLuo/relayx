@@ -335,6 +335,7 @@ fn seed_local_sessions(cb: &MockNodeCallbacks, count: usize) {
                     sub_id: None,
                 }],
                 queued_messages: Vec::new(),
+                ..SessionTransfer::default()
             },
         );
     }

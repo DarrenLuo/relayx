@@ -6,15 +6,18 @@ use crate::metrics::BrokerMetrics;
 use crate::router::{Delivery, SessionId};
 use ahash::AHashMap;
 use bytes::BytesMut;
+use parking_lot::Mutex;
 use persist::write_delivery_publish;
 use relayx_proto::{
     encode_packet, MqttStr, Packet, ProtocolVersion, PubRelPacket, QoS, ReasonCode, SubOptions,
     WillMessage,
 };
 use relayx_security::SecurityEngine;
-use std::collections::VecDeque;
+use relayx_storage::{DurableSessionStore, StoredInflightPhase as InflightPhase};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
@@ -49,20 +52,129 @@ impl Drop for NamespaceSessionLease {
     }
 }
 
-#[derive(Debug)]
-enum InflightPhase {
-    /// Outbound QoS 1 PUBLISH sent, awaiting PUBACK.
-    Ack(Delivery),
-    /// Outbound QoS 2 PUBLISH sent, awaiting PUBREC.
-    Rec(Delivery),
-    /// Outbound QoS 2 PUBREL sent, awaiting PUBCOMP.
-    Comp,
+/// Private replay context. The router's wire-visible Delivery is unchanged.
+#[derive(Clone)]
+pub(crate) struct SessionDelivery {
+    pub delivery: Delivery,
+    pub replay: Option<Box<StreamOffset>>,
 }
 
-#[derive(Debug)]
+impl From<Delivery> for SessionDelivery {
+    fn from(delivery: Delivery) -> Self {
+        Self {
+            delivery,
+            replay: None,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct StreamOffset {
+    pub group: (String, String),
+    pub offset: u64,
+}
+
+struct StreamProgress {
+    streams: Arc<relayx_cluster::StreamManager>,
+    outstanding: AHashMap<(String, String), BTreeMap<u64, bool>>,
+    encoded: Vec<StreamOffset>,
+    // A successful spill detaches the wire delivery but its session-local
+    // replay receipt still belongs to this consumer until promotion.
+    spilled: BTreeMap<u64, Box<StreamOffset>>,
+}
+
+impl StreamProgress {
+    fn settle(&mut self, token: StreamOffset) {
+        let Some(pending) = self.outstanding.get_mut(&token.group) else {
+            return;
+        };
+        let Some(done) = pending.get_mut(&token.offset) else {
+            return;
+        };
+        *done = true;
+        self.commit_prefix(&token.group);
+    }
+
+    fn commit_prefix(&mut self, key: &(String, String)) {
+        let Some(pending) = self.outstanding.get_mut(key) else {
+            return;
+        };
+        let Some((&end, _)) = pending.iter().take_while(|(_, settled)| **settled).last() else {
+            return;
+        };
+        let (stream, group) = key;
+        if let Err(err) = self.streams.commit_group_offset(stream, group, end) {
+            tracing::warn!(%err, stream, group, end, "Failed to commit stream replay");
+            return;
+        }
+        while pending
+            .first_key_value()
+            .is_some_and(|(&offset, _)| offset <= end)
+        {
+            pending.pop_first();
+        }
+        if pending.is_empty() {
+            self.outstanding.remove(key);
+        }
+    }
+}
+
+/// Shared only with this connection's transport. A partial/failed flush never
+/// consumes the encoded QoS 0 offsets.
+#[derive(Default, Clone)]
+pub(crate) struct StreamReceipts(Arc<OnceLock<Mutex<StreamProgress>>>);
+
+impl StreamReceipts {
+    pub(crate) fn flushed(&self) {
+        if let Some(progress) = self.0.get() {
+            let mut progress = progress.lock();
+            let mut groups = ahash::AHashSet::new();
+            for token in std::mem::take(&mut progress.encoded) {
+                if let Some(done) = progress
+                    .outstanding
+                    .get_mut(&token.group)
+                    .and_then(|pending| pending.get_mut(&token.offset))
+                {
+                    *done = true;
+                    groups.insert(token.group);
+                }
+            }
+            for group in groups {
+                progress.commit_prefix(&group);
+            }
+        }
+    }
+
+    pub(crate) fn discard_unflushed(&self) {
+        if let Some(progress) = self.0.get() {
+            progress.lock().encoded.clear();
+        }
+    }
+
+    fn register(&self, streams: &Arc<relayx_cluster::StreamManager>, token: &StreamOffset) {
+        let progress = self.0.get_or_init(|| {
+            Mutex::new(StreamProgress {
+                streams: streams.clone(),
+                outstanding: AHashMap::new(),
+                encoded: Vec::new(),
+                spilled: BTreeMap::new(),
+            })
+        });
+        progress
+            .lock()
+            .outstanding
+            .entry(token.group.clone())
+            .or_default()
+            .entry(token.offset)
+            .or_insert(false);
+    }
+}
+
 struct InflightEntry {
     phase: InflightPhase,
-    sent_at: Instant,
+    item: SessionDelivery,
+    // None while waiting for quota on the new connection.
+    sent_at: Option<Instant>,
 }
 
 /// Per-client MQTT 3.1.1 / 5.0 session state (subscriptions, inflight window, mqueue, QoS 2 dedup).
@@ -93,7 +205,12 @@ pub struct Session {
     next_packet_id: u16,
     inflight_order: VecDeque<u16>,
     inflight: AHashMap<u16, InflightEntry>,
-    mqueue: VecDeque<Delivery>,
+    pending_replay: VecDeque<u16>,
+    mqueue: VecDeque<SessionDelivery>,
+    pub(crate) stream_receipts: StreamReceipts,
+    pub(crate) expires_at_ms: Option<u64>,
+    durable: Option<Arc<DurableSessionStore>>,
+    has_disk_backlog: bool,
     awaiting_rel: AHashMap<u16, Instant>,
 }
 
@@ -125,7 +242,12 @@ impl Session {
             next_packet_id: 1,
             inflight_order: VecDeque::new(),
             inflight: AHashMap::new(),
+            pending_replay: VecDeque::new(),
             mqueue: VecDeque::new(),
+            stream_receipts: StreamReceipts::default(),
+            expires_at_ms: None,
+            durable: None,
+            has_disk_backlog: false,
             awaiting_rel: AHashMap::new(),
         }
     }
@@ -146,7 +268,7 @@ impl Session {
     /// Return `true` when at least one outbound QoS 1/2 packet is awaiting acknowledgement.
     #[inline]
     pub fn has_inflight(&self) -> bool {
-        !self.inflight.is_empty()
+        !self.inflight.is_empty() || self.has_disk_backlog || !self.mqueue.is_empty()
     }
 
     /// Number of currently unacknowledged outbound QoS 1/2 packets in flight.
@@ -188,76 +310,138 @@ impl Session {
         dst: &mut BytesMut,
         metrics: &BrokerMetrics,
     ) {
-        if let Some(exp_secs) = delivery
-            .msg
-            .properties
-            .as_deref()
-            .and_then(|p| p.message_expiry_interval)
+        self.send_or_queue(
+            delivery.into(),
+            version,
+            client_max_packet_size,
+            dst,
+            metrics,
+        );
+    }
+
+    pub(crate) fn send_subscription_delivery(
+        &mut self,
+        item: SessionDelivery,
+        version: ProtocolVersion,
+        max_size: usize,
+        dst: &mut BytesMut,
+        broker: &crate::broker::Broker,
+    ) {
+        if let Some(token) = &item.replay {
+            self.stream_receipts
+                .register(&broker.cluster.streams, token);
+        }
+        self.send_or_queue(item, version, max_size, dst, &broker.metrics);
+    }
+
+    fn send_or_queue(
+        &mut self,
+        item: SessionDelivery,
+        version: ProtocolVersion,
+        max_size: usize,
+        dst: &mut BytesMut,
+        metrics: &BrokerMetrics,
+    ) {
+        if self.has_disk_backlog
+            || !self.pending_replay.is_empty()
+            || (item.delivery.qos != QoS::AtMostOnce
+                && (!self.mqueue.is_empty() || self.window_full()))
         {
-            if delivery.msg.created_at.elapsed().as_secs() >= exp_secs as u64 {
-                metrics.messages_dropped.fetch_add(1, Ordering::Relaxed);
-                return;
+            self.enqueue(item, metrics);
+        } else if let Err(item) = self.send_new(item, version, max_size, dst, metrics, None) {
+            self.mqueue.push_front(item);
+        }
+    }
+
+    fn window_full(&self) -> bool {
+        self.inflight_order.len() >= usize::from(self.max_inflight)
+    }
+
+    // Encode tentatively, then commit the WAL transition before the bytes can
+    // reach a socket. On failure the caller retains ownership of the source.
+    fn send_new(
+        &mut self,
+        item: SessionDelivery,
+        version: ProtocolVersion,
+        max_size: usize,
+        dst: &mut BytesMut,
+        metrics: &BrokerMetrics,
+        spill_seq: Option<u64>,
+    ) -> Result<(), SessionDelivery> {
+        let start = dst.len();
+        let packet_id = match item.delivery.qos {
+            QoS::AtMostOnce => None,
+            _ => match self.alloc_packet_id() {
+                Some(id) => Some(id),
+                None => return Err(item),
+            },
+        };
+        let encoded = write_delivery_publish(
+            &item.delivery,
+            false,
+            packet_id,
+            version,
+            max_size,
+            self.mountpoint.as_deref(),
+            dst,
+        );
+        let phase = if item.delivery.qos == QoS::ExactlyOnce {
+            InflightPhase::PubRec
+        } else {
+            InflightPhase::PubAck
+        };
+        if let Some(store) = &self.durable {
+            let packet = packet_id
+                .filter(|_| encoded)
+                .map(|id| persist::stored_packet(id, phase, &item.delivery, None));
+            let cid = self.client_id.as_str();
+            let result = match (spill_seq, packet) {
+                (Some(seq), Some(packet)) => store
+                    .promote_spilled_to_inflight(cid, seq, vec![packet])
+                    .map(|_| ()),
+                (Some(seq), None) => store.ack_cursor(cid, seq).map(|_| ()),
+                (None, Some(packet)) => store.save_inflight(cid, packet),
+                (None, None) => Ok(()),
+            };
+            if let Err(err) = result {
+                tracing::warn!(%err, cid, "Failed to checkpoint outbound delivery");
+                dst.truncate(start);
+                return Err(item);
             }
         }
-
-        if delivery.qos == QoS::AtMostOnce {
-            if write_delivery_publish(
-                &delivery,
-                false,
-                None,
-                version,
-                client_max_packet_size,
-                self.mountpoint.as_deref(),
-                dst,
-            ) {
-                metrics.messages_sent.fetch_add(1, Ordering::Relaxed);
-                metrics.packets_sent.fetch_add(1, Ordering::Relaxed);
-            } else {
-                metrics.messages_dropped.fetch_add(1, Ordering::Relaxed);
-            }
-            return;
+        if !encoded {
+            metrics.messages_dropped.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
         }
-
-        if self.inflight.len() < self.max_inflight as usize {
-            if let Some(pkt_id) = self.alloc_packet_id() {
-                if write_delivery_publish(
-                    &delivery,
-                    false,
-                    Some(pkt_id),
-                    version,
-                    client_max_packet_size,
-                    self.mountpoint.as_deref(),
-                    dst,
-                ) {
-                    let phase = match delivery.qos {
-                        QoS::AtLeastOnce => InflightPhase::Ack(delivery),
-                        QoS::ExactlyOnce => InflightPhase::Rec(delivery),
-                        QoS::AtMostOnce => unreachable!(),
-                    };
-                    self.inflight.insert(
-                        pkt_id,
-                        InflightEntry {
-                            phase,
-                            sent_at: Instant::now(),
-                        },
-                    );
-                    self.inflight_order.push_back(pkt_id);
-                    metrics.messages_sent.fetch_add(1, Ordering::Relaxed);
-                    metrics.packets_sent.fetch_add(1, Ordering::Relaxed);
-                } else {
-                    metrics.messages_dropped.fetch_add(1, Ordering::Relaxed);
-                }
-                return;
+        if let Some(id) = packet_id {
+            self.inflight.insert(
+                id,
+                InflightEntry {
+                    phase,
+                    item,
+                    sent_at: Some(Instant::now()),
+                },
+            );
+            self.inflight_order.push_back(id);
+        } else if let Some(token) = item.replay {
+            if let Some(progress) = self.stream_receipts.0.get() {
+                progress.lock().encoded.push(*token);
             }
         }
-
-        self.enqueue_mqueue(delivery, metrics);
+        metrics.messages_sent.fetch_add(1, Ordering::Relaxed);
+        metrics.packets_sent.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Enqueue a delivery into the bounded per-session `mqueue`, enforcing `mqueue_store_qos0`
     /// and `max_mqueue_len` (dropping oldest message on overflow).
     pub fn enqueue_mqueue(&mut self, delivery: Delivery, metrics: &BrokerMetrics) {
-        if (delivery.qos == QoS::AtMostOnce && !self.mqueue_store_qos0) || self.max_mqueue_len == 0
+        self.enqueue(delivery.into(), metrics);
+    }
+
+    fn enqueue(&mut self, item: SessionDelivery, metrics: &BrokerMetrics) {
+        if (item.delivery.qos == QoS::AtMostOnce && !self.mqueue_store_qos0)
+            || self.max_mqueue_len == 0
         {
             metrics.messages_dropped.fetch_add(1, Ordering::Relaxed);
             metrics
@@ -272,7 +456,7 @@ impl Session {
                 .messages_mqueue_dropped
                 .fetch_add(1, Ordering::Relaxed);
         }
-        self.mqueue.push_back(delivery);
+        self.mqueue.push_back(item);
     }
 
     /// Drain pending messages accumulated in `self.rx` (e.g. while offline/parked) into `mqueue`,
@@ -310,17 +494,101 @@ impl Session {
         dst: &mut BytesMut,
         metrics: &BrokerMetrics,
     ) {
-        while self.inflight.len() < self.max_inflight as usize {
-            let Some(delivery) = self.mqueue.pop_front() else {
+        while !self.window_full() {
+            let Some(id) = self.pending_replay.pop_front() else {
                 break;
             };
-            self.deliver_to_buf(delivery, version, client_max_packet_size, dst, metrics);
+            if self.retransmit(id, version, client_max_packet_size, dst, metrics) {
+                self.inflight_order.push_back(id);
+            }
+        }
+        while self.has_disk_backlog && !self.window_full() {
+            let Some(store) = self.durable.clone() else {
+                return;
+            };
+            let limit = (usize::from(self.max_inflight) - self.inflight_order.len())
+                .min(self.max_mqueue_len.clamp(1, 256));
+            let cid = self.client_id.as_str();
+            let page = store.drain_since(cid, store.cursor(cid), limit);
+            let last_page = page.len() < limit;
+            for msg in page {
+                let seq = msg.seq;
+                let mut item = SessionDelivery::from(persist::spill_delivery(msg));
+                if let Some(progress) = self.stream_receipts.0.get() {
+                    item.replay = progress.lock().spilled.get(&seq).cloned();
+                }
+                if self
+                    .send_new(
+                        item,
+                        version,
+                        client_max_packet_size,
+                        dst,
+                        metrics,
+                        Some(seq),
+                    )
+                    .is_err()
+                {
+                    return;
+                }
+                if let Some(progress) = self.stream_receipts.0.get() {
+                    let mut progress = progress.lock();
+                    while progress
+                        .spilled
+                        .first_key_value()
+                        .is_some_and(|(&id, _)| id <= seq)
+                    {
+                        progress.spilled.pop_first();
+                    }
+                }
+            }
+            self.has_disk_backlog = !last_page;
+        }
+        while !self.window_full() {
+            let Some(item) = self.mqueue.pop_front() else {
+                break;
+            };
+            if let Err(item) =
+                self.send_new(item, version, client_max_packet_size, dst, metrics, None)
+            {
+                self.mqueue.push_front(item);
+                break;
+            }
         }
     }
 
-    /// Handle inbound PUBACK (client acknowledging our outbound QoS 1 PUBLISH).
-    /// Returns the acknowledged [`Delivery`] when the packet ID was found inflight.
-    #[inline]
+    fn complete(
+        &mut self,
+        id: u16,
+        expected: InflightPhase,
+        settle_stream: bool,
+    ) -> Option<Delivery> {
+        let entry = self.inflight.get(&id)?;
+        if entry.phase != expected || entry.sent_at.is_none() {
+            return None;
+        }
+        let entry = self.remove_inflight(id)?;
+        if let Some(pos) = self.inflight_order.iter().position(|&pid| pid == id) {
+            self.inflight_order.remove(pos);
+        }
+        if settle_stream {
+            if let (Some(token), Some(progress)) = (entry.item.replay, self.stream_receipts.0.get())
+            {
+                progress.lock().settle(*token);
+            }
+        }
+        Some(entry.item.delivery)
+    }
+
+    fn remove_inflight(&mut self, id: u16) -> Option<InflightEntry> {
+        if let Some(store) = &self.durable {
+            if let Err(err) = store.clear_inflight(self.client_id.as_str(), id) {
+                tracing::warn!(%err, id, "Failed to clear durable inflight packet");
+            }
+        }
+        self.inflight.remove(&id)
+    }
+
+    /// Complete a QoS 1 delivery and release its send quota.
     pub fn on_puback(
         &mut self,
         packet_id: u16,
@@ -329,22 +597,12 @@ impl Session {
         dst: &mut BytesMut,
         metrics: &BrokerMetrics,
     ) -> Option<Delivery> {
-        if let Some(entry) = self.inflight.remove(&packet_id) {
-            self.compact_inflight_order();
-            if !self.mqueue.is_empty() {
-                self.drain_mqueue(version, client_max_packet_size, dst, metrics);
-            }
-            match entry.phase {
-                InflightPhase::Ack(d) | InflightPhase::Rec(d) => Some(d),
-                InflightPhase::Comp => None,
-            }
-        } else {
-            None
-        }
+        let delivery = self.complete(packet_id, InflightPhase::PubAck, true)?;
+        self.drain_mqueue(version, client_max_packet_size, dst, metrics);
+        Some(delivery)
     }
 
-    /// Handle inbound PUBREC (client acknowledging step 1 of outbound QoS 2 PUBLISH).
-    /// Returns the acknowledged [`Delivery`] on non-error PUBREC so queue leases can be committed.
+    /// Return the lease exactly once, including for a negative PUBREC.
     pub fn on_pubrec(
         &mut self,
         packet_id: u16,
@@ -354,25 +612,12 @@ impl Session {
         dst: &mut BytesMut,
         metrics: &BrokerMetrics,
     ) -> Option<Delivery> {
-        if reason_code.as_u8() >= 0x80 {
-            self.inflight.remove(&packet_id);
-            self.compact_inflight_order();
-            if !self.mqueue.is_empty() {
-                self.drain_mqueue(version, client_max_packet_size, dst, metrics);
-            }
-            return None;
-        }
-
-        if let Some(entry) = self.inflight.get_mut(&packet_id) {
-            let prev = std::mem::replace(&mut entry.phase, InflightPhase::Comp);
-            entry.sent_at = Instant::now();
-            encode_pubrel(packet_id, ReasonCode::Success, version, dst, metrics);
-            match prev {
-                InflightPhase::Rec(d) | InflightPhase::Ack(d) => Some(d),
-                InflightPhase::Comp => None,
-            }
-        } else {
-            if version.is_v5() {
+        let Some(entry) = self
+            .inflight
+            .get_mut(&packet_id)
+            .filter(|e| e.sent_at.is_some())
+        else {
+            if version.is_v5() && reason_code.as_u8() < 0x80 {
                 encode_pubrel(
                     packet_id,
                     ReasonCode::PacketIdentifierNotFound,
@@ -381,11 +626,38 @@ impl Session {
                     metrics,
                 );
             }
-            None
+            return None;
+        };
+        if entry.phase == InflightPhase::PubAck {
+            return None;
         }
+        if reason_code.as_u8() >= 0x80 {
+            let delivery = self.complete(packet_id, InflightPhase::PubRec, false)?;
+            self.drain_mqueue(version, client_max_packet_size, dst, metrics);
+            return Some(delivery);
+        }
+        let first = entry.phase == InflightPhase::PubRec;
+        if first {
+            if let Some(store) = &self.durable {
+                let packet = persist::stored_packet(
+                    packet_id,
+                    InflightPhase::PubComp,
+                    &entry.item.delivery,
+                    None,
+                );
+                if let Err(err) = store.save_inflight(self.client_id.as_str(), packet) {
+                    tracing::warn!(%err, packet_id, "Failed to checkpoint PUBREL");
+                    return None;
+                }
+            }
+            entry.phase = InflightPhase::PubComp;
+        }
+        entry.sent_at = Some(Instant::now());
+        encode_pubrel(packet_id, ReasonCode::Success, version, dst, metrics);
+        first.then(|| entry.item.delivery.clone())
     }
 
-    /// Handle inbound PUBCOMP (client completing step 3 of outbound QoS 2 PUBLISH).
+    /// Complete only a QoS 2 PUBREL that was sent on this connection.
     pub fn on_pubcomp(
         &mut self,
         packet_id: u16,
@@ -393,13 +665,10 @@ impl Session {
         client_max_packet_size: usize,
         dst: &mut BytesMut,
         metrics: &BrokerMetrics,
-    ) {
-        if self.inflight.remove(&packet_id).is_some() {
-            self.compact_inflight_order();
-            if !self.mqueue.is_empty() {
-                self.drain_mqueue(version, client_max_packet_size, dst, metrics);
-            }
-        }
+    ) -> Option<Delivery> {
+        let delivery = self.complete(packet_id, InflightPhase::PubComp, true)?;
+        self.drain_mqueue(version, client_max_packet_size, dst, metrics);
+        Some(delivery)
     }
 
     /// Record inbound QoS 2 PUBLISH packet ID. Returns `true` if fresh (not duplicate).
@@ -427,27 +696,19 @@ impl Session {
         dst: &mut BytesMut,
         metrics: &BrokerMetrics,
     ) {
-        self.drain_offline_rx_to_mqueue(metrics);
-        let now = Instant::now();
-        let ids: Vec<u16> = self.inflight_order.iter().copied().collect();
-        for pkt_id in ids {
-            if let Some(entry) = self.inflight.get_mut(&pkt_id) {
-                entry.sent_at = now;
-                retransmit_inflight_entry(
-                    pkt_id,
-                    &entry.phase,
-                    version,
-                    client_max_packet_size,
-                    self.mountpoint.as_deref(),
-                    dst,
-                    metrics,
-                );
-            }
+        // Order contains only packets that have been admitted on this connection.
+        // Keep unadmitted IDs reserved in the map, out of retry and ACK paths.
+        self.inflight_order.append(&mut self.pending_replay);
+        std::mem::swap(&mut self.pending_replay, &mut self.inflight_order);
+        for entry in self.inflight.values_mut() {
+            entry.sent_at = None;
         }
+        self.drain_mqueue(version, client_max_packet_size, dst, metrics);
+        self.drain_offline_rx_to_mqueue(metrics);
         self.drain_mqueue(version, client_max_packet_size, dst, metrics);
     }
 
-    /// Retransmit any inflight QoS 1/2 packets older than `retry_interval`.
+    /// Retransmit only admitted packets, retaining original order across retries.
     pub fn retry_expired(
         &mut self,
         retry_interval: Duration,
@@ -456,50 +717,67 @@ impl Session {
         dst: &mut BytesMut,
         metrics: &BrokerMetrics,
     ) {
-        if self.inflight.is_empty() {
-            return;
-        }
         let now = Instant::now();
-        self.compact_inflight_order();
-        let len = self.inflight_order.len();
-        for _ in 0..len {
-            let Some(pkt_id) = self.inflight_order.front().copied() else {
+        for _ in 0..self.inflight_order.len() {
+            let Some(id) = self.inflight_order.pop_front() else {
                 break;
             };
-            let Some(entry) = self.inflight.get_mut(&pkt_id) else {
-                self.inflight_order.pop_front();
-                continue;
-            };
-            if now.duration_since(entry.sent_at) < retry_interval {
-                break;
+            if self
+                .inflight
+                .get(&id)
+                .and_then(|e| e.sent_at)
+                .is_some_and(|at| now.duration_since(at) < retry_interval)
+                || self.retransmit(id, version, client_max_packet_size, dst, metrics)
+            {
+                self.inflight_order.push_back(id);
             }
-            self.inflight_order.pop_front();
-            entry.sent_at = now;
-            retransmit_inflight_entry(
-                pkt_id,
-                &entry.phase,
-                version,
-                client_max_packet_size,
-                self.mountpoint.as_deref(),
-                dst,
-                metrics,
-            );
-            self.inflight_order.push_back(pkt_id);
         }
+        self.drain_mqueue(version, client_max_packet_size, dst, metrics);
     }
 
-    #[inline]
-    fn compact_inflight_order(&mut self) {
-        while let Some(&front) = self.inflight_order.front() {
-            if !self.inflight.contains_key(&front) {
-                self.inflight_order.pop_front();
+    fn retransmit(
+        &mut self,
+        id: u16,
+        version: ProtocolVersion,
+        max_size: usize,
+        dst: &mut BytesMut,
+        metrics: &BrokerMetrics,
+    ) -> bool {
+        let Some(entry) = self.inflight.get_mut(&id) else {
+            return false;
+        };
+        let encoded = if entry.phase == InflightPhase::PubComp {
+            let start = dst.len();
+            encode_pubrel(id, ReasonCode::Success, version, dst, metrics);
+            if dst.len() - start > max_size {
+                dst.truncate(start);
+                metrics.packets_sent.fetch_sub(1, Ordering::Relaxed);
+                false
             } else {
-                break;
+                true
             }
+        } else {
+            let ok = write_delivery_publish(
+                &entry.item.delivery,
+                true,
+                Some(id),
+                version,
+                max_size,
+                self.mountpoint.as_deref(),
+                dst,
+            );
+            if ok {
+                metrics.packets_sent.fetch_add(1, Ordering::Relaxed);
+            }
+            ok
+        };
+        if encoded {
+            entry.sent_at = Some(Instant::now());
+        } else {
+            self.remove_inflight(id);
+            metrics.messages_dropped.fetch_add(1, Ordering::Relaxed);
         }
-        if self.inflight.is_empty() {
-            self.inflight_order.clear();
-        }
+        encoded
     }
 }
 
@@ -522,31 +800,216 @@ fn encode_pubrel(
     metrics.packets_sent.fetch_add(1, Ordering::Relaxed);
 }
 
-fn retransmit_inflight_entry(
-    pkt_id: u16,
-    phase: &InflightPhase,
-    version: ProtocolVersion,
-    client_max_packet_size: usize,
-    mountpoint: Option<&str>,
-    dst: &mut BytesMut,
-    metrics: &BrokerMetrics,
-) {
-    match phase {
-        InflightPhase::Ack(d) | InflightPhase::Rec(d) => {
-            if write_delivery_publish(
-                d,
-                true,
-                Some(pkt_id),
-                version,
-                client_max_packet_size,
-                mountpoint,
-                dst,
-            ) {
-                metrics.packets_sent.fetch_add(1, Ordering::Relaxed);
-            }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::router::Message;
+    use bytes::Bytes;
+    use relayx_proto::{decode_packet, DecodeOptions, PublishProperties};
+
+    const V5: ProtocolVersion = ProtocolVersion::V5;
+    fn session(window: u16) -> Session {
+        Session::new(1, MqttStr::from("s"), 64, window, 10, 120, None)
+    }
+
+    fn delivery(qos: QoS, payload: &'static [u8]) -> Delivery {
+        Delivery {
+            msg: Arc::new(Message {
+                topic: MqttStr::from("a"),
+                payload: Bytes::from_static(payload),
+                qos,
+                retain: false,
+                sender_session_id: 0,
+                properties: None,
+                created_at: Instant::now(),
+            }),
+            qos,
+            retain: false,
+            sub_id: Some(23),
         }
-        InflightPhase::Comp => {
-            encode_pubrel(pkt_id, ReasonCode::Success, version, dst, metrics);
+    }
+
+    fn publish(buf: &mut BytesMut) -> relayx_proto::PublishPacket {
+        let opts = DecodeOptions {
+            protocol_version: V5,
+            max_packet_size: 1024,
+        };
+        let Ok(Some(Packet::Publish(packet))) = decode_packet(buf, opts) else {
+            panic!("missing PUBLISH")
+        };
+        packet
+    }
+
+    #[test]
+    fn resume_admits_only_quota_skips_unencodable_and_drains_replay_first() {
+        let mut s = session(4);
+        let metrics = BrokerMetrics::default();
+        let mut buf = BytesMut::new();
+        for payload in [
+            b"a".as_slice(),
+            b"too many bytes to replay",
+            b"b",
+            b"expired",
+            b"c",
+        ] {
+            s.deliver_to_buf(
+                delivery(QoS::AtLeastOnce, payload),
+                V5,
+                128,
+                &mut buf,
+                &metrics,
+            );
         }
+        let d = &mut s.inflight.get_mut(&4).unwrap().item.delivery;
+        Arc::get_mut(&mut d.msg).unwrap().properties = Some(Box::new(PublishProperties {
+            message_expiry_interval: Some(0),
+            ..Default::default()
+        }));
+        s.max_inflight = 1;
+        buf.clear();
+        s.replay_on_resume(V5, 20, &mut buf, &metrics);
+        let first = publish(&mut buf);
+        assert!(first.dup && first.packet_id == Some(1) && buf.is_empty());
+        assert!(s.on_puback(3, V5, 20, &mut buf, &metrics).is_none());
+        s.retry_expired(Duration::ZERO, V5, 20, &mut buf, &metrics);
+        assert_eq!(publish(&mut buf).packet_id, Some(1));
+        assert!(buf.is_empty());
+        s.on_puback(1, V5, 20, &mut buf, &metrics);
+        let next = publish(&mut buf);
+        assert!(next.dup && next.packet_id == Some(3) && buf.is_empty());
+        s.on_puback(3, V5, 20, &mut buf, &metrics);
+        let queued = publish(&mut buf);
+        assert!(!queued.dup && queued.payload.as_ref() == b"c" && buf.is_empty());
+        assert_eq!(s.inflight_len(), 1);
+        assert_eq!(metrics.snapshot().messages_dropped, 2);
+    }
+
+    #[test]
+    fn strict_ack_phases_and_exact_order_after_packet_id_reuse() {
+        let mut s = session(3);
+        let metrics = BrokerMetrics::default();
+        let mut buf = BytesMut::new();
+        for qos in [QoS::AtLeastOnce, QoS::ExactlyOnce, QoS::ExactlyOnce] {
+            s.deliver_to_buf(delivery(qos, b"payload"), V5, 128, &mut buf, &metrics);
+        }
+        buf.clear();
+        for pid in [1, 2] {
+            assert!(s.on_pubcomp(pid, V5, 128, &mut buf, &metrics).is_none());
+        }
+        assert!(s
+            .on_pubrec(1, ReasonCode::Success, V5, 128, &mut buf, &metrics)
+            .is_none());
+        assert!(s.on_puback(2, V5, 128, &mut buf, &metrics).is_none());
+        assert!(buf.is_empty());
+        assert!(s
+            .on_pubrec(2, ReasonCode::Success, V5, 128, &mut buf, &metrics)
+            .is_some());
+        let rel = buf.split();
+        assert!(!rel.is_empty());
+        assert!(s
+            .on_pubrec(2, ReasonCode::Success, V5, 128, &mut buf, &metrics)
+            .is_none());
+        assert_eq!(buf, rel);
+        assert!(s.on_puback(2, V5, 128, &mut buf, &metrics).is_none());
+        assert!(s.on_pubcomp(2, V5, 128, &mut buf, &metrics).is_some());
+        assert!(s
+            .on_pubrec(3, ReasonCode::NotAuthorized, V5, 128, &mut buf, &metrics)
+            .is_some());
+        for _ in 0..100 {
+            s.next_packet_id = 2;
+            s.deliver_to_buf(
+                delivery(QoS::AtLeastOnce, b"new"),
+                V5,
+                128,
+                &mut buf,
+                &metrics,
+            );
+            assert_eq!(s.inflight_order, [1, 2]);
+            s.on_puback(2, V5, 128, &mut buf, &metrics);
+        }
+        assert_eq!(s.inflight_order, [1]);
+    }
+
+    #[test]
+    fn transfer_preserves_both_qos2_directions_and_delivery_properties() {
+        let mut s = session(3);
+        let metrics = BrokerMetrics::default();
+        let mut buf = BytesMut::new();
+        s.next_packet_id = u16::MAX;
+        for _ in 0..2 {
+            let mut d = delivery(QoS::ExactlyOnce, b"test");
+            let message = Arc::get_mut(&mut d.msg).unwrap();
+            message.created_at = Instant::now() - Duration::from_secs(5);
+            message.properties = Some(Box::new(PublishProperties {
+                message_expiry_interval: Some(120),
+                payload_format_indicator: Some(1),
+                content_type: Some(MqttStr::from("text/plain")),
+                ..Default::default()
+            }));
+            s.deliver_to_buf(d, V5, 128, &mut buf, &metrics);
+        }
+        s.on_pubrec(1, ReasonCode::Success, V5, 128, &mut buf, &metrics);
+        s.on_inbound_qos2_publish(42);
+        s.expires_at_ms = Some(123456);
+        let mut receiver = session(1);
+        receiver.import_transfer(s.export_transfer("node1"));
+        assert_eq!(receiver.next_packet_id, 2);
+        assert_eq!(receiver.expires_at_ms, Some(123456));
+        assert!(!receiver.on_inbound_qos2_publish(42));
+        buf.clear();
+        receiver.replay_on_resume(V5, 128, &mut buf, &metrics);
+        let pkt = publish(&mut buf);
+        assert!(pkt.dup && pkt.packet_id == Some(u16::MAX) && buf.is_empty());
+        let props = pkt.properties.unwrap();
+        assert!(props
+            .message_expiry_interval
+            .is_some_and(|x| x <= 115 && x > 0));
+        assert_eq!(props.payload_format_indicator, Some(1));
+        assert_eq!(props.subscription_identifiers, [23]);
+        assert_eq!(props.content_type.unwrap(), "text/plain");
+        receiver.on_pubrec(u16::MAX, ReasonCode::Success, V5, 128, &mut buf, &metrics);
+        buf.clear();
+        receiver.on_pubcomp(u16::MAX, V5, 128, &mut buf, &metrics);
+        assert!(
+            matches!(decode_packet(&mut buf, DecodeOptions { protocol_version: V5, max_packet_size: 128 }), Ok(Some(Packet::PubRel(p))) if p.packet_id == 1)
+        );
+    }
+
+    #[test]
+    fn failed_spill_preserves_original_fifo_for_retry() {
+        let dir = std::env::temp_dir().join(format!(
+            "relayx-spill-fail-{}-{}",
+            std::process::id(),
+            relayx_common::time::now_epoch_ms()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let ds = DurableSessionStore::open_with_config(
+            &dir,
+            relayx_storage::DurableSessionConfig {
+                segment_max_bytes: 1024,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        ds.upsert_session_meta("s", 60, None, vec![]).unwrap();
+        // Block the next segment rotation, then remove the fault and retry.
+        let obstacle = dir.join("sess-00000002.seg");
+        std::fs::create_dir(&obstacle).unwrap();
+        let metrics = BrokerMetrics::default();
+        let mut s = session(1);
+        s.enqueue_mqueue(delivery(QoS::AtLeastOnce, &[1; 1024]), &metrics);
+        s.tx.try_send(delivery(QoS::AtLeastOnce, b"second"))
+            .unwrap();
+        assert!(s.spill_pending(&ds, &metrics).is_err());
+        assert_eq!(s.mqueue_len(), 1);
+        assert_eq!(s.mailbox_len(), 1);
+        std::fs::remove_dir(&obstacle).unwrap();
+        s.spill_pending(&ds, &metrics).unwrap();
+        let records = ds.drain_since("s", 0, 10);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].payload, [1; 1024]);
+        assert_eq!(records[1].payload, b"second");
+        drop(ds);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

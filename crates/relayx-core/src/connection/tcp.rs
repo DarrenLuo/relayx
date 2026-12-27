@@ -51,7 +51,9 @@ pub async fn serve(
                             let _ = stream.set_nodelay(true);
                         }
                         let broker_c = Arc::clone(&broker);
+                        let task = broker.cm.begin_connection_task();
                         tokio::spawn(async move {
+                            let _task = task;
                             handle_tcp_connection(broker_c, stream, peer).await;
                         });
                     }
@@ -103,7 +105,9 @@ pub(crate) async fn serve_tcp_managed(
                         }
                         let broker_c = Arc::clone(&broker);
                         let proxy_protocol = opts.proxy_protocol;
+                        let task = broker.cm.begin_connection_task();
                         tokio::spawn(async move {
+                            let _task = task;
                             let _conn_guard = guard;
                             if proxy_protocol == broker_c.config.proxy_protocol {
                                 handle_tcp_connection(broker_c, stream, peer).await;
@@ -353,13 +357,13 @@ pub(super) async fn handle_tcp_connection(
         return;
     };
 
-    let exit = run_connection_loop(
+    let exit = Box::pin(run_connection_loop(
         &broker,
         TcpTransport { stream },
         &mut hs,
         &mut read_buf,
         &mut write_buf,
-    )
+    ))
     .await;
     Box::pin(finish_loop_exit(&broker, hs, exit)).await;
 }
@@ -386,13 +390,13 @@ async fn handle_tcp_connection_with_proxy(
         return;
     };
 
-    let exit = run_connection_loop(
+    let exit = Box::pin(run_connection_loop(
         &broker,
         TcpTransport { stream },
         &mut hs,
         &mut read_buf,
         &mut write_buf,
-    )
+    ))
     .await;
     Box::pin(finish_loop_exit(&broker, hs, exit)).await;
 }

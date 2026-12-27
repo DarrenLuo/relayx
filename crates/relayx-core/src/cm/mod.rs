@@ -18,11 +18,11 @@ use dashmap::DashMap;
 use relayx_proto::{MqttStr, WillMessage};
 use relayx_storage::WalOp;
 use serde::Serialize;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use takeover::publish_will_msg;
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{mpsc, oneshot, Mutex, MutexGuard, Notify};
 
 const NUM_STRIPES: usize = 64;
 
@@ -78,6 +78,7 @@ pub struct ClientInfoView {
 
 pub(super) struct ActiveConn {
     pub(super) conn_id: u64,
+    session_id: SessionId,
     pub(super) control_tx: mpsc::Sender<ControlSignal>,
     pub(super) info: ClientInfoView,
 }
@@ -85,7 +86,8 @@ pub(super) struct ActiveConn {
 pub(super) struct ParkedSession {
     pub(super) session: Session,
     pub(super) expiry_cancel: Option<oneshot::Sender<()>>,
-    pub(super) will_cancel: Option<oneshot::Sender<()>>,
+    expires_at_ms: Option<u64>,
+    will_at_ms: Option<u64>,
 }
 
 /// Parameters for opening, resuming, or taking over a client session via [`ConnectionManager::open_session`].
@@ -120,6 +122,24 @@ pub struct OpenSessionResult {
     pub control_rx: mpsc::Receiver<ControlSignal>,
 }
 
+#[derive(Default)]
+struct ConnectionTasks {
+    count: AtomicUsize,
+    drained: Notify,
+}
+
+/// Counts a connection until its final session teardown or handoff returns.
+#[must_use]
+pub struct ConnectionTaskGuard(Arc<ConnectionTasks>);
+
+impl Drop for ConnectionTaskGuard {
+    fn drop(&mut self) {
+        if self.0.count.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.drained.notify_waiters();
+        }
+    }
+}
+
 /// Striped registry managing active MQTT connections and parked persistent sessions.
 pub struct ConnectionManager {
     pub(super) active: DashMap<MqttStr, ActiveConn, RandomState>,
@@ -128,6 +148,8 @@ pub struct ConnectionManager {
     stripe_hasher: RandomState,
     next_conn_id: AtomicU64,
     next_session_id: AtomicU64,
+    tasks: Arc<ConnectionTasks>,
+    pub(crate) subsystems_stopped: AtomicBool,
 }
 
 impl Default for ConnectionManager {
@@ -150,6 +172,8 @@ impl ConnectionManager {
             stripe_hasher: RandomState::new(),
             next_conn_id: AtomicU64::new(1),
             next_session_id: AtomicU64::new(1),
+            tasks: Arc::default(),
+            subsystems_stopped: AtomicBool::new(false),
         }
     }
 
@@ -157,6 +181,52 @@ impl ConnectionManager {
     pub(super) fn stripe_for(&self, client_id: &str) -> &Mutex<()> {
         let idx = (self.stripe_hasher.hash_one(client_id) as usize) % NUM_STRIPES;
         &self.stripes[idx]
+    }
+
+    /// Register before admitting a connection or opening its session.
+    pub fn begin_connection_task(&self) -> ConnectionTaskGuard {
+        self.tasks.count.fetch_add(1, Ordering::AcqRel);
+        ConnectionTaskGuard(self.tasks.clone())
+    }
+
+    /// Return the number of tasks still running at the shutdown deadline.
+    pub async fn wait_connection_tasks_drain(&self, deadline: std::time::Instant) -> usize {
+        loop {
+            let drained = self.tasks.drained.notified();
+            if self.tasks.count.load(Ordering::Acquire) == 0 {
+                return 0;
+            }
+            if tokio::time::timeout_at(deadline.into(), drained)
+                .await
+                .is_err()
+            {
+                return self.tasks.count.load(Ordering::Acquire);
+            }
+        }
+    }
+
+    /// Hold the client stripe from the absence check through active registration.
+    pub(crate) async fn reserve_auto_id(
+        &self,
+        broker: &Broker,
+        seed: &str,
+    ) -> (MqttStr, MutexGuard<'_, ()>) {
+        let mut id = MqttStr::from(seed);
+        loop {
+            let guard = self.stripe_for(id.as_str()).lock().await;
+            if !self.active.contains_key(&id)
+                && !self.parked.contains_key(&id)
+                && !broker
+                    .durable_sessions
+                    .as_ref()
+                    .is_some_and(|ds| ds.get_session_meta(id.as_str()).is_some())
+            {
+                return (id, guard);
+            }
+            let node = self.stripe_hasher.hash_one(&broker.cluster.config.node_id);
+            let nonce = RandomState::new().hash_one((seed, now_epoch_ms(), node));
+            id = MqttStr::from(format!("relayx-auto-{node:016x}-{nonce:016x}"));
+        }
     }
 
     /// Allocate a globally unique monotonically increasing [`SessionId`].
@@ -188,27 +258,13 @@ impl ConnectionManager {
                 None,
             );
             sess.mqueue_store_qos0 = broker.config.mqueue_store_qos0;
+            let deadline = (stored.expiry_interval != u32::MAX).then(|| {
+                stored
+                    .saved_at_ms
+                    .saturating_add(u64::from(stored.expiry_interval) * 1000)
+            });
             sess.import_stored(stored);
-            for (filter, opts) in &sess.subscriptions {
-                let _ =
-                    broker.subscribe_client(&client_id, filter, sess.id, *opts, sess.tx.clone());
-            }
-            self.parked.insert(
-                client_id,
-                ParkedSession {
-                    session: sess,
-                    expiry_cancel: None,
-                    will_cancel: None,
-                },
-            );
-            broker
-                .metrics
-                .sessions_active
-                .fetch_add(1, Ordering::Relaxed);
-            broker
-                .metrics
-                .sessions_persistent
-                .fetch_add(1, Ordering::Relaxed);
+            self.park_checkpoint(sess, deadline, broker);
         }
     }
 
@@ -218,14 +274,30 @@ impl ConnectionManager {
         req: OpenSessionRequest,
         broker: &Arc<Broker>,
     ) -> OpenSessionResult {
-        let _guard = self.stripe_for(req.client_id.as_str()).lock().await;
+        self.open_reserved_session(req, broker, None).await
+    }
+
+    pub(crate) async fn open_reserved_session(
+        &self,
+        req: OpenSessionRequest,
+        broker: &Arc<Broker>,
+        reservation: Option<MutexGuard<'_, ()>>,
+    ) -> OpenSessionResult {
+        let assigned = reservation.is_some();
+        let _guard = match reservation {
+            Some(guard) => guard,
+            None => self.stripe_for(req.client_id.as_str()).lock().await,
+        };
 
         let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
         let (control_tx, control_rx) = mpsc::channel(4);
 
-        let taken_session = self
-            .take_local_or_parked(&req.client_id, req.clean_start, None, broker)
-            .await;
+        let taken_session = if assigned {
+            None
+        } else {
+            self.take_local_or_parked(&req.client_id, req.clean_start, None, broker)
+                .await
+        };
 
         let remote_transfer = if broker.cluster.config.enabled {
             broker
@@ -236,18 +308,33 @@ impl ConnectionManager {
             None
         };
 
-        let (session, session_present) =
+        let imported = !req.clean_start && taken_session.is_none() && remote_transfer.is_some();
+        let (mut session, session_present) =
             self.resolve_opened_session(&req, taken_session, remote_transfer, broker);
+        session.expires_at_ms = None;
+        if let Some(ds) = &broker.durable_sessions {
+            if session.session_expiry_interval > 0 || session_present {
+                self.activate_durable(&mut session, ds, imported, &broker.metrics);
+            }
+        }
 
         self.active.insert(
-            req.client_id,
+            req.client_id.clone(),
             ActiveConn {
+                session_id: session.id,
                 conn_id,
                 control_tx,
                 info: req.client_meta,
             },
         );
 
+        // A handshake in progress when shutdown_all took its snapshot must
+        // also leave the loop before the drain barrier can complete.
+        if broker.is_shutting_down() {
+            if let Some(conn) = self.active.get(&req.client_id) {
+                let _ = conn.control_tx.try_send(ControlSignal::Shutdown);
+            }
+        }
         OpenSessionResult {
             conn_id,
             session,
@@ -263,71 +350,46 @@ impl ConnectionManager {
         remote_transfer: Option<relayx_cluster::SessionTransfer>,
         broker: &Arc<Broker>,
     ) -> (Session, bool) {
-        let will = req.will.clone();
-        match (req.clean_start, taken_session, remote_transfer) {
-            (false, Some(mut existing), _) => {
+        if let Some(mut existing) = taken_session {
+            if !req.clean_start {
                 existing.session_expiry_interval = req.session_expiry_interval;
                 existing.max_inflight = req.max_inflight.max(1);
                 existing.max_mqueue_len = req.max_mqueue_len;
                 existing.mqueue_store_qos0 = broker.config.mqueue_store_qos0;
-                existing.will = will;
-                if let Some(ds) = &broker.durable_sessions {
-                    self.restore_durable_spill_on_resume(&mut existing, ds, &broker.metrics);
-                }
-                (existing, true)
+                existing.will = req.will.clone();
+                return (existing, true);
             }
-            (false, None, Some(transfer)) => {
-                let mut sess = self.build_fresh_session(req, will, broker);
-                sess.import_transfer(transfer);
-                for (filter, opts) in &sess.subscriptions {
-                    let _ = broker.subscribe_client(
-                        &req.client_id,
-                        filter,
-                        sess.id,
-                        *opts,
-                        sess.tx.clone(),
-                    );
-                }
-                broker
-                    .metrics
-                    .sessions_active
-                    .fetch_add(1, Ordering::Relaxed);
-                (sess, true)
-            }
-            (true, Some(existing), _) => {
-                destroy_session_routes(&existing, broker);
-                broker
-                    .metrics
-                    .sessions_active
-                    .fetch_sub(1, Ordering::Relaxed);
-                if let Some(ds) = &broker.durable_sessions {
-                    let _ = ds.remove_client(req.client_id.as_str());
-                } else if let Some(st) = &broker.storage {
-                    let _ = st.append(&WalOp::DelSession(req.client_id.as_str().to_string()));
-                }
-                let fresh = self.build_fresh_session(req, will, broker);
-                broker
-                    .metrics
-                    .sessions_active
-                    .fetch_add(1, Ordering::Relaxed);
-                (fresh, false)
-            }
-            (_, None, _) => {
-                if req.clean_start {
-                    if let Some(ds) = &broker.durable_sessions {
-                        let _ = ds.remove_client(req.client_id.as_str());
-                    } else if let Some(st) = &broker.storage {
-                        let _ = st.append(&WalOp::DelSession(req.client_id.as_str().to_string()));
-                    }
-                }
-                let fresh = self.build_fresh_session(req, will, broker);
-                broker
-                    .metrics
-                    .sessions_active
-                    .fetch_add(1, Ordering::Relaxed);
-                (fresh, false)
-            }
+            destroy_session_routes(&existing, broker);
+            broker
+                .metrics
+                .sessions_active
+                .fetch_sub(1, Ordering::Relaxed);
         }
+        if req.clean_start {
+            remove_persisted(req.client_id.as_str(), broker);
+        }
+        let mut sess = self.build_fresh_session(req, req.will.clone(), broker);
+        let mut resumed = false;
+        if let Some(transfer) = remote_transfer.filter(|_| !req.clean_start) {
+            sess.import_transfer(transfer);
+            // CONNECT supersedes the previous owner's expiry interval.
+            sess.session_expiry_interval = req.session_expiry_interval;
+            for (filter, opts) in &sess.subscriptions {
+                let _ = broker.subscribe_client(
+                    &req.client_id,
+                    filter,
+                    sess.id,
+                    *opts,
+                    sess.tx.clone(),
+                );
+            }
+            resumed = true;
+        }
+        broker
+            .metrics
+            .sessions_active
+            .fetch_add(1, Ordering::Relaxed);
+        (sess, resumed)
     }
 
     fn build_fresh_session(
@@ -353,10 +415,10 @@ impl ConnectionManager {
     pub async fn kick_local(&self, client_id: &str) -> bool {
         let key = MqttStr::from(client_id);
         let _guard = self.stripe_for(client_id).lock().await;
-        if let Some((_, conn)) = self.active.remove(&key) {
+        let control = self.active.get(&key).map(|conn| conn.control_tx.clone());
+        if let Some(control) = control {
             let (tx, rx) = oneshot::channel();
-            if conn
-                .control_tx
+            if control
                 .send(ControlSignal::Kick { reply: tx })
                 .await
                 .is_ok()
@@ -376,109 +438,194 @@ impl ConnectionManager {
     pub async fn close_session(
         &self,
         conn_id: u64,
-        mut session: Session,
+        session: Session,
         publish_will: bool,
         broker: &Arc<Broker>,
     ) {
-        let client_id = session.client_id.clone();
-        let _guard = self.stripe_for(client_id.as_str()).lock().await;
-
-        let is_current = self
-            .active
-            .get(&client_id)
-            .is_some_and(|c| c.conn_id == conn_id);
-        if is_current {
-            self.active.remove(&client_id);
-        }
-
-        let will_cancel = schedule_or_clear_will(broker, &mut session, publish_will);
-        let expiry = session.session_expiry_interval;
-        if expiry > 0 && is_current {
-            self.park_persistent_session(client_id, session, expiry, will_cancel, broker);
-        } else {
-            if is_current {
-                broker.cluster.unregister_client(client_id.as_str());
-            }
-            destroy_session_routes(&session, broker);
-            broker
-                .metrics
-                .sessions_active
-                .fetch_sub(1, Ordering::Relaxed);
-        }
+        let _guard = self.stripe_for(session.client_id.as_str()).lock().await;
+        self.close_current(conn_id, session, publish_will, broker);
     }
 
-    fn park_persistent_session(
+    /// A reconnect can own the stripe just as EOF ends the socket loop.
+    /// Keep accepting its handoff request until teardown owns the stripe,
+    /// otherwise the two tasks would wait on each other and lose the session.
+    pub(crate) async fn close_after_loop(
         &self,
-        client_id: MqttStr,
+        conn_id: u64,
         mut session: Session,
-        expiry: u32,
-        will_cancel: Option<oneshot::Sender<()>>,
+        publish_will: bool,
+        mut control: mpsc::Receiver<ControlSignal>,
         broker: &Arc<Broker>,
     ) {
+        let lock = self.stripe_for(session.client_id.as_str()).lock();
+        tokio::pin!(lock);
+        let _guard = loop {
+            tokio::select! {
+                biased;
+                Some(signal) = control.recv() => match signal {
+                    ControlSignal::Takeover { reply, .. } | ControlSignal::Evict { reply, .. } => {
+                        if !publish_will { session.will = None; }
+                        let _ = reply.send(Some(session));
+                        return;
+                    }
+                    ControlSignal::Kick { reply } => { let _ = reply.send(true); }
+                    ControlSignal::Shutdown => {}
+                },
+                guard = &mut lock => break guard,
+            }
+        };
+        self.close_current(conn_id, session, publish_will, broker);
+    }
+
+    fn close_current(
+        &self,
+        conn_id: u64,
+        mut session: Session,
+        publish_will: bool,
+        broker: &Broker,
+    ) {
+        let client_id = session.client_id.clone();
+        if self
+            .active
+            .remove_if(&client_id, |_, c| {
+                c.conn_id == conn_id && c.session_id == session.id
+            })
+            .is_none()
+        {
+            return;
+        }
+        let now = now_epoch_ms();
+        let expiry = session.session_expiry_interval;
+        let expires_at_ms =
+            (expiry != u32::MAX).then(|| now.saturating_add(u64::from(expiry) * 1000));
+        if !publish_will {
+            session.will = None;
+        }
+        let will_at_ms = session.will.as_ref().map(|will| {
+            let delay = will
+                .properties
+                .as_ref()
+                .and_then(|p| p.will_delay_interval)
+                .unwrap_or(0);
+            now.saturating_add(u64::from(delay.min(expiry)) * 1000)
+        });
+        if expiry == 0 {
+            publish_pending_will(&mut session, broker);
+            self.end_session(session, broker);
+            return;
+        }
         if let Some(ds) = &broker.durable_sessions {
-            self.persist_parked_to_durable(&mut session, expiry, ds, &broker.metrics);
+            if let Err(err) =
+                self.persist_parked_to_durable(&mut session, expires_at_ms, ds, &broker.metrics)
+            {
+                tracing::warn!(client_id = %client_id, %err, "Failed to checkpoint parked session");
+            }
         } else if let Some(st) = &broker.storage {
-            let stored = session.export_stored();
+            let mut stored = session.export_stored();
+            stored.saved_at_ms = now;
             let _ = st.append(&WalOp::PutSession(stored));
         }
-        let session_id = session.id;
-        let (exp_tx, exp_rx) = oneshot::channel();
+        self.park(session, expires_at_ms, will_at_ms, broker);
+    }
+
+    fn end_session(&self, session: Session, broker: &Broker) {
+        let cid = session.client_id.as_str();
+        broker.cluster.unregister_client(cid);
+        remove_persisted(cid, broker);
+        destroy_session_routes(&session, broker);
+        broker
+            .metrics
+            .sessions_active
+            .fetch_sub(1, Ordering::Relaxed);
+    }
+
+    fn park(
+        &self,
+        mut session: Session,
+        expires_at_ms: Option<u64>,
+        mut will_at_ms: Option<u64>,
+        broker: &Broker,
+    ) {
+        let key = session.client_id.clone();
+        let id = session.id;
+        session.expires_at_ms = expires_at_ms;
+        if will_at_ms.is_some_and(|at| at <= now_epoch_ms()) {
+            publish_pending_will(&mut session, broker);
+            will_at_ms = None;
+        }
+        let (tx, rx) = oneshot::channel();
+        let first = will_at_ms.or(expires_at_ms);
         self.parked.insert(
-            client_id.clone(),
+            key.clone(),
             ParkedSession {
                 session,
-                expiry_cancel: Some(exp_tx),
-                will_cancel,
+                expires_at_ms,
+                will_at_ms,
+                expiry_cancel: first.map(|_| tx),
             },
         );
         broker
             .metrics
             .sessions_persistent
             .fetch_add(1, Ordering::Relaxed);
-
-        if expiry < u32::MAX {
-            let broker_clone = Arc::clone(broker);
-            tokio::spawn(async move {
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(expiry as u64)) => {
-                        broker_clone.cm.expire_parked_session(&client_id, session_id, &broker_clone).await;
-                    }
-                    _ = exp_rx => {}
+        let (Some(mut at), Some(weak), Ok(handle)) = (
+            first,
+            broker.self_weak.get().cloned(),
+            tokio::runtime::Handle::try_current(),
+        ) else {
+            return;
+        };
+        handle.spawn(async move {
+            let timer = async {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(at.saturating_sub(now_epoch_ms())))
+                        .await;
+                    let Some(broker) = weak.upgrade() else { return };
+                    let _guard = broker.cm.stripe_for(key.as_str()).lock().await;
+                    let Some(next) = broker.cm.fire_parked_timer(&key, id, &broker) else {
+                        return;
+                    };
+                    at = next;
                 }
-            });
-        }
+            };
+            tokio::select! {
+                biased;
+                _ = rx => {}
+                _ = timer => {}
+            }
+        });
     }
 
-    async fn expire_parked_session(
-        &self,
-        client_id: &MqttStr,
-        expected_session_id: SessionId,
-        broker: &Arc<Broker>,
-    ) {
-        let _guard = self.stripe_for(client_id.as_str()).lock().await;
-        let matches = self
-            .parked
-            .get(client_id)
-            .is_some_and(|p| p.session.id == expected_session_id);
-        if matches {
-            if let Some((_, parked)) = self.parked.remove(client_id) {
-                broker
-                    .metrics
-                    .sessions_persistent
-                    .fetch_sub(1, Ordering::Relaxed);
-                broker.cluster.unregister_client(client_id.as_str());
-                if let Some(ds) = &broker.durable_sessions {
-                    let _ = ds.remove_client(client_id.as_str());
-                } else if let Some(st) = &broker.storage {
-                    let _ = st.append(&WalOp::DelSession(client_id.as_str().to_string()));
-                }
-                destroy_session_routes(&parked.session, broker);
-                broker
-                    .metrics
-                    .sessions_active
-                    .fetch_sub(1, Ordering::Relaxed);
-            }
+    // Called under the client stripe. Take the Will out before publishing so
+    // reentrant routing never holds a parked-map lock.
+    fn fire_parked_timer(&self, key: &MqttStr, id: SessionId, broker: &Broker) -> Option<u64> {
+        let now = now_epoch_ms();
+        let mut parked = self.parked.get_mut(key)?;
+        if parked.session.id != id {
+            return None;
         }
+        let deadline = parked.expires_at_ms;
+        let will = if parked.will_at_ms.is_some_and(|at| at <= now) {
+            parked.will_at_ms = None;
+            parked.session.will.take()
+        } else {
+            None
+        };
+        let next = parked.will_at_ms.or(deadline);
+        drop(parked);
+        if let Some(will) = will {
+            publish_will_msg(broker, id, will);
+        }
+        if deadline.is_some_and(|at| at <= now) {
+            let (_, parked) = self.parked.remove(key)?;
+            broker
+                .metrics
+                .sessions_persistent
+                .fetch_sub(1, Ordering::Relaxed);
+            self.end_session(parked.session, broker);
+            return None;
+        }
+        next
     }
 
     /// List all currently connected clients on this node (for `/api/v5/clients`).
@@ -515,36 +662,21 @@ impl ConnectionManager {
     }
 }
 
-fn schedule_or_clear_will(
-    broker: &Arc<Broker>,
-    session: &mut Session,
-    publish_will: bool,
-) -> Option<oneshot::Sender<()>> {
-    if !publish_will {
-        session.will = None;
-        return None;
-    }
-    let will = session.will.take()?;
-    let will_delay = will
-        .properties
-        .as_ref()
-        .and_then(|p| p.will_delay_interval)
-        .unwrap_or(0);
-    let effective_delay = will_delay.min(session.session_expiry_interval);
-    if effective_delay == 0 {
+fn publish_pending_will(session: &mut Session, broker: &Broker) {
+    if let Some(will) = session.will.take() {
         publish_will_msg(broker, session.id, will);
-        return None;
     }
-    let (tx, rx) = oneshot::channel();
-    let broker_clone = Arc::clone(broker);
-    let sid = session.id;
-    tokio::spawn(async move {
-        tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs(effective_delay as u64)) => {
-                publish_will_msg(&broker_clone, sid, will);
-            }
-            _ = rx => {}
+}
+
+fn remove_persisted(cid: &str, broker: &Broker) {
+    if let Some(ds) = &broker.durable_sessions {
+        if let Err(err) = ds.remove_client(cid) {
+            tracing::warn!(cid, %err, "Failed to delete durable session");
         }
-    });
-    Some(tx)
+    }
+    if let Some(st) = &broker.storage {
+        if let Err(err) = st.append(&WalOp::DelSession(cid.to_owned())) {
+            tracing::warn!(cid, %err, "Failed to tombstone legacy session");
+        }
+    }
 }

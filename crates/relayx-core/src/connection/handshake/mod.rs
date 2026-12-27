@@ -46,6 +46,7 @@ pub(super) struct HandshakeInput {
 }
 
 pub(super) struct HandshakeSession {
+    _task: Option<crate::cm::ConnectionTaskGuard>,
     pub conn_id: u64,
     pub session: Session,
     pub control_rx: tokio::sync::mpsc::Receiver<ControlSignal>,
@@ -68,20 +69,58 @@ pub(super) fn resolve_client_id(
             return Err((version, ReasonCode::ClientIdentifierNotValid));
         }
         let seq = AUTO_CLIENT_SEQ.fetch_add(1, Ordering::Relaxed);
-        let generated = MqttStr::from(format!("relayx-auto-{}", seq));
+        let seed = ahash::RandomState::new().hash_one((seq, now_epoch_ms()));
+        // Generate before enhanced AUTH so authentication and CONNACK use
+        // the same identity. Multiple broker nodes on one host have distinct PIDs.
+        static NODE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let node = NODE.get_or_init(|| {
+            let host = std::env::var_os("COMPUTERNAME").or_else(|| std::env::var_os("HOSTNAME"));
+            ahash::RandomState::new().hash_one((host, std::process::id()))
+        });
+        let generated = MqttStr::from(format!("relayx-auto-{node:016x}-{seed:016x}"));
         Ok((generated.clone(), Some(generated)))
     } else {
         Ok((connect_pkt.client_id.clone(), None))
     }
 }
 
+async fn reserve_connection<'a>(
+    broker: &'a Broker,
+    input: &mut HandshakeInput,
+) -> Result<
+    (
+        Option<crate::cm::ConnectionTaskGuard>,
+        Option<tokio::sync::MutexGuard<'a, ()>>,
+    ),
+    HandshakeErr,
+> {
+    let version = input.connect_pkt.protocol_version;
+    let task = (input.transport != "tcp").then(|| broker.cm.begin_connection_task());
+    if broker.is_shutting_down() {
+        return Err((version, ReasonCode::ServerUnavailable));
+    }
+    let reservation = if input.assigned_client_id.is_some() {
+        let (id, guard) = broker
+            .cm
+            .reserve_auto_id(broker, input.client_id.as_str())
+            .await;
+        input.assigned_client_id = Some(id.clone());
+        input.client_id = id;
+        Some(guard)
+    } else {
+        None
+    };
+    Ok((task, reservation))
+}
+
 pub(super) async fn setup_handshake(
     broker: &Arc<Broker>,
-    input: HandshakeInput,
+    mut input: HandshakeInput,
     write_buf: &mut BytesMut,
 ) -> Result<HandshakeSession, HandshakeErr> {
     let connect_started = broker.otel.is_enabled().then(std::time::Instant::now);
     let version = input.connect_pkt.protocol_version;
+    let (task, reservation) = reserve_connection(broker, &mut input).await?;
     let peer_ip = input.peer.ip().to_string();
 
     notify_exhook_connect(
@@ -144,7 +183,7 @@ pub(super) async fn setup_handshake(
 
     let open = broker
         .cm
-        .open_session(
+        .open_reserved_session(
             OpenSessionRequest {
                 client_id: input.client_id,
                 clean_start: input.connect_pkt.clean_start,
@@ -156,6 +195,7 @@ pub(super) async fn setup_handshake(
                 client_meta: client_meta.clone(),
             },
             broker,
+            reservation,
         )
         .await;
 
@@ -165,6 +205,7 @@ pub(super) async fn setup_handshake(
         broker,
         open,
         HandshakeFinalizeCtx {
+            task,
             client_meta,
             sec_ctx,
             peer_port: input.peer.port(),
@@ -182,6 +223,7 @@ pub(super) async fn setup_handshake(
 }
 
 struct HandshakeFinalizeCtx {
+    task: Option<crate::cm::ConnectionTaskGuard>,
     client_meta: ClientInfoView,
     sec_ctx: ClientSecurityCtx,
     peer_port: u16,
@@ -250,6 +292,7 @@ async fn finalize_handshake_session(
     }
 
     HandshakeSession {
+        _task: ctx.task,
         conn_id: open.conn_id,
         session,
         control_rx: open.control_rx,
@@ -406,7 +449,7 @@ async fn acquire_namespace_quota(
         }
         broker
             .cm
-            .close_session(open.conn_id, open.session, true, broker)
+            .close_after_loop(open.conn_id, open.session, false, open.control_rx, broker)
             .await;
         let rc = match err {
             relayx_security::NamespaceError::Disabled(_) => ReasonCode::NotAuthorized,

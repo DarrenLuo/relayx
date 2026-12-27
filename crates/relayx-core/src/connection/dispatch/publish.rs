@@ -278,6 +278,17 @@ fn dispatch_authorized_publish(
         QoS::ExactlyOnce => {
             let pid = pkt.packet_id.ok_or(ReasonCode::ProtocolError)?;
             let rc = if hs.session.on_inbound_qos2_publish(pid) {
+                let store = broker
+                    .durable_sessions
+                    .as_ref()
+                    .filter(|_| hs.session.is_durable());
+                if let Some(ds) = store {
+                    if let Err(err) = ds.save_inbound_qos2(hs.session.client_id.as_str(), pid) {
+                        tracing::warn!(%err, pid, "Cannot persist inbound QoS 2 packet");
+                        hs.session.on_inbound_pubrel(pid);
+                        return Err(ReasonCode::ImplementationSpecificError);
+                    }
+                }
                 let msg = mk_msg(pkt, hs.session.id);
                 let res = match broker.publish_from_client_checked(
                     msg,
@@ -286,7 +297,10 @@ fn dispatch_authorized_publish(
                 ) {
                     Ok(res) => res,
                     Err(rc) => {
-                        let _ = hs.session.on_inbound_pubrel(pid);
+                        if let Some(ds) = store {
+                            let _ = ds.clear_inbound_qos2(hs.session.client_id.as_str(), pid);
+                        }
+                        hs.session.on_inbound_pubrel(pid);
                         return Err(rc);
                     }
                 };

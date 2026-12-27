@@ -96,6 +96,7 @@ struct DelayedEntry {
     publish_at_ms: u64,
     deliver_at_ms: u64,
     delay_interval_secs: u64,
+    firing: bool,
     cancel_tx: Option<oneshot::Sender<()>>,
 }
 
@@ -145,6 +146,7 @@ impl DelayedEntry {
 /// Registry and timer scheduler for `$delayed/{DelayInterval}/{Topic}` publishes.
 pub struct DelayedManager {
     entries: DashMap<u64, DelayedEntry, RandomState>,
+    admission: parking_lot::Mutex<()>,
     next_id: AtomicU64,
     max_delayed_messages: usize,
     storage: Option<Arc<dyn StorageBackend>>,
@@ -176,6 +178,7 @@ impl DelayedManager {
             .max(1);
         Self {
             entries: DashMap::with_hasher(RandomState::new()),
+            admission: parking_lot::Mutex::new(()),
             next_id: AtomicU64::new(initial_next_id),
             max_delayed_messages,
             storage,
@@ -196,10 +199,22 @@ impl DelayedManager {
     }
 
     /// Schedule a delayed message for delivery after `req.delay_secs`.
-    /// Returns `Some(msgid)` if scheduled, or `None` if capacity limit reached.
+    /// Returns `None` if the request could not be admitted and persisted.
     pub fn schedule(&self, req: DelayedPublishRequest) -> Option<u64> {
+        self.schedule_checked(req)
+            .map_err(|err| tracing::warn!(%err, "Delayed publish rejected"))
+            .ok()
+    }
+
+    /// Admit, persist, and start a timer in that order. Fail closed without a runtime.
+    pub fn schedule_checked(&self, req: DelayedPublishRequest) -> std::io::Result<u64> {
+        let handle = tokio::runtime::Handle::try_current().map_err(std::io::Error::other)?;
+        let _admission = self.admission.lock();
         if self.max_delayed_messages > 0 && self.entries.len() >= self.max_delayed_messages {
-            return None;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "delayed message capacity reached",
+            ));
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let now_ms = now_epoch_ms();
@@ -218,11 +233,9 @@ impl DelayedManager {
                 publish_at_ms: now_ms,
                 delay_interval_secs: req.delay_secs,
             };
-            if let Err(err) = ts.schedule(rec) {
-                tracing::warn!(msgid = id, "Failed to persist delayed timer: {}", err);
-            }
+            ts.schedule(rec)?;
         } else if let Some(st) = &self.storage {
-            let _ = st.append(&WalOp::PutDelayed(StoredDelayed {
+            st.append(&WalOp::PutDelayed(StoredDelayed {
                 id: id.to_string(),
                 topic: req.target_topic.clone(),
                 payload: req.payload.to_vec(),
@@ -235,44 +248,54 @@ impl DelayedManager {
                 } else {
                     Some(req.from_clientid.clone())
                 },
-            }));
+            }))?;
         }
 
-        self.schedule_with_id(ScheduledDelayed {
-            id,
-            broker_weak: req.broker_weak,
-            node: req.node,
-            target_topic: req.target_topic,
-            payload: req.payload,
-            qos: req.qos,
-            retain: req.retain,
-            from_clientid: req.from_clientid,
-            publish_at_ms: now_ms,
-            deliver_at_ms,
-            delay_interval_secs: req.delay_secs,
-            properties: req.properties,
-        });
-        Some(id)
+        self.schedule_with_id(
+            handle,
+            ScheduledDelayed {
+                id,
+                broker_weak: req.broker_weak,
+                node: req.node,
+                target_topic: req.target_topic,
+                payload: req.payload,
+                qos: req.qos,
+                retain: req.retain,
+                from_clientid: req.from_clientid,
+                publish_at_ms: now_ms,
+                deliver_at_ms,
+                delay_interval_secs: req.delay_secs,
+                properties: req.properties,
+            },
+        );
+        Ok(id)
     }
 
     /// Hydrate a previously persisted delayed message from legacy WAL on startup.
     pub fn hydrate(&self, req: DelayedHydrateRequest) {
         self.next_id
             .fetch_max(req.id.saturating_add(1), Ordering::Relaxed);
-        self.schedule_with_id(ScheduledDelayed {
-            id: req.id,
-            broker_weak: req.broker_weak,
-            node: req.node,
-            target_topic: req.target_topic,
-            payload: req.payload,
-            qos: req.qos,
-            retain: req.retain,
-            from_clientid: req.from_clientid,
-            publish_at_ms: req.publish_at_ms,
-            deliver_at_ms: req.deliver_at_ms,
-            delay_interval_secs: req.delay_interval_secs,
-            properties: None,
-        });
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let _admission = self.admission.lock();
+        self.schedule_with_id(
+            handle,
+            ScheduledDelayed {
+                id: req.id,
+                broker_weak: req.broker_weak,
+                node: req.node,
+                target_topic: req.target_topic,
+                payload: req.payload,
+                qos: req.qos,
+                retain: req.retain,
+                from_clientid: req.from_clientid,
+                publish_at_ms: req.publish_at_ms,
+                deliver_at_ms: req.deliver_at_ms,
+                delay_interval_secs: req.delay_interval_secs,
+                properties: None,
+            },
+        );
     }
 
     /// Hydrate a [`TimerRecord`] recovered from [`DurableTimerStore`], preserving MQTT 5.0 properties.
@@ -288,20 +311,27 @@ impl DelayedManager {
             .properties
             .map(timer_props_to_publish_props)
             .map(Box::new);
-        self.schedule_with_id(ScheduledDelayed {
-            id: rec.id,
-            broker_weak,
-            node,
-            target_topic: rec.topic,
-            payload: Bytes::from(rec.payload),
-            qos: QoS::from_u8(rec.qos).unwrap_or(QoS::AtMostOnce),
-            retain: rec.retain,
-            from_clientid: rec.from_client_id,
-            publish_at_ms: rec.publish_at_ms,
-            deliver_at_ms: rec.deliver_at_ms,
-            delay_interval_secs,
-            properties,
-        });
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let _admission = self.admission.lock();
+        self.schedule_with_id(
+            handle,
+            ScheduledDelayed {
+                id: rec.id,
+                broker_weak,
+                node,
+                target_topic: rec.topic,
+                payload: Bytes::from(rec.payload),
+                qos: QoS::from_u8(rec.qos).unwrap_or(QoS::AtMostOnce),
+                retain: rec.retain,
+                from_clientid: rec.from_client_id,
+                publish_at_ms: rec.publish_at_ms,
+                deliver_at_ms: rec.deliver_at_ms,
+                delay_interval_secs,
+                properties,
+            },
+        );
     }
 
     /// Mark a timer as delivered in durable storage after firing.
@@ -319,7 +349,7 @@ impl DelayedManager {
         }
     }
 
-    fn schedule_with_id(&self, s: ScheduledDelayed) {
+    fn schedule_with_id(&self, handle: tokio::runtime::Handle, s: ScheduledDelayed) {
         let now_ms = now_epoch_ms();
         let remaining_ms = s.deliver_at_ms.saturating_sub(now_ms);
         let (cancel_tx, cancel_rx) = oneshot::channel();
@@ -330,53 +360,82 @@ impl DelayedManager {
             payload: s.payload.clone(),
             qos: s.qos,
             retain: s.retain,
-            node: s.node,
+            node: s.node.clone(),
             from_clientid: s.from_clientid.clone(),
             publish_at_ms: s.publish_at_ms,
             deliver_at_ms: s.deliver_at_ms,
             delay_interval_secs: s.delay_interval_secs,
+            firing: false,
             cancel_tx: Some(cancel_tx),
         };
         self.entries.insert(s.id, entry);
 
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                if remaining_ms > 0 {
-                    tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_millis(remaining_ms)) => {}
-                        _ = cancel_rx => return,
-                    }
+        handle.spawn(async move {
+            let mut wait = Duration::from_millis(remaining_ms);
+            let mut cancel_rx = cancel_rx;
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep(wait) => {}
+                    _ = &mut cancel_rx => return,
                 }
                 let Some(broker) = s.broker_weak.upgrade() else {
                     return;
                 };
-                if broker.delayed.entries.remove(&s.id).is_none() {
+                // Claim against cancellation, then release the map guard before
+                // invoking a potentially reentrant publish.
+                let Some(mut entry) = broker.delayed.entries.get_mut(&s.id) else {
+                    return;
+                };
+                entry.firing = true;
+                drop(entry);
+                if Self::dispatch_due(&broker, &s) {
+                    broker.on_delayed_removed(s.id);
+                    broker.delayed.entries.remove(&s.id);
                     return;
                 }
-                broker.on_delayed_removed(s.id);
-                let msg = Arc::new(Message {
-                    topic: MqttStr::from(s.target_topic),
-                    payload: s.payload,
-                    qos: s.qos,
-                    retain: s.retain,
-                    sender_session_id: 0,
-                    properties: s.properties,
-                    created_at: Instant::now(),
-                });
-                let cid = if s.from_clientid.is_empty() {
-                    None
-                } else {
-                    Some(s.from_clientid.as_str())
-                };
-                broker.publish_with_options(
-                    msg,
-                    cid,
-                    None,
-                    PublishOrigin::Local,
-                    RuleEvalPolicy::Evaluate,
-                );
-            });
+                if let Some(mut entry) = broker.delayed.entries.get_mut(&s.id) {
+                    entry.firing = false;
+                }
+                // A rejected dispatch leaves the record live and recoverable.
+                wait = Duration::from_secs(1);
+            }
+        });
+    }
+
+    fn dispatch_due(broker: &Broker, s: &ScheduledDelayed) -> bool {
+        let mut properties = s.properties.clone();
+        if let Some(expiry) = properties
+            .as_deref_mut()
+            .and_then(|p| p.message_expiry_interval.as_mut())
+        {
+            let elapsed = now_epoch_ms().saturating_sub(s.publish_at_ms) / 1000;
+            if elapsed >= u64::from(*expiry) {
+                broker
+                    .metrics
+                    .messages_dropped
+                    .fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
+            *expiry -= elapsed as u32;
         }
+        let msg = Arc::new(Message {
+            topic: MqttStr::from(s.target_topic.as_str()),
+            payload: s.payload.clone(),
+            qos: s.qos,
+            retain: s.retain,
+            sender_session_id: 0,
+            properties,
+            created_at: Instant::now(),
+        });
+        let cid = (!s.from_clientid.is_empty()).then_some(s.from_clientid.as_str());
+        let result = broker.publish_with_options(
+            msg,
+            cid,
+            None,
+            PublishOrigin::Local,
+            RuleEvalPolicy::Evaluate,
+        );
+        result.dropped == 0
     }
 
     /// Return all pending delayed messages ordered by message ID.
@@ -399,19 +458,24 @@ impl DelayedManager {
 
     /// Cancel and remove a scheduled delayed message by ID (also removes from durable store).
     pub fn delete_delayed(&self, msgid: u64) -> bool {
-        if let Some((_, mut entry)) = self.entries.remove(&msgid) {
-            if let Some(cancel) = entry.cancel_tx.take() {
-                let _ = cancel.send(());
+        let Some((_, mut entry)) = self.entries.remove_if(&msgid, |_, entry| {
+            if entry.firing {
+                return false;
             }
             if let Some(ts) = &self.timer_store {
-                let _ = ts.cancel_id(msgid);
+                ts.cancel_id(msgid).is_ok()
             } else if let Some(st) = &self.storage {
-                let _ = st.append(&WalOp::DelDelayed(msgid.to_string()));
+                st.append(&WalOp::DelDelayed(msgid.to_string())).is_ok()
+            } else {
+                true
             }
-            true
-        } else {
-            false
+        }) else {
+            return false;
+        };
+        if let Some(cancel) = entry.cancel_tx.take() {
+            let _ = cancel.send(());
         }
+        true
     }
 
     /// Cancel all pending delayed messages targeting `topic` (both in-memory and on disk).
@@ -422,21 +486,9 @@ impl DelayedManager {
             .filter(|e| e.value().topic == topic)
             .map(|e| *e.key())
             .collect();
-        let mut cancelled = 0usize;
-        for id in ids {
-            if let Some((_, mut entry)) = self.entries.remove(&id) {
-                if let Some(cancel) = entry.cancel_tx.take() {
-                    let _ = cancel.send(());
-                }
-                cancelled += 1;
-            }
-        }
-        if let Some(ts) = &self.timer_store {
-            if let Ok(disk_cancelled) = ts.cancel_topic(topic) {
-                cancelled = cancelled.max(disk_cancelled);
-            }
-        }
-        cancelled
+        ids.into_iter()
+            .filter(|id| self.delete_delayed(*id))
+            .count()
     }
 
     /// Stop all in-memory timer tasks on broker shutdown WITHOUT deleting persisted records
@@ -493,5 +545,84 @@ fn timer_props_to_publish_props(props: TimerProperties) -> PublishProperties {
             .collect(),
         subscription_identifiers: Vec::new(),
         content_type: props.content_type.map(MqttStr::from),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use relayx_storage::StorageSnapshot;
+    use std::io;
+
+    #[derive(Default)]
+    struct TestStorage {
+        fail: bool,
+        tombstones: parking_lot::Mutex<Vec<String>>,
+    }
+
+    impl StorageBackend for TestStorage {
+        fn load_snapshot(&self) -> io::Result<StorageSnapshot> {
+            Ok(StorageSnapshot::default())
+        }
+        fn compact(&self, _: &StorageSnapshot) -> io::Result<()> {
+            Ok(())
+        }
+        fn append(&self, op: &WalOp) -> io::Result<()> {
+            if self.fail {
+                return Err(io::Error::other("injected write failure"));
+            }
+            if let WalOp::DelDelayed(id) = op {
+                self.tombstones.lock().push(id.clone());
+            }
+            Ok(())
+        }
+    }
+
+    fn request() -> DelayedPublishRequest {
+        DelayedPublishRequest {
+            broker_weak: Weak::new(),
+            node: "node".into(),
+            target_topic: "test".into(),
+            payload: Bytes::new(),
+            qos: QoS::AtLeastOnce,
+            retain: false,
+            from_clientid: "timer-test".into(),
+            delay_secs: 60,
+            properties: None,
+        }
+    }
+
+    #[test]
+    fn missing_runtime_does_not_admit_timer() {
+        let manager = DelayedManager::default();
+        assert!(manager.schedule(request()).is_none());
+        assert!(manager.schedule_checked(request()).is_err());
+        assert!(manager.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn timer_requires_persistence_and_atomic_capacity_and_cancels_legacy_wal() {
+        let broken = Arc::new(TestStorage {
+            fail: true,
+            ..Default::default()
+        });
+        let manager = DelayedManager::new(1, Some(broken));
+        assert!(manager.schedule_checked(request()).is_err());
+        assert!(manager.is_empty());
+        let storage = Arc::new(TestStorage::default());
+        let manager = Arc::new(DelayedManager::new(1, Some(storage.clone())));
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..16 {
+            let manager = manager.clone();
+            tasks.spawn(async move { manager.schedule(request()) });
+        }
+        let mut successes = Vec::new();
+        while let Some(result) = tasks.join_next().await {
+            successes.extend(result.unwrap());
+        }
+        assert_eq!(successes.len(), 1);
+        assert_eq!(manager.cancel_topic("test"), 1);
+        assert_eq!(*storage.tombstones.lock(), [successes[0].to_string()]);
+        assert!(manager.is_empty());
     }
 }

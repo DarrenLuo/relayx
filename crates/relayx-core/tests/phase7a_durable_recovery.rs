@@ -94,11 +94,32 @@ impl MqttClient {
         clean_start: bool,
         session_expiry_interval: Option<u32>,
     ) -> (Self, bool) {
+        Self::connect_with_limits(
+            addr,
+            client_id,
+            clean_start,
+            session_expiry_interval,
+            None,
+            None,
+        )
+        .await
+    }
+
+    async fn connect_with_limits(
+        addr: SocketAddr,
+        client_id: &str,
+        clean_start: bool,
+        session_expiry_interval: Option<u32>,
+        receive_maximum: Option<u16>,
+        maximum_packet_size: Option<u32>,
+    ) -> (Self, bool) {
         let mut stream = TcpStream::connect(addr).await.expect("tcp connect");
         let _ = stream.set_nodelay(true);
         let props = session_expiry_interval.map(|sei| {
             Box::new(ConnectProperties {
                 session_expiry_interval: Some(sei),
+                receive_maximum,
+                maximum_packet_size,
                 ..Default::default()
             })
         });
@@ -185,6 +206,7 @@ async fn test_delayed_publish_survives_broker_restart_with_mqtt5_properties() {
             packet_id: Some(1),
             payload: Bytes::from_static(b"delayed-after-restart"),
             properties: Some(Box::new(PublishProperties {
+                message_expiry_interval: Some(60),
                 content_type: Some(MqttStr::from("text/plain")),
                 user_properties: vec![(MqttStr::from("origin"), MqttStr::from("broker1"))],
                 ..Default::default()
@@ -239,6 +261,9 @@ async fn test_delayed_publish_survives_broker_restart_with_mqtt5_properties() {
             assert_eq!(p.topic.as_str(), "alerts/restart");
             assert_eq!(p.payload.as_ref(), b"delayed-after-restart");
             let props = p.properties.expect("preserved MQTT 5.0 properties");
+            assert!(props
+                .message_expiry_interval
+                .is_some_and(|ttl| ttl > 0 && ttl <= 58));
             assert_eq!(
                 props.content_type.as_ref().map(|s| s.as_str()),
                 Some("text/plain")
@@ -400,4 +425,280 @@ async fn recv_and_ack_publishes(client: &mut MqttClient, count: usize) -> Vec<(S
         }
     }
     received
+}
+
+#[tokio::test]
+async fn disk_backlog_refills_beyond_ram_and_keeps_unacked_packets_recoverable() {
+    let dir = TempDirGuard::new("multi-page");
+    let server = RunningBroker::start(dir.path_str()).await;
+    let ds = server.broker.durable_sessions.as_ref().unwrap();
+    let cid = "paged";
+    let now = relayx_core::cm::now_epoch_ms();
+    let deadline = Some(now + 90_000);
+    ds.upsert_session_meta(
+        cid,
+        300,
+        deadline,
+        vec![relayx_storage::StoredSub {
+            filter: "orders/#".into(),
+            qos: 1,
+            no_local: false,
+            retain_as_published: false,
+            retain_handling: 0,
+            sub_id: None,
+        }],
+    )
+    .unwrap();
+    for idx in 0..1005 {
+        ds.enqueue(
+            cid,
+            relayx_storage::SessionSpillMessage {
+                seq: 0,
+                topic: "orders/offline".into(),
+                payload: idx.to_string().into_bytes(),
+                qos: 1,
+                retain: false,
+                sub_id: None,
+                enqueued_at_ms: now,
+                expiry_at_ms: (idx == 999).then_some(now),
+            },
+        )
+        .unwrap();
+    }
+    server
+        .broker
+        .cm
+        .hydrate_durable_sessions(ds, &server.broker);
+    server
+        .broker
+        .cm
+        .flush_all_parked_to_durable(ds, &server.broker.metrics);
+    assert_eq!(ds.get_session_meta(cid).unwrap().expires_at_ms, deadline);
+    let (mut sub, present) = MqttClient::connect(server.addr, cid, false, Some(300)).await;
+    assert!(present);
+    let Some(Packet::Publish(first)) = sub.recv(Duration::from_secs(2)).await else {
+        panic!("missing first record")
+    };
+    assert_eq!(first.payload.as_ref(), b"0");
+    let unacked = ds.load_inflight(cid);
+    assert_eq!(unacked.len() as u64, ds.cursor(cid));
+    // Hydration purges the expired record without renumbering the cursor.
+    assert_eq!(unacked.len() + ds.drain_since(cid, 0, 2000).len(), 1004);
+    assert!(unacked.iter().any(|p| Some(p.packet_id) == first.packet_id));
+    let (mut resumed, present) = MqttClient::connect(server.addr, cid, false, Some(300)).await;
+    assert!(present);
+    let Some(Packet::Publish(again)) = resumed.recv(Duration::from_secs(2)).await else {
+        panic!("missing duplicate")
+    };
+    assert!(again.dup && again.packet_id == first.packet_id && again.payload == first.payload);
+    publish_offline_orders(server.addr).await;
+    resumed
+        .send(Packet::PubAck(PubAckPacket {
+            packet_id: again.packet_id.unwrap(),
+            reason_code: ReasonCode::Success,
+            properties: None,
+        }))
+        .await;
+    let all = recv_and_ack_publishes(&mut resumed, 1006).await;
+    let expected: Vec<_> = (1..1005)
+        .filter(|&i| i != 999)
+        .map(|i| i.to_string())
+        .chain(["m1".into(), "m2".into(), "m3".into()])
+        .collect();
+    assert_eq!(
+        all.into_iter().map(|(_, body)| body).collect::<Vec<_>>(),
+        expected
+    );
+    resumed.send(Packet::PingReq).await;
+    assert!(matches!(
+        resumed.recv(Duration::from_secs(2)).await,
+        Some(Packet::PingResp)
+    ));
+    assert!(ds.load_inflight(cid).is_empty());
+    assert_eq!(ds.cursor(cid), 1005);
+    resumed.disconnect_clean().await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn inbound_qos2_survives_restart_and_zero_expiry_deletes_resumed_state() {
+    let dir = TempDirGuard::new("inbound-rel");
+    let first = RunningBroker::start(dir.path_str()).await;
+    let cid = "inbound";
+    let (mut sender, _) = MqttClient::connect(first.addr, cid, true, Some(300)).await;
+    let mut pkt = PublishPacket {
+        dup: false,
+        qos: QoS::ExactlyOnce,
+        retain: false,
+        topic: MqttStr::from("orders/q2"),
+        payload: Bytes::from_static(b"once"),
+        packet_id: Some(17),
+        properties: None,
+    };
+    sender.send(Packet::Publish(pkt.clone())).await;
+    assert!(matches!(
+        sender.recv(Duration::from_secs(2)).await,
+        Some(Packet::PubRec(_))
+    ));
+    assert_eq!(
+        first
+            .broker
+            .durable_sessions
+            .as_ref()
+            .unwrap()
+            .load_inbound_qos2(cid),
+        [17]
+    );
+    first
+        .broker
+        .begin_graceful_shutdown(Duration::from_secs(3))
+        .await;
+    first.stop().await;
+    let second = RunningBroker::start(dir.path_str()).await;
+    let (mut sub, _) = MqttClient::connect(second.addr, "observer", true, None).await;
+    subscribe_orders(&mut sub, 1).await;
+    let (mut sender, present) = MqttClient::connect(second.addr, cid, false, Some(0)).await;
+    assert!(present);
+    pkt.dup = true;
+    sender.send(Packet::Publish(pkt)).await;
+    assert!(matches!(
+        sender.recv(Duration::from_secs(2)).await,
+        Some(Packet::PubRec(_))
+    ));
+    assert!(sub.recv(Duration::from_millis(100)).await.is_none());
+    sender
+        .send(Packet::PubRel(relayx_proto::PubRelPacket {
+            packet_id: 17,
+            reason_code: ReasonCode::Success,
+            properties: None,
+        }))
+        .await;
+    assert!(
+        matches!(sender.recv(Duration::from_secs(2)).await, Some(Packet::PubComp(p)) if p.reason_code == ReasonCode::Success)
+    );
+    let ds = second.broker.durable_sessions.as_ref().unwrap();
+    assert!(ds.load_inbound_qos2(cid).is_empty());
+    sender.disconnect_clean().await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while ds.get_session_meta(cid).is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    second.stop().await;
+}
+
+#[tokio::test]
+async fn expired_timer_is_settled_without_publishing() {
+    let dir = TempDirGuard::new("timer-expiry");
+    let server = RunningBroker::start(dir.path_str()).await;
+    let timers = server.broker.durable_timers.as_ref().unwrap();
+    let now = relayx_core::cm::now_epoch_ms();
+    let record = relayx_storage::TimerRecord {
+        id: 99,
+        deliver_at_ms: now,
+        topic: "expired".into(),
+        payload: vec![1],
+        qos: 1,
+        retain: true,
+        properties: Some(relayx_storage::TimerProperties {
+            message_expiry_interval: Some(1),
+            ..Default::default()
+        }),
+        from_client_id: "sender".into(),
+        publish_at_ms: now - 2000,
+        delay_interval_secs: 2,
+    };
+    timers.schedule(record.clone()).unwrap();
+    server.broker.delayed.hydrate_timer_record(
+        record,
+        Arc::downgrade(&server.broker),
+        "local".into(),
+    );
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !server.broker.delayed.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(server.broker.retainer.match_filter("expired").is_empty());
+    assert_eq!(timers.stats().pending_count, 0);
+    assert_eq!(timers.stats().total_delivered, 1);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn restart_smaller_receive_maximum_discards_oversize_and_settles_one_id_at_a_time() {
+    use relayx_storage::{StoredInflightPacket, StoredInflightPhase};
+    let dir = TempDirGuard::new("receive-maximum");
+    let first = RunningBroker::start(dir.path_str()).await;
+    let cid = "quota";
+    let ds = first.broker.durable_sessions.as_ref().unwrap();
+    ds.upsert_session_meta(cid, 600, None, vec![]).unwrap();
+    let packets = (1..=3)
+        .map(|packet_id| StoredInflightPacket {
+            packet_id,
+            phase: StoredInflightPhase::PubAck,
+            topic: "quota".into(),
+            payload: vec![1; if packet_id == 1 { 1024 } else { 8 }],
+            qos: 1,
+            retain: false,
+            sub_id: None,
+            sent_at_ms: relayx_core::cm::now_epoch_ms(),
+        })
+        .collect();
+    ds.replace_inflight(cid, packets).unwrap();
+    first.stop().await;
+    let server = RunningBroker::start(dir.path_str()).await;
+    let ds = server.broker.durable_sessions.as_ref().unwrap();
+    let (mut client, present) =
+        MqttClient::connect_with_limits(server.addr, cid, false, Some(600), Some(1), Some(256))
+            .await;
+    assert!(present);
+    for id in [2, 3] {
+        let Some(Packet::Publish(p)) = client.recv(Duration::from_secs(2)).await else {
+            panic!("missing replay")
+        };
+        assert!(p.dup && p.packet_id == Some(id));
+        assert!(client.recv(Duration::from_millis(50)).await.is_none());
+        assert_eq!(
+            ds.load_inflight(cid)
+                .iter()
+                .map(|p| p.packet_id)
+                .collect::<Vec<_>>(),
+            (id..=3).collect::<Vec<_>>()
+        );
+        client
+            .send(Packet::PubAck(PubAckPacket {
+                packet_id: id,
+                reason_code: ReasonCode::Success,
+                properties: None,
+            }))
+            .await;
+    }
+    client.send(Packet::PingReq).await;
+    assert!(matches!(
+        client.recv(Duration::from_secs(2)).await,
+        Some(Packet::PingResp)
+    ));
+    assert!(ds.load_inflight(cid).is_empty());
+    client
+        .send(Packet::Disconnect(DisconnectPacket {
+            reason_code: ReasonCode::Success,
+            properties: Some(Box::new(relayx_proto::DisconnectProperties {
+                session_expiry_interval: Some(0),
+                ..Default::default()
+            })),
+        }))
+        .await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while ds.get_session_meta(cid).is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    server.stop().await;
 }

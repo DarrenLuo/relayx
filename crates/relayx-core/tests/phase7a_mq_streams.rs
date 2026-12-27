@@ -56,6 +56,10 @@ struct Client {
 
 impl Client {
     async fn connect(addr: SocketAddr, id: &str) -> Self {
+        Self::connect_with_limit(addr, id, None).await
+    }
+
+    async fn connect_with_limit(addr: SocketAddr, id: &str, limit: Option<u32>) -> Self {
         let mut stream = TcpStream::connect(addr).await.expect("tcp connect");
         let _ = stream.set_nodelay(true);
         let pkt = ConnectPacket {
@@ -66,7 +70,12 @@ impl Client {
             username: None,
             password: None,
             will: None,
-            properties: None,
+            properties: limit.map(|limit| {
+                Box::new(relayx_proto::ConnectProperties {
+                    maximum_packet_size: Some(limit),
+                    ..Default::default()
+                })
+            }),
         };
         let mut wbuf = BytesMut::new();
         encode_packet(&Packet::Connect(pkt), ProtocolVersion::V5, &mut wbuf);
@@ -337,4 +346,143 @@ async fn test_mqtt_stream_ingest_replay_cursor_and_live_tail_e2e() {
     };
     assert_eq!(live_b.payload.as_ref(), b"t5");
     assert_eq!(user_prop(&live_b, "x-stream-offset"), Some("5"));
+}
+
+fn replay_group(name: &str) -> SubscribeProperties {
+    SubscribeProperties {
+        subscription_identifier: None,
+        user_properties: vec![(MqttStr::from("stream-group"), MqttStr::from(name))],
+    }
+}
+
+#[tokio::test]
+async fn replay_group_waits_for_contiguous_terminal_acks_and_flushed_qos0() {
+    let tb = start_broker().await;
+    let streams = &tb.broker.cluster.streams;
+    streams
+        .create_stream(StreamConfig {
+            name: "events".into(),
+            topic_filter: "event".into(),
+            retention_secs: 3600,
+            max_bytes: 1024 * 1024,
+            max_records: 100,
+        })
+        .unwrap();
+    for (qos, len) in [(1, 512), (1, 1), (0, 1)] {
+        streams.append_for_topic("event", vec![1; len], qos);
+    }
+    let mut c = Client::connect(tb.addr, "group-sub").await;
+    c.subscribe(1, "$s/events", Some(replay_group("g"))).await;
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        let Some(Packet::Publish(p)) = c.recv(Duration::from_secs(2)).await else {
+            panic!("expected replay")
+        };
+        assert!(user_prop(&p, "stream-group").is_none());
+        if let Some(id) = p.packet_id {
+            ids.push(id);
+        }
+    }
+    assert_eq!(ids.len(), 2);
+    assert_eq!(streams.get_group_offset("events", "g").unwrap(), None);
+    for (id, expected) in [(ids[1], None), (ids[0], Some(3))] {
+        c.send(Packet::PubAck(PubAckPacket {
+            packet_id: id,
+            reason_code: ReasonCode::Success,
+            properties: None,
+        }))
+        .await;
+        c.send(Packet::PingReq).await;
+        assert!(matches!(
+            c.recv(Duration::from_secs(2)).await,
+            Some(Packet::PingResp)
+        ));
+        assert_eq!(streams.get_group_offset("events", "g").unwrap(), expected);
+    }
+
+    let mut small = Client::connect_with_limit(tb.addr, "limited", Some(256)).await;
+    small
+        .subscribe(1, "$s/events", Some(replay_group("limited")))
+        .await;
+    let Some(Packet::Publish(p)) = small.recv(Duration::from_secs(2)).await else {
+        panic!("expected second record")
+    };
+    assert_eq!(user_prop(&p, "x-stream-offset"), Some("2"));
+    small
+        .send(Packet::PubAck(PubAckPacket {
+            packet_id: p.packet_id.unwrap(),
+            reason_code: ReasonCode::Success,
+            properties: None,
+        }))
+        .await;
+    small.send(Packet::PingReq).await;
+    assert!(matches!(
+        small.recv(Duration::from_secs(2)).await,
+        Some(Packet::Publish(_))
+    ));
+    assert!(matches!(
+        small.recv(Duration::from_secs(2)).await,
+        Some(Packet::PingResp)
+    ));
+    assert_eq!(streams.get_group_offset("events", "limited").unwrap(), None);
+}
+
+#[tokio::test]
+async fn qos2_replay_group_waits_for_pubcomp() {
+    let tb = start_broker().await;
+    let streams = &tb.broker.cluster.streams;
+    streams
+        .create_stream(StreamConfig {
+            name: "jobs".into(),
+            topic_filter: "job".into(),
+            retention_secs: 3600,
+            max_bytes: 1024 * 1024,
+            max_records: 100,
+        })
+        .unwrap();
+    streams.append_for_topic("job", vec![42], 2);
+    let mut c = Client::connect(tb.addr, "group-q2").await;
+    c.send(Packet::Subscribe(SubscribePacket {
+        packet_id: 1,
+        filters: vec![(
+            MqttStr::from("$s/jobs"),
+            SubOptions {
+                qos: QoS::ExactlyOnce,
+                ..Default::default()
+            },
+        )],
+        properties: Some(Box::new(replay_group("g"))),
+    }))
+    .await;
+    assert!(matches!(
+        c.recv(Duration::from_secs(2)).await,
+        Some(Packet::SubAck(_))
+    ));
+    let Some(Packet::Publish(p)) = c.recv(Duration::from_secs(2)).await else {
+        panic!("expected replay")
+    };
+    let packet_id = p.packet_id.unwrap();
+    c.send(Packet::PubRec(relayx_proto::PubRecPacket {
+        packet_id,
+        reason_code: ReasonCode::Success,
+        properties: None,
+    }))
+    .await;
+    assert!(matches!(
+        c.recv(Duration::from_secs(2)).await,
+        Some(Packet::PubRel(_))
+    ));
+    assert_eq!(streams.get_group_offset("jobs", "g").unwrap(), None);
+    c.send(Packet::PubComp(relayx_proto::PubCompPacket {
+        packet_id,
+        reason_code: ReasonCode::Success,
+        properties: None,
+    }))
+    .await;
+    c.send(Packet::PingReq).await;
+    assert!(matches!(
+        c.recv(Duration::from_secs(2)).await,
+        Some(Packet::PingResp)
+    ));
+    assert_eq!(streams.get_group_offset("jobs", "g").unwrap(), Some(1));
 }

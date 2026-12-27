@@ -215,6 +215,7 @@ async fn test_live_rebalance_migrates_exact_quota_to_new_replicant() {
                     sub_id: None,
                 }],
                 queued_messages: Vec::new(),
+                ..SessionTransfer::default()
             },
         );
     }
@@ -291,6 +292,7 @@ async fn test_rebalance_cancelled_future_releases_busy_lock() {
             client_id: "slow-cli".into(),
             subscriptions: Vec::new(),
             queued_messages: Vec::new(),
+            ..SessionTransfer::default()
         },
     );
 

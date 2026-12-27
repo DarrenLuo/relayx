@@ -94,8 +94,8 @@ impl Broker {
     /// Execute production graceful shutdown:
     /// 1. Mark node unready (`/readyz` -> 503) and stop accepting new connections.
     /// 2. If clustered with healthy peers, trigger `EvictionAgent` session drain & leave cluster.
-    /// 3. Shut down remaining local subsystems and notify active MQTT clients (`0x8B ServerShuttingDown`).
-    /// 4. Wait briefly for active connections to flush DISCONNECT & persist offline sessions.
+    /// 3. Notify active MQTT clients (`0x8B ServerShuttingDown`).
+    /// 4. Drain connection tasks before finalizing subsystems and offline sessions.
     /// 5. Flush and compact durable storage segments to an atomic CRC32-verified snapshot.
     pub async fn begin_graceful_shutdown(&self, timeout: Duration) {
         self.accepting.store(false, Ordering::Release);
@@ -109,8 +109,15 @@ impl Broker {
         );
 
         self.evict_cluster_on_shutdown(deadline).await;
-        self.shutdown_subsystems();
-        self.wait_connections_drain(deadline).await;
+        self.cm.shutdown_all();
+        let unfinished = self.cm.wait_connection_tasks_drain(deadline).await;
+        if unfinished > 0 {
+            tracing::warn!(
+                unfinished,
+                "Connection tasks still running at graceful shutdown deadline"
+            );
+        }
+        self.finalize_subsystems();
         self.compact_storage_on_shutdown(deadline).await;
     }
 
@@ -143,18 +150,6 @@ impl Broker {
             .min(Duration::from_secs(2));
         if !leave_budget.is_zero() {
             let _ = tokio::time::timeout(leave_budget, self.cluster.leave()).await;
-        }
-    }
-
-    async fn wait_connections_drain(&self, deadline: Instant) {
-        let drain_end = Instant::now()
-            + deadline
-                .saturating_duration_since(Instant::now())
-                .min(Duration::from_secs(2));
-        while self.metrics.connections_active.load(Ordering::Acquire) > 0
-            && Instant::now() < drain_end
-        {
-            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 
@@ -202,7 +197,21 @@ impl Broker {
 
     /// Cleanly shut down all broker subsystems (listeners, OTel, links, delayed timers, bridges, gateways, connections).
     pub fn shutdown_subsystems(&self) {
+        // A listener can receive its stop signal during the graceful drain.
+        // In that case the owner of the barrier also owns finalization.
+        if !self.is_shutting_down() {
+            self.finalize_subsystems();
+        }
+    }
+
+    fn finalize_subsystems(&self) {
+        if self.cm.subsystems_stopped.swap(true, Ordering::AcqRel) {
+            return;
+        }
         self.accepting.store(false, Ordering::Release);
+        if !self.is_shutting_down() {
+            self.cm.shutdown_all();
+        }
         self.listeners.shutdown_all();
         self.otel.shutdown();
         self.cluster.cluster_links.stop_all();
@@ -238,7 +247,6 @@ impl Broker {
                 tracing::warn!("Multi-Raft DS flush error during shutdown: {}", e);
             }
         }
-        self.cm.shutdown_all();
         for entry in self.gateway_sessions.iter() {
             for sub in entry.value().subs.iter() {
                 sub.value().abort();

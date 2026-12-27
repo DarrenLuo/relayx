@@ -739,3 +739,35 @@ async fn test_hot_tls_cert_reload_zero_downtime_and_rollback() {
     let _ = shutdown_tx.send(true);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn shutdown_waits_for_connection_owner_even_after_active_count_reaches_zero() {
+    let dir = temp_dir("drain-barrier");
+    let broker = Broker::new(BrokerConfig {
+        data_dir: Some(dir.to_string_lossy().to_string()),
+        ..BrokerConfig::default()
+    });
+    let guard = broker.cm.begin_connection_task();
+    let ds = broker.durable_sessions.as_ref().unwrap();
+    let before = ds.stats().compactions_completed;
+    let b = Arc::clone(&broker);
+    let shutdown =
+        tokio::spawn(async move { b.begin_graceful_shutdown(Duration::from_secs(4)).await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!shutdown.is_finished());
+    assert_eq!(ds.stats().compactions_completed, before);
+    assert_eq!(
+        broker
+            .cm
+            .wait_connection_tasks_drain(std::time::Instant::now())
+            .await,
+        1
+    );
+    drop(guard);
+    shutdown.await.unwrap();
+    assert_eq!(ds.stats().compactions_completed, before + 1);
+    broker.shutdown_subsystems();
+    assert_eq!(ds.stats().compactions_completed, before + 1);
+    drop(broker);
+    let _ = std::fs::remove_dir_all(dir);
+}
