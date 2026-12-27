@@ -338,3 +338,39 @@ async fn test_mq_openraft_3core_replication_and_restart_survival() {
     drop(engines);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn hydrate_multiple_pages_and_fully_pruned_sequences() {
+    let mut ds = DsState::default();
+    let rec = DsInputRecord {
+        topic: "t".into(),
+        payload: vec![1],
+        qos: 1,
+        retain: false,
+        timestamp_ms: now_epoch_ms(),
+        expiry_interval_secs: None,
+    };
+    let manager = MessageQueueManager::new();
+    let mut cfg = test_queue_cfg("test", "t");
+    cfg.max_len = 3000;
+    let id = queue_ds_stream_id("test");
+    let dlq = queue_dlq_stream_id("test");
+    for _ in 0..3 {
+        ds.append_batch(&id, &vec![rec.clone(); 701], None);
+        ds.append_batch(&dlq, &vec![rec.clone(); 701], None);
+    }
+    ds.ack_cursor(&id, MQ_WATERMARK_CONSUMER, 103, true);
+    let configs = BTreeMap::from([("test".to_owned(), cfg)]);
+    manager.hydrate_from_state(&configs, &ds);
+    {
+        let state = manager.state.read();
+        assert_eq!(state.queues["test"].ready.len(), 2000);
+        assert_eq!(state.queues["test"].ready.back().unwrap().msg_id, 2103);
+        assert_eq!(state.ds.stream_summary(&dlq).0, 2103);
+    }
+    ds.ack_cursor(&id, MQ_WATERMARK_CONSUMER, 2103, true);
+    manager.hydrate_from_state(&configs, &ds);
+    let state = manager.state.read();
+    assert!(state.queues["test"].ready.is_empty());
+    assert_eq!(state.ds.next_seq(&id), 2104);
+}

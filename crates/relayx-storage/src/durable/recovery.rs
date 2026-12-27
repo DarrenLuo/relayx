@@ -2,13 +2,13 @@
 
 use super::streams::{write_stream_messages, StreamIndex, StreamRecordMeta};
 use super::wal::{
-    compact_inner, discover_segments, load_persisted_snapshot, open_active_segment,
-    scan_segment_file, truncate_torn_tail, write_wal_frames, KIND_STREAM_MSG, KIND_WAL_OP,
+    compact_inner, discover_segments, load_snapshot, open_active_segment, recover_segment,
+    recover_wal, write_wal_frames, FRAME_HEADER_LEN, KIND_STREAM_MSG,
 };
 use super::{ActiveSegment, DurableStorageConfig, Inner};
 use crate::{apply_wal_op, StorageSnapshot, StreamMessage, WalOp};
 use parking_lot::{Condvar, Mutex};
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, BufRead, BufReader};
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -67,17 +67,23 @@ pub(super) struct RecoveredState {
 
 pub(super) fn recover_storage_dir(dir: &Path) -> io::Result<RecoveredState> {
     let mut corrupted_skipped = 0u64;
-    let (mut snapshot, snap_max_wal_seg_id) = load_persisted_snapshot(dir, &mut corrupted_skipped)?;
+    let (mut snapshot, snap_max_wal_seg_id) =
+        load_snapshot(dir, "state.snap.bin", "wal-", &mut corrupted_skipped)?;
 
     if snap_max_wal_seg_id == 0 {
-        replay_legacy_wal_if_present(dir, &mut snapshot);
+        replay_legacy_wal_if_present(dir, &mut snapshot)?;
     }
 
-    let (active_wal, closed_wal_ids, wal_ops_replayed) = recover_wal_segments(
+    let mut wal_ops_replayed = 0;
+    let wal = recover_wal(
         dir,
+        "wal-",
         snap_max_wal_seg_id,
-        &mut snapshot,
         &mut corrupted_skipped,
+        |op| {
+            apply_wal_op(&mut snapshot, op);
+            wal_ops_replayed += 1;
+        },
     )?;
 
     let (active_stream, stream_index, max_stream_seq) =
@@ -85,8 +91,8 @@ pub(super) fn recover_storage_dir(dir: &Path) -> io::Result<RecoveredState> {
 
     Ok(RecoveredState {
         snapshot,
-        active_wal,
-        closed_wal_ids,
+        active_wal: wal.active,
+        closed_wal_ids: wal.closed_segment_ids,
         wal_ops_replayed,
         active_stream,
         stream_index,
@@ -95,13 +101,13 @@ pub(super) fn recover_storage_dir(dir: &Path) -> io::Result<RecoveredState> {
     })
 }
 
-fn replay_legacy_wal_if_present(dir: &Path, snap: &mut StorageSnapshot) {
+fn replay_legacy_wal_if_present(dir: &Path, snap: &mut StorageSnapshot) -> io::Result<()> {
     let legacy_wal = dir.join("state.wal");
-    let Ok(file) = File::open(&legacy_wal) else {
-        return;
-    };
-    for line in BufReader::new(file).lines() {
-        let Ok(line) = line else { break };
+    if !legacy_wal.try_exists()? {
+        return Ok(());
+    }
+    for line in BufReader::new(File::open(legacy_wal)?).lines() {
+        let line = line?;
         if line.trim().is_empty() {
             continue;
         }
@@ -109,77 +115,7 @@ fn replay_legacy_wal_if_present(dir: &Path, snap: &mut StorageSnapshot) {
             apply_wal_op(snap, op);
         }
     }
-}
-
-fn recover_wal_segments(
-    dir: &Path,
-    snap_max_wal_seg_id: u64,
-    snap: &mut StorageSnapshot,
-    corrupted_skipped: &mut u64,
-) -> io::Result<(ActiveSegment, Vec<u64>, u64)> {
-    let wal_segments = discover_segments(dir, "wal-")?;
-    let mut active_candidates = Vec::new();
-    for (seg_id, path) in wal_segments {
-        if seg_id <= snap_max_wal_seg_id {
-            let _ = fs::remove_file(&path);
-            continue;
-        }
-        active_candidates.push((seg_id, path));
-    }
-
-    let mut wal_ops_replayed = 0u64;
-    let mut last_wal_id = snap_max_wal_seg_id;
-    let mut closed_wal_ids = Vec::new();
-
-    for (idx, (seg_id, path)) in active_candidates.iter().enumerate() {
-        last_wal_id = *seg_id;
-        let (valid_offset, had_corruption) =
-            replay_single_wal_segment(path, snap, &mut wal_ops_replayed)?;
-        if had_corruption {
-            *corrupted_skipped += 1;
-            truncate_torn_tail(path, valid_offset)?;
-        }
-        if idx + 1 < active_candidates.len() {
-            closed_wal_ids.push(*seg_id);
-        }
-    }
-
-    let active_wal_id = if active_candidates.is_empty() {
-        snap_max_wal_seg_id + 1
-    } else {
-        last_wal_id
-    };
-    let active_wal = open_active_segment(dir, "wal-", active_wal_id)?;
-    Ok((active_wal, closed_wal_ids, wal_ops_replayed))
-}
-
-fn replay_single_wal_segment(
-    path: &Path,
-    snap: &mut StorageSnapshot,
-    wal_ops_replayed: &mut u64,
-) -> io::Result<(u64, bool)> {
-    let mut valid_offset = 0u64;
-    let mut had_corruption = false;
-    scan_segment_file(
-        path,
-        |kind, _offset, payload, frame_len| {
-            if kind != KIND_WAL_OP {
-                valid_offset += frame_len as u64;
-                return Ok(true);
-            }
-            match serde_json::from_slice::<WalOp>(payload) {
-                Ok(op) => {
-                    apply_wal_op(snap, op);
-                    *wal_ops_replayed += 1;
-                    valid_offset += frame_len as u64;
-                    Ok(true)
-                }
-                Err(_) => Ok(false),
-            }
-        },
-        &mut had_corruption,
-    )?;
-    Ok((valid_offset, had_corruption))
+    Ok(())
 }
 
 fn recover_stream_segments(
@@ -191,58 +127,35 @@ fn recover_stream_segments(
     let mut max_seq = 0u64;
     let mut last_stream_id = 0u64;
 
-    for (seg_id, path) in &stream_segments {
+    for (idx, (seg_id, path)) in stream_segments.iter().enumerate() {
         last_stream_id = *seg_id;
-        let (valid_offset, had_corruption) =
-            index_single_stream_segment(*seg_id, path, &mut stream_index, &mut max_seq)?;
-        if had_corruption {
-            *corrupted_skipped += 1;
-            truncate_torn_tail(path, valid_offset)?;
-        }
+        recover_segment(
+            path,
+            idx + 1 == stream_segments.len(),
+            KIND_STREAM_MSG,
+            corrupted_skipped,
+            |offset, payload| {
+                let msg: StreamMessage = serde_json::from_slice(payload)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                max_seq = max_seq.max(msg.seq);
+                stream_index.insert(StreamRecordMeta {
+                    seq: msg.seq,
+                    timestamp_ms: msg.timestamp_ms,
+                    segment_id: *seg_id,
+                    path,
+                    offset,
+                    payload_len: payload.len() as u32,
+                    frame_bytes: (FRAME_HEADER_LEN + payload.len()) as u64,
+                    topic: &msg.topic,
+                });
+                Ok(())
+            },
+        )?;
     }
 
     let active_stream_id = last_stream_id.max(1);
     let active_stream = open_active_segment(dir, "stream-", active_stream_id)?;
     Ok((active_stream, stream_index, max_seq))
-}
-
-fn index_single_stream_segment(
-    seg_id: u64,
-    path: &Path,
-    stream_index: &mut StreamIndex,
-    max_seq: &mut u64,
-) -> io::Result<(u64, bool)> {
-    let mut valid_offset = 0u64;
-    let mut had_corruption = false;
-    scan_segment_file(
-        path,
-        |kind, offset, payload, frame_len| {
-            if kind != KIND_STREAM_MSG {
-                valid_offset = offset + frame_len as u64;
-                return Ok(true);
-            }
-            match serde_json::from_slice::<StreamMessage>(payload) {
-                Ok(msg) => {
-                    *max_seq = (*max_seq).max(msg.seq);
-                    stream_index.insert(StreamRecordMeta {
-                        seq: msg.seq,
-                        timestamp_ms: msg.timestamp_ms,
-                        segment_id: seg_id,
-                        path,
-                        offset,
-                        payload_len: payload.len() as u32,
-                        frame_bytes: frame_len as u64,
-                        topic: &msg.topic,
-                    });
-                    valid_offset = offset + frame_len as u64;
-                    Ok(true)
-                }
-                Err(_) => Ok(false),
-            }
-        },
-        &mut had_corruption,
-    )?;
-    Ok((valid_offset, had_corruption))
 }
 
 pub(super) fn spawn_background_workers(

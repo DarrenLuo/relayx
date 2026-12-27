@@ -582,3 +582,146 @@ async fn test_replicated_ds_replicant_time_range_rpc_query() {
 
     fixture.cleanup();
 }
+
+#[test]
+fn metadata_deletion_removes_records_and_cursors_before_recreation() {
+    use crate::mq::{queue_dlq_stream_id, queue_ds_stream_id};
+    use crate::protocol::RlogEntry;
+    use crate::streams::stream_ds_stream_id;
+    let mut state = crate::raft::CoreStateMachine::default();
+    let ids = [
+        queue_ds_stream_id("name"),
+        queue_dlq_stream_id("name"),
+        stream_ds_stream_id("name"),
+    ];
+    for id in &ids {
+        state
+            .ds
+            .append_batch(id, &[ds_record("old", b"x", 1)], None);
+        state.ds.ack_cursor(id, "consumer", 1, false);
+    }
+    state.apply_rlog_entry(&RlogEntry::QueueDel("name".into()));
+    state.apply_rlog_entry(&RlogEntry::StreamDel("name".into()));
+    for id in &ids {
+        assert_eq!(state.ds.cursor_opt(id, "consumer"), None);
+        assert!(state.ds.read_after(id, 0, 10).is_empty());
+        assert_eq!(
+            state
+                .ds
+                .append_batch(id, &[ds_record("new", b"y", 1)], None),
+            (1, 1)
+        );
+    }
+}
+
+fn shard_entry(index: u64, command: ShardDsCommand) -> openraft::Entry<ShardRaftTypeConfig> {
+    openraft::Entry {
+        log_id: openraft::LogId::new(openraft::CommittedLeaderId::new(1, 1), index),
+        payload: openraft::EntryPayload::Normal(command),
+    }
+}
+
+#[tokio::test]
+async fn shard_batch_matches_serial_apply_and_empty_snapshot_clears_applied_id() {
+    use openraft::{storage::RaftStateMachine, RaftSnapshotBuilder};
+    let dir = fresh_temp_dir("batch");
+    let parts = ShardLsmPartitions::open(0, &dir.join("batch"), true).unwrap();
+    let serial = ShardLsmPartitions::open(1, &dir.join("serial"), false).unwrap();
+    let mut sm = ShardLsmStateMachine::new(parts.clone());
+    let mut other = ShardLsmStateMachine::new(serial.clone());
+    let empty = sm.build_snapshot().await.unwrap();
+    let append = |ts| {
+        let mut record = ds_record("x", b"data", 1);
+        record.timestamp_ms = ts;
+        ShardDsCommand::Append {
+            stream_id: "s".into(),
+            record,
+        }
+    };
+    let prune = || ShardDsCommand::PruneBefore {
+        stream_id: "s".into(),
+        cutoff_ms: 20,
+    };
+    let ack = |ack_seq| ShardDsCommand::AckCursor {
+        stream_id: "s".into(),
+        consumer_id: "g".into(),
+        ack_seq,
+    };
+    let old = shard_entry(1, append(1));
+    sm.apply([old.clone()]).await.unwrap();
+    other.apply([old]).await.unwrap();
+    let commands = [
+        append(10),
+        append(25),
+        prune(),
+        prune(),
+        ack(20),
+        ack(10),
+        append(5),
+        prune(),
+        append(20),
+    ];
+    let entries: Vec<_> = commands
+        .into_iter()
+        .enumerate()
+        .map(|(i, c)| shard_entry(i as u64 + 2, c))
+        .collect();
+    let results = sm.apply(entries.clone()).await.unwrap();
+    let mut expected = Vec::new();
+    for entry in entries {
+        expected.extend(other.apply([entry]).await.unwrap());
+    }
+    assert_eq!(results, expected);
+    assert_eq!(parts.record_count(), 2);
+    assert_eq!(parts.record_count(), serial.record_count());
+    assert_eq!(parts.read_cursor("s", "g").unwrap(), 20);
+    assert_eq!(
+        parts.query_offset_range("s", 0, 10).unwrap(),
+        serial.query_offset_range("s", 0, 10).unwrap()
+    );
+    assert_eq!(
+        parts.query_time_range("s", 0, 100, 10).unwrap(),
+        serial.query_time_range("s", 0, 100, 10).unwrap()
+    );
+    sm.install_snapshot(&empty.meta, empty.snapshot)
+        .await
+        .unwrap();
+    assert_eq!(sm.applied_state().await.unwrap().0, None);
+    assert_eq!(parts.record_count(), 0);
+    assert!(parts.query_offset_range("s", 0, 10).unwrap().is_empty());
+    drop((sm, other, parts, serial));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn malformed_shard_integers_fail_instead_of_resetting_offsets() {
+    use openraft::storage::RaftStateMachine;
+    let dir = fresh_temp_dir("corrupt-integer");
+    let parts = ShardLsmPartitions::open(0, &dir, false).unwrap();
+    let key = lsm_store::encode_seq_key("s");
+    assert_eq!(
+        lsm_store::read_u64_be(&parts.stream_meta, &key).unwrap(),
+        None
+    );
+    parts.stream_meta.insert(&key, [1, 2]).unwrap();
+    assert_eq!(
+        lsm_store::read_u64_be(&parts.stream_meta, &key)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    let mut sm = ShardLsmStateMachine::new(parts.clone());
+    let append = ShardDsCommand::Append {
+        stream_id: "s".into(),
+        record: ds_record("t", b"v", 1),
+    };
+    assert!(sm.apply([shard_entry(1, append)]).await.is_err());
+    assert_eq!(parts.record_count(), 0);
+    parts
+        .stream_meta
+        .insert(lsm_store::encode_cursor_key("s", "g"), [0])
+        .unwrap();
+    assert!(parts.read_cursor("s", "g").is_err());
+    drop((sm, parts));
+    let _ = std::fs::remove_dir_all(dir);
+}

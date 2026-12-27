@@ -391,6 +391,7 @@ fn apply_storage_overrides(
             )
             .into());
         }
+        config.storage.sync_on_commit = !matches!(config.storage.sync_mode, SyncMode::OsBuffered);
     }
     if let Some(v) = args.storage_max_disk_bytes {
         config.storage.max_disk_bytes = v;
@@ -582,5 +583,29 @@ pub(crate) fn run_healthcheck(url: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("unhealthy response: '{}'", status_line))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_sync_mode_overrides_legacy_boolean() {
+        let mut cfg = BrokerConfig::default();
+        for (value, expected) in [
+            ("os", SyncMode::OsBuffered),
+            ("always", SyncMode::Always),
+            ("periodic:50", SyncMode::PeriodicMs(50)),
+        ] {
+            cfg.storage.sync_on_commit = matches!(expected, SyncMode::OsBuffered);
+            let args = Args::try_parse_from(["relayx", "--storage-sync-mode", value]).unwrap();
+            apply_storage_overrides(&mut cfg, &args).unwrap();
+            assert_eq!(cfg.storage.effective_sync_mode(), expected);
+            assert_eq!(
+                cfg.storage.sync_on_commit,
+                !matches!(expected, SyncMode::OsBuffered)
+            );
+        }
     }
 }

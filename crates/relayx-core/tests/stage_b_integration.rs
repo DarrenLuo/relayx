@@ -259,6 +259,18 @@ async fn test_stage_b_storage_stats_and_crc32_backup_export_import() {
         .any(|u| u.get("user_id").and_then(|v| v.as_str()) == Some("alice")));
     assert_eq!(broker2.security.list_acl_rules().len(), 1);
     assert!(broker2.rules.list_rules().iter().any(|r| r.id == "rule-1"));
+    broker2
+        .security
+        .ban("clientid".into(), "old".into(), "old".into(), None);
+    let empty = relayx_storage::StorageBackup::from_snapshot(Default::default())
+        .to_json()
+        .unwrap();
+    broker2.import_backup_json(&empty).unwrap();
+    assert!(broker2.retainer.is_empty());
+    assert!(broker2.security.list_users().is_empty());
+    assert!(broker2.security.list_acl_rules().is_empty());
+    assert!(broker2.security.list_banned().is_empty());
+    assert!(broker2.rules.list_rules().is_empty());
 
     drop((broker1, broker2));
     let _ = std::fs::remove_dir_all(&dir1);
@@ -277,12 +289,16 @@ async fn test_stage_b_in_memory_backup_export_import_roundtrips_users() {
         .add_user("bob".to_string(), "p@ssw0rd!", true);
     broker1.publish(Arc::new(relayx_core::router::Message {
         topic: MqttStr::from("mem/retained"),
-        payload: Bytes::from_static(b"mem-ok"),
+        payload: Bytes::from_static(&[0xff, 0, 0x80]),
         qos: QoS::AtMostOnce,
         retain: true,
         sender_session_id: 0,
-        properties: None,
-        created_at: std::time::Instant::now(),
+        properties: Some(Box::new(relayx_proto::PublishProperties {
+            content_type: Some(MqttStr::from("application/octet-stream")),
+            message_expiry_interval: Some(300),
+            ..Default::default()
+        })),
+        created_at: std::time::Instant::now() - Duration::from_secs(30),
     }));
 
     let json = broker1
@@ -321,7 +337,13 @@ async fn test_stage_b_in_memory_backup_export_import_roundtrips_users() {
     );
     let ret = broker2.retainer.match_filter("mem/retained");
     assert_eq!(ret.len(), 1);
-    assert_eq!(ret[0].payload.as_ref(), b"mem-ok");
+    assert_eq!(ret[0].payload.as_ref(), &[0xff, 0, 0x80]);
+    let props = ret[0].properties.as_ref().unwrap();
+    assert_eq!(
+        props.content_type.as_ref().unwrap().as_str(),
+        "application/octet-stream"
+    );
+    assert!((1..=270).contains(&props.message_expiry_interval.unwrap()));
 }
 
 #[test]

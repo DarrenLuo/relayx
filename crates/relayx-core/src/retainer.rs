@@ -4,6 +4,7 @@ use crate::router::Message;
 use ahash::RandomState;
 use dashmap::DashMap;
 use relayx_proto::{topic_has_wildcard, topic_matches, MqttStr};
+use relayx_storage::StoredRetained;
 use serde::Serialize;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -88,11 +89,18 @@ impl Retainer {
             expires_at,
         };
 
-        let existed = self.messages.insert(msg.topic.clone(), entry).is_some();
-        if !existed {
-            self.count.fetch_add(1, Ordering::Relaxed) + 1
-        } else {
-            self.count.load(Ordering::Relaxed)
+        // Publish the count under the map entry lock, before a concurrent
+        // delete or backup replacement can observe the new topic.
+        match self.messages.entry(msg.topic.clone()) {
+            dashmap::mapref::entry::Entry::Vacant(slot) => {
+                let count = self.count.fetch_add(1, Ordering::Relaxed) + 1;
+                slot.insert(entry);
+                count
+            }
+            dashmap::mapref::entry::Entry::Occupied(mut slot) => {
+                slot.insert(entry);
+                self.len()
+            }
         }
     }
 
@@ -138,6 +146,46 @@ impl Retainer {
         }
         out.sort_by(|a, b| a.topic.cmp(&b.topic));
         out
+    }
+
+    /// Capture unexpired messages without converting binary payloads to text.
+    pub fn export_raw_retained(&self) -> Vec<StoredRetained> {
+        let now = Instant::now();
+        let stored_at_ms = crate::cm::now_epoch_ms();
+        self.messages
+            .iter()
+            .filter(|entry| !entry.is_expired(now))
+            .map(|entry| {
+                let msg = &entry.msg;
+                StoredRetained {
+                    topic: msg.topic.as_str().to_owned(),
+                    payload: msg.payload.to_vec(),
+                    qos: msg.qos.as_u8(),
+                    content_type: msg
+                        .properties
+                        .as_deref()
+                        .and_then(|p| p.content_type.as_ref())
+                        .map(|t| t.as_str().to_owned()),
+                    message_expiry_interval: entry.expires_at.map(|deadline| {
+                        let remaining = deadline.saturating_duration_since(now);
+                        (remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0))
+                            .min(u32::MAX as u64) as u32
+                    }),
+                    stored_at_ms,
+                }
+            })
+            .collect()
+    }
+
+    /// Clear all retained entries, returning their topics for cluster deletion.
+    pub fn clear(&self) -> Vec<String> {
+        let mut topics = Vec::new();
+        self.messages.retain(|topic, _| {
+            topics.push(topic.as_str().to_owned());
+            false
+        });
+        self.count.fetch_sub(topics.len(), Ordering::Relaxed);
+        topics
     }
 
     /// Delete a retained message by exact topic. Returns `true` if one existed.

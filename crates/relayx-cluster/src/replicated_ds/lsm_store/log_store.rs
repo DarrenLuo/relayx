@@ -160,9 +160,12 @@ impl RaftLogStorage<ShardRaftTypeConfig> for ShardLsmLogStore {
             return Err(log_io_err(ErrorVerb::Write, msg));
         }
         if let Err(err) = self.parts.persist_if_enabled() {
-            let msg = err.to_string();
-            callback.log_io_completed(Err(io::Error::other(msg.clone())));
-            return Err(log_io_err(ErrorVerb::Write, msg));
+            callback.log_io_completed(Err(io::Error::new(err.kind(), err.to_string())));
+            return Err(StorageError::from_io_error(
+                ErrorSubject::Logs,
+                ErrorVerb::Write,
+                err,
+            ));
         }
         callback.log_io_completed(Ok(()));
         Ok(())

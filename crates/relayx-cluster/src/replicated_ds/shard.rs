@@ -120,9 +120,9 @@ impl DsStreamState {
         if bounded_limit == 0 {
             return Vec::new();
         }
+        let start = self.records.partition_point(|rec| rec.seq <= after_seq);
         self.records
-            .iter()
-            .filter(|rec| rec.seq > after_seq)
+            .range(start..)
             .take(bounded_limit)
             .cloned()
             .collect()
@@ -170,7 +170,7 @@ impl DsStreamState {
         out
     }
 
-    fn record_by_seq(&self, seq: u64) -> Option<&DsRecord> {
+    pub(crate) fn record_by_seq(&self, seq: u64) -> Option<&DsRecord> {
         let first = self.records.front()?;
         if seq < first.seq {
             return None;
@@ -430,6 +430,37 @@ impl DsState {
             .unwrap_or(0)
     }
 
+    /// Restore an entire stream from a committed snapshot, including its
+    /// sequence high-water mark when retention has removed every record.
+    pub(crate) fn hydrate_stream(&mut self, source: &Self, id: &str, mut cursor: u64, cap: usize) {
+        let Some(original) = source.get_stream(id) else {
+            self.delete_stream(id);
+            return;
+        };
+        let mut stream = DsStreamState::default();
+        loop {
+            let page = source.read_after(id, cursor, DEFAULT_DS_MAX_READ_LIMIT);
+            let Some(last) = page.last() else { break };
+            cursor = last.seq;
+            let done = page.len() < DEFAULT_DS_MAX_READ_LIMIT;
+            stream.records.extend(page);
+            if done {
+                break;
+            }
+        }
+        let excess = stream.records.len().saturating_sub(cap.max(1));
+        stream.records.drain(..excess);
+        stream.rebuild_time_index();
+        stream.next_seq = original.next_seq;
+        stream.cursors.clone_from(&original.cursors);
+        let shard = ds_shard_for_stream(id, self.shard_count());
+        self.ensure_stream_capacity(shard, id);
+        self.shards
+            .entry(shard)
+            .or_default()
+            .insert(id.to_owned(), stream);
+    }
+
     /// Delete all retained records and cursors belonging to `stream_id`.
     pub fn delete_stream(&mut self, stream_id: &str) -> bool {
         let shard_id = ds_shard_for_stream(stream_id, self.shard_count());
@@ -504,7 +535,7 @@ impl DsState {
             .collect()
     }
 
-    fn get_stream(&self, stream_id: &str) -> Option<&DsStreamState> {
+    pub(crate) fn get_stream(&self, stream_id: &str) -> Option<&DsStreamState> {
         let shard_id = ds_shard_for_stream(stream_id, self.shard_count());
         self.shards.get(&shard_id)?.get(stream_id)
     }

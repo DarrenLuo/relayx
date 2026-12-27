@@ -637,3 +637,120 @@ fn test_disk_quota_eviction_stream_ttl_and_backup_restore() {
     drop(store);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn failed_override_leaves_snapshot_and_wal_unchanged() {
+    let dir = temp_dir("failed-override");
+    let store = SegmentedDurableStorage::open(&dir).unwrap();
+    populate_enterprise_state(&store);
+    let before = store.stats();
+    fs::create_dir(dir.join("state.snap.bin.tmp")).unwrap();
+    let empty = StorageBackup::from_snapshot(StorageSnapshot::default())
+        .to_json()
+        .unwrap();
+    assert!(store.import_backup_json(&empty).is_err());
+    assert_eq!(store.stats().wal_segment_count, before.wal_segment_count);
+    assert_eq!(store.load_snapshot().unwrap().retained.len(), 10);
+    assert_eq!(wal::discover_segments(&dir, "wal-").unwrap().len(), 1);
+    fs::remove_dir(dir.join("state.snap.bin.tmp")).unwrap();
+    store.compact_now().unwrap();
+    drop(store);
+    fs::write(dir.join("state.snap.bin"), b"bad").unwrap();
+    assert_eq!(
+        SegmentedDurableStorage::open(&dir).err().unwrap().kind(),
+        io::ErrorKind::InvalidData
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn previous_snapshot_requires_unbroken_wal() {
+    let dir = temp_dir("previous");
+    let store = SegmentedDurableStorage::open(&dir).unwrap();
+    populate_enterprise_state(&store);
+    store.compact_now().unwrap();
+    store
+        .append(&WalOp::DelRetained("sensors/0/temp".into()))
+        .unwrap();
+    let segment = wal::segment_path(&dir, "wal-", 2);
+    let saved = fs::read(&segment).unwrap();
+    store.compact_now().unwrap();
+    drop(store);
+    fs::write(dir.join("state.snap.bin"), b"bad").unwrap();
+    assert_eq!(
+        SegmentedDurableStorage::open(&dir).err().unwrap().kind(),
+        io::ErrorKind::InvalidData
+    );
+    fs::write(segment, saved).unwrap();
+    let store = SegmentedDurableStorage::open(&dir).unwrap();
+    assert_eq!(store.load_snapshot().unwrap().retained.len(), 9);
+    drop(store);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn sealed_or_interior_damage_never_truncates_history() {
+    let dir = temp_dir("bad-segment");
+    fs::create_dir_all(&dir).unwrap();
+    let frame = encode_frame(
+        KIND_WAL_OP,
+        &serde_json::to_vec(&WalOp::DelRetained("t".into())).unwrap(),
+    )
+    .unwrap();
+    let path = wal::segment_path(&dir, "wal-", 1);
+    for index in [0, 9, 10] {
+        let mut bytes = [frame.clone(), frame.clone()].concat();
+        bytes[index] ^= 0xff;
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            SegmentedDurableStorage::open(&dir).err().unwrap().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+    fs::write(&path, b"EMQ").unwrap();
+    fs::write(wal::segment_path(&dir, "wal-", 2), frame).unwrap();
+    assert_eq!(
+        SegmentedDurableStorage::open(&dir).err().unwrap().kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"EMQ");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn partial_frame_write_rolls_back_length_and_position() {
+    let dir = temp_dir("rollback");
+    fs::create_dir_all(&dir).unwrap();
+    let mut seg = wal::open_active_segment(&dir, "wal-", 1).unwrap();
+    let last_sync = AtomicU64::new(0);
+    seg.append_frame(b"old", SyncMode::OsBuffered, &last_sync)
+        .unwrap();
+    let result = seg.append_with(10, |file| {
+        file.write_all(b"partial")?;
+        Err(io::Error::other("injected failure after short write"))
+    });
+    assert!(result.is_err());
+    assert_eq!(seg.size_bytes, 3);
+    assert_eq!(fs::read(&seg.path).unwrap(), b"old");
+    seg.append_frame(b"new", SyncMode::OsBuffered, &last_sync)
+        .unwrap();
+    assert_eq!(fs::read(&seg.path).unwrap(), b"oldnew");
+    drop(seg);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn sealed_stream_tail_is_never_truncated() {
+    let dir = temp_dir("sealed-stream");
+    fs::create_dir_all(&dir).unwrap();
+    let sealed = wal::segment_path(&dir, "stream-", 1);
+    fs::write(&sealed, b"EMQX").unwrap();
+    fs::write(wal::segment_path(&dir, "stream-", 2), []).unwrap();
+    assert_eq!(
+        SegmentedDurableStorage::open(&dir).err().unwrap().kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert_eq!(fs::read(&sealed).unwrap(), b"EMQX");
+    let _ = fs::remove_dir_all(dir);
+}

@@ -1,11 +1,11 @@
 //! CRC32-checksummed binary segment framing, WAL writes, compaction, and crash recovery.
 
 use super::streams::prune_stream_segments;
-use super::{now_ms, ActiveSegment, Inner, SyncMode};
+use super::{now_ms, ActiveSegment, Inner, SyncMode, WalWriteState};
 use crate::{apply_wal_op, StorageSnapshot, WalOp};
 use crc32fast::Hasher as Crc32Hasher;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -27,28 +27,14 @@ pub(super) fn write_wal_frames(inner: &Inner, batch: Vec<(WalOp, Vec<u8>)>) -> i
         combined.extend_from_slice(&frame);
     }
 
-    if wal.active.size_bytes > 0
-        && wal.active.size_bytes + combined.len() as u64 > inner.config.segment_max_bytes
-    {
-        let old_id = wal.active.segment_id;
-        let new_id = old_id + 1;
-        let _ = wal.active.file.flush();
-        if inner.config.effective_sync_mode() != SyncMode::OsBuffered {
-            let _ = wal.active.file.sync_data();
-            inner.last_wal_sync_ms.store(now_ms(), Ordering::Relaxed);
-        }
-        wal.closed_segment_ids.push(old_id);
-        wal.active = open_active_segment(&inner.dir, "wal-", new_id)?;
-    }
-
-    wal.active.file.write_all(&combined)?;
-    wal.active.file.flush()?;
-    maybe_sync_file(
-        &wal.active.file,
+    wal.append(
+        &inner.dir,
+        "wal-",
+        &combined,
+        inner.config.segment_max_bytes,
         inner.config.effective_sync_mode(),
         &inner.last_wal_sync_ms,
     )?;
-    wal.active.size_bytes += combined.len() as u64;
 
     // Lock order is strictly wal_writer -> snapshot so compaction gets a linearizable cut
     {
@@ -57,8 +43,6 @@ pub(super) fn write_wal_frames(inner: &Inner, batch: Vec<(WalOp, Vec<u8>)>) -> i
             apply_wal_op(&mut snap, op);
         }
     }
-    drop(wal);
-
     inner
         .wal_ops_since_compact
         .fetch_add(count, Ordering::Relaxed);
@@ -73,62 +57,171 @@ pub(super) fn compact_inner(
     // `state.snap.bin.tmp` and `fs::rename` never race and older snapshots never overwrite newer ones.
     let _compact_guard = inner.compact_exec_lock.lock();
 
-    // 1. Atomically rotate WAL segment & take a linearizable snapshot cut
-    //    (lock order: compact_exec_lock -> wal_writer -> snapshot)
-    let (snap, cut_wal_seg_id, to_remove): (StorageSnapshot, u64, Vec<PathBuf>) = {
-        let mut wal = inner.wal_writer.lock();
-        let snap = match override_snap {
-            Some(s) => {
-                *inner.snapshot.write() = s.clone();
-                s.clone()
-            }
-            None => inner.snapshot.read().clone(),
-        };
-        let mut paths = Vec::new();
-        for old_id in wal.closed_segment_ids.drain(..) {
-            paths.push(segment_path(&inner.dir, "wal-", old_id));
-        }
-        let prev_active_id = wal.active.segment_id;
-        let next_id = prev_active_id + 1;
-        // Open next WAL segment BEFORE releasing lock so new writes go strictly into `next_id`
-        wal.active = open_active_segment(&inner.dir, "wal-", next_id)?;
-        paths.push(segment_path(&inner.dir, "wal-", prev_active_id));
-        (snap, prev_active_id, paths)
-    };
-
-    // 2. Write CRC32-framed snapshot (prefixed with 8-byte `cut_wal_seg_id`) without blocking writers
-    let json_bytes =
-        serde_json::to_vec(&snap).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let mut payload = Vec::with_capacity(8 + json_bytes.len());
-    payload.extend_from_slice(&cut_wal_seg_id.to_le_bytes());
-    payload.extend_from_slice(&json_bytes);
-    let frame = encode_frame(KIND_SNAPSHOT, &payload)?;
-
-    let snap_path = inner.dir.join("state.snap.bin");
-    let tmp_path = inner.dir.join("state.snap.bin.tmp");
-    {
-        let mut tmp_file = File::create(&tmp_path)?;
-        tmp_file.write_all(&frame)?;
-        tmp_file.flush()?;
-        if inner.config.effective_sync_mode() != SyncMode::OsBuffered {
-            tmp_file.sync_all()?;
-        }
-    }
-    fs::rename(&tmp_path, &snap_path)?;
-
-    // 3. Remove obsolete WAL segments <= cut_wal_seg_id
-    for path in to_remove {
-        let _ = fs::remove_file(path);
+    // Hold the writer lock through installation. No write can land between the
+    // snapshot cut and the new WAL, even when replacing state during import.
+    let mut wal = inner.wal_writer.lock();
+    let snap = override_snap
+        .cloned()
+        .unwrap_or_else(|| inner.snapshot.read().clone());
+    wal.install_snapshot(
+        &inner.dir,
+        "wal-",
+        "state.snap.bin",
+        &snap,
+        inner.config.effective_sync_mode(),
+    )?;
+    if override_snap.is_some() {
+        *inner.snapshot.write() = snap;
     }
     let _ = fs::remove_file(inner.dir.join("state.wal"));
-
     inner.wal_ops_since_compact.store(0, Ordering::Relaxed);
-
-    // 4. Enforce stream segment retention policy on closed segments
+    drop(wal);
     prune_stream_segments(inner);
-
     inner.compactions_completed.fetch_add(1, Ordering::Relaxed);
     Ok(())
+}
+
+impl ActiveSegment {
+    pub(crate) fn append_frame(
+        &mut self,
+        bytes: &[u8],
+        mode: SyncMode,
+        last_sync: &AtomicU64,
+    ) -> io::Result<()> {
+        self.append_with(bytes.len(), |file| {
+            file.write_all(bytes)?;
+            file.flush()?;
+            maybe_sync_file(file, mode, last_sync)
+        })
+    }
+
+    pub(super) fn append_with(
+        &mut self,
+        len: usize,
+        write: impl FnOnce(&mut File) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if self.poisoned {
+            return Err(io::Error::other("segment rollback failed, reopen storage"));
+        }
+        let prev_offset = self.size_bytes;
+        let result = write(&mut self.file);
+        if let Err(err) = result {
+            // If even rollback fails, refuse subsequent writes at an unknown offset.
+            self.poisoned = true;
+            self.file.set_len(prev_offset)?;
+            self.file.seek(SeekFrom::End(0))?;
+            self.poisoned = false;
+            return Err(err);
+        }
+        self.size_bytes += len as u64;
+        Ok(())
+    }
+
+    pub(crate) fn rotate(
+        &mut self,
+        dir: &Path,
+        prefix: &str,
+        mode: SyncMode,
+        last_sync: &AtomicU64,
+    ) -> io::Result<()> {
+        if self.poisoned {
+            return Err(io::Error::other("segment rollback failed, reopen storage"));
+        }
+        self.file.flush()?;
+        if mode != SyncMode::OsBuffered {
+            self.file.sync_data()?;
+            last_sync.store(now_ms(), Ordering::Relaxed);
+        }
+        *self = new_segment(dir, prefix, self.segment_id)?;
+        Ok(())
+    }
+}
+
+fn new_segment(dir: &Path, prefix: &str, previous: u64) -> io::Result<ActiveSegment> {
+    let segment_id = previous
+        .checked_add(1)
+        .ok_or_else(|| io::Error::other("segment ID exhausted"))?;
+    let path = segment_path(dir, prefix, segment_id);
+    let file = OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(&path)?;
+    Ok(ActiveSegment {
+        segment_id,
+        path,
+        file,
+        size_bytes: 0,
+        poisoned: false,
+    })
+}
+
+impl WalWriteState {
+    pub(crate) fn append(
+        &mut self,
+        dir: &Path,
+        prefix: &str,
+        bytes: &[u8],
+        limit: u64,
+        mode: SyncMode,
+        last_sync: &AtomicU64,
+    ) -> io::Result<()> {
+        if self.active.size_bytes > 0 && self.active.size_bytes + bytes.len() as u64 > limit {
+            let old_id = self.active.segment_id;
+            self.active.rotate(dir, prefix, mode, last_sync)?;
+            self.closed_segment_ids.push(old_id);
+        }
+        self.active.append_frame(bytes, mode, last_sync)
+    }
+
+    pub(crate) fn install_snapshot<T: serde::Serialize + serde::de::DeserializeOwned>(
+        &mut self,
+        dir: &Path,
+        prefix: &str,
+        name: &str,
+        snapshot: &T,
+        mode: SyncMode,
+    ) -> io::Result<()> {
+        let cut = self.active.segment_id;
+        let mut payload = cut.to_le_bytes().to_vec();
+        serde_json::to_writer(&mut payload, snapshot).map_err(invalid)?;
+        let frame = encode_frame(KIND_SNAPSHOT, &payload)?;
+        let tmp = dir.join(format!("{name}.tmp"));
+        let snap = dir.join(name);
+        {
+            let mut file = File::create(&tmp)?;
+            file.write_all(&frame)?;
+            file.flush()?;
+            if mode != SyncMode::OsBuffered {
+                file.sync_all()?;
+            }
+        }
+
+        // Do not overwrite a good fallback with the damaged primary we recovered from.
+        if snap.try_exists()?
+            && decode_snapshot::<T>(&fs::read(&snap)?, name == "state.snap.bin").is_some()
+        {
+            let staging = dir.join(format!("{name}.prev.tmp"));
+            fs::copy(&snap, &staging)?;
+            fs::rename(staging, dir.join(format!("{name}.prev")))?;
+        }
+        let next = new_segment(dir, prefix, cut)?;
+        if let Err(err) = fs::rename(tmp, snap) {
+            let path = next.path;
+            drop(next.file);
+            fs::remove_file(path)?;
+            return Err(err);
+        }
+        self.active = next;
+        for id in self.closed_segment_ids.drain(..).chain([cut]) {
+            let _ = fs::remove_file(segment_path(dir, prefix, id));
+        }
+        Ok(())
+    }
+}
+
+fn invalid(e: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, e)
 }
 
 pub(crate) fn maybe_sync_file(
@@ -214,7 +307,7 @@ pub(crate) fn decode_single_frame(bytes: &[u8]) -> Option<(u8, &[u8])> {
     }
     let expected_crc = u32::from_le_bytes(bytes[10..14].try_into().ok()?);
     let end = FRAME_HEADER_LEN.checked_add(payload_len)?;
-    if bytes.len() < end {
+    if bytes.len() != end {
         return None;
     }
     let payload = &bytes[FRAME_HEADER_LEN..end];
@@ -224,64 +317,130 @@ pub(crate) fn decode_single_frame(bytes: &[u8]) -> Option<(u8, &[u8])> {
     Some((kind, payload))
 }
 
-pub(crate) fn scan_segment_file<F>(
-    path: &Path,
-    mut on_frame: F,
-    had_corruption: &mut bool,
-) -> io::Result<()>
-where
-    F: FnMut(u8, u64, &[u8], usize) -> io::Result<bool>,
-{
-    let mut file = File::open(path)?;
-    let file_len = file.metadata()?.len();
-    let mut offset: u64 = 0;
-    let mut header = [0u8; FRAME_HEADER_LEN];
+enum ScanOutcome {
+    Clean,
+    TornTail(u64),
+}
 
+// A damaged length/magic can obscure the boundary with a subsequent frame.
+// Look for the next binary header before considering a tail disposable.
+fn damaged_tail(file: &mut File, offset: u64, remaining: u64) -> io::Result<ScanOutcome> {
+    if remaining > (MAX_FRAME_PAYLOAD_LEN + FRAME_HEADER_LEN) as u64 {
+        return Err(invalid("corruption before end of segment"));
+    }
+    file.seek(SeekFrom::Start(offset + 1))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    if bytes.windows(6).any(|h| {
+        h[..4] == FRAME_MAGIC && h[5] == 0 && matches!(h[4], KIND_WAL_OP | KIND_STREAM_MSG)
+    }) {
+        return Err(invalid("damaged frame before another frame"));
+    }
+    Ok(ScanOutcome::TornTail(offset))
+}
+
+fn scan_segment_file(
+    file: &mut File,
+    expected: u8,
+    mut on_frame: impl FnMut(u64, &[u8]) -> io::Result<()>,
+) -> io::Result<ScanOutcome> {
+    let file_len = file.metadata()?.len();
+    let mut offset = 0;
+    let mut header = [0u8; FRAME_HEADER_LEN];
     while offset < file_len {
         let remaining = file_len - offset;
-        if remaining < FRAME_HEADER_LEN as u64 {
-            *had_corruption = true;
-            break;
+        if let Err(err) = file.read_exact(&mut header) {
+            if err.kind() == io::ErrorKind::UnexpectedEof {
+                return Ok(ScanOutcome::TornTail(offset));
+            }
+            return Err(err);
         }
-        if file.read_exact(&mut header).is_err() {
-            *had_corruption = true;
-            break;
+        let len_bytes = [header[6], header[7], header[8], header[9]];
+        let len = u32::from_le_bytes(len_bytes) as usize;
+        let frame_size = FRAME_HEADER_LEN as u64 + len as u64;
+        if header[..4] != FRAME_MAGIC || len > MAX_FRAME_PAYLOAD_LEN || frame_size > remaining {
+            return damaged_tail(file, offset, remaining);
         }
-        if header[0..4] != FRAME_MAGIC {
-            *had_corruption = true;
-            break;
+        let crc = u32::from_le_bytes([header[10], header[11], header[12], header[13]]);
+        let mut payload = vec![0; len];
+        if let Err(err) = file.read_exact(&mut payload) {
+            if err.kind() == io::ErrorKind::UnexpectedEof {
+                return damaged_tail(file, offset, remaining);
+            }
+            return Err(err);
         }
-        let kind = header[4];
-        let flags = header[5];
-        let len_bytes: [u8; 4] = [header[6], header[7], header[8], header[9]];
-        let payload_len = u32::from_le_bytes(len_bytes) as usize;
-        let expected_crc = u32::from_le_bytes([header[10], header[11], header[12], header[13]]);
-
-        if payload_len > MAX_FRAME_PAYLOAD_LEN
-            || (FRAME_HEADER_LEN + payload_len) as u64 > remaining
-        {
-            *had_corruption = true;
-            break;
+        if compute_crc(header[4], header[5], len_bytes, &payload) != crc {
+            if frame_size < remaining {
+                return Err(invalid("CRC mismatch before end of segment"));
+            }
+            return damaged_tail(file, offset, remaining);
         }
-
-        let mut payload = vec![0u8; payload_len];
-        if file.read_exact(&mut payload).is_err() {
-            *had_corruption = true;
-            break;
+        if header[4] != expected || header[5] != 0 {
+            return Err(invalid("unexpected storage frame kind or flags"));
         }
-        if compute_crc(kind, flags, len_bytes, &payload) != expected_crc {
-            *had_corruption = true;
-            break;
-        }
-
-        let frame_len = FRAME_HEADER_LEN + payload_len;
-        if !on_frame(kind, offset, &payload, frame_len)? {
-            *had_corruption = true;
-            break;
-        }
-        offset += frame_len as u64;
+        on_frame(offset, &payload)?;
+        offset += frame_size;
     }
-    Ok(())
+    Ok(ScanOutcome::Clean)
+}
+
+pub(super) fn recover_segment(
+    path: &Path,
+    active: bool,
+    expected: u8,
+    skipped: &mut u64,
+    on_frame: impl FnMut(u64, &[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    match scan_segment_file(&mut File::open(path)?, expected, on_frame)? {
+        ScanOutcome::Clean => Ok(()),
+        ScanOutcome::TornTail(offset) if active => {
+            truncate_torn_tail(path, offset)?;
+            *skipped += 1;
+            Ok(())
+        }
+        ScanOutcome::TornTail(offset) => Err(invalid(format!(
+            "corrupt sealed segment {} at {offset}",
+            path.display()
+        ))),
+    }
+}
+
+pub(crate) fn recover_wal<T: serde::de::DeserializeOwned>(
+    dir: &Path,
+    prefix: &str,
+    cut: u64,
+    skipped: &mut u64,
+    mut apply: impl FnMut(T),
+) -> io::Result<WalWriteState> {
+    let segments = discover_segments(dir, prefix)?;
+    let mut closed_segment_ids = Vec::new();
+    let mut active = cut
+        .checked_add(1)
+        .ok_or_else(|| invalid("invalid snapshot cut"))?;
+    for (i, (id, path)) in segments.iter().enumerate() {
+        if *id <= cut {
+            let _ = fs::remove_file(path);
+            continue;
+        }
+        if *id != active {
+            return Err(invalid(format!("missing WAL segment {prefix}{active}")));
+        }
+        let last = i + 1 == segments.len();
+        recover_segment(path, last, KIND_WAL_OP, skipped, |_, payload| {
+            apply(serde_json::from_slice(payload).map_err(invalid)?);
+            Ok(())
+        })?;
+        if !last {
+            closed_segment_ids.push(*id);
+            active = active
+                .checked_add(1)
+                .ok_or_else(|| invalid("WAL segment ID exhausted"))?;
+        }
+    }
+    Ok(WalWriteState {
+        active: open_active_segment(dir, prefix, active)?,
+        closed_segment_ids,
+    })
 }
 
 pub(crate) fn truncate_torn_tail(path: &Path, valid_offset: u64) -> io::Result<()> {
@@ -291,41 +450,65 @@ pub(crate) fn truncate_torn_tail(path: &Path, valid_offset: u64) -> io::Result<(
     Ok(())
 }
 
-pub(super) fn load_persisted_snapshot(
-    dir: &Path,
-    corrupted_skipped: &mut u64,
-) -> io::Result<(StorageSnapshot, u64)> {
-    let bin_path = dir.join("state.snap.bin");
-    if bin_path.exists() {
-        let bytes = fs::read(&bin_path)?;
-        if let Some((KIND_SNAPSHOT, payload)) = decode_single_frame(&bytes) {
-            if payload.len() >= 8 {
-                if let Ok(seg_bytes) = payload[0..8].try_into() {
-                    let cut_seg_id = u64::from_le_bytes(seg_bytes);
-                    if let Ok(snap) = serde_json::from_slice::<StorageSnapshot>(&payload[8..]) {
-                        return Ok((snap, cut_seg_id));
-                    }
-                }
-            }
-            if let Ok(snap) = serde_json::from_slice::<StorageSnapshot>(payload) {
-                return Ok((snap, 0));
-            }
+fn decode_snapshot<T: serde::de::DeserializeOwned>(bytes: &[u8], legacy: bool) -> Option<(T, u64)> {
+    let (KIND_SNAPSHOT, payload) = decode_single_frame(bytes)? else {
+        return None;
+    };
+    if let Some((id, json)) = payload.split_at_checked(8) {
+        if let Ok(snapshot) = serde_json::from_slice(json) {
+            return Some((snapshot, u64::from_le_bytes(id.try_into().ok()?)));
         }
-        *corrupted_skipped += 1;
-        tracing::warn!(
-            "Corrupted CRC32 snapshot at {:?}; falling back to WAL replay",
-            bin_path
-        );
+    }
+    if legacy {
+        return serde_json::from_slice(payload).ok().map(|s| (s, 0));
+    }
+    None
+}
+
+pub(crate) fn load_snapshot<T: serde::de::DeserializeOwned + Default>(
+    dir: &Path,
+    name: &str,
+    prefix: &str,
+    skipped: &mut u64,
+) -> io::Result<(T, u64)> {
+    let path = dir.join(name);
+    let legacy = name == "state.snap.bin";
+    let prev = dir.join(format!("{name}.prev"));
+    if path.try_exists()? {
+        if let Some(snapshot) = decode_snapshot(&fs::read(&path)?, legacy) {
+            return Ok(snapshot);
+        }
+    } else if !prev.try_exists()? {
+        let json = dir.join("state.snap.json");
+        if legacy && json.try_exists()? {
+            return Ok((
+                serde_json::from_slice(&fs::read(json)?).map_err(invalid)?,
+                0,
+            ));
+        }
+        return Ok((T::default(), 0));
     }
 
-    let legacy_path = dir.join("state.snap.json");
-    if legacy_path.exists() {
-        let bytes = fs::read(&legacy_path)?;
-        if let Ok(snap) = serde_json::from_slice::<StorageSnapshot>(&bytes) {
-            return Ok((snap, 0));
-        }
+    let corrupt = || {
+        invalid(format!(
+            "invalid {name} and no recoverable previous snapshot"
+        ))
+    };
+    if !prev.try_exists()? {
+        return Err(corrupt());
     }
-    Ok((StorageSnapshot::default(), 0))
+    let (snapshot, cut) = decode_snapshot(&fs::read(prev)?, legacy).ok_or_else(corrupt)?;
+    let segments = discover_segments(dir, prefix)?;
+    // recover_wal checks every subsequent ID as well. Never synthesize an
+    // empty active segment when recovering from the previous generation.
+    if !segments
+        .iter()
+        .any(|(id, _)| cut.checked_add(1) == Some(*id))
+    {
+        return Err(corrupt());
+    }
+    *skipped += 1;
+    Ok((snapshot, cut))
 }
 
 pub(crate) fn segment_path(dir: &Path, prefix: &str, segment_id: u64) -> PathBuf {
@@ -338,17 +521,19 @@ pub(crate) fn open_active_segment(
     segment_id: u64,
 ) -> io::Result<ActiveSegment> {
     let path = segment_path(dir, prefix, segment_id);
-    let file = OpenOptions::new()
+    let mut file = OpenOptions::new()
         .create(true)
-        .append(true)
+        .truncate(false)
+        .write(true)
         .read(true)
         .open(&path)?;
-    let size_bytes = file.metadata()?.len();
+    let size_bytes = file.seek(SeekFrom::End(0))?;
     Ok(ActiveSegment {
         segment_id,
         path,
         file,
         size_bytes,
+        poisoned: false,
     })
 }
 

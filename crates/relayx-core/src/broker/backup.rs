@@ -2,12 +2,11 @@
 
 use super::cluster_cb::msg_to_forwarded;
 use super::Broker;
-use crate::cm::now_epoch_ms;
 use crate::router::Message;
 use bytes::Bytes;
 use relayx_cluster::{ReplicatedAclRule, ReplicatedBanned, ReplicatedRule, ReplicatedUser};
 use relayx_proto::{MqttStr, PublishProperties, QoS};
-use relayx_storage::{DurableStorageStats, StorageBackup, StorageSnapshot, StoredRetained};
+use relayx_storage::{DurableStorageStats, StorageBackup, StorageSnapshot};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
@@ -31,19 +30,8 @@ impl Broker {
             return StorageBackup::from_snapshot(snap).to_json();
         }
         let mut snap = StorageSnapshot::default();
-        let now_ms = now_epoch_ms();
-        for view in self.retainer.list_retained() {
-            snap.retained.insert(
-                view.topic.clone(),
-                StoredRetained {
-                    topic: view.topic,
-                    payload: view.payload.into_bytes(),
-                    qos: view.qos,
-                    message_expiry_interval: None,
-                    content_type: None,
-                    stored_at_ms: now_ms,
-                },
-            );
+        for retained in self.retainer.export_raw_retained() {
+            snap.retained.insert(retained.topic.clone(), retained);
         }
         for u_val in self.security.list_users() {
             if let Some(uid) = u_val.get("user_id").and_then(|v| v.as_str()) {
@@ -78,15 +66,19 @@ impl Broker {
     /// to durable storage when configured, immediately hydrating live broker state, and replicating
     /// restored metadata across the cluster when clustering is enabled.
     pub fn import_backup_json(&self, json: &str) -> std::io::Result<StorageSnapshot> {
-        let snap = if let Some(ds) = &self.durable_storage {
-            ds.import_backup_json(json)?
-        } else {
-            let parsed = StorageBackup::parse_and_verify(json)?;
-            if let Some(st) = &self.storage {
-                st.compact(&parsed)?;
+        let snap = StorageBackup::parse_and_verify(json)?;
+        // Validate SQL and actions before replacing any live or persisted state.
+        if !snap.rules.is_empty() {
+            let validator = relayx_rule_engine::RuleEngine::new(None);
+            for rule in snap.rules.values() {
+                validator
+                    .create_or_update_rule(rule.clone())
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
             }
-            parsed
-        };
+        }
+        if let Some(st) = &self.storage {
+            st.compact(&snap)?;
+        }
 
         let cluster_enabled = self.cluster.config.enabled;
         self.hydrate_backup_retained(&snap, cluster_enabled);
@@ -97,6 +89,12 @@ impl Broker {
     }
 
     fn hydrate_backup_retained(&self, snap: &StorageSnapshot, cluster_enabled: bool) {
+        for topic in self.retainer.clear() {
+            if cluster_enabled && !snap.retained.contains_key(&topic) {
+                self.cluster.replicate_retained_del(topic);
+            }
+        }
+        self.metrics.retained_count.store(0, Ordering::Relaxed);
         for r in snap.retained.values() {
             let msg = Arc::new(Message {
                 topic: MqttStr::from(r.topic.clone()),
@@ -104,13 +102,15 @@ impl Broker {
                 qos: QoS::from_u8(r.qos).unwrap_or(QoS::AtMostOnce),
                 retain: true,
                 sender_session_id: 0,
-                properties: r.message_expiry_interval.map(|exp| {
-                    Box::new(PublishProperties {
-                        message_expiry_interval: Some(exp),
-                        content_type: r.content_type.clone().map(MqttStr::from),
-                        ..Default::default()
-                    })
-                }),
+                properties: (r.message_expiry_interval.is_some() || r.content_type.is_some()).then(
+                    || {
+                        Box::new(PublishProperties {
+                            message_expiry_interval: r.message_expiry_interval,
+                            content_type: r.content_type.clone().map(MqttStr::from),
+                            ..Default::default()
+                        })
+                    },
+                ),
                 created_at: Instant::now(),
             });
             let cnt = self.retainer.store(Arc::clone(&msg));
@@ -128,6 +128,25 @@ impl Broker {
     }
 
     fn hydrate_backup_security(&self, snap: &StorageSnapshot, cluster_enabled: bool) {
+        for user in self.security.list_users() {
+            if let Some(id) = user["user_id"].as_str() {
+                if !snap.users.contains_key(id) {
+                    self.security.remove_user(id);
+                    if cluster_enabled {
+                        self.cluster.replicate_user_del(id.to_owned());
+                    }
+                }
+            }
+        }
+        for b in self.security.list_banned() {
+            let key = format!("{}:{}", b.as_type, b.who);
+            if !snap.banned.contains_key(&key) {
+                self.security.unban(&b.as_type, &b.who);
+                if cluster_enabled {
+                    self.cluster.replicate_banned_del(key);
+                }
+            }
+        }
         for u in snap.users.values() {
             self.security.upsert_stored_user(u.clone());
             if cluster_enabled {
@@ -139,24 +158,22 @@ impl Broker {
                 });
             }
         }
-        if !snap.acl_rules.is_empty() {
-            self.security.replace_acl_rules(snap.acl_rules.clone());
-            if cluster_enabled {
-                let replicated = snap
-                    .acl_rules
-                    .iter()
-                    .map(|r| ReplicatedAclRule {
-                        id: r.id.clone(),
-                        permission: r.permission.clone(),
-                        action: r.action.clone(),
-                        username: r.username.clone(),
-                        clientid: r.clientid.clone(),
-                        ipaddr: r.ipaddr.clone(),
-                        topic: r.topic.clone(),
-                    })
-                    .collect();
-                self.cluster.replicate_acl_set(replicated);
-            }
+        self.security.replace_acl_rules(snap.acl_rules.clone());
+        if cluster_enabled {
+            let replicated = snap
+                .acl_rules
+                .iter()
+                .map(|r| ReplicatedAclRule {
+                    id: r.id.clone(),
+                    permission: r.permission.clone(),
+                    action: r.action.clone(),
+                    username: r.username.clone(),
+                    clientid: r.clientid.clone(),
+                    ipaddr: r.ipaddr.clone(),
+                    topic: r.topic.clone(),
+                })
+                .collect();
+            self.cluster.replicate_acl_set(replicated);
         }
         for (key, b) in &snap.banned {
             self.security.ban(
@@ -180,6 +197,14 @@ impl Broker {
     }
 
     fn hydrate_backup_rules(&self, snap: &StorageSnapshot, cluster_enabled: bool) {
+        for rule in self.rules.list_rules() {
+            if !snap.rules.contains_key(&rule.id) {
+                self.rules.delete_rule(&rule.id);
+                if cluster_enabled {
+                    self.cluster.replicate_rule_del(rule.id);
+                }
+            }
+        }
         for r in snap.rules.values() {
             let _ = self.rules.create_or_update_rule(r.clone());
             if cluster_enabled {

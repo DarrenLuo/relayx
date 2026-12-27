@@ -1,15 +1,15 @@
 //! Topic-interned Durable Stream index, segmented writes, wildcard replay, and quota/TTL pruning.
 
 use super::wal::{
-    compute_dir_disk_bytes, decode_single_frame, encode_frame, maybe_sync_file,
-    open_active_segment, segment_path, FRAME_HEADER_LEN, KIND_STREAM_MSG,
+    compute_dir_disk_bytes, decode_single_frame, encode_frame, segment_path, FRAME_HEADER_LEN,
+    KIND_STREAM_MSG,
 };
-use super::{now_ms, Inner, SyncMode};
+use super::{now_ms, Inner};
 use crate::StreamMessage;
 use relayx_proto::topic_matches;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
@@ -137,15 +137,13 @@ pub(super) fn write_stream_messages(
     let mut prepared = Vec::with_capacity(msgs.len());
     let mut total_len: usize = 0;
 
+    let mut next = inner.stream_next_seq.load(Ordering::Relaxed);
     for mut msg in msgs {
-        let seq = if msg.seq == 0 {
-            inner.stream_next_seq.fetch_add(1, Ordering::Relaxed)
-        } else {
-            inner
-                .stream_next_seq
-                .fetch_max(msg.seq + 1, Ordering::Relaxed);
-            msg.seq
-        };
+        let seq = if msg.seq == 0 { next } else { msg.seq };
+        next = next.max(
+            seq.checked_add(1)
+                .ok_or_else(|| io::Error::other("stream sequence exhausted"))?,
+        );
         msg.seq = seq;
         if msg.timestamp_ms == 0 {
             msg.timestamp_ms = now;
@@ -162,13 +160,12 @@ pub(super) fn write_stream_messages(
     if sw.active.size_bytes > 0
         && sw.active.size_bytes + total_len as u64 > inner.config.segment_max_bytes
     {
-        let new_id = sw.active.segment_id + 1;
-        let _ = sw.active.file.flush();
-        if inner.config.effective_sync_mode() != SyncMode::OsBuffered {
-            let _ = sw.active.file.sync_data();
-            inner.last_stream_sync_ms.store(now, Ordering::Relaxed);
-        }
-        sw.active = open_active_segment(&inner.dir, "stream-", new_id)?;
+        sw.active.rotate(
+            &inner.dir,
+            "stream-",
+            inner.config.effective_sync_mode(),
+            &inner.last_stream_sync_ms,
+        )?;
         rotated = true;
     }
 
@@ -195,14 +192,12 @@ pub(super) fn write_stream_messages(
         combined.extend_from_slice(&frame);
     }
 
-    sw.active.file.write_all(&combined)?;
-    sw.active.file.flush()?;
-    maybe_sync_file(
-        &sw.active.file,
+    sw.active.append_frame(
+        &combined,
         inner.config.effective_sync_mode(),
         &inner.last_stream_sync_ms,
     )?;
-    sw.active.size_bytes = offset;
+    inner.stream_next_seq.store(next, Ordering::Relaxed);
 
     // Lock order: stream_writer -> stream_index (ensures disk & index ordering match atomically)
     {

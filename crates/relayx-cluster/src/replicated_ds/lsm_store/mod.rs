@@ -148,7 +148,7 @@ impl ShardLsmPartitions {
             .open_partition("stream_meta", opts())
             .map_err(|e| ClusterError::Storage(format!("open stream_meta: {e}")))?;
 
-        let initial_records = read_u64_be(&raft_meta, META_KEY_RECORD_COUNT).unwrap_or(0);
+        let initial_records = read_u64_be(&raft_meta, META_KEY_RECORD_COUNT)?.unwrap_or(0);
         Ok(Self {
             shard_id,
             keyspace,
@@ -251,30 +251,21 @@ impl ShardLsmPartitions {
     pub fn read_cursor(&self, stream_id: &str, consumer_id: &str) -> Result<u64, ClusterError> {
         validate_stream_id(stream_id)?;
         let key = encode_cursor_key(stream_id, consumer_id);
-        Ok(read_u64_be(&self.stream_meta, &key).unwrap_or(0))
+        Ok(read_u64_be(&self.stream_meta, &key)?.unwrap_or(0))
     }
 
     /// Return the highest locally persisted committed log index available for startup WAL replay.
-    pub(crate) fn persisted_replay_target(&self) -> u64 {
-        let committed = read_bincode::<LogId<u64>>(&self.raft_meta, META_KEY_COMMITTED)
-            .ok()
-            .flatten()
-            .map(|id| id.index)
-            .unwrap_or(0);
-        let last_log = self
-            .raft_log
-            .last_key_value()
-            .ok()
-            .flatten()
-            .and_then(|(k, _)| decode_u64_key(&k))
-            .or_else(|| {
-                read_bincode::<LogId<u64>>(&self.raft_meta, META_KEY_PURGED)
-                    .ok()
-                    .flatten()
-                    .map(|id| id.index)
-            })
-            .unwrap_or(0);
-        committed.min(last_log)
+    pub(crate) fn persisted_replay_target(&self) -> io::Result<u64> {
+        let committed = read_bincode::<LogId<u64>>(&self.raft_meta, META_KEY_COMMITTED)?
+            .map_or(0, |id| id.index);
+        let last_log = match self.raft_log.last_key_value().map_err(io::Error::other)? {
+            Some((key, _)) => decode_u64_key(&key).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid Raft log index")
+            })?,
+            None => read_bincode::<LogId<u64>>(&self.raft_meta, META_KEY_PURGED)?
+                .map_or(0, |id| id.index),
+        };
+        Ok(committed.min(last_log))
     }
 
     pub(super) fn persist_if_enabled(&self) -> io::Result<()> {
@@ -347,9 +338,18 @@ pub(super) fn decode_stream_prefix(record_key: &[u8]) -> Option<&str> {
     std::str::from_utf8(&record_key[..nul]).ok()
 }
 
-pub(super) fn read_u64_be(part: &PartitionHandle, key: &[u8]) -> Option<u64> {
-    let raw = part.get(key).ok()??;
-    decode_u64_key(&raw)
+pub(super) fn read_u64_be(part: &PartitionHandle, key: &[u8]) -> io::Result<Option<u64>> {
+    part.get(key)
+        .map_err(io::Error::other)?
+        .map(|raw| {
+            decode_u64_key(&raw).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("expected 8-byte shard integer, found {} bytes", raw.len()),
+                )
+            })
+        })
+        .transpose()
 }
 
 pub(super) fn read_bincode<T: serde::de::DeserializeOwned>(

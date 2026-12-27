@@ -5,13 +5,13 @@
 //! tables, global client ownership, cluster membership, dynamic config, and replicated DS.
 
 use super::types::{ApplyOutcome, ClusterMember, RaftCommand};
-use crate::mq::QueueConfig;
+use crate::mq::{queue_dlq_stream_id, queue_ds_stream_id, QueueConfig};
 use crate::protocol::{
     ClusterSnapshot, ForwardedMessage, NodeRole, ReplicatedAclRule, ReplicatedBanned,
     ReplicatedRule, ReplicatedUser, RlogEntry, SharedDispatchStrategy,
 };
 use crate::replicated_ds::DsState;
-use crate::streams::StreamConfig;
+use crate::streams::{stream_ds_stream_id, StreamConfig};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -336,12 +336,15 @@ impl CoreStateMachine {
             }
             RlogEntry::QueueDel(name) => {
                 self.queues.remove(name);
+                self.ds.delete_stream(&queue_ds_stream_id(name));
+                self.ds.delete_stream(&queue_dlq_stream_id(name));
             }
             RlogEntry::StreamPut(cfg) => {
                 self.streams.insert(cfg.name.clone(), cfg.clone());
             }
             RlogEntry::StreamDel(name) => {
                 self.streams.remove(name);
+                self.ds.delete_stream(&stream_ds_stream_id(name));
             }
             _ => {}
         }

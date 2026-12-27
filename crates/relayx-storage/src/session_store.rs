@@ -9,24 +9,18 @@ mod wal;
 #[cfg(test)]
 mod tests;
 
-use crate::durable::wal::{
-    discover_segments, encode_frame, maybe_sync_file, open_active_segment, scan_segment_file,
-    segment_path, truncate_torn_tail, KIND_SNAPSHOT, KIND_WAL_OP,
-};
-use crate::durable::{ActiveSegment, SyncMode};
+use crate::durable::wal::{encode_frame, load_snapshot, recover_wal, KIND_WAL_OP};
+use crate::durable::{SyncMode, WalWriteState};
 use crate::StoredSub;
 use parking_lot::{Mutex, RwLock};
 use relayx_common::time::now_epoch_ms;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use wal::{
-    apply_session_op, load_session_snapshot, ClientBucket, SessionWalOp, SESSION_SEG_PREFIX,
-    SESSION_SNAP_FILE, SESSION_SNAP_TMP,
-};
+use wal::{apply_session_op, ClientBucket, SessionWalOp, SESSION_SEG_PREFIX, SESSION_SNAP_FILE};
 
 /// Offline message spilled to disk for a persistent MQTT session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,8 +139,7 @@ pub struct DurableSessionStats {
 }
 
 struct SessionWalState {
-    active: ActiveSegment,
-    closed_segment_ids: Vec<u64>,
+    writer: WalWriteState,
     ops_since_compact: u64,
 }
 
@@ -177,60 +170,32 @@ impl DurableSessionStore {
         fs::create_dir_all(&dir)?;
 
         let mut corrupted_skipped = 0u64;
-        let (mut clients, cut_seg_id) = load_session_snapshot(&dir, &mut corrupted_skipped)?;
-        let max_per_client = config.max_messages_per_client.max(1);
-
-        let segments = discover_segments(&dir, SESSION_SEG_PREFIX)?;
-        let mut max_seg_id = cut_seg_id;
-        let mut closed_ids = Vec::new();
-        for (idx, (seg_id, path)) in segments.iter().enumerate() {
-            if *seg_id <= cut_seg_id {
-                let _ = fs::remove_file(path);
-                continue;
-            }
-            if *seg_id > max_seg_id {
-                max_seg_id = *seg_id;
-            }
-            let mut valid_offset = 0u64;
-            let mut had_corruption = false;
-            scan_segment_file(
-                path,
-                |kind, offset, payload, frame_len| {
-                    if kind != KIND_WAL_OP {
-                        return Ok(false);
-                    }
-                    let Ok(op) = serde_json::from_slice::<SessionWalOp>(payload) else {
-                        return Ok(false);
-                    };
-                    apply_session_op(&mut clients, op, max_per_client);
-                    valid_offset = offset + frame_len as u64;
-                    Ok(true)
-                },
-                &mut had_corruption,
-            )?;
-            if had_corruption {
-                corrupted_skipped += 1;
-                truncate_torn_tail(path, valid_offset)?;
-            }
-            if idx + 1 < segments.len() {
-                closed_ids.push(*seg_id);
-            }
-        }
-
-        let active_id = if max_seg_id == cut_seg_id {
-            cut_seg_id + 1
-        } else {
-            max_seg_id
-        };
-        let active = open_active_segment(&dir, SESSION_SEG_PREFIX, active_id)?;
+        let (records, cut) = load_snapshot::<Vec<ClientBucket>>(
+            &dir,
+            SESSION_SNAP_FILE,
+            SESSION_SEG_PREFIX,
+            &mut corrupted_skipped,
+        )?;
+        let mut clients: HashMap<_, _> = records
+            .into_iter()
+            .map(|b| (b.meta.client_id.clone(), b))
+            .collect();
+        let writer = recover_wal(
+            &dir,
+            SESSION_SEG_PREFIX,
+            cut,
+            &mut corrupted_skipped,
+            |op| {
+                apply_session_op(&mut clients, op, config.max_messages_per_client.max(1));
+            },
+        )?;
 
         Ok(Self {
             dir,
             config,
             clients: RwLock::new(clients),
             wal: Mutex::new(SessionWalState {
-                active,
-                closed_segment_ids: closed_ids,
+                writer,
                 ops_since_compact: 0,
             }),
             compact_lock: Mutex::new(()),
@@ -253,16 +218,13 @@ impl DurableSessionStore {
         expires_at_ms: Option<u64>,
         subscriptions: Vec<StoredSub>,
     ) -> io::Result<()> {
-        let should_compact = self.append_op(SessionWalOp::UpsertMeta {
+        self.append_op(SessionWalOp::UpsertMeta {
             client_id: client_id.to_string(),
             session_expiry_interval,
             expires_at_ms,
             subscriptions,
             updated_at_ms: now_epoch_ms(),
         })?;
-        if should_compact {
-            let _ = self.compact();
-        }
         Ok(())
     }
 
@@ -293,7 +255,7 @@ impl DurableSessionStore {
             client_id: client_id.to_string(),
             msg,
         };
-        let should_compact = self.write_op_locked(&mut wal, op)?;
+        let (_, should_compact) = self.write_op_locked(&mut wal, op)?;
         drop(wal);
         if should_compact {
             let _ = self.compact();
@@ -329,24 +291,10 @@ impl DurableSessionStore {
     /// Advance the acknowledged cursor for `client_id` to `cursor`, removing messages with `seq <= cursor`.
     /// Returns the number of queued messages evicted.
     pub fn ack_cursor(&self, client_id: &str, cursor: u64) -> io::Result<usize> {
-        let before = self
-            .clients
-            .read()
-            .get(client_id)
-            .map_or(0, |b| b.queue.len());
-        let should_compact = self.append_op(SessionWalOp::AckCursor {
-            client_id: client_id.to_string(),
+        self.append_op(SessionWalOp::AckCursor {
+            client_id: client_id.into(),
             cursor,
-        })?;
-        let after = self
-            .clients
-            .read()
-            .get(client_id)
-            .map_or(0, |b| b.queue.len());
-        if should_compact {
-            let _ = self.compact();
-        }
-        Ok(before.saturating_sub(after))
+        })
     }
 
     /// Return the current acknowledged cursor for `client_id` (`0` if unknown).
@@ -359,47 +307,80 @@ impl DurableSessionStore {
 
     /// Durably persist or update an outbound QoS 1/2 inflight packet for `client_id`.
     pub fn save_inflight(&self, client_id: &str, packet: StoredInflightPacket) -> io::Result<()> {
-        let should_compact = self.append_op(SessionWalOp::SaveInflight {
+        self.append_op(SessionWalOp::SaveInflight {
             client_id: client_id.to_string(),
             packet,
         })?;
-        if should_compact {
-            let _ = self.compact();
-        }
         Ok(())
     }
 
     /// Remove a single acknowledged QoS 1/2 inflight packet by `packet_id`.
     pub fn clear_inflight(&self, client_id: &str, packet_id: u16) -> io::Result<bool> {
-        let existed = self
-            .clients
-            .read()
-            .get(client_id)
-            .is_some_and(|b| b.inflight.contains_key(&packet_id));
-        let should_compact = self.append_op(SessionWalOp::ClearInflight {
-            client_id: client_id.to_string(),
+        Ok(self.append_op(SessionWalOp::ClearInflight {
+            client_id: client_id.into(),
             packet_id,
-        })?;
-        if should_compact {
-            let _ = self.compact();
-        }
-        Ok(existed)
+        })? != 0)
     }
 
-    /// Remove all inflight packets for `client_id`, returning the count cleared.
+    /// Remove all inflight packets for this client, returning the count cleared.
     pub fn clear_all_inflight(&self, client_id: &str) -> io::Result<usize> {
-        let before = self
-            .clients
+        self.append_op(SessionWalOp::ClearAllInflight {
+            client_id: client_id.into(),
+        })
+    }
+
+    /// Record an inbound QoS 2 PUBLISH awaiting PUBREL.
+    pub fn save_inbound_qos2(&self, client_id: &str, packet_id: u16) -> io::Result<()> {
+        self.append_op(SessionWalOp::SaveInboundQos2 {
+            client_id: client_id.into(),
+            packet_id,
+        })?;
+        Ok(())
+    }
+
+    /// Remove a pending inbound packet ID, returning whether it was awaiting PUBREL.
+    pub fn clear_inbound_qos2(&self, client_id: &str, packet_id: u16) -> io::Result<bool> {
+        Ok(self.append_op(SessionWalOp::ClearInboundQos2 {
+            client_id: client_id.into(),
+            packet_id,
+        })? != 0)
+    }
+
+    /// Load inbound packet IDs awaiting PUBREL in ascending order.
+    pub fn load_inbound_qos2(&self, client_id: &str) -> Vec<u16> {
+        self.clients
             .read()
             .get(client_id)
-            .map_or(0, |b| b.inflight.len());
-        let should_compact = self.append_op(SessionWalOp::ClearAllInflight {
-            client_id: client_id.to_string(),
+            .map(|b| b.inbound_qos2.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// Replace the entire outbound inflight set in one WAL frame.
+    pub fn replace_inflight(
+        &self,
+        client_id: &str,
+        packets: Vec<StoredInflightPacket>,
+    ) -> io::Result<()> {
+        self.append_op(SessionWalOp::ReplaceInflight {
+            client_id: client_id.into(),
+            packets,
         })?;
-        if should_compact {
-            let _ = self.compact();
-        }
-        Ok(before)
+        Ok(())
+    }
+
+    /// Atomically acknowledge the spill prefix and add outbound packets.
+    /// Returns the number of spilled messages removed.
+    pub fn promote_spilled_to_inflight(
+        &self,
+        client_id: &str,
+        cursor: u64,
+        packets: Vec<StoredInflightPacket>,
+    ) -> io::Result<usize> {
+        self.append_op(SessionWalOp::PromoteSpilledToInflight {
+            client_id: client_id.into(),
+            cursor,
+            packets,
+        })
     }
 
     /// Load all persisted QoS 1/2 inflight packets for `client_id` ordered by `packet_id`.
@@ -413,26 +394,14 @@ impl DurableSessionStore {
 
     /// Remove all persisted state for `client_id` (e.g., on Clean Start or explicit deletion).
     pub fn remove_client(&self, client_id: &str) -> io::Result<bool> {
-        let existed = self.clients.read().contains_key(client_id);
-        let should_compact = self.append_op(SessionWalOp::RemoveClient {
-            client_id: client_id.to_string(),
-        })?;
-        if should_compact {
-            let _ = self.compact();
-        }
-        Ok(existed)
+        Ok(self.append_op(SessionWalOp::RemoveClient {
+            client_id: client_id.into(),
+        })? != 0)
     }
 
-    /// Purge all expired sessions (`expires_at_ms <= Some(now_ms)`) and expired messages.
-    /// Returns the number of expired client sessions removed.
+    /// Purge expired sessions and messages, returning the number of sessions removed.
     pub fn purge_expired(&self, now_ms: u64) -> io::Result<usize> {
-        let before = self.clients.read().len();
-        let should_compact = self.append_op(SessionWalOp::PurgeExpired { now_ms })?;
-        let after = self.clients.read().len();
-        if should_compact {
-            let _ = self.compact();
-        }
-        Ok(before.saturating_sub(after))
+        self.append_op(SessionWalOp::PurgeExpired { now_ms })
     }
 
     /// Return point-in-time session store diagnostics.
@@ -452,83 +421,56 @@ impl DurableSessionStore {
     /// Atomically snapshot all persistent sessions to `sessions.snap.bin` and prune obsolete WAL segments.
     pub fn compact(&self) -> io::Result<()> {
         let _guard = self.compact_lock.lock();
-        let (buckets, cut_seg_id, obsolete_paths) = {
-            let mut wal = self.wal.lock();
-            let buckets: Vec<ClientBucket> = self.clients.read().values().cloned().collect();
-            let mut paths = Vec::new();
-            for old_id in wal.closed_segment_ids.drain(..) {
-                paths.push(segment_path(&self.dir, SESSION_SEG_PREFIX, old_id));
-            }
-            let prev_id = wal.active.segment_id;
-            let next_id = prev_id + 1;
-            wal.active = open_active_segment(&self.dir, SESSION_SEG_PREFIX, next_id)?;
-            wal.ops_since_compact = 0;
-            paths.push(segment_path(&self.dir, SESSION_SEG_PREFIX, prev_id));
-            (buckets, prev_id, paths)
-        };
-
-        let json = serde_json::to_vec(&buckets)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let mut payload = Vec::with_capacity(8 + json.len());
-        payload.extend_from_slice(&cut_seg_id.to_le_bytes());
-        payload.extend_from_slice(&json);
-        let frame = encode_frame(KIND_SNAPSHOT, &payload)?;
-
-        let tmp = self.dir.join(SESSION_SNAP_TMP);
-        let snap = self.dir.join(SESSION_SNAP_FILE);
-        {
-            let mut f = File::create(&tmp)?;
-            f.write_all(&frame)?;
-            f.flush()?;
-            if self.config.sync_mode != SyncMode::OsBuffered {
-                f.sync_all()?;
-            }
-        }
-        fs::rename(&tmp, &snap)?;
-
-        for path in obsolete_paths {
-            let _ = fs::remove_file(path);
-        }
+        let mut wal = self.wal.lock();
+        let records: Vec<_> = self.clients.read().values().cloned().collect();
+        wal.writer.install_snapshot(
+            &self.dir,
+            SESSION_SEG_PREFIX,
+            SESSION_SNAP_FILE,
+            &records,
+            self.config.sync_mode,
+        )?;
+        wal.ops_since_compact = 0;
         self.compactions_completed.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
-    fn append_op(&self, op: SessionWalOp) -> io::Result<bool> {
+    fn append_op(&self, op: SessionWalOp) -> io::Result<usize> {
         let mut wal = self.wal.lock();
-        self.write_op_locked(&mut wal, op)
+        let (count, should_compact) = self.write_op_locked(&mut wal, op)?;
+        drop(wal);
+        if should_compact {
+            let _ = self.compact();
+        }
+        Ok(count)
     }
 
-    fn write_op_locked(&self, wal: &mut SessionWalState, op: SessionWalOp) -> io::Result<bool> {
+    fn write_op_locked(
+        &self,
+        wal: &mut SessionWalState,
+        op: SessionWalOp,
+    ) -> io::Result<(usize, bool)> {
         let raw =
             serde_json::to_vec(&op).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         let frame = encode_frame(KIND_WAL_OP, &raw)?;
-
-        if wal.active.size_bytes > 0
-            && wal.active.size_bytes + frame.len() as u64 > self.config.segment_max_bytes.max(1024)
-        {
-            let old_id = wal.active.segment_id;
-            let _ = wal.active.file.flush();
-            if self.config.sync_mode != SyncMode::OsBuffered {
-                let _ = wal.active.file.sync_data();
-                self.last_sync_ms.store(now_epoch_ms(), Ordering::Relaxed);
-            }
-            wal.closed_segment_ids.push(old_id);
-            wal.active = open_active_segment(&self.dir, SESSION_SEG_PREFIX, old_id + 1)?;
-        }
-
-        wal.active.file.write_all(&frame)?;
-        wal.active.file.flush()?;
-        maybe_sync_file(&wal.active.file, self.config.sync_mode, &self.last_sync_ms)?;
-        wal.active.size_bytes += frame.len() as u64;
+        wal.writer.append(
+            &self.dir,
+            SESSION_SEG_PREFIX,
+            &frame,
+            self.config.segment_max_bytes.max(1024),
+            self.config.sync_mode,
+            &self.last_sync_ms,
+        )?;
         wal.ops_since_compact += 1;
-
-        let max_per_client = self.config.max_messages_per_client.max(1);
-        {
-            let mut clients = self.clients.write();
-            apply_session_op(&mut clients, op, max_per_client);
-        }
-
-        Ok(self.config.compact_after_ops > 0
-            && wal.ops_since_compact >= self.config.compact_after_ops)
+        let count = apply_session_op(
+            &mut self.clients.write(),
+            op,
+            self.config.max_messages_per_client.max(1),
+        );
+        Ok((
+            count,
+            self.config.compact_after_ops > 0
+                && wal.ops_since_compact >= self.config.compact_after_ops,
+        ))
     }
 }

@@ -140,9 +140,17 @@ impl ClusterEngine {
         if shard_count == 0 || self.multi_raft_ds.read().is_some() {
             return Ok(());
         }
-        let engine = MultiRaftDsEngine::open(self.config.node_id.clone(), shard_count, dir)
-            .await
-            .map_err(|e| io::Error::other(e.to_string()))?;
+        let engine = MultiRaftDsEngine::open_with_sync(
+            self.config.node_id.clone(),
+            shard_count,
+            dir,
+            self.options.raft_fsync,
+        )
+        .await
+        .map_err(|e| match e {
+            ClusterError::Io(err) => err,
+            other => io::Error::other(other),
+        })?;
         *self.multi_raft_ds.write() = Some(engine);
         Ok(())
     }

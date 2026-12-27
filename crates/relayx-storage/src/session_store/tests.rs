@@ -142,3 +142,89 @@ fn test_durable_session_store_spill_inflight_expiry_and_crash_recovery() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn qos2_and_spill_promotion_replay_and_compact_atomically() {
+    let dir = std::env::temp_dir().join(format!("relayx-session-qos2-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let store = DurableSessionStore::open(&dir).unwrap();
+    for id in [10, 3, 10] {
+        store.save_inbound_qos2("c", id).unwrap();
+    }
+    let packet = |id| sample_inflight(id, StoredInflightPhase::PubRec, "x", b"x", 2, None);
+    store.save_inflight("c", packet(9)).unwrap();
+    store.replace_inflight("c", vec![packet(2)]).unwrap();
+    for _ in 0..3 {
+        store.enqueue("c", sample_msg("x", b"x", None)).unwrap();
+    }
+    assert_eq!(
+        store
+            .promote_spilled_to_inflight("c", 2, vec![packet(1)])
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        store.promote_spilled_to_inflight("c", 1, vec![]).unwrap(),
+        0
+    );
+    drop(store);
+    let store = DurableSessionStore::open(&dir).unwrap();
+    assert_eq!(store.cursor("c"), 2);
+    assert_eq!(store.drain_since("c", 0, 10).len(), 1);
+    assert_eq!(store.load_inflight("c"), vec![packet(1), packet(2)]);
+    assert_eq!(store.load_inbound_qos2("c"), vec![3, 10]);
+    assert!(store.clear_inbound_qos2("c", 3).unwrap());
+    assert!(!store.clear_inbound_qos2("c", 3).unwrap());
+    store.compact().unwrap();
+    drop(store);
+    let store = DurableSessionStore::open(&dir).unwrap();
+    assert_eq!(store.load_inbound_qos2("c"), vec![10]);
+    assert_eq!(store.clear_all_inflight("c").unwrap(), 2);
+    drop(store);
+    fs::write(dir.join(SESSION_SNAP_FILE), b"broken").unwrap();
+    assert_eq!(
+        DurableSessionStore::open(&dir).err().unwrap().kind(),
+        io::ErrorKind::InvalidData
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn old_session_snapshot_defaults_to_no_pending_pubrel() {
+    let mut json = serde_json::to_value(ClientBucket::new("legacy".into(), 1)).unwrap();
+    json.as_object_mut().unwrap().remove("inbound_qos2");
+    let restored: ClientBucket = serde_json::from_value(json).unwrap();
+    assert!(restored.inbound_qos2.is_empty());
+}
+
+#[test]
+fn session_compaction_failure_retains_closed_segments_and_active_writer() {
+    let dir = std::env::temp_dir().join(format!("relayx-session-fail-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let config = DurableSessionConfig {
+        segment_max_bytes: 1024,
+        ..Default::default()
+    };
+    let store = DurableSessionStore::open_with_config(&dir, config).unwrap();
+    for _ in 0..3 {
+        store
+            .enqueue("c", sample_msg("x", &[1; 1024], None))
+            .unwrap();
+    }
+    let segments = discover_segments(&dir, SESSION_SEG_PREFIX).unwrap();
+    assert_eq!(segments.len(), 3);
+    fs::create_dir(dir.join("sessions.snap.bin.tmp")).unwrap();
+    assert!(store.compact().is_err());
+    assert_eq!(
+        discover_segments(&dir, SESSION_SEG_PREFIX).unwrap(),
+        segments
+    );
+    assert_eq!(store.wal.lock().writer.closed_segment_ids, [1, 2]);
+    store.save_inbound_qos2("c", 7).unwrap();
+    drop(store);
+    let store = DurableSessionStore::open(&dir).unwrap();
+    assert_eq!(store.load_inbound_qos2("c"), vec![7]);
+    assert_eq!(store.drain_since("c", 0, 10).len(), 3);
+    drop(store);
+    let _ = fs::remove_dir_all(dir);
+}
