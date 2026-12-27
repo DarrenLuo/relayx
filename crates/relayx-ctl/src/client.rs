@@ -54,13 +54,12 @@ impl CtlClient {
         })
     }
 
-    /// Execute an HTTP request with optional JSON body and decode the JSON response.
-    pub async fn request(
+    async fn send(
         &self,
         method: Method,
         path: &str,
         body: Option<Value>,
-    ) -> Result<Value, CtlError> {
+    ) -> Result<reqwest::Response, CtlError> {
         let url = format!("{}{}", self.base_url, path);
         let mut req = self.http.request(method, &url);
 
@@ -77,14 +76,25 @@ impl CtlClient {
 
         let resp = req.send().await?;
         let status = resp.status();
-        let text = resp.text().await?;
-
         if !status.is_success() {
             return Err(CtlError::Api {
                 status: status.as_u16(),
-                body: text,
+                body: resp.text().await?,
             });
         }
+        Ok(resp)
+    }
+
+    /// Execute an HTTP request with optional JSON body and decode the JSON response.
+    pub async fn request(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Value, CtlError> {
+        let resp = self.send(method, path, body).await?;
+        let status = resp.status();
+        let text = resp.text().await?;
 
         if text.trim().is_empty() {
             return Ok(json!({ "ok": true, "status": status.as_u16() }));
@@ -104,6 +114,13 @@ impl CtlClient {
     /// Send an HTTP `POST` request with a JSON `body` to `path`.
     pub async fn post(&self, path: &str, body: Value) -> Result<Value, CtlError> {
         self.request(Method::POST, path, Some(body)).await
+    }
+
+    /// Send an authenticated JSON `POST` and require a non-empty, valid JSON response.
+    pub async fn post_json_strict(&self, path: &str, body: Value) -> Result<Value, CtlError> {
+        let resp = self.send(Method::POST, path, Some(body)).await?;
+        serde_json::from_slice(&resp.bytes().await?)
+            .map_err(|e| CtlError::InvalidArg(format!("expected JSON response from {path}: {e}")))
     }
 
     /// Send an HTTP `PUT` request with an optional JSON `body` to `path`.

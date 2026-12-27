@@ -1,9 +1,13 @@
 use crate::cli::Cli;
+use crate::client::{CtlClient, CtlError};
 use crate::execute;
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use clap::Parser;
 use serde_json::{json, Value};
+use std::fs;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use tokio::net::TcpListener;
 
 #[test]
@@ -267,8 +271,17 @@ fn test_cli_phase9_connector_plugins_and_audit_export_parse() {
     }
 }
 
+async fn mock_api(app: Router) -> std::io::Result<(String, tokio::task::JoinHandle<()>)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    Ok((format!("http://{addr}"), handle))
+}
+
 #[tokio::test]
-async fn test_ctl_end_to_end_against_mock_api() {
+async fn test_ctl_end_to_end_against_mock_api() -> std::io::Result<()> {
     let app = Router::new()
         .route(
             "/api/v5/status",
@@ -289,13 +302,7 @@ async fn test_ctl_end_to_end_against_mock_api() {
             delete(|| async { axum::http::StatusCode::NO_CONTENT }),
         );
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let h = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-
-    let url = format!("http://{}", addr);
+    let (url, h) = mock_api(app).await?;
     let cli = Cli::try_parse_from(["relayx-ctl", "--url", &url, "status"]).unwrap();
     let out = execute(cli).await.unwrap();
     assert!(out.contains("running"));
@@ -325,4 +332,176 @@ async fn test_ctl_end_to_end_against_mock_api() {
     assert!(out_kick.contains("kicked"));
 
     h.abort();
+    Ok(())
+}
+
+fn backup_test_dir(case: &str) -> std::io::Result<std::path::PathBuf> {
+    let dir = std::env::temp_dir().join(format!("relayx-ctl-{case}-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+    Ok(dir)
+}
+
+fn backup_cli(url: &str, action: &str, path: &std::path::Path) -> Result<Cli, clap::Error> {
+    let flag = if action == "export" {
+        "--output"
+    } else {
+        "--input"
+    };
+    Cli::try_parse_from([
+        "relayx-ctl",
+        "--url",
+        url,
+        "backup",
+        action,
+        flag,
+        &path.to_string_lossy(),
+    ])
+}
+
+#[tokio::test]
+async fn backup_export_preserves_file_on_bad_response() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = backup_test_dir("bad-export")?;
+    let path = dir.join("backup.json");
+    let original = br#"{"users":[]}"#;
+    fs::write(&path, original)?;
+    for body in [
+        "<html>maintenance</html>",
+        "",
+        r#"{"unrelated":true}"#,
+        r#"{"ok":true}"#,
+        "{}",
+        "[]",
+        r#"{"format":"relayx_backup_v2","users":[]}"#,
+        r#"{"format":null,"users":[]}"#,
+        r#"{"format":"relayx_backup_v1","raw":"error"}"#,
+        r#"{"users":{}}"#,
+        r#"{"snapshot":{},"crc32":"123"}"#,
+    ] {
+        let app = Router::new().route("/api/v5/data/export", post(move || async move { body }));
+        let (url, server) = mock_api(app).await?;
+        let result = execute(backup_cli(&url, "export", &path)?).await;
+        server.abort();
+        assert!(
+            matches!(result, Err(CtlError::InvalidArg(_))),
+            "{body:?}: {result:?}"
+        );
+        assert_eq!(fs::read(&path)?, original);
+        assert_eq!(fs::read_dir(&dir)?.count(), 1);
+    }
+    fs::remove_file(path)?;
+    fs::remove_dir(dir)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn backup_posts_require_json_and_keep_auth() -> Result<(), Box<dyn std::error::Error>> {
+    let app = Router::new()
+        .route("/empty", post(|| async { "" }))
+        .route("/html", post(|| async { "<html>maintenance</html>" }))
+        .route(
+            "/auth",
+            post(|headers: axum::http::HeaderMap| async move {
+                if headers
+                    .get("authorization")
+                    .is_some_and(|v| v == "Bearer test")
+                {
+                    axum::http::StatusCode::FORBIDDEN
+                } else {
+                    axum::http::StatusCode::UNAUTHORIZED
+                }
+            }),
+        );
+    let (url, server) = mock_api(app).await?;
+    let client = CtlClient::new(url, Some("test".into()), None, 5)?;
+    for path in ["/empty", "/html"] {
+        let result = client.post_json_strict(path, json!({})).await;
+        assert!(matches!(result, Err(CtlError::InvalidArg(_))));
+    }
+    let result = client.post_json_strict("/auth", json!({})).await;
+    assert!(matches!(result, Err(CtlError::Api { status: 403, .. })));
+    assert_eq!(client.post("/empty", json!({})).await?["ok"], true);
+    assert_eq!(
+        client.post("/html", json!({})).await?["raw"],
+        "<html>maintenance</html>"
+    );
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn backup_export_replaces_file_atomically() -> Result<(), Box<dyn std::error::Error>> {
+    let bundle = json!({
+        "format": "relayx_backup_v1", "version": "0.2.0", "node": "n1", "exported_at_ms": 1,
+        "users": [], "acl_rules": [], "banned": [], "rules": [], "auto_subscribe": [],
+        "topic_rewrite": [], "schemas": [], "retained": []
+    });
+    let response = bundle.clone();
+    let app = Router::new().route(
+        "/api/v5/data/export",
+        post(move || async move { Json(response) }),
+    );
+    let (url, server) = mock_api(app).await?;
+    let dir = backup_test_dir("good-export")?;
+    let path = dir.join("backup.json");
+    let previous = dir.join("previous.json");
+    let original = br#"{"users":[]}"#;
+    fs::write(&path, original)?;
+    // A direct write would also overwrite this link to the previous file.
+    fs::hard_link(&path, &previous)?;
+    execute(backup_cli(&url, "export", &path)?).await?;
+    assert_eq!(serde_json::from_slice::<Value>(&fs::read(&path)?)?, bundle);
+    assert_eq!(fs::read(&previous)?, original);
+    fs::remove_file(previous)?;
+    fs::remove_file(&path)?;
+
+    // A destination directory forces the final rename to fail.
+    fs::create_dir(&path)?;
+    assert!(execute(backup_cli(&url, "export", &path)?).await.is_err());
+    server.abort();
+    fs::remove_dir(path)?;
+    fs::remove_dir(dir)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn backup_import_validates_before_posting() -> Result<(), Box<dyn std::error::Error>> {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let received = Arc::clone(&calls);
+    let app = Router::new().route(
+        "/api/v5/data/import",
+        post(move || async move {
+            received.fetch_add(1, Ordering::Relaxed);
+            Json(json!({"imported": {}, "errors": []}))
+        }),
+    );
+    let (url, server) = mock_api(app).await?;
+    let dir = backup_test_dir("import")?;
+    let path = dir.join("backup.json");
+    let import = || backup_cli(&url, "import", &path);
+    for invalid in [
+        json!({"raw":"<html>maintenance</html>"}),
+        json!({"version": "0.2.0"}),
+        json!({"retained": [], "unknown": true}),
+        json!({"snapshot": [], "crc32": 123}),
+    ] {
+        fs::write(&path, invalid.to_string())?;
+        assert!(matches!(
+            execute(import()?).await,
+            Err(CtlError::InvalidArg(_))
+        ));
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    for valid in [
+        json!({"version": "0.2.0", "node": "n1"}),
+        json!({"retained": []}),
+        json!({"version": 1, "created_at_ms": 1, "snapshot": {}, "crc32": 123}),
+    ] {
+        fs::write(&path, valid.to_string())?;
+        execute(import()?).await?;
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
+    server.abort();
+    fs::remove_file(path)?;
+    fs::remove_dir(dir)?;
+    Ok(())
 }
