@@ -1318,6 +1318,7 @@ async fn verify_evicted_session_overwrite(broker: &Broker) {
         client_id: "evict-dup".into(),
         subscriptions: vec![mk_sub("ev/a"), mk_sub("ev/b")],
         queued_messages: vec![],
+        ..SessionTransfer::default()
     };
     assert!(broker.cm.receive_evicted_session(t1, broker).await);
     assert_eq!(
@@ -1333,6 +1334,7 @@ async fn verify_evicted_session_overwrite(broker: &Broker) {
         client_id: "evict-dup".into(),
         subscriptions: vec![mk_sub("ev/c")],
         queued_messages: vec![],
+        ..SessionTransfer::default()
     };
     assert!(broker.cm.receive_evicted_session(t2, broker).await);
     assert_eq!(
@@ -1346,4 +1348,91 @@ async fn verify_evicted_session_overwrite(broker: &Broker) {
     let subs = broker.list_client_subscriptions("evict-dup");
     assert_eq!(subs.len(), 1);
     assert_eq!(subs[0].topic, "ev/c");
+}
+
+#[tokio::test]
+async fn parked_will_clean_start_resumption_and_expiry_are_serialized() {
+    let tb = start_broker().await;
+    let (mut watcher, _) = TestClient::connect(
+        tb.addr,
+        simple_connect(ProtocolVersion::V5, "observer", true),
+    )
+    .await;
+    subscribe_single_rc(&mut watcher, 1, "lwt/test").await;
+    for (id, clean) in [
+        ("reset", Some(true)),
+        ("resume", Some(false)),
+        ("expire", None),
+    ] {
+        let mut pkt = simple_connect(ProtocolVersion::V5, id, true);
+        pkt.properties = Some(Box::new(ConnectProperties {
+            session_expiry_interval: Some(if clean.is_some() { 30 } else { 1 }),
+            ..Default::default()
+        }));
+        pkt.will = Some(Box::new(WillMessage {
+            topic: MqttStr::from("lwt/test"),
+            payload: Bytes::copy_from_slice(id.as_bytes()),
+            qos: QoS::AtMostOnce,
+            retain: false,
+            properties: Some(relayx_proto::WillProperties {
+                will_delay_interval: Some(1),
+                ..Default::default()
+            }),
+        }));
+        let (dying, _) = TestClient::connect(tb.addr, pkt).await;
+        drop(dying);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while tb.broker.cm.get_client(id).is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        if let Some(clean) = clean {
+            let (_client, ack) =
+                TestClient::connect(tb.addr, simple_connect(ProtocolVersion::V5, id, clean)).await;
+            assert!(matches!(ack, Packet::ConnAck(c) if c.session_present != clean));
+            if !clean {
+                continue;
+            }
+        }
+        let timeout = if clean.is_some() {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_secs(2)
+        };
+        assert!(
+            matches!(watcher.recv_timeout(timeout).await, Some(Packet::Publish(p)) if p.payload.as_ref() == id.as_bytes())
+        );
+    }
+    assert!(watcher
+        .recv_timeout(Duration::from_millis(100))
+        .await
+        .is_none());
+}
+
+#[tokio::test]
+async fn anonymous_ids_are_distinct_and_do_not_take_over_named_clients() {
+    let tb = start_broker().await;
+    let (mut named, _) = TestClient::connect(
+        tb.addr,
+        simple_connect(ProtocolVersion::V5, "relayx-auto-1", true),
+    )
+    .await;
+    let mut ids = std::collections::HashSet::new();
+    for _ in 0..8 {
+        let (_client, packet) =
+            TestClient::connect(tb.addr, simple_connect(ProtocolVersion::V5, "", true)).await;
+        let Packet::ConnAck(ack) = packet else {
+            panic!("missing CONNACK")
+        };
+        let id = ack.properties.unwrap().assigned_client_identifier.unwrap();
+        assert_ne!(id, "relayx-auto-1");
+        assert!(ids.insert(id));
+    }
+    named.send(Packet::PingReq).await;
+    assert!(matches!(
+        named.recv_timeout(Duration::from_secs(1)).await,
+        Some(Packet::PingResp)
+    ));
 }

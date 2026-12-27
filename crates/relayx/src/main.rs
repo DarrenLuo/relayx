@@ -5,7 +5,6 @@ use args::{run_healthcheck, Args};
 use clap::Parser;
 use listeners::{start_listeners_and_gateways, wait_shutdown_signal};
 use relayx_core::Broker;
-use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
@@ -37,25 +36,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     runtime.block_on(async move {
         let broker = Broker::try_new(config)?;
-        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         start_listeners_and_gateways(&broker, &shutdown_rx).await?;
         broker.spawn_sys_publisher(shutdown_rx.clone());
 
-        let broker_sig = Arc::clone(&broker);
         let shutdown_timeout = Duration::from_secs(broker.config.graceful_shutdown_timeout_secs);
-        tokio::spawn(async move {
-            wait_shutdown_signal().await;
-            broker_sig.begin_graceful_shutdown(shutdown_timeout).await;
-            let _ = shutdown_tx.send(true);
-        });
-
-        while !*shutdown_rx.borrow() {
-            if shutdown_rx.changed().await.is_err() {
-                break;
-            }
-        }
-        broker.shutdown_subsystems();
+        wait_shutdown_signal().await;
+        broker.begin_graceful_shutdown(shutdown_timeout).await;
+        // Notify listener tasks only after connection teardown and storage finalization.
+        let _ = shutdown_tx.send(true);
         Ok::<(), Box<dyn std::error::Error>>(())
     })
 }

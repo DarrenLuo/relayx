@@ -4,8 +4,12 @@ use super::{InflightEntry, InflightPhase, Session};
 use crate::metrics::BrokerMetrics;
 use crate::router::{Delivery, Message};
 use bytes::{Bytes, BytesMut};
+use relayx_cluster::protocol::types::{InflightTransfer, InflightTransferPhase};
+use relayx_common::time::now_epoch_ms;
+use relayx_proto::PublishProperties;
 use relayx_proto::{encode_publish_frame, MqttStr, ProtocolVersion, PublishFrame, QoS, SubOptions};
-use relayx_storage::{SessionSpillMessage, StoredInflightPacket, StoredInflightPhase, StoredSub};
+use relayx_storage::DurableSessionStore;
+use relayx_storage::{SessionSpillMessage, StoredInflightPacket, StoredSub};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
@@ -26,29 +30,49 @@ impl Session {
             })
             .collect();
 
+        let mut delivery_options = Vec::new();
+        let inflight = self
+            .inflight_order
+            .iter()
+            .chain(&self.pending_replay)
+            .map(|&packet_id| {
+                let entry = &self.inflight[&packet_id];
+                let d = &entry.item.delivery;
+                delivery_options.push(delivery_opts(d));
+                InflightTransfer {
+                    packet_id,
+                    phase: match entry.phase {
+                        InflightPhase::PubAck => InflightTransferPhase::AwaitPubAck,
+                        InflightPhase::PubRec => InflightTransferPhase::AwaitPubRec,
+                        InflightPhase::PubComp => InflightTransferPhase::AwaitPubComp,
+                    },
+                    msg: delivery_to_forwarded(d, node_id),
+                }
+            })
+            .collect();
         let mut queued_messages = Vec::new();
-        while let Some(d) = self.mqueue.pop_front() {
+        while let Ok(d) = self.rx.try_recv() {
+            self.mqueue.push_back(d.into());
+        }
+        for item in self.mqueue.drain(..) {
+            let d = item.delivery;
             if d.qos == QoS::AtMostOnce && !self.mqueue_store_qos0 {
                 continue;
             }
+            delivery_options.push(delivery_opts(&d));
             queued_messages.push(delivery_to_forwarded(&d, node_id));
         }
-        while let Ok(d) = self.rx.try_recv() {
-            if d.qos == QoS::AtMostOnce && !self.mqueue_store_qos0 {
-                continue;
-            }
-            if self.max_mqueue_len > 0 && queued_messages.len() >= self.max_mqueue_len {
-                queued_messages.remove(0);
-            }
-            if self.max_mqueue_len > 0 {
-                queued_messages.push(delivery_to_forwarded(&d, node_id));
-            }
-        }
-
         relayx_cluster::SessionTransfer {
             client_id: self.client_id.as_str().to_string(),
             subscriptions,
             queued_messages,
+            inflight,
+            awaiting_rel: self.awaiting_rel_ids(),
+            session_expiry_interval: Some(self.session_expiry_interval),
+            expires_at_ms: self.expires_at_ms,
+            next_packet_id: self.next_packet_id,
+            delivery_options,
+            exported_at_ms: now_epoch_ms(),
         }
     }
 
@@ -65,23 +89,64 @@ impl Session {
             };
             self.subscriptions.insert(filter, opts);
         }
-        for fwd in transfer.queued_messages {
-            let msg = Arc::new(Message {
-                topic: MqttStr::from(fwd.topic),
-                payload: Bytes::from(fwd.payload),
-                qos: QoS::from_u8(fwd.qos).unwrap_or(QoS::AtMostOnce),
-                retain: fwd.retain,
-                sender_session_id: 0,
-                properties: None,
-                created_at: Instant::now(),
-            });
-            self.mqueue.push_back(Delivery {
-                qos: msg.qos,
-                retain: msg.retain,
-                sub_id: None,
-                msg,
-            });
+        self.session_expiry_interval = transfer
+            .session_expiry_interval
+            .unwrap_or(self.session_expiry_interval);
+        self.expires_at_ms = transfer.expires_at_ms;
+        self.next_packet_id = transfer.next_packet_id.max(1);
+        self.restore_awaiting_rel(transfer.awaiting_rel);
+        let mut options = transfer.delivery_options.into_iter();
+        let transit = if transfer.exported_at_ms == 0 {
+            0
+        } else {
+            now_epoch_ms().saturating_sub(transfer.exported_at_ms)
+        };
+        for pkt in transfer.inflight {
+            let item =
+                forwarded_delivery(pkt.msg, options.next().unwrap_or_default(), transit).into();
+            if pkt.packet_id == 0 || self.inflight.contains_key(&pkt.packet_id) {
+                continue;
+            }
+            let phase = match pkt.phase {
+                InflightTransferPhase::AwaitPubAck => InflightPhase::PubAck,
+                InflightTransferPhase::AwaitPubRec => InflightPhase::PubRec,
+                InflightTransferPhase::AwaitPubComp => InflightPhase::PubComp,
+            };
+            self.inflight.insert(
+                pkt.packet_id,
+                InflightEntry {
+                    item,
+                    phase,
+                    sent_at: None,
+                },
+            );
+            self.pending_replay.push_back(pkt.packet_id);
         }
+        for fwd in transfer.queued_messages {
+            let delivery = forwarded_delivery(fwd, options.next().unwrap_or_default(), transit);
+            self.mqueue.push_back(delivery.into());
+        }
+    }
+
+    pub(crate) fn awaiting_rel_ids(&self) -> Vec<u16> {
+        let mut ids: Vec<_> = self.awaiting_rel.keys().copied().collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    pub(crate) fn restore_awaiting_rel(&mut self, ids: Vec<u16>) {
+        self.awaiting_rel
+            .extend(ids.into_iter().map(|id| (id, Instant::now())));
+    }
+
+    pub(crate) fn is_durable(&self) -> bool {
+        self.durable.is_some()
+    }
+
+    pub(crate) fn attach_store(&mut self, store: &Arc<DurableSessionStore>) {
+        let cid = self.client_id.as_str();
+        self.has_disk_backlog = !store.drain_since(cid, store.cursor(cid), 1).is_empty();
+        self.durable = Some(store.clone());
     }
 
     /// Export session state for WAL crash-safe persistence.
@@ -106,10 +171,11 @@ impl Session {
             if self.mqueue.len() >= self.max_mqueue_len {
                 self.mqueue.pop_front();
             }
-            self.mqueue.push_back(d);
+            self.mqueue.push_back(d.into());
         }
         let mut queued_messages = Vec::with_capacity(self.mqueue.len());
-        for d in &self.mqueue {
+        for item in &self.mqueue {
+            let d = &item.delivery;
             if d.qos == QoS::AtMostOnce && !self.mqueue_store_qos0 {
                 continue;
             }
@@ -153,12 +219,15 @@ impl Session {
                 properties: None,
                 created_at: Instant::now(),
             });
-            self.mqueue.push_back(Delivery {
-                qos: msg.qos,
-                retain: msg.retain,
-                sub_id: None,
-                msg,
-            });
+            self.mqueue.push_back(
+                Delivery {
+                    qos: msg.qos,
+                    retain: msg.retain,
+                    sub_id: None,
+                    msg,
+                }
+                .into(),
+            );
         }
     }
 
@@ -194,89 +263,55 @@ impl Session {
 
     /// Snapshot all unacknowledged outbound QoS 1/2 inflight packets for crash-safe persistence.
     pub fn export_inflight_packets(&self) -> Vec<StoredInflightPacket> {
-        let now_ms = relayx_common::time::now_epoch_ms();
-        let mut out = Vec::with_capacity(self.inflight.len());
-        for &pkt_id in &self.inflight_order {
-            let Some(entry) = self.inflight.get(&pkt_id) else {
-                continue;
-            };
-            let elapsed_ms = entry.sent_at.elapsed().as_millis() as u64;
-            let sent_at_ms = now_ms.saturating_sub(elapsed_ms);
-            match &entry.phase {
-                InflightPhase::Ack(d) => out.push(StoredInflightPacket {
-                    packet_id: pkt_id,
-                    phase: StoredInflightPhase::PubAck,
-                    topic: d.msg.topic.as_str().to_string(),
-                    payload: d.msg.payload.to_vec(),
-                    qos: d.qos.as_u8(),
-                    retain: d.retain,
-                    sub_id: d.sub_id,
-                    sent_at_ms,
-                }),
-                InflightPhase::Rec(d) => out.push(StoredInflightPacket {
-                    packet_id: pkt_id,
-                    phase: StoredInflightPhase::PubRec,
-                    topic: d.msg.topic.as_str().to_string(),
-                    payload: d.msg.payload.to_vec(),
-                    qos: d.qos.as_u8(),
-                    retain: d.retain,
-                    sub_id: d.sub_id,
-                    sent_at_ms,
-                }),
-                InflightPhase::Comp => out.push(StoredInflightPacket {
-                    packet_id: pkt_id,
-                    phase: StoredInflightPhase::PubComp,
-                    topic: String::new(),
-                    payload: Vec::new(),
-                    qos: QoS::ExactlyOnce.as_u8(),
-                    retain: false,
-                    sub_id: None,
-                    sent_at_ms,
-                }),
-            }
-        }
-        out
+        self.inflight_order
+            .iter()
+            .chain(&self.pending_replay)
+            .map(|&id| {
+                let e = &self.inflight[&id];
+                stored_packet(id, e.phase, &e.item.delivery, e.sent_at)
+            })
+            .collect()
     }
 
-    /// Restore persisted QoS 1/2 inflight packets on broker restart recovery.
+    /// Restore persisted packets without consuming the new connection's send quota.
     pub fn import_inflight_packets(&mut self, packets: Vec<StoredInflightPacket>) {
         for pkt in packets {
-            if self.inflight.contains_key(&pkt.packet_id) {
+            if pkt.packet_id == 0 || self.inflight.contains_key(&pkt.packet_id) {
                 continue;
             }
-            let phase = match pkt.phase {
-                StoredInflightPhase::PubAck => {
-                    InflightPhase::Ack(stored_inflight_to_delivery(&pkt, QoS::AtLeastOnce))
-                }
-                StoredInflightPhase::PubRec => {
-                    InflightPhase::Rec(stored_inflight_to_delivery(&pkt, QoS::ExactlyOnce))
-                }
-                StoredInflightPhase::PubComp => InflightPhase::Comp,
+            let qos = match pkt.phase {
+                InflightPhase::PubAck => QoS::AtLeastOnce,
+                _ => QoS::ExactlyOnce,
             };
+            let item = stored_inflight_to_delivery(&pkt, qos).into();
             self.inflight.insert(
                 pkt.packet_id,
                 InflightEntry {
-                    phase,
-                    sent_at: Instant::now(),
+                    phase: pkt.phase,
+                    item,
+                    sent_at: None,
                 },
             );
-            self.inflight_order.push_back(pkt.packet_id);
+            self.pending_replay.push_back(pkt.packet_id);
             if pkt.packet_id >= self.next_packet_id {
-                self.next_packet_id = if pkt.packet_id == u16::MAX {
-                    1
-                } else {
-                    pkt.packet_id + 1
-                };
+                self.next_packet_id = pkt.packet_id.wrapping_add(1).max(1);
             }
         }
     }
 
-    /// Drain pending `mqueue` and `rx` deliveries into [`SessionSpillMessage`] records for disk spill.
-    pub fn drain_for_durable_spill(&mut self, metrics: &BrokerMetrics) -> Vec<SessionSpillMessage> {
-        self.drain_offline_rx_to_mqueue(metrics);
-        let now_ms = relayx_common::time::now_epoch_ms();
-        let mut spilled = Vec::with_capacity(self.mqueue.len());
-        while let Some(d) = self.mqueue.pop_front() {
+    /// Drain in FIFO order. Keep the original (including private metadata)
+    /// at the head on failure, ahead of the unattempted tail and mailbox.
+    pub(crate) fn spill_pending(
+        &mut self,
+        store: &DurableSessionStore,
+        metrics: &BrokerMetrics,
+    ) -> std::io::Result<()> {
+        while let Some(item) = self
+            .mqueue
+            .pop_front()
+            .or_else(|| self.rx.try_recv().ok().map(Into::into))
+        {
+            let d = &item.delivery;
             if d.qos == QoS::AtMostOnce && !self.mqueue_store_qos0 {
                 metrics.messages_dropped.fetch_add(1, Ordering::Relaxed);
                 metrics
@@ -284,65 +319,163 @@ impl Session {
                     .fetch_add(1, Ordering::Relaxed);
                 continue;
             }
-            spilled.push(delivery_to_spill_msg(&d, now_ms));
+            match store.enqueue(
+                self.client_id.as_str(),
+                delivery_to_spill_msg(d, now_epoch_ms()),
+            ) {
+                Ok(seq) => {
+                    if let (Some(token), Some(progress)) =
+                        (item.replay, self.stream_receipts.0.get())
+                    {
+                        progress.lock().spilled.insert(seq, token);
+                    }
+                }
+                Err(err) => {
+                    self.mqueue.push_front(item);
+                    return Err(err);
+                }
+            }
         }
-        spilled
+        Ok(())
     }
 
-    /// Drain newly arrived offline `rx` deliveries into [`SessionSpillMessage`] records.
+    /// Drain pending deliveries into records for callers that own the resulting snapshot.
+    pub fn drain_for_durable_spill(&mut self, metrics: &BrokerMetrics) -> Vec<SessionSpillMessage> {
+        self.drain_offline_rx_to_mqueue(metrics);
+        let now = now_epoch_ms();
+        self.mqueue
+            .drain(..)
+            .map(|item| delivery_to_spill_msg(&item.delivery, now))
+            .collect()
+    }
+
+    /// Convert mailbox deliveries into spill records.
     pub fn drain_rx_for_durable_spill(
         &mut self,
         metrics: &BrokerMetrics,
     ) -> Vec<SessionSpillMessage> {
-        let now_ms = relayx_common::time::now_epoch_ms();
-        let mut spilled = Vec::new();
+        let mut records = Vec::new();
+        let now = now_epoch_ms();
         while let Ok(d) = self.rx.try_recv() {
-            if (d.qos == QoS::AtMostOnce && !self.mqueue_store_qos0) || self.max_mqueue_len == 0 {
+            if d.qos == QoS::AtMostOnce && !self.mqueue_store_qos0 {
                 metrics.messages_dropped.fetch_add(1, Ordering::Relaxed);
                 metrics
                     .messages_mqueue_dropped
                     .fetch_add(1, Ordering::Relaxed);
-                continue;
+            } else {
+                records.push(delivery_to_spill_msg(&d, now));
             }
-            spilled.push(delivery_to_spill_msg(&d, now_ms));
         }
-        spilled
+        records
     }
 
-    /// Prepend/append recovered disk-spilled messages into `self.mqueue` in FIFO order on resume.
+    /// Prepend all disk records when exporting an entire session to a peer.
     pub fn import_spilled_messages(
         &mut self,
         messages: Vec<SessionSpillMessage>,
         metrics: &BrokerMetrics,
     ) {
-        let now_ms = relayx_common::time::now_epoch_ms();
-        for m in messages {
-            if let Some(exp_ms) = m.expiry_at_ms {
-                if now_ms >= exp_ms {
-                    metrics.messages_dropped.fetch_add(1, Ordering::Relaxed);
-                    continue;
-                }
+        let now = now_epoch_ms();
+        for msg in messages.into_iter().rev() {
+            if msg.expiry_at_ms.is_some_and(|at| at <= now) {
+                metrics.messages_dropped.fetch_add(1, Ordering::Relaxed);
+                continue;
             }
-            let qos = QoS::from_u8(m.qos).unwrap_or(QoS::AtMostOnce);
-            let msg = Arc::new(Message {
-                topic: MqttStr::from(m.topic),
-                payload: Bytes::from(m.payload),
-                qos,
-                retain: m.retain,
-                sender_session_id: 0,
-                properties: None,
-                created_at: Instant::now(),
-            });
-            self.enqueue_mqueue(
-                Delivery {
-                    qos,
-                    retain: m.retain,
-                    sub_id: m.sub_id,
-                    msg,
-                },
-                metrics,
-            );
+            self.mqueue.push_front(spill_delivery(msg).into());
         }
+    }
+}
+
+pub(super) fn stored_packet(
+    packet_id: u16,
+    phase: InflightPhase,
+    d: &Delivery,
+    sent: Option<Instant>,
+) -> StoredInflightPacket {
+    StoredInflightPacket {
+        packet_id,
+        phase,
+        topic: d.msg.topic.as_str().to_owned(),
+        payload: d.msg.payload.to_vec(),
+        qos: d.qos.as_u8(),
+        retain: d.retain,
+        sub_id: d.sub_id,
+        sent_at_ms: now_epoch_ms()
+            .saturating_sub(sent.map_or(0, |t| t.elapsed().as_millis() as u64)),
+    }
+}
+
+pub(super) fn spill_delivery(msg: SessionSpillMessage) -> Delivery {
+    let qos = QoS::from_u8(msg.qos).unwrap_or(QoS::AtMostOnce);
+    let remaining = msg.expiry_at_ms.map(|at| at.saturating_sub(now_epoch_ms()));
+    let properties = remaining.map(|ms| {
+        Box::new(PublishProperties {
+            message_expiry_interval: Some(ms.div_ceil(1000).min(u64::from(u32::MAX)) as u32),
+            ..Default::default()
+        })
+    });
+    let age_ms = remaining.map_or(0, |ms| (1000 - ms % 1000) % 1000);
+    Delivery {
+        qos,
+        retain: msg.retain,
+        sub_id: msg.sub_id,
+        msg: Arc::new(Message {
+            topic: MqttStr::from(msg.topic),
+            payload: Bytes::from(msg.payload),
+            qos,
+            retain: msg.retain,
+            sender_session_id: 0,
+            properties,
+            created_at: Instant::now() - std::time::Duration::from_millis(age_ms),
+        }),
+    }
+}
+
+fn delivery_opts(d: &Delivery) -> (Option<u32>, Option<u8>) {
+    (
+        d.sub_id,
+        d.msg
+            .properties
+            .as_deref()
+            .and_then(|p| p.payload_format_indicator),
+    )
+}
+
+fn forwarded_delivery(
+    fwd: relayx_cluster::ForwardedMessage,
+    (sub_id, payload_format_indicator): (Option<u32>, Option<u8>),
+    transit: u64,
+) -> Delivery {
+    let qos = QoS::from_u8(fwd.qos).unwrap_or(QoS::AtMostOnce);
+    let properties = PublishProperties {
+        payload_format_indicator,
+        message_expiry_interval: fwd.message_expiry_interval,
+        response_topic: fwd.response_topic.map(MqttStr::from),
+        correlation_data: fwd.correlation_data.map(Bytes::from),
+        content_type: fwd.content_type.map(MqttStr::from),
+        user_properties: fwd
+            .user_properties
+            .into_iter()
+            .map(|(k, v)| (MqttStr::from(k), MqttStr::from(v)))
+            .collect(),
+        ..Default::default()
+    };
+    let now = Instant::now();
+    Delivery {
+        qos,
+        retain: fwd.retain,
+        sub_id,
+        msg: Arc::new(Message {
+            topic: MqttStr::from(fwd.topic),
+            payload: Bytes::from(fwd.payload),
+            qos,
+            retain: fwd.retain,
+            sender_session_id: 0,
+            properties: (!properties.is_empty()).then(|| Box::new(properties)),
+            created_at: now
+                .checked_sub(std::time::Duration::from_millis(transit))
+                .unwrap_or(now),
+        }),
     }
 }
 
@@ -372,9 +505,8 @@ fn delivery_to_spill_msg(d: &Delivery, now_ms: u64) -> SessionSpillMessage {
         .as_deref()
         .and_then(|p| p.message_expiry_interval)
         .map(|exp_secs| {
-            let elapsed = d.msg.created_at.elapsed().as_secs();
-            let rem_secs = (exp_secs as u64).saturating_sub(elapsed);
-            now_ms.saturating_add(rem_secs.saturating_mul(1000))
+            let elapsed = d.msg.created_at.elapsed().as_millis() as u64;
+            now_ms.saturating_add((u64::from(exp_secs) * 1000).saturating_sub(elapsed))
         });
     SessionSpillMessage {
         seq: 0,
@@ -397,7 +529,9 @@ fn delivery_to_forwarded(d: &Delivery, node_id: &str) -> relayx_cluster::Forward
         retain: d.retain,
         sender_node: node_id.to_string(),
         sender_client_id: None,
-        message_expiry_interval: props.and_then(|p| p.message_expiry_interval),
+        message_expiry_interval: props
+            .and_then(|p| p.message_expiry_interval)
+            .map(|exp| exp.saturating_sub(d.msg.created_at.elapsed().as_secs() as u32)),
         content_type: props
             .and_then(|p| p.content_type.as_ref())
             .map(|s| s.as_str().to_string()),
@@ -433,6 +567,14 @@ pub(super) fn write_delivery_publish(
     let start_len = dst.len();
     let is_v5 = version.is_v5();
     let msg = &delivery.msg;
+    if msg
+        .properties
+        .as_deref()
+        .and_then(|p| p.message_expiry_interval)
+        .is_some_and(|exp| msg.created_at.elapsed().as_secs() >= u64::from(exp))
+    {
+        return false;
+    }
     let wire_topic = match mountpoint {
         Some(prefix) => relayx_security::MountpointEngine::unmount(prefix, msg.topic.as_str()),
         None => msg.topic.as_str(),

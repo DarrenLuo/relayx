@@ -10,7 +10,111 @@ mod backpressure;
 mod control;
 mod dispatch;
 mod handshake;
-mod loop_runner;
+#[path = "loop_runner.rs"]
+mod runner;
+
+// Adapt the shared loop's transport once for TCP, TLS and WebSocket. Only
+// successful full writes can settle QoS 0 stream replay; try_write can return
+// Ok on WouldBlock while bytes are still pending.
+mod loop_runner {
+    pub(super) use super::runner::{
+        flush_after_read, ConnTransport, IoReady, LoopState, ReadOutcome,
+    };
+    use super::{
+        backpressure::FlushOutcome, control::LoopExit, io, runner, Broker, BytesMut,
+        HandshakeSession, Pin,
+    };
+    use crate::metrics::BrokerMetrics;
+    use crate::session::{Session, StreamReceipts};
+    use std::future::Future;
+
+    struct ReceiptTransport<T> {
+        inner: T,
+        receipts: StreamReceipts,
+    }
+
+    impl<T: ConnTransport> ConnTransport for ReceiptTransport<T> {
+        const SUPPORTS_ASYNC_WRITABLE: bool = T::SUPPORTS_ASYNC_WRITABLE;
+
+        fn next_io_event(
+            &mut self,
+            want_write: bool,
+            buf: &mut BytesMut,
+            metrics: &BrokerMetrics,
+        ) -> impl Future<Output = IoReady> + Send {
+            self.inner.next_io_event(want_write, buf, metrics)
+        }
+
+        fn try_flush_sync(
+            &mut self,
+            buf: &mut BytesMut,
+            metrics: &BrokerMetrics,
+        ) -> Option<io::Result<()>> {
+            let result = self.inner.try_flush_sync(buf, metrics)?;
+            if result.is_ok() && buf.is_empty() {
+                self.receipts.flushed();
+            }
+            Some(result)
+        }
+
+        fn flush_blocking<'a>(
+            &'a mut self,
+            buf: &'a mut BytesMut,
+            metrics: &'a BrokerMetrics,
+        ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+            Box::pin(async move {
+                self.inner.flush_blocking(buf, metrics).await?;
+                if buf.is_empty() {
+                    self.receipts.flushed();
+                }
+                Ok(())
+            })
+        }
+
+        fn flush_outbound<'a>(
+            &'a mut self,
+            buf: &'a mut BytesMut,
+            session: &'a Session,
+            metrics: &'a BrokerMetrics,
+            max: usize,
+        ) -> Pin<Box<dyn Future<Output = FlushOutcome> + Send + 'a>> {
+            Box::pin(async move {
+                let result = self.inner.flush_outbound(buf, session, metrics, max).await;
+                if matches!(result, FlushOutcome::Ok) && buf.is_empty() {
+                    self.receipts.flushed();
+                }
+                result
+            })
+        }
+
+        fn force_shutdown(
+            &mut self,
+            broker: &Broker,
+            hs: &mut HandshakeSession,
+            buf: &mut BytesMut,
+            msgs: u64,
+            stalled: bool,
+        ) {
+            self.inner.force_shutdown(broker, hs, buf, msgs, stalled);
+        }
+    }
+
+    pub(super) async fn run_connection_loop<T: ConnTransport>(
+        broker: &Broker,
+        inner: T,
+        hs: &mut HandshakeSession,
+        read_buf: &mut BytesMut,
+        write_buf: &mut BytesMut,
+    ) -> LoopExit {
+        let transport = ReceiptTransport {
+            inner,
+            receipts: hs.session.stream_receipts.clone(),
+        };
+        let exit = runner::run_connection_loop(broker, transport, hs, read_buf, write_buf).await;
+        hs.session.stream_receipts.discard_unflushed();
+        exit
+    }
+}
 mod tcp;
 mod tls_stream;
 mod ws;
@@ -73,7 +177,13 @@ async fn finish_connection(
     );
     broker
         .cm
-        .close_session(hs.conn_id, hs.session, !normal_disconnect, broker)
+        .close_after_loop(
+            hs.conn_id,
+            hs.session,
+            !normal_disconnect,
+            hs.control_rx,
+            broker,
+        )
         .await;
 }
 

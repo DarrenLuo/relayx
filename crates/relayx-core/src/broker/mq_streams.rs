@@ -6,6 +6,7 @@
 
 use super::{Broker, PublishOrigin, RuleEvalPolicy};
 use crate::router::{Delivery, DispatchResult, Message, SessionId};
+use crate::session::{SessionDelivery, StreamOffset};
 use ahash::RandomState;
 use bytes::Bytes;
 use dashmap::DashMap;
@@ -323,7 +324,7 @@ impl Broker {
 
     /// Acknowledge a leased `$q/{name}` message when its MQTT QoS 1 PUBACK or QoS 2 PUBREC arrives.
     #[cold]
-    pub(crate) fn on_queue_delivery_acked(&self, delivery: &Delivery) {
+    pub(crate) fn on_queue_delivery_acked(&self, delivery: &Delivery, accepted: bool) {
         let Some(props) = delivery.msg.properties.as_deref() else {
             return;
         };
@@ -337,7 +338,12 @@ impl Broker {
             }
         }
         if let (Some(q), Some(id)) = (qname, msg_id) {
-            if self.cluster.mq.ack(q, id).is_ok() {
+            let settled = if accepted {
+                self.cluster.mq.ack(q, id).is_ok()
+            } else {
+                self.cluster.mq.nack(q, id).is_ok()
+            };
+            if settled {
                 self.dispatch_queue_leases(q);
             }
         }
@@ -350,7 +356,7 @@ impl Broker {
         stream: &str,
         opts: SubOptions,
         sub_props: Option<&SubscribeProperties>,
-    ) -> Vec<Delivery> {
+    ) -> Vec<SessionDelivery> {
         let parsed = parse_stream_sub_options(sub_props);
         if parsed.live_only {
             return Vec::new();
@@ -368,15 +374,20 @@ impl Broker {
         let Ok(records) = self.cluster.streams.replay(stream, cursor, parsed.limit) else {
             return Vec::new();
         };
-        if let (Some(group), Some(last)) = (parsed.group.as_deref(), records.last()) {
-            let _ = self
-                .cluster
-                .streams
-                .commit_group_offset(stream, group, last.offset);
-        }
         records
             .into_iter()
-            .map(|rec| stream_record_to_delivery(stream, rec, opts))
+            .map(|rec| {
+                let replay = parsed.group.as_ref().map(|group| {
+                    Box::new(StreamOffset {
+                        group: (stream.to_owned(), group.clone()),
+                        offset: rec.offset,
+                    })
+                });
+                SessionDelivery {
+                    delivery: stream_record_to_delivery(stream, rec, opts),
+                    replay,
+                }
+            })
             .collect()
     }
 

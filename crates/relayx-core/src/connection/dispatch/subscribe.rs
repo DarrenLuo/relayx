@@ -4,6 +4,7 @@ use super::{encode_disconnect, hook_client_info, rewrite_and_mount_topic};
 use crate::broker::Broker;
 use crate::connection::handshake::HandshakeSession;
 use crate::router::Delivery;
+use crate::session::SessionDelivery;
 use crate::trace::TraceRecord;
 use bytes::BytesMut;
 use relayx_cluster::parse_stream_topic;
@@ -24,7 +25,7 @@ pub(super) fn handle_subscribe_sync(
     write_buf: &mut BytesMut,
 ) -> bool {
     let mut return_codes = Vec::with_capacity(sub.filters.len());
-    let mut retained_to_send: Vec<Delivery> = Vec::new();
+    let mut retained_to_send: Vec<SessionDelivery> = Vec::new();
 
     let sub_props = sub.properties.as_deref();
     for (raw_filter, opts) in sub.filters {
@@ -78,7 +79,7 @@ pub(in crate::connection) async fn handle_subscribe_async_to_buf(
     write_buf: &mut BytesMut,
 ) -> bool {
     let mut return_codes = Vec::with_capacity(sub.filters.len());
-    let mut retained_to_send: Vec<Delivery> = Vec::new();
+    let mut retained_to_send: Vec<SessionDelivery> = Vec::new();
 
     let sub_props = sub.properties.as_deref();
     for (raw_filter, opts) in sub.filters {
@@ -193,7 +194,7 @@ async fn authorize_subscribe_async(
 struct SubApplyOut<'a> {
     write_buf: &'a mut BytesMut,
     return_codes: &'a mut Vec<ReasonCode>,
-    retained: &'a mut Vec<Delivery>,
+    retained: &'a mut Vec<SessionDelivery>,
     sub_props: Option<&'a SubscribeProperties>,
 }
 
@@ -237,12 +238,15 @@ fn apply_authorized_subscription(
         && (opts.retain_handling == 0 || (opts.retain_handling == 1 && !existed))
     {
         for msg in broker.retainer.match_filter(eff_filter) {
-            out.retained.push(Delivery {
-                qos: msg.qos.min_qos(opts.qos),
-                retain: true,
-                sub_id: opts.sub_id,
-                msg,
-            });
+            out.retained.push(
+                Delivery {
+                    qos: msg.qos.min_qos(opts.qos),
+                    retain: true,
+                    sub_id: opts.sub_id,
+                    msg,
+                }
+                .into(),
+            );
         }
     }
     true
@@ -253,7 +257,7 @@ fn finish_subscribe_ack(
     hs: &mut HandshakeSession,
     packet_id: u16,
     return_codes: Vec<ReasonCode>,
-    retained_to_send: Vec<Delivery>,
+    retained_to_send: Vec<SessionDelivery>,
     write_buf: &mut BytesMut,
 ) {
     encode_packet(
@@ -268,12 +272,12 @@ fn finish_subscribe_ack(
     broker.metrics.packets_sent.fetch_add(1, Ordering::Relaxed);
 
     for delivery in retained_to_send {
-        hs.session.deliver_to_buf(
+        hs.session.send_subscription_delivery(
             delivery,
             hs.version,
             hs.client_max_packet_size,
             write_buf,
-            &broker.metrics,
+            broker,
         );
     }
 }

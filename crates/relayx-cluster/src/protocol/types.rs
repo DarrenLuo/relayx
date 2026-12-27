@@ -151,8 +151,30 @@ pub struct SubTransfer {
     pub sub_id: Option<u32>,
 }
 
-/// Exported session state transferred between nodes on Session Takeover or graceful Eviction.
+/// Outbound handshake step to resume on the receiving node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InflightTransferPhase {
+    /// QoS 1 PUBLISH sent.
+    AwaitPubAck,
+    /// QoS 2 PUBLISH sent.
+    AwaitPubRec,
+    /// QoS 2 PUBREL sent.
+    AwaitPubComp,
+}
+
+/// An outbound packet retaining its original packet identifier.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InflightTransfer {
+    /// Nonzero MQTT packet ID.
+    pub packet_id: u16,
+    /// Next expected acknowledgement.
+    pub phase: InflightTransferPhase,
+    /// Original delivery, including remaining expiry.
+    pub msg: ForwardedMessage,
+}
+
+/// Exported session state transferred between nodes on Session Takeover or graceful Eviction.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionTransfer {
     /// MQTT client identifier whose session state is being transferred.
     pub client_id: String,
@@ -160,6 +182,28 @@ pub struct SessionTransfer {
     pub subscriptions: Vec<SubTransfer>,
     /// Undelivered queued messages migrated along with the session.
     pub queued_messages: Vec<ForwardedMessage>,
+    /// Outstanding packets in original send order.
+    #[serde(default)]
+    pub inflight: Vec<InflightTransfer>,
+    /// Inbound QoS 2 identifiers awaiting PUBREL.
+    #[serde(default)]
+    pub awaiting_rel: Vec<u16>,
+    /// Negotiated lifetime in seconds.
+    #[serde(default)]
+    pub session_expiry_interval: Option<u32>,
+    /// Original absolute expiry for a detached session.
+    #[serde(default)]
+    pub expires_at_ms: Option<u64>,
+    /// Next outbound packet ID candidate.
+    #[serde(default)]
+    pub next_packet_id: u16,
+    /// Subscription IDs and payload formats absent from ForwardedMessage, in
+    /// inflight order followed by queued order.
+    #[serde(default)]
+    pub delivery_options: Vec<(Option<u32>, Option<u8>)>,
+    /// Timestamp for charging transit time against message expiry.
+    #[serde(default)]
+    pub exported_at_ms: u64,
 }
 
 /// Replicated built-in authentication user record (mirrors `StoredUser`).

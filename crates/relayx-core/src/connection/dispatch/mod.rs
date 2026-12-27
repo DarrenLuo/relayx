@@ -121,11 +121,11 @@ fn dispatch_packet(
                 &broker.metrics,
             ) {
                 if broker.cluster.mq.has_queues() {
-                    broker.on_queue_delivery_acked(&acked);
+                    broker.on_queue_delivery_acked(&acked, ack.reason_code.as_u8() < 0x80);
                 }
-            }
-            if broker.exhook.has_hook(HookPoint::MessageAcked) {
-                spawn_exhook_acked(broker, &hs.sec_ctx, ack.packet_id, 1);
+                if broker.exhook.has_hook(HookPoint::MessageAcked) {
+                    spawn_exhook_acked(broker, &hs.sec_ctx, ack.packet_id, 1);
+                }
             }
             LoopControl::Continue
         }
@@ -139,24 +139,37 @@ fn dispatch_packet(
                 &broker.metrics,
             ) {
                 if broker.cluster.mq.has_queues() {
-                    broker.on_queue_delivery_acked(&acked);
+                    broker.on_queue_delivery_acked(&acked, rec.reason_code.as_u8() < 0x80);
                 }
             }
             LoopControl::Continue
         }
         Packet::PubRel(rel) => {
+            if let Some(store) = &broker.durable_sessions {
+                if hs.session.is_durable()
+                    && store
+                        .clear_inbound_qos2(hs.session.client_id.as_str(), rel.packet_id)
+                        .is_err()
+                {
+                    return LoopControl::Close;
+                }
+            }
             handle_pubrel(broker, hs, rel.packet_id, write_buf);
             LoopControl::Continue
         }
         Packet::PubComp(comp) => {
-            hs.session.on_pubcomp(
-                comp.packet_id,
-                version,
-                hs.client_max_packet_size,
-                write_buf,
-                &broker.metrics,
-            );
-            if broker.exhook.has_hook(HookPoint::MessageAcked) {
+            if hs
+                .session
+                .on_pubcomp(
+                    comp.packet_id,
+                    version,
+                    hs.client_max_packet_size,
+                    write_buf,
+                    &broker.metrics,
+                )
+                .is_some()
+                && broker.exhook.has_hook(HookPoint::MessageAcked)
+            {
                 spawn_exhook_acked(broker, &hs.sec_ctx, comp.packet_id, 2);
             }
             LoopControl::Continue
@@ -281,7 +294,7 @@ fn handle_disconnect(
             }
         }
     }
-    *normal_disconnect = disc.reason_code != ReasonCode::DisconnectWithWillMessage;
+    *normal_disconnect = disc.reason_code.as_u8() == 0;
     *disconnect_reason = if *normal_disconnect {
         "normal"
     } else {

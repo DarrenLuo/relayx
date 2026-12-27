@@ -5,14 +5,13 @@ use super::finish_connection;
 use super::handshake::HandshakeSession;
 use super::loop_runner::{flush_after_read, ConnTransport, LoopState};
 use crate::broker::Broker;
-use crate::cm::{destroy_session_routes, ControlSignal};
+use crate::cm::ControlSignal;
 use crate::session::Session;
 use bytes::BytesMut;
 use relayx_proto::{
     encode_packet, DisconnectPacket, DisconnectProperties, MqttStr, Packet, ProtocolVersion,
     ReasonCode,
 };
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -24,13 +23,12 @@ pub(super) enum LoopExit {
         normal_disconnect: bool,
         reason: &'static str,
     },
-    /// Active session was taken over by a newer connection with the same client ID.
-    Takeover {
-        clean_start: bool,
-        reply: oneshot::Sender<Option<Session>>,
-    },
     /// Active session was evicted during rebalance or graceful drain.
     Evict {
+        reply: oneshot::Sender<Option<Session>>,
+    },
+    /// Active session was taken over by a newer connection with the same client ID.
+    Takeover {
         reply: oneshot::Sender<Option<Session>>,
     },
 }
@@ -47,7 +45,7 @@ pub(super) async fn handle_control_signal<T: ConnTransport>(
 ) -> LoopExit {
     let is_v5 = version.is_v5();
     match sig {
-        ControlSignal::Takeover { clean_start, reply } => {
+        ControlSignal::Takeover { reply, .. } => {
             if is_v5 {
                 encode_and_flush_disconnect(
                     broker,
@@ -59,7 +57,7 @@ pub(super) async fn handle_control_signal<T: ConnTransport>(
                 )
                 .await;
             }
-            LoopExit::Takeover { clean_start, reply }
+            LoopExit::Takeover { reply }
         }
         ControlSignal::Kick { reply } => {
             if is_v5 {
@@ -75,7 +73,7 @@ pub(super) async fn handle_control_signal<T: ConnTransport>(
             }
             let _ = reply.send(true);
             LoopExit::Close {
-                normal_disconnect: true,
+                normal_disconnect: false,
                 reason: "kicked",
             }
         }
@@ -112,7 +110,7 @@ pub(super) async fn handle_control_signal<T: ConnTransport>(
                 .await;
             }
             LoopExit::Close {
-                normal_disconnect: true,
+                normal_disconnect: false,
                 reason: "server_shutting_down",
             }
         }
@@ -129,17 +127,9 @@ pub(super) async fn finish_loop_exit(broker: &Arc<Broker>, hs: HandshakeSession,
         } => {
             finish_connection(broker, hs, normal_disconnect, reason).await;
         }
-        LoopExit::Takeover { clean_start, reply } => {
-            if clean_start {
-                destroy_session_routes(&hs.session, broker);
-                broker
-                    .metrics
-                    .sessions_active
-                    .fetch_sub(1, Ordering::Relaxed);
-                let _ = reply.send(None);
-            } else {
-                let _ = reply.send(Some(hs.session));
-            }
+        LoopExit::Takeover { reply } => {
+            // The stripe owner decides whether to resume or end the old session.
+            let _ = reply.send(Some(hs.session));
             emit_handoff_disconnect(broker, &hs.sec_ctx, "takenover");
         }
         LoopExit::Evict { reply } => {

@@ -1,21 +1,20 @@
 //! Cross-node session takeover, graceful eviction migration, route teardown, and Will publishing.
 
-use super::{now_epoch_ms, ActiveConn, ConnectionManager, ControlSignal, ParkedSession};
+use super::{
+    now_epoch_ms, publish_pending_will, remove_persisted, ActiveConn, ConnectionManager,
+    ControlSignal,
+};
 use crate::broker::Broker;
 use crate::metrics::BrokerMetrics;
 use crate::router::{Message, Router, SessionId};
 use crate::session::Session;
 use relayx_cluster::SessionTransfer;
 use relayx_proto::{MqttStr, PublishProperties, WillMessage};
-use relayx_storage::{DurableSessionStore, WalOp};
+use relayx_storage::WalOp;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
-
-// SessionTransfer has no expiry field. Keep the existing receiving-node default
-// when there is no local durable deadline to recover.
-const TRANSFER_EXPIRY_SECS: u32 = 300;
 
 impl ConnectionManager {
     /// Remove an active connection (via Takeover or Evict) or parked persistent session under the
@@ -28,9 +27,25 @@ impl ConnectionManager {
         broker: &Broker,
     ) -> Option<Session> {
         if let Some((_, old_conn)) = self.active.remove(client_id) {
-            return Self::request_handoff(old_conn, clean_start, evict_redirect).await;
+            let mut session = Self::request_handoff(old_conn, clean_start, evict_redirect).await?;
+            if clean_start
+                || session.session_expiry_interval == 0
+                || session
+                    .will
+                    .as_ref()
+                    .and_then(|w| w.properties.as_ref()?.will_delay_interval)
+                    .unwrap_or(0)
+                    == 0
+            {
+                publish_pending_will(&mut session, broker);
+            }
+            if !clean_start && session.session_expiry_interval == 0 {
+                self.end_session(session, broker);
+                return None;
+            }
+            return Some(session);
         }
-        self.take_parked(client_id, broker)
+        self.take_parked(client_id, clean_start, broker)
     }
 
     async fn request_handoff(
@@ -56,7 +71,12 @@ impl ConnectionManager {
             .ok()?
     }
 
-    fn take_parked(&self, client_id: &MqttStr, broker: &Broker) -> Option<Session> {
+    fn take_parked(
+        &self,
+        client_id: &MqttStr,
+        clean_start: bool,
+        broker: &Broker,
+    ) -> Option<Session> {
         if let Some((_, mut parked)) = self.parked.remove(client_id) {
             broker
                 .metrics
@@ -65,8 +85,14 @@ impl ConnectionManager {
             if let Some(c) = parked.expiry_cancel.take() {
                 let _ = c.send(());
             }
-            if let Some(c) = parked.will_cancel.take() {
-                let _ = c.send(());
+            let now = now_epoch_ms();
+            let expired = parked.expires_at_ms.is_some_and(|at| at <= now);
+            if clean_start || expired || parked.will_at_ms.is_some_and(|at| at <= now) {
+                publish_pending_will(&mut parked.session, broker);
+            }
+            if expired {
+                self.end_session(parked.session, broker);
+                return None;
             }
             return Some(parked.session);
         }
@@ -92,18 +118,17 @@ impl ConnectionManager {
             .metrics
             .sessions_active
             .fetch_sub(1, Ordering::Relaxed);
-        if clean_start {
-            if let Some(ds) = &broker.durable_sessions {
-                let _ = ds.remove_client(client_id);
-            }
+        let transfer = if clean_start {
             None
         } else {
             if let Some(ds) = &broker.durable_sessions {
-                self.restore_durable_spill_on_resume(&mut sess, ds, &broker.metrics);
-                let _ = ds.remove_client(client_id);
+                let spill = ds.drain_since(client_id, ds.cursor(client_id), usize::MAX);
+                sess.import_spilled_messages(spill, &broker.metrics);
             }
             Some(sess.export_transfer(&broker.cluster.config.node_id))
-        }
+        };
+        remove_persisted(client_id, broker);
+        transfer
     }
 
     /// Evict a single client (active or parked), optionally redirecting via MQTT 5.0 `ServerReference`,
@@ -120,7 +145,16 @@ impl ConnectionManager {
             if let Some((_, conn)) = self.active.remove(&key) {
                 conn
             } else {
-                let session = self.take_parked(&key, broker)?;
+                // A parked Will remains owned by this node until it fires or
+                // the client resumes. Eviction is neither of those events.
+                if self
+                    .parked
+                    .get(&key)
+                    .is_some_and(|p| p.will_at_ms.is_some())
+                {
+                    return None;
+                }
+                let session = self.take_parked(&key, false, broker)?;
                 return self.export_eviction(session, true, broker);
             }
         };
@@ -154,15 +188,17 @@ impl ConnectionManager {
             .metrics
             .sessions_active
             .fetch_sub(1, Ordering::Relaxed);
+        if !parked {
+            sess.expires_at_ms = expiry_deadline(sess.session_expiry_interval);
+        }
         if let Some(ds) = &broker.durable_sessions {
-            if let Err(err) = checkpoint_eviction(&mut sess, parked, ds, &broker.metrics) {
+            let deadline = sess.expires_at_ms;
+            if let Err(err) =
+                self.persist_parked_to_durable(&mut sess, deadline, ds, &broker.metrics)
+            {
                 tracing::warn!(%err, "Cannot checkpoint eviction, keeping session locally");
                 // Keep any unpersisted messages in memory. Retrying an ordinary
                 // disconnect spill here would drain them into a failing store.
-                let deadline = ds.get_session_meta(sess.client_id.as_str()).map_or_else(
-                    || expiry_deadline(sess.session_expiry_interval),
-                    |meta| meta.expires_at_ms,
-                );
                 self.park_checkpoint(sess, deadline, broker);
                 return None;
             }
@@ -170,7 +206,6 @@ impl ConnectionManager {
             // cursor nor clear the donor's inflight checkpoint.
             let cid = sess.client_id.as_str();
             let spill = ds.drain_since(cid, ds.cursor(cid), usize::MAX);
-            sess.max_mqueue_len = sess.max_mqueue_len.max(spill.len());
             sess.import_spilled_messages(spill, &broker.metrics);
         }
         Some(sess.export_transfer(&broker.cluster.config.node_id))
@@ -207,7 +242,10 @@ impl ConnectionManager {
                 // The checkpoint already contains these messages. Keep them on
                 // disk for normal resume instead of spilling a second copy.
                 transfer.queued_messages.clear();
-                sess.import_inflight_packets(ds.load_inflight(&transfer.client_id));
+                if transfer.inflight.is_empty() {
+                    sess.import_inflight_packets(ds.load_inflight(&transfer.client_id));
+                }
+                sess.restore_awaiting_rel(ds.load_inbound_qos2(&transfer.client_id));
                 sess.session_expiry_interval = meta.session_expiry_interval;
                 sess.import_transfer(transfer);
                 return self.park_checkpoint(sess, meta.expires_at_ms, broker);
@@ -230,7 +268,14 @@ impl ConnectionManager {
         if self.active.contains_key(&client_id) {
             return false;
         }
-        if let Some(old) = self.take_parked(&client_id, broker) {
+        if transfer
+            .expires_at_ms
+            .is_some_and(|at| at <= now_epoch_ms())
+        {
+            return false;
+        }
+        if let Some(old) = self.take_parked(&client_id, true, broker) {
+            remove_persisted(client_id.as_str(), broker);
             destroy_session_routes(&old, broker);
             broker
                 .metrics
@@ -250,7 +295,7 @@ impl ConnectionManager {
             broker.config.channel_capacity,
             broker.config.max_inflight,
             broker.config.max_mqueue_len,
-            TRANSFER_EXPIRY_SECS,
+            u32::MAX,
             None,
         );
         sess.mqueue_store_qos0 = broker.config.mqueue_store_qos0;
@@ -258,91 +303,50 @@ impl ConnectionManager {
     }
 
     fn park_eviction(&self, mut sess: Session, broker: &Broker) -> bool {
-        let expiry = sess.session_expiry_interval;
+        let deadline = sess
+            .expires_at_ms
+            .or_else(|| expiry_deadline(sess.session_expiry_interval));
         if let Some(ds) = &broker.durable_sessions {
-            self.persist_parked_to_durable(&mut sess, expiry, ds, &broker.metrics);
+            if let Err(err) =
+                self.persist_parked_to_durable(&mut sess, deadline, ds, &broker.metrics)
+            {
+                tracing::warn!(%err, "Failed to persist received session");
+                remove_persisted(sess.client_id.as_str(), broker);
+                return false;
+            }
         } else if let Some(st) = &broker.storage {
-            let _ = st.append(&WalOp::PutSession(sess.export_stored()));
+            let mut stored = sess.export_stored();
+            if let Some(at) = deadline {
+                stored.saved_at_ms = at.saturating_sub(u64::from(stored.expiry_interval) * 1000);
+            }
+            if st.append(&WalOp::PutSession(stored)).is_err() {
+                return false;
+            }
         }
-        self.park_checkpoint(sess, expiry_deadline(expiry), broker)
+        self.park_checkpoint(sess, deadline, broker)
     }
 
-    fn park_checkpoint(&self, sess: Session, deadline: Option<u64>, broker: &Broker) -> bool {
-        let client_id = sess.client_id.clone();
+    pub(super) fn park_checkpoint(
+        &self,
+        sess: Session,
+        deadline: Option<u64>,
+        broker: &Broker,
+    ) -> bool {
         for (filter, opts) in &sess.subscriptions {
-            let _ = broker.subscribe_client(&client_id, filter, sess.id, *opts, sess.tx.clone());
+            let _ =
+                broker.subscribe_client(&sess.client_id, filter, sess.id, *opts, sess.tx.clone());
         }
-        let expiry_cancel = deadline.and_then(|at| {
-            let weak = broker.self_weak.get()?.clone();
-            let id = sess.id;
-            let key = client_id.clone();
-            let delay = Duration::from_millis(at.saturating_sub(now_epoch_ms()));
-            let (tx, rx) = oneshot::channel();
-            tokio::spawn(async move {
-                tokio::select! {
-                    _ = tokio::time::sleep(delay) => {
-                        if let Some(broker) = weak.upgrade() {
-                            broker.cm.expire_parked_session(&key, id, &broker).await;
-                        }
-                    }
-                    _ = rx => {}
-                }
-            });
-            Some(tx)
-        });
-        self.parked.insert(
-            client_id,
-            ParkedSession {
-                session: sess,
-                expiry_cancel,
-                will_cancel: None,
-            },
-        );
         broker
             .metrics
             .sessions_active
             .fetch_add(1, Ordering::Relaxed);
-        broker
-            .metrics
-            .sessions_persistent
-            .fetch_add(1, Ordering::Relaxed);
+        self.park(sess, deadline, None, broker);
         true
     }
 }
 
 fn expiry_deadline(expiry: u32) -> Option<u64> {
     (expiry != u32::MAX).then(|| now_epoch_ms().saturating_add(u64::from(expiry) * 1000))
-}
-
-/// Append deliveries still in memory to the existing durable queue before reading
-/// it back. A parked session keeps its original expiry deadline across retries.
-fn checkpoint_eviction(
-    sess: &mut Session,
-    parked: bool,
-    ds: &DurableSessionStore,
-    metrics: &BrokerMetrics,
-) -> std::io::Result<()> {
-    let cid = sess.client_id.clone();
-    if !parked || ds.get_session_meta(cid.as_str()).is_none() {
-        let expiry = sess.session_expiry_interval;
-        ds.upsert_session_meta(
-            cid.as_str(),
-            expiry,
-            expiry_deadline(expiry),
-            sess.export_stored_subs(),
-        )?;
-        for packet in sess.export_inflight_packets() {
-            ds.save_inflight(cid.as_str(), packet)?;
-        }
-    }
-    let mut pending = sess.drain_for_durable_spill(metrics).into_iter();
-    while let Some(msg) = pending.next() {
-        if let Err(err) = ds.enqueue(cid.as_str(), msg.clone()) {
-            sess.import_spilled_messages(std::iter::once(msg).chain(pending).collect(), metrics);
-            return Err(err);
-        }
-    }
-    Ok(())
 }
 
 /// Remove all router entries, subscription metadata, ExHook notifications, and cluster route
@@ -391,7 +395,7 @@ pub fn destroy_session_routes_raw(session: &Session, router: &Router, metrics: &
     }
 }
 
-pub(super) fn publish_will_msg(broker: &Arc<Broker>, session_id: SessionId, will: WillMessage) {
+pub(super) fn publish_will_msg(broker: &Broker, session_id: SessionId, will: WillMessage) {
     let props = will.properties.map(|wp| {
         Box::new(PublishProperties {
             payload_format_indicator: wp.payload_format_indicator,
@@ -424,6 +428,7 @@ mod tests {
         ClusterCallbacks, ClusterConfig, ClusterEngine, ClusterError, EvictionConfig, NodeRole,
         RebalanceConfig, RebalancePlan, RebalanceTransfer,
     };
+    use relayx_storage::DurableSessionStore;
     use relayx_storage::{
         SessionSpillMessage, StoredInflightPacket, StoredInflightPhase, StoredSub,
     };
@@ -480,8 +485,20 @@ mod tests {
                 sent_at_ms: now_epoch_ms(),
             },
         )?;
+        ds.save_inbound_qos2(CID, 42)?;
         broker.cm.hydrate_durable_sessions(ds, broker);
         Ok(())
+    }
+
+    fn verify_destination(receiver: &Broker, deadline: Option<u64>) {
+        assert_eq!(receiver.list_client_subscriptions(CID).len(), 1);
+        let ds = receiver.durable_sessions.as_ref().unwrap();
+        let meta = ds.get_session_meta(CID).unwrap();
+        assert_eq!(meta.session_expiry_interval, 600);
+        assert_eq!(meta.expires_at_ms, deadline);
+        assert_eq!(ds.load_inbound_qos2(CID), [42]);
+        assert_eq!(ds.load_inflight(CID)[0].packet_id, 7);
+        assert_eq!(ds.drain_since(CID, 0, 10).len(), 1);
     }
 
     async fn migrate(
@@ -592,15 +609,19 @@ mod tests {
                 client_id: CID.into(),
                 subscriptions: vec![],
                 queued_messages: vec![],
+                ..SessionTransfer::default()
             };
             assert!(!broker.cm.restore_evicted_session(stale, &broker).await);
             assert!(ds.get_session_meta(CID).is_some());
-            let receiver = Broker::new(BrokerConfig::default());
+            let receiver = Broker::try_new(BrokerConfig {
+                data_dir: Some(dir.join("receiver").to_string_lossy().into_owned()),
+                ..Default::default()
+            })?;
             peer.set_callbacks(Arc::downgrade(&receiver) as Weak<dyn ClusterCallbacks>);
             assert_eq!(migrate(&donor, rebalance).await?, (1, 1, 0));
             assert!(!broker.cm.parked.contains_key(CID));
             assert!(ds.get_session_meta(CID).is_none());
-            assert_eq!(receiver.list_client_subscriptions(CID).len(), 1);
+            verify_destination(&receiver, meta.expires_at_ms);
             let received = receiver
                 .cm
                 .evict_local_client(CID, None, &receiver)
@@ -608,7 +629,11 @@ mod tests {
                 .ok_or("missing migrated session")?;
             assert!(matches!(received.queued_messages.as_slice(), [msg] if msg.payload == [42]));
             let _ = stop.send(true);
+            assert_eq!(received.awaiting_rel, [42]);
+            assert_eq!(received.inflight[0].packet_id, 7);
+            assert_eq!(received.expires_at_ms, meta.expires_at_ms);
             receiver.shutdown_subsystems();
+            drop(receiver);
             broker.shutdown_subsystems();
             drop(broker);
             let _ = std::fs::remove_dir_all(dir);
