@@ -1287,6 +1287,90 @@ async fn verify_gateways_and_prometheus_baseline(http: &Client, base_a: &str) {
     );
 }
 
+#[tokio::test]
+async fn backup_import_rejects_unrecognized_payloads() -> Result<(), Box<dyn std::error::Error>> {
+    let broker = Broker::new(test_broker_config());
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let addr = serve_mgmt(broker, "127.0.0.1:0", shutdown_rx).await?;
+    let url = format!("http://{addr}/api/v5/data/import");
+    let http = Client::new();
+    for invalid in [
+        json!({"raw": "<html>maintenance</html>"}),
+        json!({}),
+        json!({"unrelated": 123}),
+        json!({"ok": true}),
+        json!([]),
+        json!(null),
+        json!({"format": "relayx_backup_v2", "users": []}),
+        json!({"format": "relayx_backup_v1", "unknown": true}),
+        json!({"version": "0.2.0"}),
+        json!({"node": "n1", "exported_at_ms": 1}),
+        json!({"users": {}}),
+    ] {
+        let response = http.post(&url).json(&invalid).send().await?;
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "{invalid}"
+        );
+        let error = response.json::<Value>().await?;
+        assert_eq!(error["code"], "BAD_BACKUP", "{invalid}");
+    }
+    let _ = shutdown_tx.send(true);
+    Ok(())
+}
+
+#[tokio::test]
+async fn backup_empty_export_and_legacy_imports() -> Result<(), Box<dyn std::error::Error>> {
+    let broker = Broker::new(test_broker_config());
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let addr = serve_mgmt(Arc::clone(&broker), "127.0.0.1:0", shutdown_rx).await?;
+    let base = format!("http://{addr}/api/v5/data");
+    let http = Client::new();
+    let export = http
+        .post(format!("{base}/export"))
+        .json(&json!({}))
+        .send()
+        .await?;
+    assert_eq!(export.status(), reqwest::StatusCode::OK);
+    let bundle = export.json::<Value>().await?;
+    assert_eq!(bundle["format"], "relayx_backup_v1");
+    for section in [
+        "users",
+        "acl_rules",
+        "banned",
+        "rules",
+        "auto_subscribe",
+        "topic_rewrite",
+        "schemas",
+        "retained",
+    ] {
+        assert_eq!(bundle[section], json!([]), "{section}");
+    }
+    let url = format!("{base}/import");
+    for valid in [
+        bundle,
+        json!({"format": "relayx_backup_v1"}),
+        json!({"version": "0.2.0", "node": "n1"}),
+        json!({"retained": []}),
+        json!({"format": "", "rules": []}),
+    ] {
+        let response = http.post(&url).json(&valid).send().await?;
+        assert_eq!(response.status(), reqwest::StatusCode::OK, "{valid}");
+        let result = response.json::<Value>().await?;
+        assert_eq!(result["errors"], json!([]));
+        assert_eq!(result["imported"]["users"], 0);
+    }
+
+    let storage: Value = serde_json::from_str(&broker.export_backup_json()?)?;
+    let response = http.post(&url).json(&storage).send().await?;
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let result = response.json::<Value>().await?;
+    assert_eq!(result["imported"]["format"], "storage_backup_crc32");
+    let _ = shutdown_tx.send(true);
+    Ok(())
+}
+
 async fn verify_backup_export_and_restore(
     http: &Client,
     base_a: &str,

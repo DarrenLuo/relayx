@@ -21,6 +21,9 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Instant;
 
+/// Schema identifier for portable broker backups, independent of the broker version.
+pub const BACKUP_BUNDLE_FORMAT: &str = "relayx_backup_v1";
+
 /// Retained message entry serialized inside a [`BrokerBackupBundle`].
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct BackupRetainedItem {
@@ -35,7 +38,11 @@ pub struct BackupRetainedItem {
 
 /// Complete portable snapshot of broker security, rules, routing, schemas, and retained state.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct BrokerBackupBundle {
+    /// Backup schema marker, absent in legacy exports.
+    #[serde(default)]
+    pub format: String,
     /// Broker crate version that produced the export.
     #[serde(default)]
     pub version: String,
@@ -125,6 +132,7 @@ pub async fn export_backup(State(state): State<Arc<MgmtState>>) -> impl IntoResp
         .collect();
 
     let bundle = BrokerBackupBundle {
+        format: BACKUP_BUNDLE_FORMAT.to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         exported_at_ms: now_ms(),
         node: broker.cluster.config.node_id.clone(),
@@ -160,14 +168,43 @@ pub async fn import_backup(
     State(state): State<Arc<MgmtState>>,
     Json(raw): Json<Value>,
 ) -> impl IntoResponse {
-    if raw.get("snapshot").is_some() && raw.get("crc32").is_some() {
+    let Some(fields) = raw.as_object() else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "BAD_BACKUP",
+            "expected a backup object",
+        );
+    };
+    if fields.contains_key("snapshot") && fields.contains_key("crc32") {
         return import_storage_backup_crc32(&state, &raw);
     }
 
+    // Check presence before serde defaults erase the distinction between missing
+    // and empty sections. Only section fields accept arrays in the strict schema.
+    let has_metadata = fields.contains_key("version") && fields.contains_key("node");
+    let has_section = fields.values().any(Value::is_array);
     let bundle: BrokerBackupBundle = match serde_json::from_value(raw) {
         Ok(b) => b,
         Err(e) => return api_error(StatusCode::BAD_REQUEST, "BAD_BACKUP", e.to_string()),
     };
+    match bundle.format.as_str() {
+        BACKUP_BUNDLE_FORMAT => {}
+        "" if has_metadata || has_section => {}
+        "" => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "BAD_BACKUP",
+                "unrecognized backup payload",
+            )
+        }
+        _ => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "BAD_BACKUP",
+                "unsupported backup format",
+            )
+        }
+    }
 
     let broker = &state.broker;
     let clustered = broker.cluster.config.enabled;
