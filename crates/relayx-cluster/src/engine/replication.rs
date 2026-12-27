@@ -1,7 +1,7 @@
 //! Cluster metadata replication (`rlog`), OpenRaft commit hook dispatch, and snapshot hydration.
 
 use super::route_sync::maybe_compress_rlog_frame;
-use super::ClusterEngine;
+use super::{ClusterEngine, PeerLink};
 use crate::bpapi::{filter_rlog_for_peer, CapabilityFlags};
 use crate::mq::{MQ_WATERMARK_CONSUMER, QUEUE_DS_PREFIX};
 use crate::protocol::{
@@ -9,11 +9,57 @@ use crate::protocol::{
 };
 use crate::raft::{ApplyOutcome, CoreStateMachine, OpenRaftRpcReq, OpenRaftRpcResp, RaftCommand};
 use crate::streams::STREAM_DS_PREFIX;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch};
+
+/// A joining peer subscribes before its snapshot is captured. A replacement or
+/// lagged receiver invalidates its buffered suffix and requires a new cut.
+pub(super) type PendingCommit = Option<(u64, Vec<RlogEntry>)>;
+
+pub(super) struct ReplicationState {
+    pub(super) pending: broadcast::Sender<PendingCommit>,
+    pub(super) sent: HashMap<u64, u64>,
+    pub(super) source: Option<(String, u64, u64)>,
+}
+
+impl Default for ReplicationState {
+    fn default() -> Self {
+        Self {
+            pending: broadcast::channel(128).0,
+            sent: HashMap::new(),
+            source: None,
+        }
+    }
+}
+
+impl PeerLink {
+    /// A closed generation cannot accept more deltas. The mesh redials and
+    /// exchanges a full snapshot and all local routes in either dial direction.
+    pub(super) fn require_resnapshot(&self, reason: &str) {
+        tracing::warn!(peer = %self.info.node_id, reason, "Reconnecting for full snapshot");
+        self.close();
+    }
+
+    pub(super) fn send_sync_frame(&self, frame: ClusterFrame) -> bool {
+        if self.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        if self.ctrl_tx.try_send(frame).is_err() {
+            self.require_resnapshot("control queue unavailable");
+            return false;
+        }
+        true
+    }
+}
+
+enum WriterTarget {
+    Local(crate::raft::CoreRaftHandle),
+    Remote(Arc<PeerLink>),
+}
 
 impl ClusterEngine {
     // -----------------------------------------------------------------------
@@ -83,37 +129,28 @@ impl ClusterEngine {
         if entries.is_empty() {
             return;
         }
-        if let Some(handle) = self.raft_handle() {
-            if handle.is_leader() {
-                let _ = self.raft_write_tx.send(RaftCommand::ApplyRlog {
+        if self.shared_sm.is_some() {
+            if self
+                .raft_write_tx
+                .send(RaftCommand::ApplyRlog {
                     origin_node,
                     entries,
-                });
-                return;
+                })
+                .is_err()
+            {
+                tracing::warn!("Raft writer unavailable, retry metadata write");
             }
-            if let Some(leader_id) = handle.leader_id() {
-                if leader_id != self.config.node_id {
-                    if let Some(leader_link) = self.links.get(&leader_id) {
-                        let origin = origin_node.unwrap_or_else(|| self.config.node_id.clone());
-                        for entry in entries {
-                            let _ = leader_link.ctrl_tx.try_send(ClusterFrame::MetadataWrite {
-                                origin_node: origin.clone(),
-                                entry,
-                            });
-                        }
-                        return;
-                    }
-                }
-            }
+            return;
         }
 
-        // Fallback during initial bootstrap before a leader is elected
+        // Explicit non-Raft engines only. A Core awaiting election still has a state machine.
+        let mut state = self.replication.lock();
         let fire_cb = origin_node.as_deref() != Some(self.config.node_id.as_str());
         for e in &entries {
             self.apply_rlog_locally(e, fire_cb);
         }
         let seq = self.log_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        self.broadcast_rlog(seq, entries, origin_node.as_deref(), false);
+        self.broadcast_rlog(&mut state, seq, entries);
     }
 
     pub(super) async fn run_raft_writer_task(
@@ -135,22 +172,36 @@ impl ClusterEngine {
         }
     }
 
+    async fn wait_for_writer_target(&self) -> Option<WriterTarget> {
+        for _ in 0..100 {
+            let handle = self.raft_handle()?;
+            if handle.is_leader() {
+                return Some(WriterTarget::Local(handle));
+            }
+            if let Some(id) = handle.leader_id() {
+                if let Some(link) = self.links.get(&id) {
+                    return Some(WriterTarget::Remote(Arc::clone(link.value())));
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        None
+    }
+
     async fn dispatch_queued_raft_command(&self, cmd: RaftCommand) {
-        let Some(handle) = self.raft_handle() else {
+        // Preserve FIFO through bootstrap and short election/leader-link gaps.
+        let Some(target) = self.wait_for_writer_target().await else {
+            tracing::warn!("Raft leader unavailable, retry write");
             return;
         };
-        if handle.is_leader() {
-            let _ = handle.propose_fire_and_forget(cmd).await;
-            return;
-        }
-        let Some(leader_id) = handle.leader_id() else {
-            return;
-        };
-        if leader_id == self.config.node_id {
-            return;
-        }
-        let Some(leader_link) = self.links.get(&leader_id) else {
-            return;
+        let leader_link = match target {
+            WriterTarget::Local(handle) => {
+                if let Err(err) = handle.propose_fire_and_forget(cmd).await {
+                    tracing::warn!(%err, "Raft write unavailable, retry write");
+                }
+                return;
+            }
+            WriterTarget::Remote(link) => link,
         };
         match cmd {
             RaftCommand::ApplyRlog {
@@ -159,10 +210,18 @@ impl ClusterEngine {
             } => {
                 let origin = origin_node.unwrap_or_else(|| self.config.node_id.clone());
                 for entry in entries {
-                    let _ = leader_link.ctrl_tx.try_send(ClusterFrame::MetadataWrite {
-                        origin_node: origin.clone(),
-                        entry,
-                    });
+                    if leader_link
+                        .ctrl_tx
+                        .send(ClusterFrame::MetadataWrite {
+                            origin_node: origin.clone(),
+                            entry,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        tracing::warn!("Raft leader link unavailable, retry metadata write");
+                        break;
+                    }
                 }
             }
             RaftCommand::DsAppendBatch {
@@ -199,8 +258,8 @@ impl ClusterEngine {
 
     /// Mirror a committed OpenRaft entry into local `ClusterEngine` maps, callbacks, and Replicants.
     pub(super) fn apply_committed_outcome(&self, log_index: u64, outcome: ApplyOutcome) {
+        let mut state = self.replication.lock();
         let mut rlog_to_replicants = Vec::new();
-        let mut exclude_origin: Option<String> = None;
 
         match outcome {
             ApplyOutcome::None
@@ -225,8 +284,7 @@ impl ClusterEngine {
                 for entry in &entries {
                     self.apply_rlog_locally(entry, fire_callbacks);
                 }
-                exclude_origin = origin_node;
-                rlog_to_replicants.extend(entries);
+                rlog_to_replicants = entries;
             }
             ApplyOutcome::ClientRegistered {
                 client_id,
@@ -254,26 +312,34 @@ impl ClusterEngine {
             }
         }
 
-        self.log_seq.fetch_max(log_index, Ordering::SeqCst);
+        self.log_seq.store(log_index, Ordering::Release);
         if !rlog_to_replicants.is_empty() {
-            self.broadcast_rlog(
-                log_index,
-                rlog_to_replicants,
-                exclude_origin.as_deref(),
-                true,
-            );
+            self.broadcast_rlog(&mut state, log_index, rlog_to_replicants);
         }
     }
 
-    /// Mirror a full installed OpenRaft snapshot into local `ClusterEngine` maps and callbacks.
+    /// Mirror a full installed OpenRaft snapshot into local maps and all active feeds.
     pub(super) fn apply_installed_state_machine(&self, sm: &CoreStateMachine) {
-        let cluster_snap = sm.to_cluster_snapshot();
-        self.apply_snapshot_and_metadata(cluster_snap);
+        let mut state = self.replication.lock();
+        let mut snap = sm.to_cluster_snapshot();
+        snap.seq = self
+            .shared_sm
+            .as_ref()
+            .map_or(0, |s| s.last_applied_index());
+        self.apply_snapshot_and_metadata(snap, CapabilityFlags::ALL_CURRENT, true);
         self.mq.hydrate_from_state(&sm.queues, &sm.ds);
         self.streams.hydrate_from_state(&sm.streams, &sm.ds);
         self.core_clients.clear();
         for (cid, owner) in &sm.clients {
             self.core_clients.insert(cid.clone(), owner.clone());
+        }
+        let _ = state.pending.send(None);
+        for link in self
+            .links
+            .iter()
+            .filter(|l| l.info.role == NodeRole::Replicant)
+        {
+            self.send_full_snapshot(&mut state, &link);
         }
     }
 
@@ -309,41 +375,56 @@ impl ClusterEngine {
         }
     }
 
-    pub(super) fn mark_rlog_seq_new(&self, seq: u64) -> bool {
-        if seq == 0 {
-            return true;
+    pub(super) fn receive_rlog(&self, link: &PeerLink, seq: u64, entries: Vec<RlogEntry>) {
+        if self.config.role != NodeRole::Replicant || link.info.role != NodeRole::Core {
+            return;
         }
-        let mut seen = self.seen_rlog_seqs.lock();
-        if self.config.role == NodeRole::Replicant && seq <= self.log_seq.load(Ordering::Acquire) {
-            return false;
+        let mut state = self.replication.lock();
+        let previous = self.log_seq.load(Ordering::Acquire);
+        if !self.is_current_link(link) || seq <= previous {
+            return;
         }
-        if seen.contains(&seq) {
-            return false;
+        if seq != previous + 1 {
+            link.require_resnapshot("missing committed predecessor");
+            return;
         }
-        if seen.len() >= 1024 {
-            seen.pop_front();
+        for entry in entries {
+            self.apply_rlog_locally(&entry, true);
         }
-        seen.push_back(seq);
-        if self.config.role == NodeRole::Replicant {
-            self.log_seq.fetch_max(seq, Ordering::SeqCst);
-        }
-        true
+        self.log_seq.store(seq, Ordering::Release);
+        state.source = Some((
+            link.info.node_id.clone(),
+            link.info.started_at_ms,
+            link.link_id,
+        ));
+    }
+
+    pub(super) fn is_current_link(&self, link: &PeerLink) -> bool {
+        !link.closed.load(Ordering::Acquire)
+            && self
+                .links
+                .get(&link.info.node_id)
+                .is_some_and(|l| l.link_id == link.link_id)
     }
 
     pub(super) fn apply_rlog_locally(&self, entry: &RlogEntry, invoke_callbacks: bool) {
         match entry {
-            RlogEntry::RouteAdd { .. }
-            | RlogEntry::RouteDel { .. }
-            | RlogEntry::SharedAdd { .. }
-            | RlogEntry::SharedDel { .. } => self.routes.apply_entry(entry),
+            RlogEntry::RouteAdd { node_id, .. }
+            | RlogEntry::RouteDel { node_id, .. }
+            | RlogEntry::SharedAdd { node_id, .. }
+            | RlogEntry::SharedDel { node_id, .. } => {
+                if node_id != &self.config.node_id {
+                    self.routes.apply_entry(entry);
+                }
+            }
             RlogEntry::PurgeNode(dead_node) => {
-                self.routes.apply_entry(entry);
+                if dead_node != &self.config.node_id {
+                    self.routes.apply_entry(entry);
+                }
                 self.core_clients.retain(|_, owner| owner != dead_node);
             }
             RlogEntry::RetainedPut(msg) => {
-                if self.config.role == NodeRole::Core {
-                    self.core_retained.insert(msg.topic.clone(), msg.clone());
-                }
+                self.core_retained.insert(msg.topic.clone(), msg.clone());
                 if invoke_callbacks {
                     if let Some(cb) = self.get_callbacks() {
                         cb.on_remote_retained_put(msg.clone());
@@ -351,9 +432,7 @@ impl ClusterEngine {
                 }
             }
             RlogEntry::RetainedDel(topic) => {
-                if self.config.role == NodeRole::Core {
-                    self.core_retained.remove(topic);
-                }
+                self.core_retained.remove(topic);
                 if invoke_callbacks {
                     if let Some(cb) = self.get_callbacks() {
                         cb.on_remote_retained_del(topic.clone());
@@ -453,6 +532,22 @@ impl ClusterEngine {
     }
 
     pub(super) fn export_core_snapshot(&self) -> ClusterSnapshot {
+        let Some(sm) = &self.shared_sm else {
+            return self.mirror_snapshot();
+        };
+        // SharedCoreState exposes the index and state via separate read guards.
+        // Validate the cut without recursively locking a writer-preferring RwLock.
+        loop {
+            let seq = sm.last_applied_index();
+            let mut snap = sm.with_state(CoreStateMachine::to_cluster_snapshot);
+            if seq == sm.last_applied_index() {
+                snap.seq = seq;
+                return snap;
+            }
+        }
+    }
+
+    fn mirror_snapshot(&self) -> ClusterSnapshot {
         let seq = self.log_seq.load(Ordering::Acquire);
         let retained: Vec<ForwardedMessage> = self
             .core_retained
@@ -481,46 +576,97 @@ impl ClusterEngine {
         snap
     }
 
-    pub(super) fn apply_snapshot_and_metadata(&self, snap: ClusterSnapshot) {
-        if self.config.role == NodeRole::Replicant {
-            let prev = self.log_seq.load(Ordering::Acquire);
-            if prev > 0 && snap.seq <= prev {
-                return;
-            }
-            if snap.seq > 0 {
-                self.log_seq.fetch_max(snap.seq, Ordering::SeqCst);
-            }
-        }
+    /// Called during construction or under the replication barrier. Only remove
+    /// keys previously mirrored by this engine, preserving broker-local records.
+    pub(super) fn apply_snapshot_and_metadata(
+        &self,
+        snap: ClusterSnapshot,
+        caps: CapabilityFlags,
+        acl_present: bool,
+    ) {
+        let seq = snap.seq;
         self.routes.apply_snapshot(&snap);
         *self.shared_strategy.write() = snap.shared_strategy;
-
-        for msg in &snap.retained {
-            if self.config.role == NodeRole::Core {
-                self.core_retained.insert(msg.topic.clone(), msg.clone());
-            }
-        }
-        for u in &snap.users {
-            self.replicated_users.insert(u.username.clone(), u.clone());
-        }
-        if !snap.acl_rules.is_empty() {
+        let cb = self.get_callbacks();
+        replace_map(
+            &self.core_retained,
+            snap.retained.iter().map(|m| (&m.topic, m)),
+            |topic| {
+                if let Some(cb) = &cb {
+                    cb.on_remote_retained_del(topic);
+                }
+            },
+        );
+        replace_map(
+            &self.replicated_users,
+            snap.users.iter().map(|u| (&u.username, u)),
+            |user| {
+                if let Some(cb) = &cb {
+                    cb.on_remote_user_del(user);
+                }
+            },
+        );
+        if acl_present {
             *self.replicated_acl.write() = snap.acl_rules.clone();
         }
-        for (k, b) in &snap.banned {
-            self.replicated_banned.insert(k.clone(), b.clone());
+        replace_map(
+            &self.replicated_banned,
+            snap.banned.iter().map(|(k, b)| (k, b)),
+            |key| {
+                if let Some(cb) = &cb {
+                    cb.on_remote_banned_del(key);
+                }
+            },
+        );
+        replace_map(
+            &self.replicated_rules,
+            snap.rules.iter().map(|r| (&r.id, r)),
+            |id| {
+                if let Some(cb) = &cb {
+                    cb.on_remote_rule_del(id);
+                }
+            },
+        );
+        replace_map(&self.replicated_config, snap.cluster_config.iter(), |_| {});
+        if self.config.role == NodeRole::Replicant {
+            self.replace_stream_definitions(&snap, caps);
         }
-        for r in &snap.rules {
-            self.replicated_rules.insert(r.id.clone(), r.clone());
-        }
-        for (k, v) in &snap.cluster_config {
-            self.replicated_config.insert(k.clone(), v.clone());
-        }
-        for q in &snap.queues {
-            self.mq.apply_replicated_upsert(q.clone());
-        }
-        for s in &snap.streams {
-            self.streams.apply_replicated_upsert(s.clone());
-        }
+        self.notify_snapshot(snap, acl_present);
+        self.log_seq.store(seq, Ordering::Release);
+    }
 
+    // Core hydration restores DS contents too. A Replicant receives only the
+    // definitions, so preserve local records for surviving queues and streams.
+    fn replace_stream_definitions(&self, snap: &ClusterSnapshot, caps: CapabilityFlags) {
+        if caps.contains(CapabilityFlags::MQ_QUEUES) {
+            let names: HashSet<_> = snap.queues.iter().map(|q| &q.name).collect();
+            for q in self.mq.list_queues() {
+                if !names.contains(&q.config.name) {
+                    self.mq.apply_replicated_delete(&q.config.name);
+                }
+            }
+            for q in &snap.queues {
+                self.mq.apply_replicated_upsert(q.clone());
+            }
+        }
+        if caps.contains(CapabilityFlags::STREAMS) {
+            let names: HashSet<_> = snap.streams.iter().map(|s| &s.name).collect();
+            for stream in self.streams.list_streams() {
+                if !names.contains(&stream.config.name) {
+                    self.streams.apply_replicated_delete(&stream.config.name);
+                }
+            }
+            for stream in &snap.streams {
+                self.streams.apply_replicated_upsert(stream.clone());
+            }
+        }
+    }
+
+    pub(super) fn replay_state_to_callbacks(&self) {
+        self.notify_snapshot(self.mirror_snapshot(), true);
+    }
+
+    fn notify_snapshot(&self, snap: ClusterSnapshot, acl_present: bool) {
         if let Some(cb) = self.get_callbacks() {
             for msg in snap.retained {
                 cb.on_remote_retained_put(msg);
@@ -528,7 +674,7 @@ impl ClusterEngine {
             for u in snap.users {
                 cb.on_remote_user_put(u);
             }
-            if !snap.acl_rules.is_empty() {
+            if acl_present {
                 cb.on_remote_acl_set(snap.acl_rules);
             }
             for (k, b) in snap.banned {
@@ -538,44 +684,86 @@ impl ClusterEngine {
                 cb.on_remote_rule_put(r);
             }
             cb.on_remote_shared_strategy(snap.shared_strategy);
-            if !snap.cluster_config.is_empty() {
-                cb.on_remote_cluster_config(snap.cluster_config);
-            }
+            cb.on_remote_cluster_config(snap.cluster_config);
         }
     }
 
-    pub(super) fn broadcast_rlog(
+    fn broadcast_rlog(&self, state: &mut ReplicationState, seq: u64, entries: Vec<RlogEntry>) {
+        for link in self
+            .links
+            .iter()
+            .filter(|l| l.info.role == NodeRole::Replicant)
+        {
+            self.send_rlog(state, &link, seq, &entries);
+        }
+        // No allocation when there are no pending handshakes.
+        let _ = state.pending.send(Some((seq, entries)));
+    }
+
+    pub(super) fn send_rlog(
         &self,
+        state: &mut ReplicationState,
+        link: &PeerLink,
         seq: u64,
-        entries: Vec<RlogEntry>,
-        exclude_node: Option<&str>,
-        replicants_only: bool,
+        entries: &[RlogEntry],
     ) {
-        if entries.is_empty() {
+        let Some(&previous) = state.sent.get(&link.link_id) else {
+            return;
+        };
+        if seq <= previous {
+            return; // The snapshot already covered this batch of post-apply hooks.
+        }
+        // Blank, membership, client and DS indexes have no metadata. Send
+        // explicit empty batches for them, including capability-filtered cuts.
+        // Coalesce long runs with a fresh snapshot instead of flooding the link.
+        if seq - previous > 64 {
+            self.send_full_snapshot(state, link);
             return;
         }
-        for link in self.links.iter() {
-            if exclude_node.is_some_and(|ex| ex == link.key().as_str()) {
-                continue;
+        for index in previous + 1..seq {
+            if !link.send_sync_frame(ClusterFrame::RlogBatch {
+                seq: index,
+                entries: Vec::new(),
+            }) {
+                return;
             }
-            if replicants_only && link.value().info.role == NodeRole::Core {
-                continue;
-            }
-            let filtered =
-                filter_rlog_for_peer(&entries, link.value().negotiation.negotiated_capabilities);
-            if filtered.is_empty() {
-                continue;
-            }
-            let frame = maybe_compress_rlog_frame(
-                ClusterFrame::RlogBatch {
-                    seq,
-                    entries: filtered,
-                },
-                link.value().negotiation.negotiated_capabilities,
-                &self.sync_compression,
-            );
-            let _ = link.value().ctrl_tx.try_send(frame);
         }
+        let caps = link.negotiation.negotiated_capabilities;
+        let frame = maybe_compress_rlog_frame(
+            ClusterFrame::RlogBatch {
+                seq,
+                entries: filter_rlog_for_peer(entries, caps),
+            },
+            caps,
+            &self.sync_compression,
+        );
+        if link.send_sync_frame(frame) {
+            state.sent.insert(link.link_id, seq);
+        }
+    }
+}
+
+// Release all shard guards before invoking broker code.
+fn replace_map<'a, V: Clone + 'a>(
+    map: &dashmap::DashMap<String, V, ahash::RandomState>,
+    incoming: impl Iterator<Item = (&'a String, &'a V)>,
+    mut on_delete: impl FnMut(String),
+) {
+    let mut keep = HashSet::new();
+    for (key, value) in incoming {
+        keep.insert(key);
+        map.insert(key.clone(), value.clone());
+    }
+    let mut deleted = Vec::new();
+    map.retain(|key, _| {
+        if keep.contains(key) {
+            return true;
+        }
+        deleted.push(key.clone());
+        false
+    });
+    for key in deleted {
+        on_delete(key);
     }
 }
 

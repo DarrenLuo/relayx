@@ -70,7 +70,7 @@ pub(super) fn insert_trie_shared(
             let grp = node
                 .hash_shared
                 .entry(group.to_string())
-                .or_insert_with(SharedGroup::new);
+                .or_insert_with(|| SharedGroup::new(filter));
             return grp.subs.insert(entry);
         } else if level == "+" {
             node = node
@@ -83,7 +83,7 @@ pub(super) fn insert_trie_shared(
     let grp = node
         .terminal_shared
         .entry(group.to_string())
-        .or_insert_with(SharedGroup::new);
+        .or_insert_with(|| SharedGroup::new(filter));
     grp.subs.insert(entry)
 }
 
@@ -265,31 +265,34 @@ pub(super) fn match_trie_regular_only(
     msg: &Arc<Message>,
     dedup: &mut AHashMap<SessionId, (SubOptions, mpsc::Sender<Delivery>)>,
 ) {
+    visit_matches(node, levels, depth, starts_with_dollar, &mut |subs, _| {
+        for entry in &subs.entries {
+            merge_regular_match(dedup, entry, msg.sender_session_id);
+        }
+    });
+}
+
+pub(super) fn visit_matches(
+    node: &TrieNode,
+    levels: &[&str],
+    depth: usize,
+    starts_with_dollar: bool,
+    visit: &mut impl FnMut(&SubscriberSet, &AHashMap<String, SharedGroup>),
+) {
     let allow_wildcard_here = !(depth == 0 && starts_with_dollar);
     if allow_wildcard_here {
-        for entry in &node.hash_subs.entries {
-            merge_regular_match(dedup, entry, msg.sender_session_id);
-        }
+        visit(&node.hash_subs, &node.hash_shared);
     }
     if depth == levels.len() {
-        for entry in &node.terminal_subs.entries {
-            merge_regular_match(dedup, entry, msg.sender_session_id);
-        }
+        visit(&node.terminal_subs, &node.terminal_shared);
         return;
     }
     if let Some(child) = node.children.get(levels[depth]) {
-        match_trie_regular_only(child, levels, depth + 1, starts_with_dollar, msg, dedup);
+        visit_matches(child, levels, depth + 1, starts_with_dollar, visit);
     }
     if allow_wildcard_here {
         if let Some(plus_child) = node.plus_child.as_deref() {
-            match_trie_regular_only(
-                plus_child,
-                levels,
-                depth + 1,
-                starts_with_dollar,
-                msg,
-                dedup,
-            );
+            visit_matches(plus_child, levels, depth + 1, starts_with_dollar, visit);
         }
     }
 }

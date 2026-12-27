@@ -31,6 +31,7 @@ impl ClusterEngine {
                         "Rejected inbound CompressedFrame: {}",
                         err
                     );
+                    link.require_resnapshot("invalid compressed feed");
                     return;
                 }
             },
@@ -71,8 +72,15 @@ impl ClusterEngine {
             | ClusterFrame::DsReadResp { .. }
             | ClusterFrame::ConfigPatchReq { .. }
             | ClusterFrame::ConfigPatchResp { .. } => self.handle_ds_rpc_frame(link, frame),
+            ClusterFrame::HelloAck {
+                node,
+                snapshot,
+                compressed_snapshot,
+                ..
+            } => {
+                self.receive_snapshot(link, node, snapshot, compressed_snapshot);
+            }
             ClusterFrame::Hello { .. }
-            | ClusterFrame::HelloAck { .. }
             | ClusterFrame::DataChannelHello { .. }
             | ClusterFrame::DataChannelHelloAck { .. }
             | ClusterFrame::CompressedFrame { .. } => {}
@@ -156,19 +164,16 @@ impl ClusterEngine {
                 }
             }
             ClusterFrame::RouteDeltaPush { node_id, ops } => {
-                if self.config.role == NodeRole::Core {
+                if self.config.role == NodeRole::Core
+                    && node_id == remote_id
+                    && self.is_current_link(link)
+                {
                     let entries: Vec<RlogEntry> =
                         ops.iter().map(|op| op_to_rlog(op, &node_id)).collect();
                     self.submit_core_rlog(entries, Some(remote_id.to_string()));
                 }
             }
-            ClusterFrame::RlogBatch { seq, entries } => {
-                if self.mark_rlog_seq_new(seq) {
-                    for entry in entries {
-                        self.apply_rlog_locally(&entry, true);
-                    }
-                }
-            }
+            ClusterFrame::RlogBatch { seq, entries } => self.receive_rlog(link, seq, entries),
             ClusterFrame::RetainedPut(msg) => {
                 if self.config.role == NodeRole::Core {
                     self.submit_core_rlog(
@@ -353,6 +358,8 @@ impl ClusterEngine {
     }
 
     pub(super) fn handle_peer_disconnect(&self, dead_id: &str, expected_link_id: u64) {
+        let mut state = self.replication.lock();
+        state.sent.remove(&expected_link_id);
         if let Some((_, old_link)) = self
             .links
             .remove_if(dead_id, |_, v| v.link_id == expected_link_id)
@@ -360,10 +367,10 @@ impl ClusterEngine {
             old_link.close();
             tracing::warn!("Cluster peer disconnected: {}", dead_id);
             let purge = RlogEntry::PurgeNode(dead_id.to_string());
-            self.routes.apply_entry(&purge);
             if self.config.role == NodeRole::Core {
-                self.core_clients.retain(|_, owner| owner != dead_id);
                 self.submit_core_rlog(vec![purge], Some(dead_id.to_string()));
+            } else {
+                self.routes.apply_entry(&purge);
             }
         }
     }

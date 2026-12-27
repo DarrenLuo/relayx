@@ -239,7 +239,49 @@ impl Broker {
             );
         }
         hydrate_from_all_stores(&broker);
+        broker.attach_cluster_callbacks();
         Ok(broker)
+    }
+
+    fn attach_cluster_callbacks(self: &Arc<Self>) {
+        // A broker WAL may extend past the last compacted Raft snapshot. Keep
+        // those local writes until OpenRaft replays the committed suffix.
+        let newer = self.newer_retained_records();
+        self.cluster
+            .set_callbacks(Arc::downgrade(self) as Weak<dyn ClusterCallbacks>);
+        for msg in newer {
+            self.retainer.store(msg);
+        }
+        self.metrics
+            .retained_count
+            .store(self.retainer.len() as u64, Ordering::Relaxed);
+    }
+
+    fn newer_retained_records(&self) -> Vec<Arc<Message>> {
+        let (Some(storage), Some(dir)) = (&self.storage, &self.cluster.options.raft_data_dir)
+        else {
+            return Vec::new();
+        };
+        if !self.cluster.config.enabled || self.retainer.is_empty() {
+            return Vec::new();
+        }
+        // The wire message carries no timestamp. Only records written strictly
+        // after the snapshot file are known to postdate its committed cut.
+        let Some(cut) = std::fs::metadata(dir.join("raft.snap"))
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        else {
+            return Vec::new();
+        };
+        let Ok(wal) = storage.load_snapshot() else {
+            return Vec::new();
+        };
+        wal.retained
+            .into_values()
+            .filter(|r| u128::from(r.stored_at_ms) > cut.as_millis())
+            .flat_map(|r| self.retainer.match_filter(&r.topic))
+            .collect()
     }
 
     /// Return broker process uptime in whole seconds.
@@ -486,8 +528,6 @@ fn wire_subsystem_callbacks(broker: &Arc<Broker>) {
             Arc::clone(broker.bridges.plugin_registry()),
             Arc::downgrade(&broker.security),
         )));
-    let weak_cb = Arc::downgrade(broker) as Weak<dyn ClusterCallbacks>;
-    broker.cluster.set_callbacks(weak_cb);
     wire_mq_dlq_callback(broker);
     broker
         .cluster

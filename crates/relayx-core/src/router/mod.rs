@@ -110,13 +110,16 @@ impl SubscriberSet {
 
 /// Shared subscription group (`$share/{group}/{filter}`) with round-robin dispatch.
 pub(super) struct SharedGroup {
+    // Wildcard matches must retain the original filter for targeted dispatch.
+    filter: String,
     pub(super) subs: SubscriberSet,
     cursor: AtomicUsize,
 }
 
 impl SharedGroup {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(filter: &str) -> Self {
         Self {
+            filter: filter.to_owned(),
             subs: SubscriberSet::default(),
             cursor: AtomicUsize::new(0),
         }
@@ -227,7 +230,7 @@ impl Router {
                     let mut groups = self.exact_shared.entry(MqttStr::from(filter)).or_default();
                     let ok = groups
                         .entry(group.to_string())
-                        .or_insert_with(SharedGroup::new)
+                        .or_insert_with(|| SharedGroup::new(filter))
                         .subs
                         .insert(entry);
                     if ok {
@@ -341,6 +344,33 @@ impl Router {
         }
         let (delivered, dropped) = flush_dedup_deliveries(msg, dedup.drain());
         DispatchResult { delivered, dropped }
+    }
+
+    /// Find each local (group, filter) once, without advancing its member cursor.
+    pub fn matching_local_shared_groups(&self, topic: &str) -> Vec<(String, String)> {
+        let mut matched = Vec::new();
+        if self.exact_shared_count.load(Ordering::Acquire) != 0 {
+            if let Some(groups) = self.exact_shared.get(topic) {
+                matched.extend(groups.keys().map(|g| (g.clone(), topic.to_owned())));
+            }
+        }
+        if self.wildcard_count.load(Ordering::Acquire) != 0 {
+            let levels: Vec<_> = topic.split('/').collect();
+            trie::visit_matches(
+                &self.wildcard_trie.read(),
+                &levels,
+                0,
+                topic.starts_with('$'),
+                &mut |_, groups| {
+                    matched.extend(
+                        groups
+                            .iter()
+                            .map(|(g, set)| (g.clone(), set.filter.clone())),
+                    );
+                },
+            );
+        }
+        matched
     }
 
     /// Dispatch a shared-subscription message forwarded from a remote node to ONE local member.
@@ -562,6 +592,38 @@ mod tests {
             properties: None,
             created_at: Instant::now(),
         })
+    }
+
+    #[test]
+    fn matching_shared_groups_preserves_filters_and_dollar_boundary() {
+        let router = Router::new();
+        let (tx, mut rx) = mpsc::channel(8);
+        for filter in ["jobs", "jobs/#", "+", "$SYS/+", "#"] {
+            let raw = MqttStr::from(format!("$share/g/{filter}"));
+            for id in 1..=2 {
+                router.subscribe(&raw, id, SubOptions::default(), tx.clone());
+            }
+        }
+        let mut groups = router.matching_local_shared_groups("jobs");
+        groups.sort();
+        assert_eq!(
+            groups,
+            ["#", "+", "jobs", "jobs/#"].map(|f| ("g".into(), f.into()))
+        );
+        assert_eq!(
+            router.matching_local_shared_groups("$SYS/t"),
+            vec![("g".into(), "$SYS/+".into())]
+        );
+        assert!(rx.try_recv().is_err());
+        let msg = mk_msg("jobs", b"1", QoS::AtMostOnce);
+        for (group, filter) in groups {
+            assert_eq!(
+                router
+                    .dispatch_local_shared(&group, &filter, &msg)
+                    .delivered,
+                1
+            );
+        }
     }
 
     #[test]

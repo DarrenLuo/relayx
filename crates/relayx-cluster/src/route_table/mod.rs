@@ -25,6 +25,7 @@ use trie::{
 const MAX_STICKY_CACHE_ENTRIES: usize = 65_536;
 
 /// Result of matching a published topic against remote cluster subscribers.
+#[derive(Default)]
 pub struct RemoteRouteMatch {
     /// Remote nodes that have at least one regular matching subscription.
     pub target_nodes: Vec<String>,
@@ -38,6 +39,7 @@ pub struct ClusterRouteTable {
     local_counts: DashMap<String, usize, RandomState>,
     all_routes: DashMap<String, AHashSet<String>, RandomState>,
     all_shared: DashMap<(String, String), AHashSet<String>, RandomState>,
+    snapshot_gate: RwLock<()>,
     remote_exact: DashMap<String, Vec<String>, RandomState>,
     remote_exact_shared: DashMap<String, AHashMap<String, Vec<String>>, RandomState>,
     remote_trie: RwLock<RemoteTrieNode>,
@@ -59,6 +61,7 @@ impl ClusterRouteTable {
             local_counts: DashMap::with_hasher(RandomState::new()),
             all_routes: DashMap::with_hasher(RandomState::new()),
             all_shared: DashMap::with_hasher(RandomState::new()),
+            snapshot_gate: RwLock::new(()),
             remote_exact: DashMap::with_hasher(RandomState::new()),
             remote_exact_shared: DashMap::with_hasher(RandomState::new()),
             remote_trie: RwLock::new(RemoteTrieNode::default()),
@@ -210,48 +213,76 @@ impl ClusterRouteTable {
         }
     }
 
-    /// Apply a full snapshot received from Core (merges remote entries without losing local routes).
+    /// Replace the remote indexes while preserving live local subscriptions. Install
+    /// additions first so the lock-free fast-path count cannot transiently hit zero.
     pub fn apply_snapshot(&self, snap: &ClusterSnapshot) {
+        let _guard = self.snapshot_gate.write();
+        let mut regular = AHashMap::new();
+        let mut shared = AHashMap::new();
         for (filter, nodes) in &snap.routes {
-            for node_id in nodes {
-                self.apply_entry(&RlogEntry::RouteAdd {
+            let members = regular.entry(filter).or_insert_with(AHashSet::new);
+            for node_id in nodes.iter().filter(|n| *n != &self.self_node_id) {
+                members.insert(node_id);
+                self.apply_entry_inner(&RlogEntry::RouteAdd {
                     filter: filter.clone(),
                     node_id: node_id.clone(),
                 });
             }
         }
         for (group, filter, nodes) in &snap.shared_routes {
-            for node_id in nodes {
-                self.apply_entry(&RlogEntry::SharedAdd {
+            let members = shared.entry((group, filter)).or_insert_with(AHashSet::new);
+            for node_id in nodes.iter().filter(|n| *n != &self.self_node_id) {
+                members.insert(node_id);
+                self.apply_entry_inner(&RlogEntry::SharedAdd {
                     group: group.clone(),
                     filter: filter.clone(),
                     node_id: node_id.clone(),
                 });
             }
         }
+        let mut deleted = Vec::new();
+        for entry in &self.all_routes {
+            let members = regular.get(entry.key());
+            for node_id in entry.value() {
+                if node_id != &self.self_node_id && !members.is_some_and(|m| m.contains(node_id)) {
+                    deleted.push(RlogEntry::RouteDel {
+                        filter: entry.key().clone(),
+                        node_id: node_id.clone(),
+                    });
+                }
+            }
+        }
+        for entry in &self.all_shared {
+            let (group, filter) = entry.key();
+            let members = shared.get(&(group, filter));
+            for node_id in entry.value() {
+                if node_id != &self.self_node_id && !members.is_some_and(|m| m.contains(node_id)) {
+                    deleted.push(RlogEntry::SharedDel {
+                        group: group.clone(),
+                        filter: filter.clone(),
+                        node_id: node_id.clone(),
+                    });
+                }
+            }
+        }
+        for entry in deleted {
+            self.apply_entry_inner(&entry);
+        }
     }
 
     /// Clear all remote routes while retaining local routes (used on `leave()`).
     pub fn clear_remote_routes(&self) {
-        let remote_nodes: AHashSet<String> = self
-            .all_routes
-            .iter()
-            .flat_map(|e| e.value().iter().cloned().collect::<Vec<_>>())
-            .chain(
-                self.all_shared
-                    .iter()
-                    .flat_map(|e| e.value().iter().cloned().collect::<Vec<_>>()),
-            )
-            .filter(|n| n != &self.self_node_id)
-            .collect();
-        for node in remote_nodes {
-            self.apply_entry(&RlogEntry::PurgeNode(node));
-        }
+        self.apply_snapshot(&ClusterSnapshot::default());
         self.shared_sticky.clear();
     }
 
     /// Apply a single replicated [`RlogEntry`] to the local route mirror.
     pub fn apply_entry(&self, entry: &RlogEntry) {
+        let _guard = self.snapshot_gate.read();
+        self.apply_entry_inner(entry);
+    }
+
+    fn apply_entry_inner(&self, entry: &RlogEntry) {
         match entry {
             RlogEntry::RouteAdd { filter, node_id } => {
                 let inserted = self
@@ -305,6 +336,7 @@ impl ClusterRouteTable {
         if self.remote_route_count.load(Ordering::Acquire) == 0 {
             return None;
         }
+        let _guard = self.snapshot_gate.read();
         let has_wild = self.remote_wildcard_count.load(Ordering::Acquire) > 0;
         let has_shared_exact = self.remote_shared_exact_count.load(Ordering::Acquire) > 0;
 
@@ -321,6 +353,34 @@ impl ClusterRouteTable {
         self.match_remote_full(topic)
     }
 
+    /// Merge the local router's matches with the remote node sets before selection.
+    pub(crate) fn match_with_local_shared(
+        &self,
+        topic: &str,
+        local: Vec<(String, String)>,
+    ) -> RemoteRouteMatch {
+        let mut matched = self.match_remote(topic).unwrap_or_default();
+        if local.is_empty() {
+            return matched;
+        }
+        let mut groups: AHashMap<_, _> = matched
+            .shared_groups
+            .into_iter()
+            .map(|(g, f, nodes)| ((g, f), nodes))
+            .collect();
+        for key in local {
+            groups
+                .entry(key)
+                .or_default()
+                .push(self.self_node_id.clone());
+        }
+        matched.shared_groups = groups
+            .into_iter()
+            .map(|((g, f), nodes)| (g, f, nodes))
+            .collect();
+        matched
+    }
+
     /// Pick one remote node round-robin from a shared subscription candidate list.
     #[inline]
     pub fn pick_shared_node<'a>(&self, nodes: &'a [String]) -> Option<&'a str> {
@@ -331,9 +391,9 @@ impl ClusterRouteTable {
         Some(nodes[idx].as_str())
     }
 
-    /// Pick a remote target node for shared-subscription forwarding according to `strategy`.
+    /// Pick a target node for shared-subscription forwarding according to `strategy`.
     ///
-    /// Returns `None` when `Local` strategy applies and the local node already has a local member
+    /// For remote-only lists, returns `None` when `Local` prefers a local member
     /// (meaning local dispatch handles the message and no remote forward should occur), or when
     /// `nodes` is empty.
     pub fn pick_shared_node_with_strategy(
@@ -350,6 +410,7 @@ impl ClusterRouteTable {
         }
         let mut sorted: Vec<&str> = nodes.iter().map(String::as_str).collect();
         sorted.sort_unstable();
+        sorted.dedup();
 
         match strategy {
             SharedDispatchStrategy::RoundRobin => Some(self.pick_rr(&sorted)),
@@ -364,6 +425,9 @@ impl ClusterRouteTable {
                 Some(sorted[idx].to_string())
             }
             SharedDispatchStrategy::Local => {
+                if sorted.binary_search(&self.self_node_id.as_str()).is_ok() {
+                    return Some(self.self_node_id.clone());
+                }
                 if self.has_local_shared_member(group, filter) {
                     return None;
                 }

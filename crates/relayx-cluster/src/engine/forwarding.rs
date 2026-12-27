@@ -45,10 +45,18 @@ impl ClusterEngine {
         if !self.config.enabled || !self.routes.has_remote_routes() {
             return;
         }
-        let Some(matched) = self.routes.match_remote(&msg.topic) else {
-            return;
-        };
+        self.forward_with_local_shared(msg, Vec::new(), |_, _| {});
+    }
 
+    /// Dispatch regular remote routes and select exactly one node per matching
+    /// shared group. The caller delivers local winners using the original message.
+    pub fn forward_with_local_shared(
+        &self,
+        msg: &ForwardedMessage,
+        local: Vec<(String, String)>,
+        mut deliver_local: impl FnMut(&str, &str),
+    ) {
+        let matched = self.routes.match_with_local_shared(&msg.topic, local);
         for node_id in &matched.target_nodes {
             if let Some(link) = self.links.get(node_id) {
                 let _ = link.pool.enqueue_sync(msg.clone());
@@ -66,7 +74,9 @@ impl ClusterEngine {
                     msg.sender_client_id.as_deref(),
                     &nodes,
                 ) {
-                    if let Some(link) = self.links.get(&target_node) {
+                    if target_node == self.config.node_id {
+                        deliver_local(&group, &filter);
+                    } else if let Some(link) = self.links.get(&target_node) {
                         let frame = ClusterFrame::SharedForward {
                             group,
                             filter,
@@ -369,11 +379,14 @@ impl ClusterEngine {
                 .map(|op| op_to_rlog(op, &self.config.node_id))
                 .collect();
             self.submit_core_rlog(entries, Some(self.config.node_id.clone()));
-        } else if let Some(core) = self.pick_core_link() {
-            let _ = core.ctrl_tx.try_send(ClusterFrame::RouteDeltaPush {
-                node_id: self.config.node_id.clone(),
-                ops: ops.to_vec(),
-            });
+        } else {
+            let _guard = self.replication.lock();
+            if let Some(core) = self.pick_core_link() {
+                core.send_sync_frame(ClusterFrame::RouteDeltaPush {
+                    node_id: self.config.node_id.clone(),
+                    ops: ops.to_vec(),
+                });
+            }
         }
     }
 }

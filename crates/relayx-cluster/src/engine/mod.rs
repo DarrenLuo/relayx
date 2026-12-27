@@ -45,7 +45,7 @@ use crate::transport::{ShardedPeerPool, TransportMetrics};
 use ahash::RandomState;
 use dashmap::DashMap;
 use relayx_common::time::now_epoch_ms;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -114,8 +114,8 @@ pub struct ClusterEngine {
     pub(super) left_cluster: AtomicBool,
     /// Core authoritative state: monotonic `rlog` sequence number.
     pub(super) log_seq: AtomicU64,
-    /// Replicant-side deduplication of recently applied Raft/rlog batch sequence numbers.
-    pub(super) seen_rlog_seqs: parking_lot::Mutex<VecDeque<u64>>,
+    /// Serializes snapshot cuts, feed registration, post-commit hooks and callback replay.
+    replication: parking_lot::Mutex<replication::ReplicationState>,
     /// Core authoritative global client ownership: `client_id -> owner_node_id`.
     pub(super) core_clients: DashMap<String, String, RandomState>,
     /// Core authoritative retained messages mirror (for snapshot bootstrap).
@@ -213,7 +213,7 @@ impl ClusterEngine {
         let eng = Self::assemble_engine(config, options, self_info, prepared, tls);
 
         if let Some(snap) = recovered.snapshot {
-            eng.apply_snapshot_and_metadata(snap);
+            eng.apply_snapshot_and_metadata(snap, crate::bpapi::CapabilityFlags::ALL_CURRENT, true);
         }
         if let Some(ref sm) = eng.shared_sm {
             sm.with_state(|state| {
@@ -236,10 +236,7 @@ impl ClusterEngine {
         self_info: &NodeInfo,
         now_ms: u64,
     ) -> io::Result<PreparedCoreRaft> {
-        let mut recovered = RecoveredCoreMeta {
-            shared_strategy: options.shared_strategy,
-            ..Default::default()
-        };
+        let mut recovered = RecoveredCoreMeta::default();
         if config.role != NodeRole::Core {
             return Ok(PreparedCoreRaft {
                 shared_sm: None,
@@ -260,10 +257,12 @@ impl ClusterEngine {
             (None, EmqxLogStore::new_in_memory(), sm)
         };
 
-        if shared_sm.last_applied_index() > 0 {
+        let last_applied = shared_sm.last_applied_index();
+        if last_applied > 0 {
             shared_sm.with_state(|state| {
-                recovered.snapshot = Some(state.to_cluster_snapshot());
-                recovered.shared_strategy = state.shared_strategy;
+                let mut snap = state.to_cluster_snapshot();
+                snap.seq = last_applied;
+                recovered.snapshot = Some(snap);
                 recovered.clients = state
                     .clients
                     .iter()
@@ -322,10 +321,7 @@ impl ClusterEngine {
             shared_sm,
             storage: None,
             log_store,
-            recovered: RecoveredCoreMeta {
-                shared_strategy: strategy,
-                ..Default::default()
-            },
+            recovered: RecoveredCoreMeta::default(),
         };
         Self::assemble_engine(config, options, self_info, prepared, None)
     }
@@ -337,7 +333,7 @@ impl ClusterEngine {
         prepared: PreparedCoreRaft,
         tls: Option<Arc<ClusterTlsContext>>,
     ) -> Arc<Self> {
-        let shared_strategy = prepared.recovered.shared_strategy;
+        let shared_strategy = options.shared_strategy;
         let (route_sync_tx, route_sync_rx) = mpsc::unbounded_channel();
         let (raft_write_tx, raft_write_rx) = mpsc::unbounded_channel();
         let routes = ClusterRouteTable::new(config.node_id.clone());
@@ -373,7 +369,7 @@ impl ClusterEngine {
             shared_strategy: parking_lot::RwLock::new(shared_strategy),
             left_cluster: AtomicBool::new(false),
             log_seq: AtomicU64::new(0),
-            seen_rlog_seqs: parking_lot::Mutex::new(VecDeque::with_capacity(256)),
+            replication: parking_lot::Mutex::default(),
             core_clients: DashMap::with_hasher(RandomState::new()),
             core_retained: DashMap::with_hasher(RandomState::new()),
             replicated_users: DashMap::with_hasher(RandomState::new()),
@@ -409,7 +405,16 @@ impl ClusterEngine {
 
     /// Attach a weak reference to the broker's [`ClusterCallbacks`] implementation.
     pub fn set_callbacks(&self, cb: Weak<dyn ClusterCallbacks>) {
+        let _guard = self.replication.lock();
         *self.callbacks.write() = Some(cb);
+        if self.config.enabled
+            && self.shared_sm.is_some()
+            && self.log_seq.load(Ordering::Acquire) > 0
+        {
+            // Mirrors represent exactly the callbacks already processed under this barrier.
+            // The live state machine may have applied a later batch with hooks still pending.
+            self.replay_state_to_callbacks();
+        }
     }
 
     pub(super) fn get_callbacks(&self) -> Option<Arc<dyn ClusterCallbacks>> {
@@ -434,10 +439,7 @@ impl ClusterEngine {
 
     /// Update shared subscription dispatch strategy locally and replicate across the cluster.
     pub fn set_shared_dispatch_strategy(&self, strategy: SharedDispatchStrategy) {
-        *self.shared_strategy.write() = strategy;
-        if self.config.enabled {
-            self.replicate_metadata_entry(RlogEntry::SharedStrategySet(strategy));
-        }
+        self.replicate_metadata_entry(RlogEntry::SharedStrategySet(strategy));
     }
 
     /// Query Raft consensus status (returns `Some` on Core nodes, `None` on Replicants).
@@ -633,5 +635,4 @@ struct RecoveredCoreMeta {
     snapshot: Option<ClusterSnapshot>,
     clients: Vec<(String, String)>,
     members: Vec<NodeInfo>,
-    shared_strategy: SharedDispatchStrategy,
 }
