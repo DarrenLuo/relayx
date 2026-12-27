@@ -88,7 +88,7 @@ pub(crate) fn parse_tasklist_csv_rss_mb(csv: &str) -> Option<f64> {
             }
         }
     }
-    (total_kb > 0).then(|| total_kb as f64 / KIB_PER_MIB)
+    (total_kb > 0).then_some(total_kb as f64 / KIB_PER_MIB)
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -131,7 +131,7 @@ pub(crate) fn parse_ps_rss_kb_mb(out: &str) -> Option<f64> {
         .split_whitespace()
         .filter_map(|tok| tok.parse::<u64>().ok())
         .sum();
-    (total_kb > 0).then(|| total_kb as f64 / KIB_PER_MIB)
+    (total_kb > 0).then_some(total_kb as f64 / KIB_PER_MIB)
 }
 
 /// Sample OS process RSS in MiB using native OS procfs or CLI tools (zero external crates).
