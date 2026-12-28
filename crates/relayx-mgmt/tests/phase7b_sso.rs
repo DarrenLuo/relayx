@@ -324,6 +324,187 @@ async fn test_phase7b_saml2_metadata_redirect_xmldsig_and_enforcement() {
     let _ = shutdown_tx.send(true);
 }
 
+async fn verify_browser_exchange(
+    base: &str,
+    http: &Client,
+    response: reqwest::Response,
+    provider: &str,
+    subject: &str,
+) {
+    assert_eq!(response.status(), 303);
+    let location = response.headers()["location"].to_str().unwrap();
+    let code = location
+        .strip_prefix("/#sso-callback?code=")
+        .unwrap()
+        .strip_suffix(&format!("&provider={provider}"))
+        .unwrap();
+    assert_eq!(URL_SAFE_NO_PAD.decode(code).unwrap().len(), 32);
+    let exchange = || {
+        http.post(format!("{base}/api/v5/sso/exchange"))
+            .json(&json!({"code":code}))
+    };
+    let result = exchange().send().await.unwrap();
+    assert_eq!(result.status(), 200);
+    let session: Value = result.json().await.unwrap();
+    assert_eq!(session["provider"], provider);
+    assert_eq!(session["subject"], subject);
+    assert_eq!(session["role"], "operator");
+    assert!(session["version"].is_string());
+    let jwt = session["token"].as_str().unwrap();
+    assert!(!location.contains(jwt));
+    assert_eq!(
+        http.get(format!("{base}/api/v5/clients"))
+            .bearer_auth(jwt)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(exchange().send().await.unwrap().status(), 401);
+}
+
+fn browser_client() -> Client {
+    Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap()
+}
+
+fn oidc_token(nonce: &Value) -> String {
+    relayx_common::jwt::sign_hs256(
+        &json!({
+            "iss":"https://idp.example","aud":"relayx","sub":"alice","role":"operator",
+            "nonce":nonce,"exp":now_epoch_secs()+300
+        }),
+        b"oidc-test-signing-secret",
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn browser_oidc_code_and_form_post() {
+    let (base, _, admin, shutdown) = start_enforced_mgmt().await;
+    let http = browser_client();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/token", listener.local_addr().unwrap());
+    let callback = format!("{base}/api/v5/sso/oidc/callback");
+    let config = json!({
+        "enabled":true,"issuer":"https://idp.example","client_id":"relayx",
+        "hs256_secret":"oidc-test-signing-secret","redirect_uri":callback,
+        "token_endpoint":endpoint,"client_secret":"secret +&"
+    });
+    let view: Value = http
+        .put(format!("{base}/api/v5/sso"))
+        .bearer_auth(admin)
+        .json(&config)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(view["has_client_secret"], true);
+    assert!(view.get("client_secret").is_none());
+    let login = || http.get(format!("{base}/api/v5/sso/oidc/login"));
+    let start: Value = login().send().await.unwrap().json().await.unwrap();
+    let token = oidc_token(&start["nonce"]);
+    let redirect_uri = callback.clone();
+    let app = axum::Router::new().route("/token",axum::routing::post(
+        move |axum::Form(form): axum::Form<std::collections::HashMap<String,String>>| async move {
+            assert_eq!(form["grant_type"],"authorization_code");
+            assert_eq!(form["code"],"code +&");
+            assert_eq!(form["client_id"],"relayx");
+            assert_eq!(form["client_secret"],"secret +&");
+            assert_eq!(form["redirect_uri"],redirect_uri);
+            axum::Json(json!({"id_token":token}))
+        }
+    ));
+    let mock = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let response = http
+        .get(&callback)
+        .query(&[
+            ("code", "code +&"),
+            ("state", start["state"].as_str().unwrap()),
+        ])
+        .send()
+        .await
+        .unwrap();
+    verify_browser_exchange(&base, &http, response, "oidc", "alice").await;
+    mock.abort();
+    for accept in ["text/html, */*;q=0.8", "application/json"] {
+        let start: Value = login().send().await.unwrap().json().await.unwrap();
+        let response = http
+            .post(&callback)
+            .header("accept", accept)
+            .form(&[
+                ("state", start["state"].as_str().unwrap()),
+                ("id_token", &oidc_token(&start["nonce"])),
+            ])
+            .send()
+            .await
+            .unwrap();
+        if accept.starts_with("text/html") {
+            verify_browser_exchange(&base, &http, response, "oidc", "alice").await;
+        } else {
+            assert_eq!(response.status(), 200);
+            assert!(response.json::<Value>().await.unwrap()["token"].is_string());
+        }
+    }
+    for query in [
+        "error=access_denied&error_description=private",
+        "state=invalid&code=private",
+    ] {
+        let response = http
+            .get(format!("{callback}?{query}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 303);
+        let location = response.headers()["location"].to_str().unwrap();
+        assert!(location.starts_with("/#login?sso_error="));
+        assert!(!location.contains("private"));
+    }
+    let _ = shutdown.send(true);
+}
+
+async fn verify_saml_browser(base: &str, kp: &RsaKeyPair, entity_id: &str, acs_url: &str) {
+    let http = browser_client();
+    let (id, relay) = start_saml_login_pair(base, &http).await;
+    let xml = build_signed_saml_response(
+        kp,
+        &id,
+        acs_url,
+        entity_id,
+        "alice@corp.io",
+        "iot-ops",
+        now_epoch_secs() + 300,
+    );
+    let form = [
+        ("SAMLResponse", BASE64_STD.encode(xml)),
+        ("RelayState", relay),
+    ];
+    let submit = || {
+        http.post(acs_url)
+            .header("accept", "text/html,application/xhtml+xml,*/*;q=0.8")
+            .form(&form)
+    };
+    verify_browser_exchange(
+        base,
+        &http,
+        submit().send().await.unwrap(),
+        "saml",
+        "alice@corp.io",
+    )
+    .await;
+    let replay = submit().send().await.unwrap();
+    assert_eq!(replay.status(), 303);
+    assert!(replay.headers()["location"]
+        .to_str()
+        .unwrap()
+        .starts_with("/#login?sso_error="));
+}
+
 async fn verify_saml_login_and_acs_cases(
     base: &str,
     http: &Client,
@@ -331,6 +512,7 @@ async fn verify_saml_login_and_acs_cases(
     entity_id: &str,
     acs_url: &str,
 ) {
+    verify_saml_browser(base, kp, entity_id, acs_url).await;
     // 1. Initiate SAML login and verify raw-deflated base64url SAMLRequest roundtrip
     let start: Value = http
         .get(format!("{base}/api/v5/sso/saml/login"))

@@ -35,10 +35,13 @@ pub enum OidcError {
     /// ID Token structure, algorithm, signature, or claim verification failed.
     #[error("invalid OIDC id_token: {0}")]
     InvalidToken(String),
+    /// The provider could not supply an ID token. Do not echo provider payloads or URLs.
+    #[error("OIDC authorization code exchange failed")]
+    ExchangeFailed,
 }
 
 /// Configuration for Enterprise OIDC Single Sign-On (`/api/v5/sso`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OidcSsoConfig {
     /// Whether OIDC SSO login is enabled.
@@ -49,6 +52,12 @@ pub struct OidcSsoConfig {
     pub client_id: String,
     /// Optional explicit authorization endpoint (defaults to `{issuer}/authorize`).
     pub authorization_endpoint: Option<String>,
+    /// Explicit endpoint used to redeem browser authorization codes.
+    #[serde(default)]
+    pub token_endpoint: Option<String>,
+    /// Optional OAuth client credential, never returned in the configuration view.
+    #[serde(default)]
+    pub client_secret: Option<String>,
     /// Remote JWKS endpoint for RS256 ID Token signature verification.
     pub jwks_endpoint: Option<String>,
     /// Optional HS256 shared secret for symmetric OIDC / test IdP verification.
@@ -69,6 +78,17 @@ pub struct OidcSsoConfig {
     pub max_pending_states: usize,
 }
 
+impl std::fmt::Debug for OidcSsoConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OidcSsoConfig")
+            .field("enabled", &self.enabled)
+            .field("client_id", &self.client_id)
+            .field("has_client_secret", &self.client_secret.is_some())
+            .field("has_hs256_secret", &self.hs256_secret.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 impl Default for OidcSsoConfig {
     fn default() -> Self {
         Self {
@@ -76,6 +96,8 @@ impl Default for OidcSsoConfig {
             issuer: String::new(),
             client_id: String::new(),
             authorization_endpoint: None,
+            token_endpoint: None,
+            client_secret: None,
             jwks_endpoint: None,
             hs256_secret: None,
             redirect_uri: "http://127.0.0.1:18083/api/v5/sso/oidc/callback".to_string(),
@@ -100,6 +122,10 @@ pub struct OidcSsoConfigView {
     pub client_id: String,
     /// Optional explicit authorization endpoint.
     pub authorization_endpoint: Option<String>,
+    /// Explicit token endpoint used by browser callbacks.
+    pub token_endpoint: Option<String>,
+    /// Whether an OAuth client secret is configured.
+    pub has_client_secret: bool,
     /// Remote JWKS endpoint for RS256 verification.
     pub jwks_endpoint: Option<String>,
     /// Whether an HS256 shared secret is configured (value never exposed).
@@ -161,6 +187,11 @@ struct PendingOidcState {
     expires_at_secs: u64,
 }
 
+enum OidcResponse<'a> {
+    Token(&'a str),
+    Code(&'a str),
+}
+
 /// Thread-safe Enterprise OIDC SSO manager with bounded CSRF state store & JWKS cache.
 pub struct OidcSsoManager {
     config: RwLock<OidcSsoConfig>,
@@ -189,6 +220,8 @@ impl OidcSsoManager {
             issuer: cfg.issuer,
             client_id: cfg.client_id,
             authorization_endpoint: cfg.authorization_endpoint,
+            token_endpoint: cfg.token_endpoint,
+            has_client_secret: cfg.client_secret.as_deref().is_some_and(|s| !s.is_empty()),
             jwks_endpoint: cfg.jwks_endpoint,
             has_hs256_secret: cfg.hs256_secret.as_deref().is_some_and(|s| !s.is_empty()),
             redirect_uri: cfg.redirect_uri,
@@ -204,8 +237,7 @@ impl OidcSsoManager {
 
     /// Replace the OIDC SSO configuration atomically and rebuild the JWKS cache if endpoint changed.
     ///
-    /// Preserves the existing `hs256_secret` when `next.hs256_secret` is `None`; pass `Some("")`
-    /// to explicitly clear the secret.
+    /// Omitted or null secrets are preserved. An explicit empty string clears a secret.
     pub fn update_config(&self, mut next: OidcSsoConfig) -> Result<OidcSsoConfigView, OidcError> {
         // Validate default_role and HTTP(S) URL schemes early so misconfigurations fail on PUT /api/v5/sso.
         let _ = RbacRole::parse(&next.default_role)
@@ -215,6 +247,9 @@ impl OidcSsoManager {
         if let Some(ep) = next.authorization_endpoint.as_deref() {
             validate_optional_http_url("authorization_endpoint", ep)?;
         }
+        if let Some(ep) = next.token_endpoint.as_deref() {
+            validate_optional_http_url("token_endpoint", ep)?;
+        }
         if let Some(ep) = next.jwks_endpoint.as_deref() {
             validate_optional_http_url("jwks_endpoint", ep)?;
         }
@@ -223,6 +258,11 @@ impl OidcSsoManager {
 
         let jwks_cfg = {
             let mut cur = self.config.write();
+            match next.client_secret.as_deref() {
+                None => next.client_secret = cur.client_secret.clone(),
+                Some("") => next.client_secret = None,
+                Some(_) => {}
+            }
             match next.hs256_secret.as_deref() {
                 None => next.hs256_secret = cur.hs256_secret.clone(),
                 Some("") => next.hs256_secret = None,
@@ -296,6 +336,23 @@ impl OidcSsoManager {
     /// (HS256 or RS256 via `JwksCache`), checks `iss`/`aud`/`exp`/`nbf`/`nonce`, and extracts
     /// the mapped [`OidcIdentity`].
     pub async fn verify_callback(&self, req: &OidcCallbackReq) -> Result<OidcIdentity, OidcError> {
+        self.verify_response(&req.state, OidcResponse::Token(&req.id_token))
+            .await
+    }
+
+    pub(crate) async fn verify_code(
+        &self,
+        state: &str,
+        code: &str,
+    ) -> Result<OidcIdentity, OidcError> {
+        self.verify_response(state, OidcResponse::Code(code)).await
+    }
+
+    async fn verify_response(
+        &self,
+        state: &str,
+        response: OidcResponse<'_>,
+    ) -> Result<OidcIdentity, OidcError> {
         let (cfg, jwks) = {
             let cfg = self.config.read().clone();
             let jwks = Arc::clone(&self.jwks.read());
@@ -308,14 +365,27 @@ impl OidcSsoManager {
         let now = now_epoch_secs();
         let pending = self
             .pending_states
-            .remove(&req.state)
+            .remove(state)
             .map(|(_, v)| v)
             .ok_or(OidcError::InvalidState)?;
         if now >= pending.expires_at_secs {
             return Err(OidcError::InvalidState);
         }
 
-        let claims = verify_id_token(&req.id_token, &cfg, &jwks, now).await?;
+        // Consume the state before contacting the IdP, including concurrent callbacks.
+        let redeemed;
+        let token = match response {
+            OidcResponse::Token(token) => token,
+            OidcResponse::Code(code) => {
+                redeemed = redeem_code(&cfg, code).await?;
+                redeemed.as_str()
+            }
+        };
+        let now = now_epoch_secs();
+        if now >= pending.expires_at_secs {
+            return Err(OidcError::InvalidState);
+        }
+        let claims = verify_id_token(token, &cfg, &jwks, now).await?;
         validate_oidc_claims(&claims, &cfg, &pending.nonce, now)?;
         extract_identity(&claims, &cfg)
     }
@@ -350,6 +420,50 @@ impl OidcSsoManager {
         let digest = Sha256::digest(&seed);
         format!("{}_{}", prefix, URL_SAFE_NO_PAD.encode(digest))
     }
+}
+
+async fn redeem_code(cfg: &OidcSsoConfig, code: &str) -> Result<String, OidcError> {
+    #[derive(Deserialize)]
+    struct TokenResponse {
+        id_token: String,
+    }
+
+    let endpoint = cfg
+        .token_endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .ok_or(OidcError::ExchangeFailed)?;
+    let mut form = vec![
+        ("grant_type", "authorization_code"),
+        ("code", code),
+        ("redirect_uri", cfg.redirect_uri.as_str()),
+        ("client_id", cfg.client_id.as_str()),
+    ];
+    if let Some(secret) = cfg.client_secret.as_deref().filter(|s| !s.is_empty()) {
+        form.push(("client_secret", secret));
+    }
+    // Never forward a code or client secret to a redirect target.
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|_| OidcError::ExchangeFailed)?;
+    let response = client
+        .post(endpoint)
+        .form(&form)
+        .send()
+        .await
+        .map_err(|_| OidcError::ExchangeFailed)?;
+    if !response.status().is_success() {
+        return Err(OidcError::ExchangeFailed);
+    }
+    let bytes = relayx_common::http::read_bounded_body(response, 256 * 1024)
+        .await
+        .map_err(|_| OidcError::ExchangeFailed)?;
+    serde_json::from_slice::<TokenResponse>(&bytes)
+        .map(|response| response.id_token)
+        .map_err(|_| OidcError::ExchangeFailed)
 }
 
 fn build_jwks_cache(cfg: &OidcSsoConfig) -> Arc<JwksCache> {

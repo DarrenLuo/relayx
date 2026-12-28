@@ -16,10 +16,30 @@ pub mod platform;
 pub mod security;
 pub mod sso;
 
-use axum::http::StatusCode;
+use axum::extract::State;
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::sync::Arc;
+
+/// Verify Basic credentials before the dashboard switches sessions. This also
+/// works when anonymous reads are enabled or the key lacks telemetry access.
+pub(crate) async fn check_api_key(
+    State(state): State<Arc<crate::state::MgmtState>>,
+    headers: HeaderMap,
+) -> StatusCode {
+    let principal = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| value.starts_with("Basic ") || value.starts_with("basic "))
+        .and_then(|value| state.auth.authenticate_header(value));
+    if principal.is_some() {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::UNAUTHORIZED
+    }
+}
 
 /// Standard EMQX v5 pagination query parameters (`?page=1&limit=100`).
 #[derive(Debug, Clone, Deserialize, Default)]

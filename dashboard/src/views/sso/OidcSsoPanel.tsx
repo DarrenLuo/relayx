@@ -20,6 +20,10 @@ export function OidcSsoPanel({ config, loaded, onSaved }: OidcSsoPanelProps) {
   const [enabled, setEnabled] = useState(false);
   const [issuer, setIssuer] = useState('');
   const [clientId, setClientId] = useState('');
+  const [authorizationEndpoint, setAuthorizationEndpoint] = useState('');
+  const [tokenEndpoint, setTokenEndpoint] = useState('');
+  const [clientSecret, setClientSecret] = useState('');
+  const [scopes, setScopes] = useState('');
   const [jwksEndpoint, setJwksEndpoint] = useState('');
   const [redirectUri, setRedirectUri] = useState('');
   const [roleClaim, setRoleClaim] = useState('role');
@@ -31,6 +35,9 @@ export function OidcSsoPanel({ config, loaded, onSaved }: OidcSsoPanelProps) {
     setEnabled(Boolean(config.enabled));
     setIssuer(config.issuer || '');
     setClientId(config.client_id || '');
+    setAuthorizationEndpoint(config.authorization_endpoint ?? '');
+    setTokenEndpoint(config.token_endpoint ?? '');
+    setScopes(config.scopes ?? 'openid profile email');
     setJwksEndpoint(config.jwks_endpoint || '');
     setRedirectUri(config.redirect_uri || '');
     setRoleClaim(config.role_claim || 'role');
@@ -47,12 +54,20 @@ export function OidcSsoPanel({ config, loaded, onSaved }: OidcSsoPanelProps) {
           enabled,
           issuer: issuer.trim(),
           client_id: clientId.trim(),
+          authorization_endpoint: authorizationEndpoint.trim() || null,
+          token_endpoint: tokenEndpoint.trim() || null,
+          client_secret: clientSecret || undefined,
+          scopes: scopes.trim(),
+          allowed_audiences: config.allowed_audiences,
+          state_ttl_secs: config.state_ttl_secs,
+          max_pending_states: config.max_pending_states,
           jwks_endpoint: jwksEndpoint.trim() || null,
           redirect_uri: redirectUri.trim(),
           role_claim: roleClaim.trim() || 'role',
           default_role: defaultRole,
         }),
       });
+      setClientSecret('');
       notify(t.sso.oidcSaved);
       onSaved();
     } catch (err) {
@@ -101,6 +116,19 @@ export function OidcSsoPanel({ config, loaded, onSaved }: OidcSsoPanelProps) {
             placeholder="https://idp.example.com/.well-known/jwks.json"
           />
         </Field>
+        <Field label={t.sso.authorizationEndpoint}>
+          <input className="font-mono" value={authorizationEndpoint} onChange={(e) => setAuthorizationEndpoint(e.target.value)} placeholder="https://idp.example.com/authorize" />
+        </Field>
+        <Field label={t.sso.tokenEndpoint}>
+          <input className="font-mono" value={tokenEndpoint} onChange={(e) => setTokenEndpoint(e.target.value)} placeholder="https://idp.example.com/token" />
+        </Field>
+        <Field label={t.sso.clientSecret}>
+          <input type="password" autoComplete="new-password" value={clientSecret} onChange={(e) => setClientSecret(e.target.value)}
+            placeholder={config.has_client_secret ? t.sso.keepClientSecret : ''} />
+        </Field>
+        <Field label={t.sso.scopes}>
+          <input className="font-mono" value={scopes} onChange={(e) => setScopes(e.target.value)} />
+        </Field>
       </div>
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-[1.5fr_160px_160px_auto] gap-2.5 items-end mb-4">
         <Field label={t.sso.redirectUri}>
@@ -122,7 +150,7 @@ export function OidcSsoPanel({ config, loaded, onSaved }: OidcSsoPanelProps) {
             <option value="administrator">administrator</option>
           </select>
         </Field>
-        <button type="button" disabled={saving} className="btn btn-primary" onClick={save}>
+        <button type="button" disabled={!loaded || saving} className="btn btn-primary" onClick={save}>
           {t.sso.saveOidc}
         </button>
       </div>

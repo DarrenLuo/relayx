@@ -50,6 +50,8 @@ export const zhPhase8: Shape = {
     logFailure: '记录失败日志',
     logFailureDesc: '校验失败时输出结构化告警日志',
     addSchemaCheck: '添加 Schema 校验',
+    inlineSchema: '内联 JSON Schema',
+    messageType: 'Protobuf 消息类型（可选）',
     addSqlCheck: '添加 SQL 断言',
     checkTypeSchema: 'Schema',
     checkTypeSql: 'SQL 断言',

@@ -72,6 +72,13 @@ export interface SsoConfigView {
   enabled: boolean;
   issuer?: string;
   client_id?: string;
+  authorization_endpoint?: string | null;
+  token_endpoint?: string | null;
+  has_client_secret?: boolean;
+  scopes?: string;
+  allowed_audiences?: string[];
+  state_ttl_secs?: number;
+  max_pending_states?: number;
   jwks_endpoint?: string | null;
   redirect_uri?: string;
   role_claim?: string;

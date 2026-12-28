@@ -52,7 +52,7 @@ export const enMessaging = {
     invalidJsonArray: 'Invalid JSON array',
     published: 'Message published',
     publishFailed: 'Publish failed',
-    bulkPublished: 'Batch published: {n} messages',
+    bulkPublished: '{n} published, {failed} failed',
     bulkFailed: 'Bulk publish failed',
     preview: 'Live formatted preview',
     response: 'Broker response',
@@ -61,6 +61,7 @@ export const enMessaging = {
     batchResponse: 'Batch response',
   },
   wsClient: {
+    subscriptionRejected: 'The broker rejected the subscription.',
     title: 'WebSocket MQTT 5.0 client',
     subtitle: 'Connect directly to the broker WebSocket listener via MQTT.js to subscribe, publish, and inspect live packets',
     connection: 'Connection',

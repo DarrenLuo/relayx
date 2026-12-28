@@ -41,7 +41,7 @@ export type ValidationFailureAction = 'drop' | 'disconnect' | 'ignore';
 export interface ValidationCheckItem {
   type?: 'schema' | 'sql' | 'inline_json_schema';
   schema_name?: string;
-  schema?: string;
+  schema?: string | boolean | Record<string, unknown>;
   message_type?: string | null;
   expression?: string;
   sql?: string;
@@ -91,7 +91,9 @@ export type TransformOpType =
   | 'encode_json';
 
 export interface TransformOpSpec {
-  op: TransformOpType;
+  op: string;
+  /** Unparsed set_field input while editing. Excluded from the serialized operation. */
+  valueDraft?: string;
   schema?: string;
   path?: string;
   value?: unknown;

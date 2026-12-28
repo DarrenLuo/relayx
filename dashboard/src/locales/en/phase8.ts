@@ -46,6 +46,8 @@ export const enPhase8 = {
     logFailure: 'Log failures',
     logFailureDesc: 'Emit structured broker warning logs when validation fails',
     addSchemaCheck: 'Add schema check',
+    inlineSchema: 'Inline JSON Schema',
+    messageType: 'Protobuf message type (optional)',
     addSqlCheck: 'Add SQL check',
     checkTypeSchema: 'Schema',
     checkTypeSql: 'SQL predicate',

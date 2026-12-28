@@ -1,6 +1,6 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { Building2, Eye, EyeOff, KeyRound, Lock, ShieldCheck } from 'lucide-react';
-import { api, setBasicAuth, setDevGuest, setJwtAuth } from '../lib/api';
+import { api, clearAuth, signInWithApiKey, setDevGuest, setJwtAuth } from '../lib/api';
 import { useI18n } from '../lib/i18n';
 import type { NodeStatus } from '../types/api';
 import { SegmentedControl, type SegmentOption } from '../components/SegmentedControl';
@@ -32,6 +32,20 @@ export function LoginView({ status, theme, onChangeTheme, onAuthenticated }: Log
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const readError = () => {
+      const [route, query] = window.location.hash.split('?');
+      if (route !== '#login') return;
+      const message = new URLSearchParams(query).get('sso_error');
+      if (message === null) return;
+      window.history.replaceState(null, '', '#login');
+      setError(message.slice(0, 300) || 'Single sign-on failed.');
+    };
+    readError();
+    window.addEventListener('hashchange', readError);
+    return () => window.removeEventListener('hashchange', readError);
+  }, []);
 
   const activeMode: LoginMode = mode === 'ldap' && !status?.ldap_sso_enabled ? 'jwt' : mode;
   const tabOptions: SegmentOption<LoginMode>[] = [
@@ -68,16 +82,23 @@ export function LoginView({ status, theme, onChangeTheme, onAuthenticated }: Log
     }
   };
 
-  const submitApiKey = (e: FormEvent) => {
+  const submitApiKey = async (e: FormEvent) => {
     e.preventDefault();
     setError(null);
     if (!appId.trim() || !secretKey.trim()) {
       setError('Enter both App ID and Secret key.');
       return;
     }
-    setBasicAuth(appId.trim(), secretKey.trim());
-    notify(`Using API key ${appId.trim()}`);
-    onAuthenticated();
+    setBusy(true);
+    try {
+      await signInWithApiKey(appId.trim(), secretKey.trim());
+      notify(`Using API key ${appId.trim()}`);
+      onAuthenticated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'API key sign-in failed.');
+    } finally {
+      setBusy(false);
+    }
   };
 
   const startOidcSso = async () => {
@@ -115,6 +136,7 @@ export function LoginView({ status, theme, onChangeTheme, onAuthenticated }: Log
   };
 
   const enterDevMode = () => {
+    clearAuth();
     setDevGuest(true);
     notify('Continuing in unauthenticated dev mode');
     onAuthenticated();
@@ -205,7 +227,7 @@ export function LoginView({ status, theme, onChangeTheme, onAuthenticated }: Log
                   </button>
                 </div>
               </Field>
-              <button type="submit" className="btn btn-primary w-full py-2">
+              <button type="submit" disabled={busy} className="btn btn-primary w-full py-2">
                 <KeyRound className="w-4 h-4" />
                 <span>{t.login.continueApiKey}</span>
               </button>
@@ -270,7 +292,7 @@ export function LoginView({ status, theme, onChangeTheme, onAuthenticated }: Log
             {status?.auth_enforced === false ? (
               <>
                 <span className="t-sm text-ink-2">{t.login.authDisabled}</span>
-                <button type="button" className="btn btn-subtle" onClick={enterDevMode}>
+                <button type="button" disabled={busy} className="btn btn-subtle" onClick={enterDevMode}>
                   {t.login.continueDev}
                 </button>
               </>

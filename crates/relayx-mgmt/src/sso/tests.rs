@@ -8,6 +8,53 @@ fn sign_test_hs256(claims: &serde_json::Value, secret: &str) -> String {
     sign_hs256(claims, secret.as_bytes()).expect("sign test HS256 JWT")
 }
 
+#[test]
+fn exchange_codes_expire_and_are_isolated_by_router() {
+    let store = SsoExchangeStore::default();
+    let code = store
+        .issue(
+            "jwt".into(),
+            "user".into(),
+            "viewer".into(),
+            "saml",
+            "sub".into(),
+        )
+        .unwrap();
+    assert!(SsoExchangeStore::default().consume(&code).is_none());
+    store.0.lock().get_mut(&code).unwrap().expires_at = Instant::now();
+    assert!(store.consume(&code).is_none());
+    assert!(store.0.lock().is_empty());
+}
+
+#[test]
+fn oidc_client_secret_redaction_and_rotation() {
+    let cfg = OidcSsoConfig {
+        client_secret: Some("private-client-key".into()),
+        hs256_secret: Some("private-hmac-key".into()),
+        ..Default::default()
+    };
+    assert!(!format!("{cfg:?}").contains("private-"));
+    let mgr = OidcSsoManager::new(cfg);
+    assert!(
+        mgr.update_config(Default::default())
+            .unwrap()
+            .has_client_secret
+    );
+    let view = mgr
+        .update_config(OidcSsoConfig {
+            client_secret: Some(String::new()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!view.has_client_secret);
+    assert!(mgr
+        .update_config(OidcSsoConfig {
+            token_endpoint: Some("file:///token".into()),
+            ..Default::default()
+        })
+        .is_err());
+}
+
 #[tokio::test]
 async fn test_oidc_hs256_login_callback_role_mapping_and_replay_protection() {
     let secret = "oidc-unit-test-secret";

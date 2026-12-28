@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { X } from 'lucide-react';
-import { api, getAuthState, setBasicAuth, setJwtAuth } from '../lib/api';
+import { api, getAuthState, signInWithApiKey, setJwtAuth } from '../lib/api';
 import { useI18n } from '../lib/i18n';
 import { SegmentedControl } from './SegmentedControl';
 import { Field } from './UiPrimitives';
@@ -19,7 +19,9 @@ export function AuthDialog({ open, onClose, onAuthChanged, onSignOut }: AuthDial
   const notify = useToast();
   const [mode, setMode] = useState<'jwt' | 'basic'>('jwt');
   const [username, setUsername] = useState('admin');
-  const [password, setPassword] = useState('public');
+  const [password, setPassword] = useState('');
+  const [busy, setBusy] = useState(false);
+  const request = useRef<AbortController | null>(null);
   const [appId, setAppId] = useState('');
   const [secretKey, setSecretKey] = useState('');
 
@@ -29,35 +31,43 @@ export function AuthDialog({ open, onClose, onAuthChanged, onSignOut }: AuthDial
     if (open) {
       setMode(getAuthState().mode === 'basic' ? 'basic' : 'jwt');
       if (!dlg.open) dlg.showModal();
-    } else if (dlg.open) {
+    } else {
+      setPassword('');
+      setSecretKey('');
+      setBusy(false);
       dlg.close();
     }
+    return () => request.current?.abort();
   }, [open]);
 
-  const onSubmit = async () => {
-    if (mode === 'jwt') {
-      try {
+  const onSubmit = async (event: FormEvent) => {
+    event.preventDefault();
+    if (busy) return;
+    setBusy(true);
+    const ctrl = new AbortController();
+    request.current = ctrl;
+    try {
+      if (mode === 'jwt') {
         const res = await api<{ token: string; username?: string; role?: string }>('/api/v5/login', {
           method: 'POST',
+          signal: ctrl.signal,
           silentAuth: true,
           body: JSON.stringify({ username: username.trim(), password }),
         });
         setJwtAuth(res.token, res.username || username.trim(), res.role);
         notify(`Authenticated as ${res.username || username.trim()}`);
-        onAuthChanged();
-        onClose();
-      } catch (err) {
-        notify(err instanceof Error ? err.message : 'Login failed', 'error');
+      } else {
+        await signInWithApiKey(appId.trim(), secretKey.trim(), ctrl.signal);
+        notify(`Using API key ${appId.trim()}`);
       }
-    } else {
-      if (!appId.trim() || !secretKey.trim()) {
-        notify('Enter both App ID and Secret key', 'error');
-        return;
-      }
-      setBasicAuth(appId.trim(), secretKey.trim());
-      notify(`Using API key ${appId.trim()}`);
+      setPassword('');
+      setSecretKey('');
       onAuthChanged();
       onClose();
+    } catch (err) {
+      if (!ctrl.signal.aborted) notify(err instanceof Error ? err.message : 'Login failed', 'error');
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -80,7 +90,7 @@ export function AuthDialog({ open, onClose, onAuthChanged, onSignOut }: AuthDial
       }}
     >
       {open ? (
-        <div>
+        <form onSubmit={onSubmit} aria-busy={busy}>
           <div className="flex items-center justify-between px-5 py-4 border-b border-line">
             <h2 id="auth-dialog-heading" className="t-heading font-semibold text-ink-1">
               {t.dialogs.authTitle}
@@ -139,11 +149,11 @@ export function AuthDialog({ open, onClose, onAuthChanged, onSignOut }: AuthDial
             <button type="button" className="btn" onClick={onClose}>
               {t.common.cancel}
             </button>
-            <button type="button" className="btn btn-primary" onClick={onSubmit}>
-              {mode === 'jwt' ? t.login.signIn : t.dialogs.authUseApiKey}
+            <button type="submit" className="btn btn-primary" disabled={busy}>
+              {busy ? t.login.signingIn : mode === 'jwt' ? t.login.signIn : t.dialogs.authUseApiKey}
             </button>
           </div>
-        </div>
+        </form>
       ) : null}
     </dialog>
   );

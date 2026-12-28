@@ -56,7 +56,7 @@ export const zhMessaging: Shape = {
     invalidJsonArray: '无效的 JSON 数组',
     published: '消息发布成功',
     publishFailed: '消息发布失败',
-    bulkPublished: '批量发布成功: 共 {n} 条消息',
+    bulkPublished: '发布成功 {n} 条，失败 {failed} 条',
     bulkFailed: '批量发布失败',
     preview: '实时格式化预览',
     response: '节点响应结果',
@@ -65,6 +65,7 @@ export const zhMessaging: Shape = {
     batchResponse: '批量响应结果',
   },
   wsClient: {
+    subscriptionRejected: '服务器拒绝了订阅。',
     title: 'WebSocket MQTT 5.0 调试台',
     subtitle: '基于官方 MQTT.js 直连 Broker WebSocket 端口，实时测试订阅、发布与报文检视',
     connection: '连接参数',
