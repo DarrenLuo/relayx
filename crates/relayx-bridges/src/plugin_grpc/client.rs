@@ -71,6 +71,12 @@ impl GrpcPluginClient {
         *self.channel.write().await = None;
     }
 
+    fn unary_request<T>(&self, body: T) -> tonic::Request<T> {
+        let mut req = tonic::Request::new(body);
+        req.set_timeout(Duration::from_millis(self.spec.timeout_ms.max(250)));
+        req
+    }
+
     async fn channel(&self) -> Result<Channel, BridgeError> {
         if let Some(ch) = self.channel.read().await.as_ref() {
             return Ok(ch.clone());
@@ -78,8 +84,7 @@ impl GrpcPluginClient {
         let timeout = Duration::from_millis(self.spec.timeout_ms.max(250));
         let mut ep = Endpoint::from_shared(self.normalized_endpoint.clone())
             .map_err(|e| BridgeError::Config(format!("invalid gRPC plugin endpoint: {e}")))?
-            .connect_timeout(timeout)
-            .timeout(timeout);
+            .connect_timeout(timeout);
         if self.normalized_endpoint.starts_with("https://") {
             let mut tls = ClientTlsConfig::new().with_webpki_roots();
             if let Some(ref pem) = self.spec.tls_ca_pem {
@@ -113,7 +118,7 @@ impl GrpcPluginClient {
         let codec = ProstCodec::<DescribeRequest, DescribeResponse>::default();
         let path = PathAndQuery::from_static(GRPC_PATH_DESCRIBE);
         let resp = grpc
-            .unary(tonic::Request::new(DescribeRequest {}), path, codec)
+            .unary(self.unary_request(DescribeRequest {}), path, codec)
             .await
             .map_err(|s| BridgeError::Protocol(format!("plugin Describe RPC failed: {s}")))?;
         Ok(resp.into_inner())
@@ -138,7 +143,7 @@ impl GrpcPluginClient {
             config_json: serde_json::to_string(config_json).unwrap_or_else(|_| "{}".into()),
         };
         let resp = grpc
-            .unary(tonic::Request::new(req), path, codec)
+            .unary(self.unary_request(req), path, codec)
             .await
             .map_err(|s| BridgeError::Protocol(format!("plugin Probe RPC failed: {s}")))?
             .into_inner();
@@ -175,7 +180,7 @@ impl GrpcPluginClient {
         let codec = ProstCodec::<SendBatchRequest, SendBatchResponse>::default();
         let path = PathAndQuery::from_static(GRPC_PATH_SEND_BATCH);
         let resp = grpc
-            .unary(tonic::Request::new(req), path, codec)
+            .unary(self.unary_request(req), path, codec)
             .await
             .map_err(|s| BridgeError::Protocol(format!("plugin SendBatch RPC failed: {s}")))?
             .into_inner();
@@ -237,7 +242,7 @@ impl GrpcPluginClient {
         let codec = ProstCodec::<AuthenticateRequest, AuthenticateResponse>::default();
         let path = PathAndQuery::from_static(GRPC_PATH_AUTHENTICATE);
         let resp = grpc
-            .unary(tonic::Request::new(wire), path, codec)
+            .unary(self.unary_request(wire), path, codec)
             .await
             .map_err(|s| BridgeError::Protocol(format!("plugin Authenticate RPC failed: {s}")))?
             .into_inner();
@@ -271,7 +276,7 @@ impl GrpcPluginClient {
         let codec = ProstCodec::<AuthorizeRequest, AuthorizeResponse>::default();
         let path = PathAndQuery::from_static(GRPC_PATH_AUTHORIZE);
         let resp = grpc
-            .unary(tonic::Request::new(wire), path, codec)
+            .unary(self.unary_request(wire), path, codec)
             .await
             .map_err(|s| BridgeError::Protocol(format!("plugin Authorize RPC failed: {s}")))?
             .into_inner();

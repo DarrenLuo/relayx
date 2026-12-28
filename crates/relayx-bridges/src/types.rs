@@ -205,13 +205,17 @@ pub struct BridgeMessage {
 }
 
 impl BridgeMessage {
+    pub(crate) fn next_id(ts: u64) -> String {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        format!("{ts}-{seq}")
+    }
+
     /// Construct a new [`BridgeMessage`] with an auto-generated ID and current timestamp.
     pub fn new(topic: impl Into<String>, payload: impl Into<Vec<u8>>) -> Self {
         let ts = now_ms();
-        static SEQ: AtomicU64 = AtomicU64::new(1);
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         Self {
-            id: format!("{}-{}", ts, seq),
+            id: Self::next_id(ts),
             topic: topic.into(),
             payload: payload.into(),
             qos: 0,
@@ -265,6 +269,19 @@ impl BridgeMessage {
 
 /// Callback invoked by ingress [`Source`] bridges to inject messages into the local broker.
 pub type IngressCallback = Arc<dyn Fn(BridgeMessage) + Send + Sync>;
+
+/// A synchronous callback returning normally is the ingress handoff boundary.
+pub(crate) fn handoff(
+    cb: &IngressCallback,
+    msg: BridgeMessage,
+    shutdown: &watch::Receiver<bool>,
+) -> Result<(), BridgeError> {
+    if *shutdown.borrow() || shutdown.has_changed().is_err() {
+        return Err(BridgeError::Stopped);
+    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb(msg)))
+        .map_err(|_| BridgeError::Protocol("ingress callback panicked".into()))
+}
 
 /// Base connector lifecycle & health probe trait.
 #[async_trait]

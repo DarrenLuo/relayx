@@ -26,10 +26,11 @@ use crate::types::{
 };
 use crate::webhook::WebhookSink;
 use dashmap::DashMap;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use relayx_proto::topic_matches;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 struct ManagedBridge {
@@ -38,12 +39,107 @@ struct ManagedBridge {
     breaker: Arc<CircuitBreaker>,
     metrics: Arc<BridgeMetrics>,
     health: Arc<RwLock<BridgeHealth>>,
-    stop_tx: RwLock<Option<watch::Sender<bool>>>,
+    admitting: RwLock<bool>,
+    stop_tx: watch::Sender<bool>,
+    done: Mutex<std::sync::mpsc::Receiver<()>>,
     mqtt_bridge: Option<Arc<MqttBridge>>,
     is_source_only: bool,
 }
 
+const STOP_GRACE: Duration = Duration::from_secs(5);
+
+// CRUD is synchronous, including on current-thread runtimes. Run the workers
+// independently so waiting for an exit never blocks the executor needed to exit.
+fn worker_runtime() -> Result<&'static tokio::runtime::Runtime, BridgeError> {
+    static RUNTIME: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
+    RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("relayx-bridge")
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(|e| BridgeError::Connection(e.clone()))
+}
+
 impl ManagedBridge {
+    fn wait_stopped(&self, grace: Duration) -> Result<(), BridgeError> {
+        match self.done.lock().recv_timeout(grace) {
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(BridgeError::Timeout),
+            _ => {
+                *self.health.write() = BridgeHealth::Stopped;
+                Ok(())
+            }
+        }
+    }
+
+    fn install_mqtt_callback(&self, cb: &IngressCallback) {
+        if let Some(mqtt) = &self.mqtt_bridge {
+            let cb = cb.clone();
+            let metrics = self.metrics.clone();
+            mqtt.set_ingress_callback(Arc::new(move |msg| {
+                cb(msg);
+                metrics.received.fetch_add(1, Ordering::Relaxed);
+            }));
+        }
+    }
+
+    fn worker(
+        &self,
+        built: BuiltBridge,
+        mut callbacks: watch::Receiver<Option<IngressCallback>>,
+        mut stop: watch::Receiver<bool>,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let buffer = self.buffer.clone();
+        let breaker = self.breaker.clone();
+        let metrics = self.metrics.clone();
+        let health = self.health.clone();
+        let config = self.spec.buffer.clone();
+        async move {
+            if *stop.borrow() {
+                return;
+            }
+            match built {
+                BuiltBridge::Sink {
+                    sink, aggregator, ..
+                } => {
+                    let timer = aggregator.map(|agg| agg.spawn_flush_timer(stop.clone()));
+                    run_sink_worker(sink, buffer, breaker, metrics, health, config, stop).await;
+                    if let Some(timer) = timer {
+                        let _ = timer.await;
+                    }
+                }
+                BuiltBridge::Source(source) => {
+                    tokio::select! {
+                        biased;
+                        _ = stop.changed() => return,
+                        ready = callbacks.wait_for(Option::is_some) => if ready.is_err() { return; },
+                    }
+                    if *stop.borrow() {
+                        return;
+                    }
+                    let forward: IngressCallback = Arc::new(move |msg| {
+                        // This slot only transitions from None to Some or Some to Some.
+                        let cb = callbacks.borrow().clone().expect("ready ingress callback");
+                        cb(msg);
+                        metrics.received.fetch_add(1, Ordering::Relaxed);
+                    });
+                    *health.write() = BridgeHealth::Connected;
+                    let result = source.start_ingress(forward, stop).await;
+                    *health.write() = match result {
+                        Ok(()) => BridgeHealth::Stopped,
+                        Err(e) => BridgeHealth::Disconnected {
+                            reason: e.to_string(),
+                        },
+                    };
+                }
+            }
+        }
+    }
+
     fn view(&self) -> BridgeView {
         let health = self.health.read().clone();
         BridgeView {
@@ -64,7 +160,8 @@ impl ManagedBridge {
 pub struct BridgeManager {
     bridges: DashMap<String, Arc<ManagedBridge>>,
     active_count: AtomicUsize,
-    ingress_cb: Arc<RwLock<Option<IngressCallback>>>,
+    ingress_cb: watch::Sender<Option<IngressCallback>>,
+    lifecycle: Mutex<()>,
     resources: Arc<ResourceRegistry>,
     plugins: Arc<ConnectorPluginRegistry>,
 }
@@ -74,7 +171,8 @@ impl Default for BridgeManager {
         Self {
             bridges: DashMap::new(),
             active_count: AtomicUsize::new(0),
-            ingress_cb: Arc::new(RwLock::new(None)),
+            ingress_cb: watch::channel(None).0,
+            lifecycle: Mutex::new(()),
             resources: Arc::new(ResourceRegistry::new()),
             plugins: Arc::new(ConnectorPluginRegistry::new()),
         }
@@ -88,7 +186,8 @@ impl BridgeManager {
         Arc::new_cyclic(|weak| Self {
             bridges: DashMap::new(),
             active_count: AtomicUsize::new(0),
-            ingress_cb: Arc::new(RwLock::new(None)),
+            ingress_cb: watch::channel(None).0,
+            lifecycle: Mutex::new(()),
             resources: Arc::new(ResourceRegistry::with_weak_bridge_manager(weak.clone())),
             plugins: Arc::new(ConnectorPluginRegistry::new()),
         })
@@ -110,164 +209,138 @@ impl BridgeManager {
         self.active_count.load(Ordering::Acquire) > 0
     }
 
-    /// Register callback invoked when ingress bridges (MQTT bridge, Kafka consumer source) receive messages.
+    /// Register or replace the synchronous handoff. A watch receiver also sees a
+    /// callback installed before its worker was spawned.
     pub fn set_ingress_callback(&self, cb: IngressCallback) {
-        *self.ingress_cb.write() = Some(Arc::clone(&cb));
+        let _lifecycle = self.lifecycle.lock();
+        self.ingress_cb.send_replace(Some(cb.clone()));
         for entry in self.bridges.iter() {
-            if let Some(mqtt) = &entry.value().mqtt_bridge {
-                let metrics = Arc::clone(&entry.value().metrics);
-                let cb_c = Arc::clone(&cb);
-                mqtt.set_ingress_callback(Arc::new(move |msg| {
-                    metrics.received.fetch_add(1, Ordering::Relaxed);
-                    cb_c(msg);
-                }));
-            }
+            entry.install_mqtt_callback(&cb);
         }
     }
 
-    /// Create or update a Data Bridge by `spec.id` and automatically start its worker if enabled.
-    pub fn create_or_update(&self, spec: BridgeSpec) -> Result<BridgeView, BridgeError> {
+    /// Create or update a Data Bridge by ID. No worker or admission path may
+    /// access the old queue once it is transferred to the replacement.
+    pub fn create_or_update(&self, mut spec: BridgeSpec) -> Result<BridgeView, BridgeError> {
         if spec.id.trim().is_empty() {
             return Err(BridgeError::Config("bridge id cannot be empty".into()));
         }
-
+        let _lifecycle = self.lifecycle.lock();
         let built = build_bridge(&spec, &self.plugins)?;
-        let buffer = Arc::new(HybridBuffer::new(spec.buffer.clone())?);
-        let breaker = Arc::new(CircuitBreaker::new(spec.circuit_breaker.clone()));
-        let metrics = Arc::new(BridgeMetrics::default());
-        let health = Arc::new(RwLock::new(if spec.enable {
-            BridgeHealth::Connecting
+        let runtime = if spec.enable && tokio::runtime::Handle::try_current().is_ok() {
+            Some(worker_runtime()?)
         } else {
-            BridgeHealth::Stopped
-        }));
-
-        let (stop_tx, mqtt_bridge, is_source_only) =
-            self.start_bridge_task(&spec, built, &buffer, &breaker, &metrics, &health);
-
-        let enabled = spec.enable;
-        let id = spec.id.clone();
+            None
+        };
+        if let Some(dir) = &mut spec.buffer.disk_dir {
+            std::fs::create_dir_all(&*dir)?;
+            *dir = std::fs::canonicalize(&*dir)?;
+            if self
+                .bridges
+                .iter()
+                .any(|b| b.key() != &spec.id && b.buffer.disk_dir() == Some(dir.as_path()))
+            {
+                return Err(BridgeError::Config(
+                    "disk_dir is already assigned to another bridge".into(),
+                ));
+            }
+        }
+        let old = self.bridges.get(&spec.id).map(|b| Arc::clone(b.value()));
+        let buffer = self.prepare_buffer(old.as_deref(), &spec)?;
+        let (mqtt_bridge, is_source_only) = match &built {
+            BuiltBridge::Sink { mqtt, .. } => (mqtt.clone(), false),
+            BuiltBridge::Source(_) => (None, true),
+        };
+        let metrics = Arc::new(BridgeMetrics::default());
+        metrics
+            .buffered
+            .store(buffer.len() as u64, Ordering::Relaxed);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
         let managed = Arc::new(ManagedBridge {
+            admitting: RwLock::new(spec.enable && !is_source_only),
+            breaker: Arc::new(CircuitBreaker::new(spec.circuit_breaker.clone())),
+            health: Arc::new(RwLock::new(if spec.enable {
+                BridgeHealth::Connecting
+            } else {
+                BridgeHealth::Stopped
+            })),
             spec,
-            buffer,
-            breaker,
+            buffer: Arc::new(buffer),
             metrics,
-            health,
-            stop_tx: RwLock::new(stop_tx),
+            stop_tx,
+            done: Mutex::new(done_rx),
             mqtt_bridge,
             is_source_only,
         });
-
-        let view = managed.view();
-        if let Some(old) = self.bridges.insert(id, managed) {
-            if let Some(tx) = old.stop_tx.write().take() {
-                let _ = tx.send(true);
-            }
-            match (old.spec.enable, enabled) {
-                (true, false) => {
-                    self.active_count.fetch_sub(1, Ordering::Release);
-                }
-                (false, true) => {
-                    self.active_count.fetch_add(1, Ordering::Release);
-                }
-                _ => {}
-            }
-        } else if enabled {
+        if let Some(cb) = self.ingress_cb.borrow().as_ref() {
+            managed.install_mqtt_callback(cb);
+        }
+        self.bridges
+            .insert(managed.spec.id.clone(), managed.clone());
+        if *managed.admitting.read() {
             self.active_count.fetch_add(1, Ordering::Release);
         }
-
-        Ok(view)
+        if let Some(runtime) = runtime {
+            let task = managed.worker(built, self.ingress_cb.subscribe(), stop_rx);
+            runtime.spawn(async move {
+                task.await;
+                drop(done_tx);
+            });
+        }
+        Ok(managed.view())
     }
 
-    fn start_bridge_task(
+    fn prepare_buffer(
         &self,
+        old: Option<&ManagedBridge>,
         spec: &BridgeSpec,
-        built: BuiltBridge,
-        buffer: &Arc<HybridBuffer>,
-        breaker: &Arc<CircuitBreaker>,
-        metrics: &Arc<BridgeMetrics>,
-        health: &Arc<RwLock<BridgeHealth>>,
-    ) -> (Option<watch::Sender<bool>>, Option<Arc<MqttBridge>>, bool) {
-        match built {
-            BuiltBridge::Sink {
-                sink,
-                mqtt,
-                aggregator,
-            } => {
-                if let (Some(mqtt_ref), Some(cb)) = (&mqtt, self.ingress_cb.read().clone()) {
-                    let metrics_c = Arc::clone(metrics);
-                    mqtt_ref.set_ingress_callback(Arc::new(move |msg| {
-                        metrics_c.received.fetch_add(1, Ordering::Relaxed);
-                        cb(msg);
-                    }));
-                }
-                let stop_tx = if spec.enable {
-                    tokio::runtime::Handle::try_current().ok().map(|handle| {
-                        let (tx, rx) = watch::channel(false);
-                        if let Some(agg) = aggregator {
-                            drop(agg.spawn_flush_timer(rx.clone()));
-                        }
-                        handle.spawn(run_sink_worker(
-                            sink,
-                            Arc::clone(buffer),
-                            Arc::clone(breaker),
-                            Arc::clone(metrics),
-                            Arc::clone(health),
-                            spec.buffer.clone(),
-                            rx,
-                        ));
-                        tx
-                    })
-                } else {
-                    None
-                };
-                (stop_tx, mqtt, false)
+    ) -> Result<HybridBuffer, BridgeError> {
+        let Some(old) = old else {
+            return HybridBuffer::new(spec.buffer.clone());
+        };
+        // Validate a distinct destination before disturbing the running worker.
+        let different = old.buffer.disk_dir() != spec.buffer.disk_dir.as_deref();
+        let prepared = different
+            .then(|| HybridBuffer::new(spec.buffer.clone()))
+            .transpose()?;
+        {
+            let mut admitting = old.admitting.write();
+            let bytes = old.buffer.disk_bytes();
+            if bytes > 0 && (different || bytes > spec.buffer.max_disk_bytes) {
+                return Err(BridgeError::Config(
+                    "drain spill backlog before moving or shrinking disk storage".into(),
+                ));
             }
-            BuiltBridge::Source(source) => {
-                let stop_tx = if spec.enable {
-                    tokio::runtime::Handle::try_current().ok().map(|handle| {
-                        let (tx, rx) = watch::channel(false);
-                        let metrics_c = Arc::clone(metrics);
-                        let health_c = Arc::clone(health);
-                        let cb_slot = Arc::clone(&self.ingress_cb);
-                        let forward_cb: IngressCallback = Arc::new(move |msg| {
-                            metrics_c.received.fetch_add(1, Ordering::Relaxed);
-                            if let Some(cb) = cb_slot.read().clone() {
-                                cb(msg);
-                            }
-                        });
-                        handle.spawn(async move {
-                            *health_c.write() = BridgeHealth::Connected;
-                            let res = source.start_ingress(forward_cb, rx).await;
-                            *health_c.write() = match res {
-                                Ok(()) => BridgeHealth::Stopped,
-                                Err(e) => BridgeHealth::Disconnected {
-                                    reason: e.to_string(),
-                                },
-                            };
-                        });
-                        tx
-                    })
-                } else {
-                    None
-                };
-                (stop_tx, None, true)
-            }
+            self.pause(old, &mut admitting);
         }
+        old.wait_stopped(STOP_GRACE)?;
+        HybridBuffer::replace(&old.buffer, spec.buffer.clone(), prepared)
     }
 
-    /// Delete a bridge by `id`, stopping its background task if running.
-    pub fn delete(&self, id: &str) -> bool {
-        if let Some((_, old)) = self.bridges.remove(id) {
-            if let Some(tx) = old.stop_tx.write().take() {
-                let _ = tx.send(true);
-            }
-            if old.spec.enable {
-                self.active_count.fetch_sub(1, Ordering::Release);
-            }
-            true
-        } else {
-            false
+    fn pause(&self, bridge: &ManagedBridge, admitting: &mut bool) {
+        if std::mem::take(admitting) {
+            self.active_count.fetch_sub(1, Ordering::Release);
         }
+        bridge.stop_tx.send_replace(true);
+    }
+
+    /// Stop admission and wait for the worker to release its queue before deletion.
+    pub fn delete(&self, id: &str) -> bool {
+        let _lifecycle = self.lifecycle.lock();
+        let Some(old) = self.bridges.get(id).map(|b| Arc::clone(b.value())) else {
+            return false;
+        };
+        self.pause(&old, &mut old.admitting.write());
+        if old.wait_stopped(STOP_GRACE).is_err() {
+            tracing::warn!(
+                id,
+                "bridge is still stopping; retaining ownership of spill directory"
+            );
+            return false;
+        }
+        self.bridges.remove(id);
+        true
     }
 
     /// Return the current runtime view for bridge `id`, if registered.
@@ -309,8 +382,7 @@ impl BridgeManager {
         if !bridge.spec.enable {
             return Err(BridgeError::Stopped);
         }
-        enqueue_into_bridge(&bridge, msg);
-        Ok(())
+        enqueue_into_bridge(&bridge, msg)
     }
 
     /// Topic-matched local publish dispatch into all enabled egress bridges matching `msg.topic`.
@@ -329,34 +401,52 @@ impl BridgeManager {
                 .iter()
                 .any(|f| topic_matches(&msg.topic, f))
             {
-                enqueue_into_bridge(bridge, msg.clone());
+                let _ = enqueue_into_bridge(bridge, msg.clone());
             }
         }
     }
 
     /// Gracefully stop all running bridge worker tasks and mark their health stopped.
     pub fn shutdown_all(&self) {
-        for entry in self.bridges.iter() {
-            if let Some(tx) = entry.value().stop_tx.write().take() {
-                let _ = tx.send(true);
+        let _lifecycle = self.lifecycle.lock();
+        let all: Vec<_> = self.bridges.iter().map(|e| e.value().clone()).collect();
+        for bridge in &all {
+            self.pause(bridge, &mut bridge.admitting.write());
+        }
+        self.active_count.store(0, Ordering::Release);
+        let start = Instant::now();
+        for bridge in all {
+            if bridge
+                .wait_stopped(STOP_GRACE.saturating_sub(start.elapsed()))
+                .is_err()
+            {
+                tracing::warn!(id = %bridge.spec.id, "bridge shutdown grace elapsed");
             }
-            *entry.value().health.write() = BridgeHealth::Stopped;
         }
     }
 }
 
-fn enqueue_into_bridge(bridge: &ManagedBridge, msg: BridgeMessage) {
+fn enqueue_into_bridge(bridge: &ManagedBridge, msg: BridgeMessage) -> Result<(), BridgeError> {
+    let admitting = bridge.admitting.read();
+    if !*admitting {
+        return Err(BridgeError::Stopped);
+    }
     bridge.metrics.matched.fetch_add(1, Ordering::Relaxed);
-    match bridge.buffer.push(msg) {
-        PushResult::QueuedMemory | PushResult::SpilledToDisk => {}
-        PushResult::DroppedOldest | PushResult::DroppedNewest => {
-            bridge.metrics.dropped.fetch_add(1, Ordering::Relaxed);
-        }
+    let result = bridge.buffer.try_push(msg);
+    if !matches!(
+        result,
+        Ok(PushResult::QueuedMemory | PushResult::SpilledToDisk)
+    ) {
+        bridge.metrics.dropped.fetch_add(1, Ordering::Relaxed);
     }
     bridge
         .metrics
         .buffered
         .store(bridge.buffer.len() as u64, Ordering::Relaxed);
+    match result? {
+        PushResult::DroppedNewest => Err(BridgeError::BufferFull),
+        _ => Ok(()),
+    }
 }
 
 enum BuiltBridge {

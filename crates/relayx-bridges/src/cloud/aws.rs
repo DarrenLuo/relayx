@@ -11,9 +11,34 @@ use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use std::collections::HashSet;
 use std::fmt;
+use std::time::Duration;
 
-const MAX_AWS_RESP_BYTES: usize = 256 * 1024;
+// BatchWriteItem can return the full request as UnprocessedItems.
+const MAX_AWS_RESP_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PARTIAL_RETRIES: u32 = 3;
+
+async fn retry_partial(operation: &str, attempt: u32, count: usize) -> Result<(), BridgeError> {
+    if attempt >= MAX_PARTIAL_RETRIES {
+        return Err(BridgeError::Protocol(format!(
+            "{operation} still has {count} failed record(s) after {attempt} retries"
+        )));
+    }
+    tokio::time::sleep(Duration::from_millis(50 << attempt)).await;
+    Ok(())
+}
+
+fn parse_response(bytes: &[u8], target: &str) -> Result<Value, BridgeError> {
+    let response: Value = serde_json::from_slice(bytes)
+        .map_err(|e| BridgeError::Protocol(format!("{target} invalid JSON response: {e}")))?;
+    if !response.is_object() {
+        return Err(BridgeError::Protocol(format!(
+            "{target} expected a JSON object"
+        )));
+    }
+    Ok(response)
+}
 const KINESIS_MAX_BATCH: usize = 500;
 const DYNAMO_MAX_BATCH: usize = 25;
 
@@ -85,6 +110,8 @@ pub struct KinesisSink {
     name: String,
     endpoint: String,
     config: KinesisSinkConfig,
+    // Preserve completed positions if the worker retries an exhausted batch.
+    accepted: tokio::sync::Mutex<HashSet<(usize, String)>>,
     client: reqwest::Client,
 }
 
@@ -110,6 +137,7 @@ impl KinesisSink {
             .unwrap_or_else(|| format!("https://kinesis.{}.amazonaws.com", config.region.trim()));
         let client = build_http_client(config.timeout_ms)?;
         Ok(Self {
+            accepted: tokio::sync::Mutex::default(),
             name: name.into(),
             endpoint,
             config,
@@ -161,7 +189,7 @@ impl KinesisSink {
         let bytes = relayx_common::http::read_bounded_body(resp, MAX_AWS_RESP_BYTES)
             .await
             .map_err(|e| BridgeError::Protocol(format!("Kinesis response read failed: {e}")))?;
-        Ok(serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+        parse_response(&bytes, target)
     }
 }
 
@@ -197,47 +225,89 @@ impl Connector for KinesisSink {
     }
 }
 
+impl KinesisSink {
+    fn record(&self, msg: &BridgeMessage) -> Value {
+        let rendered = render_message_template(&self.config.partition_key_template, msg);
+        let pk = if rendered.trim().is_empty() {
+            &msg.topic
+        } else {
+            &rendered
+        };
+        json!({ "Data": BASE64.encode(&msg.payload), "PartitionKey": pk })
+    }
+
+    async fn put_records(&self, records: &[Value]) -> Result<Vec<bool>, BridgeError> {
+        let body = json!({
+            "StreamName": self.config.stream_name.trim(),
+            "Records": records
+        })
+        .to_string();
+        let resp = self
+            .send_signed_rpc("Kinesis_20131202.PutRecords", body.as_bytes())
+            .await?;
+        let failed = resp["FailedRecordCount"].as_u64().ok_or_else(|| {
+            BridgeError::Protocol("Kinesis PutRecords missing FailedRecordCount".into())
+        })?;
+        if failed == 0 {
+            return Ok(vec![true; records.len()]);
+        }
+        let results = resp["Records"]
+            .as_array()
+            .filter(|r| r.len() == records.len() && r.iter().all(Value::is_object))
+            .ok_or_else(|| {
+                BridgeError::Protocol("Kinesis PutRecords invalid Records array".into())
+            })?;
+        let accepted: Vec<bool> = results
+            .iter()
+            .map(|r| r.get("ErrorCode").is_none())
+            .collect();
+        if accepted.iter().filter(|ok| !**ok).count() as u64 != failed {
+            return Err(BridgeError::Protocol(
+                "Kinesis FailedRecordCount and ErrorCode count disagree".into(),
+            ));
+        }
+        Ok(accepted)
+    }
+}
+
 #[async_trait]
 impl Sink for KinesisSink {
     async fn send_batch(&self, batch: &[BridgeMessage]) -> Result<(), BridgeError> {
         if batch.is_empty() {
             return Ok(());
         }
-        for chunk in batch.chunks(KINESIS_MAX_BATCH) {
-            let records: Vec<Value> = chunk
+        let mut accepted = self.accepted.lock().await;
+        accepted.retain(|(i, id)| batch.get(*i).is_some_and(|m| m.id == *id));
+        for (index, chunk) in batch.chunks(KINESIS_MAX_BATCH).enumerate() {
+            let mut pending: Vec<_> = chunk
                 .iter()
-                .map(|msg| {
-                    let rendered =
-                        render_message_template(&self.config.partition_key_template, msg);
-                    let pk = if rendered.trim().is_empty() {
-                        msg.topic.as_str()
-                    } else {
-                        rendered.as_str()
-                    };
-                    json!({
-                        "Data": BASE64.encode(&msg.payload),
-                        "PartitionKey": pk
-                    })
-                })
+                .enumerate()
+                .map(|(i, msg)| (index * KINESIS_MAX_BATCH + i, msg.id.clone()))
+                .filter(|key| !accepted.contains(key))
                 .collect();
-            let body = json!({
-                "StreamName": self.config.stream_name.trim(),
-                "Records": records
-            })
-            .to_string();
-            let resp = self
-                .send_signed_rpc("Kinesis_20131202.PutRecords", body.as_bytes())
-                .await?;
-            let failed = resp
-                .get("FailedRecordCount")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            if failed > 0 {
-                return Err(BridgeError::Protocol(format!(
-                    "Kinesis PutRecords reported {failed} failed record(s)"
-                )));
+            let mut attempt = 0;
+            while !pending.is_empty() {
+                let records: Vec<_> = pending
+                    .iter()
+                    .map(|(i, _)| self.record(&batch[*i]))
+                    .collect();
+                let result = self.put_records(&records).await?;
+                let mut failed = Vec::new();
+                for (key, ok) in pending.into_iter().zip(result) {
+                    if ok {
+                        accepted.insert(key);
+                    } else {
+                        failed.push(key);
+                    }
+                }
+                pending = failed;
+                if !pending.is_empty() {
+                    retry_partial("Kinesis PutRecords", attempt, pending.len()).await?;
+                    attempt += 1;
+                }
             }
         }
+        accepted.clear();
         Ok(())
     }
 }
@@ -345,6 +415,11 @@ pub struct DynamoDbSink {
 impl DynamoDbSink {
     /// Validate configuration and build a [`DynamoDbSink`].
     pub fn new(name: impl Into<String>, config: DynamoDbSinkConfig) -> Result<Self, BridgeError> {
+        if config.sort_key_attr.as_ref() == Some(&config.partition_key_attr) {
+            return Err(BridgeError::Config(
+                "DynamoDB sort and partition key attributes must differ".into(),
+            ));
+        }
         if config.region.trim().is_empty() || config.table_name.trim().is_empty() {
             return Err(BridgeError::Config(
                 "DynamoDB region and table_name cannot be empty".into(),
@@ -374,20 +449,6 @@ impl DynamoDbSink {
     /// Build a DynamoDB `Item` map (`attribute_name -> AttributeValue`) for `msg`.
     pub fn build_item(&self, msg: &BridgeMessage) -> Value {
         let mut item = Map::new();
-        let pk_val = render_message_template(&self.config.partition_key_template, msg);
-        item.insert(
-            self.config.partition_key_attr.clone(),
-            json!({ "S": pk_val }),
-        );
-        if let Some(ref sk_attr) = self.config.sort_key_attr {
-            let sk_tpl = self
-                .config
-                .sort_key_template
-                .as_deref()
-                .unwrap_or("${timestamp}");
-            let sk_val = render_message_template(sk_tpl, msg);
-            item.insert(sk_attr.clone(), json!({ "S": sk_val }));
-        }
         item.insert("topic".into(), json!({ "S": msg.topic }));
         item.insert(
             "timestamp_ms".into(),
@@ -409,7 +470,60 @@ impl DynamoDbSink {
                 item.insert("payload".into(), json!({ "S": msg.payload_utf8_lossy() }));
             }
         }
+        // Keys have precedence over metadata and payload fields.
+        let pk_val = render_message_template(&self.config.partition_key_template, msg);
+        item.insert(
+            self.config.partition_key_attr.clone(),
+            json!({ "S": pk_val }),
+        );
+        if let Some(ref sk_attr) = self.config.sort_key_attr {
+            let tpl = self
+                .config
+                .sort_key_template
+                .as_deref()
+                .unwrap_or("${timestamp}");
+            item.insert(
+                sk_attr.clone(),
+                json!({ "S": render_message_template(tpl, msg) }),
+            );
+        }
         Value::Object(item)
+    }
+
+    async fn write_items(&self, mut writes: Vec<Value>) -> Result<(), BridgeError> {
+        let table = self.config.table_name.trim();
+        let mut attempt = 0;
+        while !writes.is_empty() {
+            let body = json!({"RequestItems": { (table): writes }}).to_string();
+            let resp = self
+                .send_signed_rpc("DynamoDB_20120810.BatchWriteItem", body.as_bytes())
+                .await?;
+            let Some(unprocessed) = resp.get("UnprocessedItems") else {
+                return Ok(());
+            };
+            let tables = unprocessed
+                .as_object()
+                .filter(|map| map.keys().all(|k| k == table))
+                .ok_or_else(|| BridgeError::Protocol("DynamoDB invalid UnprocessedItems".into()))?;
+            let Some(items) = tables.get(table) else {
+                return Ok(());
+            };
+            let items = items.as_array().ok_or_else(|| {
+                BridgeError::Protocol("DynamoDB invalid unprocessed writes".into())
+            })?;
+            if items.is_empty() {
+                return Ok(());
+            }
+            if items.len() > writes.len() || items.iter().any(|item| !writes.contains(item)) {
+                return Err(BridgeError::Protocol(
+                    "DynamoDB returned unknown writes".into(),
+                ));
+            }
+            writes.retain(|w| items.contains(w));
+            retry_partial("DynamoDB BatchWriteItem", attempt, writes.len()).await?;
+            attempt += 1;
+        }
+        Ok(())
     }
 
     async fn send_signed_rpc(&self, target: &str, body: &[u8]) -> Result<Value, BridgeError> {
@@ -455,7 +569,7 @@ impl DynamoDbSink {
         let bytes = relayx_common::http::read_bounded_body(resp, MAX_AWS_RESP_BYTES)
             .await
             .map_err(|e| BridgeError::Protocol(format!("DynamoDB response read failed: {e}")))?;
-        Ok(serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+        parse_response(&bytes, target)
     }
 }
 
@@ -497,7 +611,7 @@ impl Sink for DynamoDbSink {
         if batch.is_empty() {
             return Ok(());
         }
-        if self.config.write_mode == DynamoDbWriteMode::PutItem || batch.len() == 1 {
+        if self.config.write_mode == DynamoDbWriteMode::PutItem {
             for msg in batch {
                 let body = json!({
                     "TableName": self.config.table_name.trim(),
@@ -510,33 +624,25 @@ impl Sink for DynamoDbSink {
             return Ok(());
         }
 
-        for chunk in batch.chunks(DYNAMO_MAX_BATCH) {
-            let writes: Vec<Value> = chunk
-                .iter()
-                .map(|m| json!({ "PutRequest": { "Item": self.build_item(m) } }))
-                .collect();
-            let body = json!({
-                "RequestItems": {
-                    self.config.table_name.trim(): writes
-                }
-            })
-            .to_string();
-            let resp = self
-                .send_signed_rpc("DynamoDB_20120810.BatchWriteItem", body.as_bytes())
-                .await?;
-            if let Some(unproc) = resp.get("UnprocessedItems").and_then(Value::as_object) {
-                let remaining: usize = unproc
-                    .values()
-                    .filter_map(Value::as_array)
-                    .map(Vec::len)
-                    .sum();
-                if remaining > 0 {
-                    return Err(BridgeError::Protocol(format!(
-                        "DynamoDB BatchWriteItem returned {remaining} unprocessed item(s)"
-                    )));
-                }
+        let mut keys = HashSet::new();
+        let mut writes = Vec::new();
+        for msg in batch {
+            let item = self.build_item(msg);
+            let pk = &item[&self.config.partition_key_attr]["S"];
+            let sk = self
+                .config
+                .sort_key_attr
+                .as_ref()
+                .map(|attr| &item[attr]["S"]);
+            let key = (pk.clone(), sk.cloned());
+            if writes.len() == DYNAMO_MAX_BATCH || keys.contains(&key) {
+                self.write_items(std::mem::take(&mut writes)).await?;
+                keys.clear();
             }
+            keys.insert(key);
+            writes.push(json!({ "PutRequest": { "Item": item } }));
         }
+        self.write_items(writes).await?;
         Ok(())
     }
 }
