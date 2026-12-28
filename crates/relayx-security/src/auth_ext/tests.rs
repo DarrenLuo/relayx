@@ -253,10 +253,27 @@ fn migration_digests_require_exact_lengths_and_bounded_iterations() {
         format!("sha512:{hex}"),
         format!("sha256:{hex}00"),
         format!("$sha256${}", "z".repeat(64)),
-        "$pbkdf2-sha256$i=2$aa".into(),
+        "$pbkdf2-sha256$i=2$".into(),
+        "$pbkdf2-sha256$2$aaa".into(),
+        format!("$pbkdf2-sha256$i=2${}", "aa".repeat(129)),
     ] {
         assert!(parse_digest(&bad, "").is_err());
         assert!(!verify_password(b"pw", "", &bad));
     }
     assert!(parse_digest(&format!("sha256:a:{hex}"), "b").is_err());
+}
+
+#[test]
+fn pbkdf2_supports_legacy_iterations_and_variable_key_sizes() {
+    for len in [1, 20, 32, 128] {
+        let hex = hex::encode(pbkdf2_hmac_sha256(b"pw", b"s", 1000, len));
+        for stored in [
+            format!("$pbkdf2-sha256$1000${hex}"),
+            format!("$pbkdf2-sha256$i=1000${hex}"),
+            format!("pbkdf2_sha256:1000:s:{hex}"),
+        ] {
+            assert!(verify_password(b"pw", "s", &stored));
+            assert!(!verify_password(b"wrong", "s", &stored));
+        }
+    }
 }

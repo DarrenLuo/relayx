@@ -202,6 +202,13 @@ async fn failed_uplink_reports_failure_to_vehicle() {
     .unwrap();
     let mut sock = TcpStream::connect(addr).await.unwrap();
     let mut buf = BytesMut::new();
+    let registration = sample_registration_frame("013800138000", 2);
+    sock.write_all(&encode_frame(&registration).unwrap())
+        .await
+        .unwrap();
+    let reply = read_next_jt808(&mut sock, &mut buf).await;
+    assert_eq!(reply.msg_id, msg_id::TERMINAL_REGISTER_RESP);
+    assert_eq!(&reply.body[2..], &[0x04]);
     for id in [msg_id::LOCATION_REPORT, 0x0704, 0x0900] {
         let mut frame = sample_location_frame("013800138000", 3);
         frame.msg_id = id;
@@ -212,6 +219,6 @@ async fn failed_uplink_reports_failure_to_vehicle() {
         assert_eq!(reply.msg_id, msg_id::PLATFORM_GENERAL_RESP);
         assert_eq!(reply.body[4], 0x01);
     }
-    assert_eq!(stats.errors.load(Ordering::Relaxed), 3);
+    assert_eq!(stats.errors.load(Ordering::Relaxed), 4);
     assert_eq!(stats.messages_in.load(Ordering::Relaxed), 0);
 }

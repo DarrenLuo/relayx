@@ -149,9 +149,9 @@ impl Sink for GrpcPluginSink {
                     .await?
             }
         };
-        if outcome.failed != 0 || outcome.accepted != batch.len() as u64 {
+        if outcome.failed > 0 || outcome.accepted == 0 {
             return Err(BridgeError::Protocol(format!(
-                "gRPC plugin SendBatch expected {} messages, accepted {}, failed {}: {}",
+                "gRPC plugin SendBatch received {} messages, accepted {}, failed {}: {}",
                 batch.len(),
                 outcome.accepted,
                 outcome.failed,

@@ -218,8 +218,8 @@ async fn csv_digest_formats_roundtrip_through_builtin_authentication() {
         (sha512, "s"),
         (format!("pbkdf2_sha256:2:s:{derived}"), ""),
         (format!("pbkdf2_sha256:2:{derived}"), "s"),
-        (pb, "s"),
-        ("$plain$pw".into(), ""),
+        (pb.clone(), "s"),
+        (pb.replace("i=", ""), "s"),
     ];
     for (idx, (digest, salt)) in rows.iter().enumerate() {
         let name = format!("user{idx}");
@@ -260,9 +260,31 @@ fn invalid_hashed_rows_are_rejected_before_upsert() {
 }
 
 #[test]
-fn password_column_never_rehashes_malformed_or_unsupported_digests() {
+fn password_column_only_reserves_known_hash_prefixes() {
     let (rows, report) = parse_users_csv("user,password\nu1,sha256:abcd\nu2,$unsupported$deadbeef\nu3,md5:deadbeef\nu4,ordinary:password");
-    assert_eq!(report.failed, 3);
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].username, "u4");
+    assert_eq!(report.failed, 1);
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|row| !row.is_prehashed));
+}
+
+#[tokio::test]
+async fn csv_hashes_literal_dollar_and_colon_passwords_for_builtin_login() {
+    let engine = SecurityEngine::new(SecurityConfig::default(), None);
+    for password in ["$ecret123", "$plain$pw", "bcrypt:secret", "md5:secret"] {
+        let report =
+            engine.import_users_csv(&format!("user_id,password,is_superuser\nu,{password},true"));
+        assert_eq!(report.imported, 1, "{report:?}");
+        let user = engine.get_stored_user("u").unwrap();
+        assert_ne!(user.password_hash, password);
+        let req = AuthRequest {
+            client_id: "csv",
+            username: Some("u"),
+            password: Some(password.as_bytes()),
+            peer_ip: "127.0.0.1",
+        };
+        assert_eq!(
+            engine.authenticate(&req).await,
+            AuthResult::Allow { is_superuser: true }
+        );
+    }
 }

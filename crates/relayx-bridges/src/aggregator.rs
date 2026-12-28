@@ -182,6 +182,8 @@ fn csv_escape_field(field: &str) -> String {
 struct PendingBatch {
     messages: Vec<BridgeMessage>,
     ids: HashSet<String>,
+    // A timer may deliver a failed worker submission before its next retry.
+    retry_ids: HashSet<String>,
     approx_bytes: usize,
     opened_at: Option<Instant>,
 }
@@ -191,15 +193,36 @@ fn record_approx_bytes(msg: &BridgeMessage) -> usize {
     msg.payload.len().saturating_add(64)
 }
 
+impl PendingBatch {
+    fn stage(&mut self, batch: &[BridgeMessage]) {
+        for msg in batch {
+            if !msg.id.is_empty()
+                && (self.retry_ids.contains(&msg.id) || !self.ids.insert(msg.id.clone()))
+            {
+                continue;
+            }
+            self.opened_at.get_or_insert_with(Instant::now);
+            self.approx_bytes = self.approx_bytes.saturating_add(record_approx_bytes(msg));
+            self.messages.push(msg.clone());
+        }
+    }
+
+    fn remove_prefix(&mut self, count: usize) {
+        for msg in self.messages.drain(..count) {
+            self.ids.remove(&msg.id);
+            self.approx_bytes = self.approx_bytes.saturating_sub(record_approx_bytes(&msg));
+        }
+    }
+}
+
 /// Aggregating wrapper [`Sink`] coalescing messages by record count, byte size, or time window.
 pub struct BatchAggregatorSink {
     name: String,
     config: BatchAggregatorConfig,
     inner: Arc<dyn Sink>,
     pending: Mutex<PendingBatch>,
-    // Serializes uploads, including timer and shutdown. Remember the last failed
-    // submission if an explicit/timer flush succeeds before its worker retries.
-    dispatch: tokio::sync::Mutex<HashSet<String>>,
+    // Serialize uploads and cap evictions, but allow staging behind an upload.
+    dispatch: tokio::sync::Mutex<()>,
     dropped: AtomicU64,
 }
 
@@ -265,17 +288,18 @@ impl BatchAggregatorSink {
         let this = Arc::clone(self);
         let interval = Duration::from_millis((this.config.flush_interval_ms / 2).clamp(25, 1_000));
         tokio::spawn(async move {
-            loop {
+            while !*shutdown.borrow() {
                 tokio::select! {
-                    _ = shutdown.changed() => {
-                        let _ = this.flush().await;
-                        break;
-                    }
-                    _ = tokio::time::sleep(interval) => {
+                    biased;
+                    // Disconnect owns the final flush. Cancelling a timer upload
+                    // leaves its records staged for that single attempt.
+                    _ = shutdown.changed() => break,
+                    _ = async {
+                        tokio::time::sleep(interval).await;
                         if this.is_window_expired() {
                             let _ = this.flush().await;
                         }
-                    }
+                    } => {}
                 }
             }
         })
@@ -337,8 +361,28 @@ impl BatchAggregatorSink {
         });
 
         self.inner.send_one(&agg).await?;
-        *self.pending.lock() = PendingBatch::default();
+        // Admission may have appended more records during the upload.
+        let mut pending = self.pending.lock();
+        pending.remove_prefix(count);
+        pending.opened_at = (!pending.messages.is_empty()).then(Instant::now);
         Ok(count)
+    }
+
+    // Only the uploader may evict or flush. Keep threshold-crossing batches
+    // and retries on the serialized path, preserving their delivery result.
+    fn stage_behind_upload(&self, batch: &[BridgeMessage]) -> bool {
+        let mut pending = self.pending.lock();
+        if pending.messages.is_empty()
+            || !pending.retry_ids.is_empty()
+            || pending.messages.len().saturating_add(batch.len()) >= self.config.max_records
+            || batch.iter().fold(pending.approx_bytes, |bytes, msg| {
+                bytes.saturating_add(record_approx_bytes(msg))
+            }) >= self.config.max_bytes
+        {
+            return false;
+        }
+        pending.stage(batch);
+        true
     }
 
     fn enforce_buffer_cap(&self, pending: &mut PendingBatch) {
@@ -352,10 +396,7 @@ impl BatchAggregatorSink {
             drop_n += 1;
         }
         if drop_n > 0 {
-            for msg in pending.messages.drain(0..drop_n) {
-                pending.ids.remove(&msg.id);
-            }
-            pending.approx_bytes = pending.messages.iter().map(record_approx_bytes).sum();
+            pending.remove_prefix(drop_n);
             self.dropped.fetch_add(drop_n as u64, Ordering::Relaxed);
             if pending.messages.is_empty() {
                 pending.opened_at = None;
@@ -396,37 +437,27 @@ impl Sink for BatchAggregatorSink {
         if batch.is_empty() {
             return Ok(());
         }
-        let mut retry_ids = self.dispatch.lock().await;
-        let should_flush = {
-            let mut guard = self.pending.lock();
-            for msg in batch {
-                if !msg.id.is_empty()
-                    && (retry_ids.contains(&msg.id) || !guard.ids.insert(msg.id.clone()))
-                {
-                    continue;
-                }
-                guard.opened_at.get_or_insert_with(Instant::now);
-                guard.approx_bytes = guard.approx_bytes.saturating_add(record_approx_bytes(msg));
-                guard.messages.push(msg.clone());
-            }
-            self.enforce_buffer_cap(&mut guard);
-            Self::should_flush(&guard, &self.config)
+        let _upload = match self.dispatch.try_lock() {
+            Ok(guard) => guard,
+            Err(_) if self.stage_behind_upload(batch) => return Ok(()),
+            Err(_) => self.dispatch.lock().await,
         };
-
-        retry_ids.clear();
-        if should_flush {
-            {
-                let staged = self.pending.lock();
-                retry_ids.extend(
-                    batch
-                        .iter()
-                        .filter(|m| staged.ids.contains(&m.id))
-                        .map(|m| m.id.clone()),
-                );
+        {
+            let mut pending = self.pending.lock();
+            pending.stage(batch);
+            pending.retry_ids.clear();
+            self.enforce_buffer_cap(&mut pending);
+            if !Self::should_flush(&pending, &self.config) {
+                return Ok(());
             }
-            self.flush_locked().await?;
-            retry_ids.clear();
+            for msg in batch {
+                if pending.ids.contains(&msg.id) {
+                    pending.retry_ids.insert(msg.id.clone());
+                }
+            }
         }
+        self.flush_locked().await?;
+        self.pending.lock().retry_ids.clear();
         Ok(())
     }
 }

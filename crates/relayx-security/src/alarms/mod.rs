@@ -15,7 +15,7 @@ pub use exporter::{
 };
 pub use syslog::format_rfc5424;
 
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use relayx_common::time::now_epoch_ms;
 use relayx_storage::{StorageBackend, StoredAlarm, StoredAuditEntry, WalOp};
 use serde::{Deserialize, Serialize};
@@ -180,6 +180,7 @@ pub struct AuditLogger {
     max_entries: usize,
     storage: Option<Arc<dyn StorageBackend>>,
     hostname: String,
+    config_lock: Mutex<()>,
     exporter: RwLock<Arc<AuditExporter>>,
     export_active: AtomicBool,
 }
@@ -212,6 +213,7 @@ impl AuditLogger {
             max_entries: DEFAULT_MAX_AUDIT_ENTRIES,
             storage,
             hostname: host,
+            config_lock: Mutex::new(()),
             exporter: RwLock::new(exporter),
             export_active: AtomicBool::new(false),
         }
@@ -219,19 +221,21 @@ impl AuditLogger {
 
     /// Validate and apply SIEM audit export settings (`PUT /api/v5/audit/export`).
     ///
-    /// For an unchanged webhook URL, preserves the stored `webhook_auth_header` when omitted or blank in `config`.
+    /// For an unchanged webhook origin, preserves the stored `webhook_auth_header` when omitted or blank in `config`.
     pub fn configure_export(
         &self,
         config: AuditExportConfig,
     ) -> Result<AuditExportStatusView, String> {
-        let mut exporter = self.exporter.write();
+        let _guard = self.config_lock.lock();
+        let previous = Arc::clone(&self.exporter.read());
         let next_exporter = Arc::new(AuditExporter::from_config(
             config,
-            Some(exporter.config()),
+            Some(previous.config()),
             self.hostname.clone(),
         )?);
         let active = next_exporter.is_active();
         let status = next_exporter.status_view();
+        let mut exporter = self.exporter.write();
         *exporter = next_exporter;
         self.export_active.store(active, Ordering::Release);
         Ok(status)

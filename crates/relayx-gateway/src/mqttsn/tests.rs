@@ -486,7 +486,7 @@ async fn registered_topics_are_bounded_and_existing_ids_remain_usable() {
         next_topic_id: 1,
         next_msg_id: 1,
         inbound_qos2: HashSet::new(),
-        outbound_qos2: HashMap::new(),
+        outbound_qos2: HashSet::new(),
         tx,
         delivery_task: tokio::spawn(async {}),
     };
@@ -500,4 +500,21 @@ async fn registered_topics_are_bounded_and_existing_ids_remain_usable() {
     assert_eq!(session.register_topic("overflow"), None);
     assert_eq!(session.register_topic("t/0"), Some(1));
     assert_eq!(session.id_to_topic.len(), MAX_REGISTERED_TOPICS);
+}
+
+#[test]
+fn outbound_ids_wrap_and_make_progress_after_exhaustion() {
+    let mut next = u16::MAX;
+    let mut outstanding = (1..=u16::MAX).collect();
+    assert_eq!(
+        crate::bridge::allocate_packet_id(&mut next, &mut outstanding),
+        u16::MAX
+    );
+    assert_eq!(outstanding.len(), usize::from(u16::MAX) - 1);
+    assert_eq!(next, 1);
+    outstanding.remove(&2);
+    assert_eq!(
+        crate::bridge::allocate_packet_id(&mut next, &mut outstanding),
+        2
+    );
 }

@@ -222,7 +222,7 @@ impl AuditExporter {
     }
 
     /// Validate settings and start one worker per sink when a Tokio runtime is available.
-    /// A blank secret can only inherit credentials for the same webhook URL.
+    /// A blank secret can only inherit credentials for the same webhook origin.
     pub fn from_config(
         config: AuditExportConfig,
         previous: Option<&AuditExportConfig>,
@@ -557,12 +557,14 @@ fn normalize_and_validate(
         None => None,
     };
 
-    if cfg.enabled && !cfg.has_any_sink() {
-        return Err(
-            "enabled audit export requires at least one syslog or webhook destination".into(),
-        );
-    }
-    let prev = prev.filter(|p| p.webhook_url.is_some() && p.webhook_url == cfg.webhook_url);
+    let origin = |url: &str| reqwest::Url::parse(url).ok().map(|url| url.origin());
+    let prev = prev.filter(|p| {
+        p.webhook_url
+            .as_deref()
+            .and_then(origin)
+            .zip(cfg.webhook_url.as_deref().and_then(origin))
+            .is_some_and(|(old, new)| old == new)
+    });
     cfg.webhook_auth_header = match cfg.webhook_auth_header {
         Some(raw) => {
             if raw.bytes().any(|b| b < 0x20 || b == 0x7F) {

@@ -307,10 +307,9 @@ async fn manual_ack_modes_scope_cumulative_and_individual_removal() {
             sock.write_all(format!("{cmd}\nid:{id}\nreceipt:ack\n\n\0").as_bytes())
                 .await
                 .unwrap();
-            let cumulative = mode == "client" && id == &ids[0];
             assert_eq!(
                 read_next_stomp(&mut sock, &mut buf).await.command,
-                if cumulative { "ERROR" } else { "RECEIPT" }
+                "RECEIPT"
             );
         }
         if mode == "client-individual" {
@@ -323,12 +322,37 @@ async fn manual_ack_modes_scope_cumulative_and_individual_removal() {
 }
 
 #[tokio::test]
+async fn pipelined_ack_after_unsubscribe_is_harmless() {
+    let (addr, bridge, _stop) = spawn_test_stomp().await;
+    let (mut sock, mut buf) = connect_stomp_client(addr, "stale").await;
+    sock.write_all(b"SUBSCRIBE\nid:s\ndestination:t\nack:client\nreceipt:s\n\n\0")
+        .await
+        .unwrap();
+    assert_eq!(
+        read_next_stomp(&mut sock, &mut buf).await.command,
+        "RECEIPT"
+    );
+    bridge
+        .publish("t", Bytes::new(), QoS::AtMostOnce, false, "src")
+        .unwrap();
+    let msg = read_next_stomp(&mut sock, &mut buf).await;
+    let id = msg.header("ack").unwrap();
+    sock.write_all(format!("UNSUBSCRIBE\nid:s\n\n\0ACK\nid:{id}\nreceipt:a\n\n\0").as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(
+        read_next_stomp(&mut sock, &mut buf).await.command,
+        "RECEIPT"
+    );
+}
+
+#[tokio::test]
 async fn invalid_ack_frames_get_errors() {
     let (addr, _bridge, _stop) = spawn_test_stomp().await;
     for command in [
         "ACK",
         "NACK",
-        "ACK\nid:bad",
+        "NACK\nid:bad",
         "SUBSCRIBE\nid:1\ndestination:a\nack:bad",
     ] {
         let (mut sock, mut buf) = connect_stomp_client(addr, "invalid").await;

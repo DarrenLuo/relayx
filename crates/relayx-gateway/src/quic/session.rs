@@ -12,38 +12,27 @@ use relayx_proto::{
     PubRelPacket, PublishPacket, QoS, ReasonCode, SubAckPacket, SubscribePacket, UnsubAckPacket,
     UnsubscribePacket,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
-enum OutboundQos2Phase {
-    AwaitingPubRec,
-    AwaitingPubComp,
-}
-
 #[derive(Default)]
 pub(super) struct Qos2State {
     inbound_qos2: HashSet<u16>,
-    outbound_qos2: HashMap<u16, OutboundQos2Phase>,
-    last_id: u16,
+    outbound_qos2: HashSet<u16>,
+    next_id: u16,
 }
 
 impl Qos2State {
-    fn allocate_id(&mut self, qos: QoS) -> Option<u16> {
-        for _ in 0..u16::MAX {
-            self.last_id = self.last_id.wrapping_add(1).max(1);
-            if !self.outbound_qos2.contains_key(&self.last_id) {
-                if qos == QoS::ExactlyOnce {
-                    self.outbound_qos2
-                        .insert(self.last_id, OutboundQos2Phase::AwaitingPubRec);
-                }
-                return Some(self.last_id);
-            }
+    fn allocate_id(&mut self, qos: QoS) -> u16 {
+        let id = crate::bridge::allocate_packet_id(&mut self.next_id, &mut self.outbound_qos2);
+        if qos == QoS::ExactlyOnce {
+            self.outbound_qos2.insert(id);
         }
-        None
+        id
     }
 
     fn release(&mut self, rec: PubRecPacket) -> Option<Packet> {
@@ -51,8 +40,9 @@ impl Qos2State {
             self.outbound_qos2.remove(&rec.packet_id);
             return None;
         }
-        let phase = self.outbound_qos2.get_mut(&rec.packet_id)?;
-        *phase = OutboundQos2Phase::AwaitingPubComp;
+        if !self.outbound_qos2.contains(&rec.packet_id) {
+            return None;
+        }
         Some(Packet::PubRel(PubRelPacket {
             packet_id: rec.packet_id,
             reason_code: ReasonCode::Success,
@@ -225,11 +215,7 @@ pub(super) async fn run_control_stream_loop(
                 let packet_id = if msg.qos == QoS::AtMostOnce {
                     None
                 } else {
-                    let Some(id) = session.qos2.lock().allocate_id(msg.qos) else {
-                        session.stats.errors.fetch_add(1, Ordering::Relaxed);
-                        break 'ctrl;
-                    };
-                    Some(id)
+                    Some(session.qos2.lock().allocate_id(msg.qos))
                 };
                 let pub_pkt = Packet::Publish(PublishPacket {
                     dup: false,
@@ -320,17 +306,15 @@ impl QuicMqttSession {
     }
 
     fn publish_once(&self, p: PublishPacket) -> ReasonCode {
-        // Serialize the check, synchronous bridge call and insertion across streams.
-        // No session lock is held during QUIC I/O.
-        let mut pending = if p.qos == QoS::ExactlyOnce {
+        // Reserve the ID across streams without holding the lock during publish.
+        let pending = if p.qos == QoS::ExactlyOnce {
             let Some(pid) = p.packet_id.filter(|id| *id != 0) else {
                 return ReasonCode::ImplementationSpecificError;
             };
-            let state = self.qos2.lock();
-            if state.inbound_qos2.contains(&pid) {
+            if !self.qos2.lock().inbound_qos2.insert(pid) {
                 return ReasonCode::Success;
             }
-            Some((state, pid))
+            Some(pid)
         } else {
             None
         };
@@ -345,11 +329,11 @@ impl QuicMqttSession {
             )
             .is_err()
         {
+            if let Some(pid) = pending {
+                self.qos2.lock().inbound_qos2.remove(&pid);
+            }
             self.stats.errors.fetch_add(1, Ordering::Relaxed);
             return ReasonCode::ImplementationSpecificError;
-        }
-        if let Some((state, pid)) = &mut pending {
-            state.inbound_qos2.insert(*pid);
         }
         self.stats.messages_in.fetch_add(1, Ordering::Relaxed);
         ReasonCode::Success

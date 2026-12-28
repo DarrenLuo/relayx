@@ -246,6 +246,8 @@ fn test_ldap_escaping_and_filter_expansion() {
 
 #[test]
 fn test_verify_ldap_password_formats() {
+    assert!(verify_ldap_password(b"$ecret123", "$ecret123"));
+    assert!(!verify_ldap_password(b"wrong", "$ecret123"));
     let sha_hash = format!("{{SHA256}}{}", BASE64_STD.encode(Sha256::digest(b"s3cr3t")));
     assert!(verify_ldap_password(b"s3cr3t", &sha_hash));
     assert!(!verify_ldap_password(b"wrong", &sha_hash));

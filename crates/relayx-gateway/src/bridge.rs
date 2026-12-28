@@ -5,11 +5,27 @@ use bytes::Bytes;
 use dashmap::DashMap;
 use relayx_proto::{topic_matches, QoS};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use thiserror::Error;
 use tokio::sync::mpsc;
+
+/// Allocate a nonzero packet ID without reusing an outstanding QoS 2 ID.
+/// If a peer never completes any exchanges, retire just the next cyclic ID.
+pub(crate) fn allocate_packet_id(next: &mut u16, outstanding: &mut HashSet<u16>) -> u16 {
+    if outstanding.len() == usize::from(u16::MAX) {
+        outstanding.remove(&(*next).max(1));
+    }
+    loop {
+        let id = (*next).max(1);
+        *next = id.wrapping_add(1).max(1);
+        if !outstanding.contains(&id) {
+            return id;
+        }
+    }
+}
 
 /// RAII connection-slot permit ensuring active connection counters are always decremented on exit.
 pub(crate) struct ConnPermit {

@@ -949,7 +949,7 @@ async fn pulsar_control_frames_require_a_matching_producer_ack() {
     .unwrap();
     let sink = PulsarSink::new("ws", cfg).unwrap();
     let server = tokio::spawn(async move {
-        for i in 0..3 {
+        for i in 0..4 {
             let (sock, _) = listener.accept().await.unwrap();
             let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();
             let frame = ws.next().await.unwrap().unwrap();
@@ -968,7 +968,12 @@ async fn pulsar_control_frames_require_a_matching_producer_ack() {
                 } else {
                     sent["context"].clone()
                 };
-                let ack = json!({"result": "ok", "context": context}).to_string();
+                let ack = if i == 3 {
+                    json!({"result": "OK", "context": null})
+                } else {
+                    json!({"result": "ok", "context": context})
+                }
+                .to_string();
                 ws.send(WsMessage::Binary(ack.into_bytes().into()))
                     .await
                     .unwrap();
@@ -985,6 +990,7 @@ async fn pulsar_control_frames_require_a_matching_producer_ack() {
         Err(BridgeError::Protocol(_))
     ));
     sink.send_one(&msg).await.unwrap();
+    sink.send_one(&msg).await.unwrap();
     server.await.unwrap();
 }
 
@@ -994,14 +1000,13 @@ async fn dynamo_preserves_rendered_keys_and_retries_only_unprocessed_writes() {
         let body: Value = serde_json::from_str(&req.body).unwrap();
         let writes = body["RequestItems"]["table"].as_array().unwrap();
         let pending = if writes.len() == 2 {
-            vec![writes[1].clone()]
+            let mut normalized = writes[1].clone();
+            normalized["PutRequest"]["Item"]["number"]["N"] = json!("1");
+            json!({"arn:aws:dynamodb:us-east-1:123456789012:table/table": [normalized]})
         } else {
-            vec![]
+            json!({})
         };
-        (
-            "200 OK",
-            json!({"UnprocessedItems":{"table":pending}}).to_string(),
-        )
+        ("200 OK", json!({"UnprocessedItems":pending}).to_string())
     })
     .await;
     let mut cfg: DynamoDbSinkConfig = serde_json::from_value(json!({
@@ -1014,7 +1019,7 @@ async fn dynamo_preserves_rendered_keys_and_retries_only_unprocessed_writes() {
     assert!(DynamoDbSink::new("invalid", cfg).is_err());
     let batch = [
         sample_msg("x", "a", b"first"),
-        sample_msg("y", "b", b"second"),
+        sample_msg("y", "b", br#"{"number":1.0}"#),
         sample_msg("x", "a", b"third"),
     ];
     let item = ddb.build_item(&batch[0]);
@@ -1028,7 +1033,9 @@ async fn dynamo_preserves_rendered_keys_and_retries_only_unprocessed_writes() {
         .collect();
     assert_eq!(writes.len(), 3);
     assert_eq!(writes[0].as_array().unwrap().len(), 2);
-    assert_eq!(writes[1], json!([writes[0][1]]));
+    assert_eq!(writes[1].as_array().unwrap().len(), 1);
+    assert_eq!(writes[1][0]["PutRequest"]["Item"]["topic"]["S"], "b");
+    assert_eq!(writes[1][0]["PutRequest"]["Item"]["number"]["N"], "1");
     assert_eq!(writes[2][0]["PutRequest"]["Item"]["topic"]["S"], "a");
 }
 
@@ -1040,7 +1047,7 @@ async fn kinesis_skips_completed_chunks_and_successful_positions() {
         let response = if count == 2 {
             json!({"FailedRecordCount":1,"Records":[{"ShardId":"a"},{"ErrorCode":"Throttled"}]})
         } else {
-            json!({"FailedRecordCount":0,"Records":vec![json!({"ShardId":"a"});count]})
+            json!({"Records":vec![json!({"ShardId":"a"});count]})
         };
         ("200 OK", response.to_string())
     })

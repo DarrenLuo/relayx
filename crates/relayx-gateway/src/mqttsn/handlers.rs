@@ -1,8 +1,8 @@
 //! MQTT-SN v1.2 datagram dispatch and session command handlers.
 
 use super::{
-    send_packet, MqttSnFlags, MqttSnGatewayCtx, MqttSnPacket, MqttSnQoS, MqttSnSession,
-    OutboundQos2Phase, ReturnCode, TopicIdType, TopicSelector, MQTTSN_PROTOCOL_ID,
+    send_packet, MqttSnFlags, MqttSnGatewayCtx, MqttSnPacket, MqttSnQoS, MqttSnSession, ReturnCode,
+    TopicIdType, TopicSelector, MQTTSN_PROTOCOL_ID,
 };
 use crate::bridge::{now_epoch_ms, GatewayClientInfo, GatewayError, GatewayMessage};
 use bytes::Bytes;
@@ -109,12 +109,8 @@ impl MqttSnGatewayCtx {
             return false;
         };
         s.last_seen = Instant::now();
-        let Some(phase) = s.outbound_qos2.get_mut(&msg_id) else {
-            return false;
-        };
-        // A duplicate PUBREC retransmits PUBREL.
-        *phase = OutboundQos2Phase::AwaitingPubComp;
-        true
+        // A duplicate PUBREC retransmits PUBREL until PUBCOMP removes the ID.
+        s.outbound_qos2.contains(&msg_id)
     }
 
     async fn handle_connect(
@@ -191,7 +187,7 @@ impl MqttSnGatewayCtx {
                 next_topic_id: 1,
                 next_msg_id: 1,
                 inbound_qos2: Default::default(),
-                outbound_qos2: HashMap::new(),
+                outbound_qos2: Default::default(),
                 tx,
                 delivery_task,
             },
@@ -502,7 +498,7 @@ impl MqttSnSession {
         } else if let Some(&id) = self.topic_to_id.get(&msg.topic) {
             (TopicIdType::Normal, id, None)
         } else {
-            let reg = self.allocate_id()?;
+            let reg = self.allocate_id();
             (
                 TopicIdType::Normal,
                 self.register_topic(&msg.topic)?,
@@ -512,11 +508,10 @@ impl MqttSnSession {
         let id = if msg.qos == QoS::AtMostOnce {
             0
         } else {
-            self.allocate_id()?
+            self.allocate_id()
         };
         if msg.qos == QoS::ExactlyOnce {
-            self.outbound_qos2
-                .insert(id, OutboundQos2Phase::AwaitingPubRec);
+            self.outbound_qos2.insert(id);
         }
         Some((kind, tid, register, id))
     }

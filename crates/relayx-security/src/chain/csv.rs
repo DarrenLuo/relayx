@@ -217,6 +217,8 @@ fn extract_user_row(fields: &[String], map: ColumnMap) -> Result<ParsedCsvUser, 
         .and_then(|c| fields.get(c))
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    // Explicit hash columns always require validation. In a plaintext column
+    // only supported digest schemes are reserved, so "$plain$..." stays literal.
     let is_prehashed = map.header_is_hashed || has_digest_prefix(&password);
     let (password, salt) = if is_prehashed {
         let parsed = parse_digest(&password, salt.as_deref().unwrap_or_default())?;

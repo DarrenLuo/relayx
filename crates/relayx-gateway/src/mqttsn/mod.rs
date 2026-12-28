@@ -74,14 +74,9 @@ impl Default for MqttSnConfig {
 
 const MAX_REGISTERED_TOPICS: usize = 4096;
 
-enum OutboundQos2Phase {
-    AwaitingPubRec,
-    AwaitingPubComp,
-}
-
 pub(super) struct MqttSnSession {
     inbound_qos2: HashSet<u16>,
-    outbound_qos2: HashMap<u16, OutboundQos2Phase>,
+    outbound_qos2: HashSet<u16>,
     next_msg_id: u16,
     pub(super) client_id: String,
     pub(super) peer_addr: SocketAddr,
@@ -111,15 +106,8 @@ impl MqttSnSession {
         Some(id)
     }
 
-    fn allocate_id(&mut self) -> Option<u16> {
-        for _ in 0..u16::MAX {
-            let id = self.next_msg_id;
-            self.next_msg_id = id.wrapping_add(1).max(1);
-            if !self.outbound_qos2.contains_key(&id) {
-                return Some(id);
-            }
-        }
-        None
+    fn allocate_id(&mut self) -> u16 {
+        crate::bridge::allocate_packet_id(&mut self.next_msg_id, &mut self.outbound_qos2)
     }
 }
 

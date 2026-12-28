@@ -373,7 +373,6 @@ async fn backup_export_preserves_file_on_bad_response() -> Result<(), Box<dyn st
         "[]",
         r#"{"format":"relayx_backup_v2","users":[]}"#,
         r#"{"format":null,"users":[]}"#,
-        r#"{"format":"relayx_backup_v1","raw":"error"}"#,
         r#"{"users":{}}"#,
         r#"{"snapshot":{},"crc32":"123"}"#,
     ] {
@@ -433,7 +432,7 @@ async fn backup_export_replaces_file_atomically() -> Result<(), Box<dyn std::err
     let bundle = json!({
         "format": "relayx_backup_v1", "version": "0.2.0", "node": "n1", "exported_at_ms": 1,
         "users": [], "acl_rules": [], "banned": [], "rules": [], "auto_subscribe": [],
-        "topic_rewrite": [], "schemas": [], "retained": []
+        "topic_rewrite": [], "schemas": [], "retained": [], "future": {"enabled": true}
     });
     let response = bundle.clone();
     let app = Router::new().route(
@@ -481,7 +480,6 @@ async fn backup_import_validates_before_posting() -> Result<(), Box<dyn std::err
     for invalid in [
         json!({"raw":"<html>maintenance</html>"}),
         json!({"version": "0.2.0"}),
-        json!({"retained": [], "unknown": true}),
         json!({"snapshot": [], "crc32": 123}),
     ] {
         fs::write(&path, invalid.to_string())?;
@@ -493,13 +491,14 @@ async fn backup_import_validates_before_posting() -> Result<(), Box<dyn std::err
     assert_eq!(calls.load(Ordering::Relaxed), 0);
     for valid in [
         json!({"version": "0.2.0", "node": "n1"}),
-        json!({"retained": []}),
+        json!({"retained": [], "unknown": true}),
+        json!({"format": "relayx_backup_v1", "future_section": []}),
         json!({"version": 1, "created_at_ms": 1, "snapshot": {}, "crc32": 123}),
     ] {
         fs::write(&path, valid.to_string())?;
         execute(import()?).await?;
     }
-    assert_eq!(calls.load(Ordering::Relaxed), 3);
+    assert_eq!(calls.load(Ordering::Relaxed), 4);
     server.abort();
     fs::remove_file(path)?;
     fs::remove_dir(dir)?;
@@ -528,10 +527,9 @@ async fn partial_import_returns_failure_with_complete_diagnostics(
         for json in [false, true] {
             let mut cli = backup_cli(&url, "import", &path)?;
             cli.json = json;
-            let error = execute(cli).await.unwrap_err().to_string();
+            let error = execute(cli).await.unwrap_err();
             assert!(
-                error.contains(&serde_json::to_string_pretty(&result)?),
-                "{error}"
+                matches!(error, CtlError::CommandFailed { json, text, .. } if json == result && !text.is_empty())
             );
         }
         server.abort();
@@ -557,10 +555,9 @@ async fn failed_audit_test_returns_failure_with_sink_diagnostics(
             let mut cli =
                 Cli::try_parse_from(["relayx-ctl", "--url", &url, "audit-export", "test"])?;
             cli.json = json;
-            let error = execute(cli).await.unwrap_err().to_string();
+            let error = execute(cli).await.unwrap_err();
             assert!(
-                error.contains(&serde_json::to_string_pretty(&result)?),
-                "{error}"
+                matches!(error, CtlError::CommandFailed { json, text, .. } if json == result && !text.is_empty())
             );
         }
         server.abort();
