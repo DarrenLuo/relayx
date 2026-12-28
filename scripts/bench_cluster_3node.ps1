@@ -8,37 +8,75 @@ param(
     [string]$OutFile = ""
 )
 
-$ErrorActionPreference = "Continue"
+$ErrorActionPreference = "Stop"
+$runId = [guid]::NewGuid().ToString("N").Substring(0, 12)
+$invariant = [System.Globalization.CultureInfo]::InvariantCulture
+$workers = [math]::Ceiling([double]::Parse($CpusPerNode, [Globalization.NumberStyles]::AllowDecimalPoint, $invariant))
+if ($workers -lt 1) { throw "CPU limit must be positive" }
+
+$networks = docker network ls --format "{{.Name}}"
+if ($LASTEXITCODE -ne 0) { throw "Cannot list Docker networks" }
+if ($networks -notcontains $Network) {
+    docker network create $Network | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        # Another run may have created the same shared network.
+        docker network inspect $Network | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Cannot create network $Network" }
+    }
+}
+
+# Keep the broker ID before starting it so partial cluster starts are also cleaned up.
+$createdIds = [System.Collections.Generic.List[string]]::new()
+function Start-BenchContainer {
+    $id = docker create @args
+    if ($LASTEXITCODE -ne 0 -or $id -notmatch '^[0-9a-f]{64}$') {
+        throw "Failed to create benchmark container"
+    }
+    $createdIds.Add($id)
+    docker start $id | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        docker logs --tail 30 $id
+        throw "Failed to start benchmark container $id"
+    }
+}
+
+function Receive-BenchResult($Job) {
+    try {
+        Wait-Job -Job $Job | Out-Null
+        if ($Job.State -ne "Completed") {
+            throw "Benchmark job $($Job.State). $($Job.ChildJobs[0].JobStateInfo.Reason)"
+        }
+        $raw = Receive-Job -Job $Job -ErrorAction Stop | Select-Object -Last 1
+        if ($raw -notmatch '^\s*\{') { throw "Expected a benchmark JSON object" }
+        $obj = $raw | ConvertFrom-Json -ErrorAction Stop
+        if ($null -eq $obj -or $obj -isnot [pscustomobject]) { throw "Invalid benchmark JSON object" }
+        return $obj
+    } finally {
+        Remove-Job -Job $Job -Force
+    }
+}
+
+function ConvertTo-MemoryMiB([string]$Usage) {
+    $used = ($Usage -split "/")[0].Trim()
+    if ($used -notmatch '^([0-9]+(?:\.[0-9]+)?)\s*(GiB|MiB|KiB|GB|MB|kB|B)$') { return 0.0 }
+    $amount = [double]::Parse($Matches[1], $invariant)
+    $bytes = @{ GiB = 1GB; MiB = 1MB; KiB = 1KB; GB = 1000000000; MB = 1000000; kB = 1000; B = 1 }
+    return $amount * $bytes[$Matches[2]] / 1MB
+}
+
 if ([string]::IsNullOrEmpty($OutFile)) {
     $OutFile = "bench_results_cluster3_$ClusterKind.json"
 }
 
 $benchImage = "relayx:latest"
-$netExists = docker network ls --filter "name=^${Network}$" --format "{{.Name}}"
-if (-not $netExists) {
-    docker network create $Network | Out-Null
-}
-
 $prefix = if ($ClusterKind -eq "emqx") { "emqx" } else { "remqx" }
-$coreName = "${prefix}-core1"
-$rep1Name = "${prefix}-rep1"
-$rep2Name = "${prefix}-rep2"
+$coreName = "${prefix}-core1-$runId"
+$rep1Name = "${prefix}-rep1-$runId"
+$rep2Name = "${prefix}-rep2-$runId"
 $coreFqdn = "${coreName}.local"
 $rep1Fqdn = "${rep1Name}.local"
 $rep2Fqdn = "${rep2Name}.local"
 $allNodes = @($coreName, $rep1Name, $rep2Name)
-
-foreach ($n in $allNodes) { $null = docker rm -f $n 2>&1 }
-
-function Get-NodeMemMB([string]$Name) {
-    $raw = docker stats --no-stream --format "{{.MemUsage}}" $Name 2>$null
-    if (-not $raw) { return 0.0 }
-    $used = ($raw -split "/")[0].Trim()
-    if ($used -match "^([0-9.]+)GiB$") { return [math]::Round([double]$Matches[1] * 1024.0, 2) }
-    if ($used -match "^([0-9.]+)MiB$") { return [math]::Round([double]$Matches[1], 2) }
-    if ($used -match "^([0-9.]+)KiB$") { return [math]::Round([double]$Matches[1] / 1024.0, 2) }
-    return 0.0
-}
 
 function Get-ClusterMemCpu([string[]]$Nodes) {
     $totalMem = 0.0
@@ -47,69 +85,66 @@ function Get-ClusterMemCpu([string[]]$Nodes) {
     foreach ($line in $lines) {
         $parts = $line -split "\|"
         if ($parts.Length -lt 2) { continue }
-        $used = ($parts[0] -split "/")[0].Trim()
-        if ($used -match "^([0-9.]+)GiB$") { $totalMem += [double]$Matches[1] * 1024.0 }
-        elseif ($used -match "^([0-9.]+)MiB$") { $totalMem += [double]$Matches[1] }
-        elseif ($used -match "^([0-9.]+)KiB$") { $totalMem += [double]$Matches[1] / 1024.0 }
+        $totalMem += ConvertTo-MemoryMiB $parts[0]
         $c = 0.0
-        if ([double]::TryParse($parts[1].Trim().TrimEnd('%'), [ref]$c)) { $totalCpu += $c }
+        if ([double]::TryParse($parts[1].Trim().TrimEnd('%'), [Globalization.NumberStyles]::Float, $invariant, [ref]$c)) { $totalCpu += $c }
     }
     return @{ mem = [math]::Round($totalMem, 2); cpu = [math]::Round($totalCpu, 1) }
 }
 
-Write-Host "Starting 3-node Core+Replicant $ClusterKind cluster (${CpusPerNode}C/${MemPerNode} per node = 6C total)..."
+Write-Host "Starting 3-node $ClusterKind cluster (${CpusPerNode}C/${MemPerNode} per node)..."
 $tStart = Get-Date
 
-if ($ClusterKind -eq "emqx") {
-    $emqxImg = if ($env:EMQX_CLUSTER_IMAGE) { $env:EMQX_CLUSTER_IMAGE } else { "emqx/emqx:latest" }
-    $seeds = "[emqx@${coreFqdn}]"
-    docker run -d --name $coreName --hostname $coreFqdn --network $Network --network-alias $coreFqdn `
-        --cpus=$CpusPerNode --memory=$MemPerNode `
-        -e EMQX_NODE__NAME="emqx@${coreFqdn}" `
-        -e EMQX_NODE__ROLE=core `
-        -e EMQX_NODE__COOKIE=benchclustersecret `
-        -e EMQX_CLUSTER__DISCOVERY_STRATEGY=static `
-        -e EMQX_CLUSTER__STATIC__SEEDS="$seeds" `
-        -e EMQX_LOG__CONSOLE__LEVEL=error `
-        $emqxImg | Out-Null
-
-    foreach ($pair in @(@($rep1Name, $rep1Fqdn), @($rep2Name, $rep2Fqdn))) {
-        $rn = $pair[0]; $rfqdn = $pair[1]
-        # EMQX 5.8 OSS supports multi-node clustering with role=core (replicant is Enterprise-only since 5.8.0)
-        docker run -d --name $rn --hostname $rfqdn --network $Network --network-alias $rfqdn `
+try {
+    if ($ClusterKind -eq "emqx") {
+        $emqxImg = if ($env:EMQX_CLUSTER_IMAGE) { $env:EMQX_CLUSTER_IMAGE } else { "emqx/emqx:latest" }
+        $seeds = "[emqx@${coreFqdn}]"
+        Start-BenchContainer --name $coreName --hostname $coreFqdn --network $Network --network-alias $coreFqdn `
             --cpus=$CpusPerNode --memory=$MemPerNode `
-            -e EMQX_NODE__NAME="emqx@${rfqdn}" `
+            -e EMQX_NODE__NAME="emqx@${coreFqdn}" `
             -e EMQX_NODE__ROLE=core `
             -e EMQX_NODE__COOKIE=benchclustersecret `
             -e EMQX_CLUSTER__DISCOVERY_STRATEGY=static `
             -e EMQX_CLUSTER__STATIC__SEEDS="$seeds" `
             -e EMQX_LOG__CONSOLE__LEVEL=error `
-            $emqxImg | Out-Null
-    }
-} else {
-    docker run -d --name $coreName --hostname $coreName --network $Network `
-        --cpus=$CpusPerNode --memory=$MemPerNode `
-        relayx:latest `
-        --listen 0.0.0.0:1883 --stats-addr 0.0.0.0:18083 --workers $CpusPerNode --max-inflight 32 `
-        --cluster --node-id "relayx@${coreName}" --role core `
-        --cluster-bind 0.0.0.0:5369 --cluster-advertise "${coreName}:5369" --log-level warn | Out-Null
+            $emqxImg
 
-    foreach ($rn in @($rep1Name, $rep2Name)) {
-        docker run -d --name $rn --hostname $rn --network $Network `
+        foreach ($pair in @(@($rep1Name, $rep1Fqdn), @($rep2Name, $rep2Fqdn))) {
+            $rn = $pair[0]; $rfqdn = $pair[1]
+            # EMQX 5.8 OSS supports multi-node clustering with role=core (replicant is Enterprise-only since 5.8.0)
+            Start-BenchContainer --name $rn --hostname $rfqdn --network $Network --network-alias $rfqdn `
+                --cpus=$CpusPerNode --memory=$MemPerNode `
+                -e EMQX_NODE__NAME="emqx@${rfqdn}" `
+                -e EMQX_NODE__ROLE=core `
+                -e EMQX_NODE__COOKIE=benchclustersecret `
+                -e EMQX_CLUSTER__DISCOVERY_STRATEGY=static `
+                -e EMQX_CLUSTER__STATIC__SEEDS="$seeds" `
+                -e EMQX_LOG__CONSOLE__LEVEL=error `
+                $emqxImg
+        }
+    } else {
+        Start-BenchContainer --name $coreName --hostname $coreName --network $Network `
             --cpus=$CpusPerNode --memory=$MemPerNode `
             relayx:latest `
-            --listen 0.0.0.0:1883 --stats-addr 0.0.0.0:18083 --workers $CpusPerNode --max-inflight 32 `
-            --cluster --node-id "relayx@${rn}" --role replicant `
-            --cluster-bind 0.0.0.0:5369 --cluster-advertise "${rn}:5369" `
-            --seeds "${coreName}:5369" --log-level warn | Out-Null
-    }
-}
+            --listen 0.0.0.0:1883 --stats-addr 0.0.0.0:18083 --workers $workers --max-inflight 32 `
+            --cluster --node-id "relayx@${coreName}" --role core `
+            --cluster-bind 0.0.0.0:5369 --cluster-advertise "${coreName}:5369" --log-level warn
 
-try {
+        foreach ($rn in @($rep1Name, $rep2Name)) {
+            Start-BenchContainer --name $rn --hostname $rn --network $Network `
+                --cpus=$CpusPerNode --memory=$MemPerNode `
+                relayx:latest `
+                --listen 0.0.0.0:1883 --stats-addr 0.0.0.0:18083 --workers $workers --max-inflight 32 `
+                --cluster --node-id "relayx@${rn}" --role replicant `
+                --cluster-bind 0.0.0.0:5369 --cluster-advertise "${rn}:5369" `
+                --seeds "${coreName}:5369" --log-level warn
+        }
+    }
+
     # Wait for ALL 3 nodes to accept MQTT connections (max 45s per node)
     $probeCmd = 'for h in ' + $coreName + ':1883 ' + $rep1Name + ':1883 ' + $rep2Name + ':1883; do ok=0; for i in $(seq 1 150); do out=$(/usr/local/bin/relayx-bench -H $h -V 4 --json conn -c 1 --concurrency 1 --hold-secs 0 2>/dev/null || true); if echo $out | grep -q clients_connected.:1,; then ok=1; break; fi; sleep 0.3; done; if [ $ok -eq 0 ]; then exit 1; fi; done; echo ALL_READY'
     $readyOut = docker run --rm --network $Network --entrypoint /bin/sh $benchImage -c $probeCmd
-    if ($LASTEXITCODE -ne 0 -or $readyOut -notmatch "ALL_READY") {
+    if ($LASTEXITCODE -ne 0 -or ($readyOut -join " ") -notmatch "ALL_READY") {
         foreach ($n in $allNodes) { Write-Host "=== LOGS $n ==="; docker logs --tail 30 $n }
         throw "3-node $ClusterKind cluster did not become ready"
     }
@@ -134,7 +169,7 @@ try {
     $results = [ordered]@{
         target = "docker-cluster3-$ClusterKind"
         nodes = 3
-        topology = "1-core + 2-replicants"
+        topology = if ($ClusterKind -eq "emqx") { "3-core" } else { "1-core + 2-replicants" }
         cpus_per_node = $CpusPerNode
         mem_per_node = $MemPerNode
         cluster_ready_ms = $startupMs
@@ -148,6 +183,7 @@ try {
         $job = Start-Job -ScriptBlock {
             param($net, $img, $a)
             docker run --rm --network $net --entrypoint /usr/local/bin/relayx-bench $img @a
+            if ($LASTEXITCODE -ne 0) { throw "Docker pubsub benchmark exited with $LASTEXITCODE" }
         } -ArgumentList $Network, $benchImage, $BenchArgs
 
         $peakMem = 0.0
@@ -159,9 +195,7 @@ try {
             if ($mc.mem -gt $peakMem) { $peakMem = $mc.mem }
             if ($mc.cpu -gt $peakCpu) { $peakCpu = $mc.cpu }
         }
-        $raw = Receive-Job -Job $job -Wait
-        Remove-Job -Job $job
-        $obj = ($raw | Select-Object -Last 1) | ConvertFrom-Json
+        $obj = Receive-BenchResult $job
         $obj | Add-Member -NotePropertyName "cluster_peak_mem_mb" -NotePropertyValue $peakMem
         $obj | Add-Member -NotePropertyName "cluster_peak_cpu_pct" -NotePropertyValue $peakCpu
         $results.scenarios[$Key] = $obj
@@ -171,7 +205,11 @@ try {
 
     $rep1 = "${rep1Name}:1883"
     $rep2 = "${rep2Name}:1883"
-    $all3 = "${coreName}:1883,${rep1Name}:1883,${rep2Name}:1883"
+    $meshPub = @("$($coreName):1883", $rep1, $rep2)
+    $meshSub = @($rep1, $rep2, "$($coreName):1883")
+    for ($i = 0; $i -lt 60; $i++) {
+        if ($meshPub[$i % 3] -eq $meshSub[$i % 3]) { throw "Mesh pair $i must cross nodes" }
+    }
 
     Invoke-ClusterBench "c2_cross_qos0" "100% Cross-Node QoS 0 (30p@rep1 -> 30s@rep2, 64B, v3.1.1)" @(
         "-H", $rep1, "--sub-host", $rep2, "-V", "4", "--json", "pubsub", "--mode", "pair",
@@ -184,7 +222,7 @@ try {
     )
 
     Invoke-ClusterBench "c4_mesh_qos1_v5" "3-Node Balanced Mesh QoS 1 (60p@all3 -> 60s@all3, inflight=32, 64B, v5.0)" @(
-        "-H", $all3, "--sub-host", $all3, "-V", "5", "--json", "pubsub", "--mode", "pair",
+        "-H", ($meshPub -join ","), "--sub-host", ($meshSub -join ","), "-V", "5", "--json", "pubsub", "--mode", "pair",
         "-p", "60", "-s", "60", "-q", "1", "-S", "64", "--inflight", "32", "--warmup-secs", "2", "-d", "8"
     )
 
@@ -193,8 +231,8 @@ try {
         "-p", "12", "-s", "12", "-q", "1", "-S", "256", "-r", "500", "--warmup-secs", "2", "-d", "8"
     )
 
-    $results | ConvertTo-Json -Depth 6 | Set-Content -Path $OutFile -Encoding UTF8
+    $results | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $OutFile -Encoding UTF8
     Write-Host "Saved 3-node cluster benchmark results to $OutFile"
 } finally {
-    foreach ($n in $allNodes) { $null = docker rm -f $n 2>&1 }
+    foreach ($id in $createdIds) { docker rm -f $id | Out-Null }
 }

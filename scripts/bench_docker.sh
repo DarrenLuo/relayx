@@ -1,5 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export LC_NUMERIC=C
+# Git Bash must translate host paths (cidfiles) but leave container commands intact.
+if [[ "$OSTYPE" == msys* ]]; then
+  export MSYS2_ARG_CONV_EXCL="${MSYS2_ARG_CONV_EXCL:+$MSYS2_ARG_CONV_EXCL;}/bin/sh;/usr/local/bin/relayx-bench;for "
+fi
 
 # Single-node Docker benchmark suite comparing RelayX vs EMQX (S2-S8)
 # Usage: ./scripts/bench_docker.sh <relayx|emqx> [--cpus 4] [--memory 2g] [--network mqtt-bench-net] [--out file.json]
@@ -27,6 +32,11 @@ EOF
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --broker|--network|--cpus|--memory|--image|--out)
+      if [[ $# -lt 2 ]]; then echo "Missing value for $1" >&2; exit 1; fi
+      ;;
+  esac
+  case "$1" in
     --broker) BROKER_KIND="$2"; shift 2 ;;
     --network) NETWORK="$2"; shift 2 ;;
     --cpus) CPUS="$2"; shift 2 ;;
@@ -51,26 +61,43 @@ if [[ -z "$OUT_FILE" ]]; then
   OUT_FILE="bench_results_docker_${BROKER_KIND}.json"
 fi
 
+# Docker accepts fractional CPU limits, but RelayX requires a positive integer.
+WORKERS="$(awk -v cpus="$CPUS" 'BEGIN {
+  if (cpus !~ /^[0-9]*[.]?[0-9]+$/ || cpus + 0 <= 0) exit 1
+  print int(cpus) + (cpus > int(cpus))
+}')" || { echo "Invalid CPU limit: $CPUS" >&2; exit 1; }
+RUN_ID="$$-$RANDOM-$RANDOM"
+
 if ! command -v python3 >/dev/null 2>&1 && ! command -v jq >/dev/null 2>&1; then
   echo "Error: either python3 or jq is required to assemble JSON results." >&2
   exit 1
 fi
 
-CONTAINER_NAME="bench-broker-${BROKER_KIND}"
+CONTAINER_NAME="bench-broker-${BROKER_KIND}-${RUN_ID}"
 TARGET="${CONTAINER_NAME}:1883"
 TMP_DIR="$(mktemp -d)"
 
+# Docker writes the ID on creation, including when a later start step fails.
 cleanup() {
-  docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+  local file id
+  for file in "$TMP_DIR"/*.cid; do
+    [[ -s "$file" ]] || continue
+    id="$(cat "$file")"
+    if [[ "$id" =~ ^[0-9a-f]{64}$ ]]; then
+      docker rm -f "$id" >/dev/null 2>&1 || true
+    fi
+  done
   rm -rf "$TMP_DIR"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 now_ms() {
   if command -v python3 >/dev/null 2>&1; then
     python3 -c 'import time; print(int(time.time() * 1000))'
   else
-    date +%s%3N
+    jq -n 'now * 1000 | floor'
   fi
 }
 
@@ -157,36 +184,34 @@ json_get_field() {
   local raw_json="$1"
   local field="$2"
   if command -v jq >/dev/null 2>&1; then
-    printf '%s\n' "$raw_json" | jq -r ".$field"
+    printf '%s\n' "$raw_json" | jq -r ".$field" | tr -d '\r'
   else
     python3 -c 'import json, sys; print(json.loads(sys.argv[1])[sys.argv[2]])' "$raw_json" "$field"
   fi
 }
 
-if ! docker network ls --filter "name=^${NETWORK}$" --format "{{.Name}}" | grep -qx "$NETWORK"; then
-  docker network create "$NETWORK" >/dev/null
+if ! docker network inspect "$NETWORK" >/dev/null 2>&1; then
+  docker network create "$NETWORK" >/dev/null || docker network inspect "$NETWORK" >/dev/null
 fi
-
-docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
 
 echo "Starting Docker container ${CONTAINER_NAME} (cpus=${CPUS}, mem=${MEMORY})..."
 T_START="$(now_ms)"
 if [[ "$BROKER_KIND" == "emqx" ]]; then
   EMQX_IMAGE="${EMQX_IMAGE:-emqx/emqx:latest}"
-  docker run -d --name "$CONTAINER_NAME" --network "$NETWORK" \
+  docker run -d --cidfile "$TMP_DIR/$CONTAINER_NAME.cid" --name "$CONTAINER_NAME" --network "$NETWORK" \
     --cpus="$CPUS" --memory="$MEMORY" \
     -e EMQX_LOG__CONSOLE__LEVEL=error \
     -e EMQX_DASHBOARD__LISTENERS__HTTP__BIND=18083 \
     "$EMQX_IMAGE" >/dev/null
 else
-  docker run -d --name "$CONTAINER_NAME" --network "$NETWORK" \
+  docker run -d --cidfile "$TMP_DIR/$CONTAINER_NAME.cid" --name "$CONTAINER_NAME" --network "$NETWORK" \
     --cpus="$CPUS" --memory="$MEMORY" \
     "$BENCH_IMAGE" \
-    --listen 0.0.0.0:1883 --stats-addr 127.0.0.1:18083 --workers "$CPUS" --max-inflight 32 --log-level warn >/dev/null
+    --listen 0.0.0.0:1883 --stats-addr 127.0.0.1:18083 --workers "$WORKERS" --max-inflight 32 --log-level warn >/dev/null
 fi
 
 PROBE_CMD="for i in \$(seq 1 600); do out=\$(/usr/local/bin/relayx-bench -H ${TARGET} -V 4 --json conn -c 1 --concurrency 1 --hold-secs 0 2>/dev/null || true); if echo \"\$out\" | grep -q 'clients_connected.:1,'; then echo READY; exit 0; fi; sleep 0.1; done; exit 1"
-if ! STARTUP_RAW="$(docker run --rm --network "$NETWORK" --entrypoint /bin/sh "$BENCH_IMAGE" -c "$PROBE_CMD")" || [[ "$STARTUP_RAW" != *READY* ]]; then
+if ! STARTUP_RAW="$(docker run --rm --cidfile "$TMP_DIR/probe-$RUN_ID.cid" --network "$NETWORK" --entrypoint /bin/sh "$BENCH_IMAGE" -c "$PROBE_CMD")" || [[ "$STARTUP_RAW" != *READY* ]]; then
   docker logs "$CONTAINER_NAME" || true
   echo "Error: container ${CONTAINER_NAME} failed to accept MQTT connections" >&2
   exit 1
@@ -212,7 +237,7 @@ EOF
 # S2: Connection Rate (CPS) & 2000 Concurrent Connections Memory
 echo "[${BROKER_KIND}] Running S2: conn (2000 clients, hold 6s)..."
 S2_OUT="${TMP_DIR}/s2.out"
-docker run --rm --network "$NETWORK" --entrypoint /usr/local/bin/relayx-bench "$BENCH_IMAGE" \
+docker run --rm --cidfile "$TMP_DIR/s2.cid" --network "$NETWORK" --entrypoint /usr/local/bin/relayx-bench "$BENCH_IMAGE" \
   -H "$TARGET" -V 4 --json conn -c 2000 --concurrency 200 --hold-secs 6 > "$S2_OUT" &
 JOB_PID=$!
 
@@ -244,7 +269,7 @@ run_docker_pubsub() {
   shift 2
   echo "[${BROKER_KIND}] Running ${key}: ${label}..."
   local out_file="${TMP_DIR}/${key}.out"
-  docker run --rm --network "$NETWORK" --entrypoint /usr/local/bin/relayx-bench "$BENCH_IMAGE" "$@" > "$out_file" &
+  docker run --rm --cidfile "$TMP_DIR/$key.cid" --network "$NETWORK" --entrypoint /usr/local/bin/relayx-bench "$BENCH_IMAGE" "$@" > "$out_file" &
   local job_pid=$!
 
   local peak_mem="0.00"

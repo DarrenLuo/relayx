@@ -6,8 +6,34 @@ use relayx_proto::{
     ProtocolVersion, QoS, ReasonCode, SubOptions, SubscribePacket,
 };
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::time::timeout;
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Record a failed data-plane write even if the worker exits before measurement.
+pub(crate) async fn write_counted(
+    stream: &mut TcpStream,
+    bytes: &[u8],
+    failed_writes: &AtomicU64,
+) -> io::Result<()> {
+    stream.write_all(bytes).await.inspect_err(|_| {
+        failed_writes.fetch_add(1, Ordering::Relaxed);
+    })
+}
+
+pub(crate) fn check_read(bytes: usize) -> io::Result<()> {
+    if bytes == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "broker closed connection",
+        ));
+    }
+    Ok(())
+}
 
 /// Parse a comma-separated host list into trimmed non-empty endpoint strings.
 pub(crate) fn parse_host_list(raw: &str) -> Vec<String> {
@@ -19,6 +45,20 @@ pub(crate) fn parse_host_list(raw: &str) -> Vec<String> {
 
 /// Establish a TCP connection and complete an MQTT `CONNECT`/`CONNACK` handshake.
 pub(crate) async fn mqtt_connect(
+    host: &str,
+    version: ProtocolVersion,
+    client_id: &str,
+    keep_alive: u16,
+) -> io::Result<(TcpStream, BytesMut)> {
+    timeout(
+        HANDSHAKE_TIMEOUT,
+        mqtt_connect_inner(host, version, client_id, keep_alive),
+    )
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "CONNECT/CONNACK timed out"))?
+}
+
+async fn mqtt_connect_inner(
     host: &str,
     version: ProtocolVersion,
     client_id: &str,
@@ -88,6 +128,21 @@ pub(crate) async fn mqtt_subscribe(
     filter: &str,
     qos: QoS,
 ) -> io::Result<()> {
+    timeout(
+        HANDSHAKE_TIMEOUT,
+        mqtt_subscribe_inner(stream, rbuf, version, filter, qos),
+    )
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SUBSCRIBE/SUBACK timed out"))?
+}
+
+async fn mqtt_subscribe_inner(
+    stream: &mut TcpStream,
+    rbuf: &mut BytesMut,
+    version: ProtocolVersion,
+    filter: &str,
+    qos: QoS,
+) -> io::Result<()> {
     let mut wbuf = BytesMut::with_capacity(64);
     encode_packet(
         &Packet::Subscribe(SubscribePacket {
@@ -111,9 +166,29 @@ pub(crate) async fn mqtt_subscribe(
         max_packet_size: 1024 * 1024,
     };
     loop {
-        if let Some(Packet::SubAck(_)) = decode_packet(rbuf, opts)
+        if let Some(packet) = decode_packet(rbuf, opts)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?
         {
+            let Packet::SubAck(ack) = packet else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "expected SUBACK",
+                ));
+            };
+            if ack.return_codes.is_empty()
+                || ack.return_codes.iter().any(|code| code.as_u8() >= 0x80)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("SUBACK rejected: {:?}", ack.return_codes),
+                ));
+            }
+            if ack.packet_id != 1 || ack.return_codes.len() != 1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "mismatched SUBACK",
+                ));
+            }
             return Ok(());
         }
         if stream.read_buf(rbuf).await? == 0 {
@@ -136,4 +211,10 @@ pub(crate) fn encode_clean_disconnect(version: ProtocolVersion, buf: &mut BytesM
         version,
         buf,
     );
+}
+
+pub(crate) async fn pace_next_send(next_send_at: Instant) {
+    if next_send_at > Instant::now() {
+        tokio::time::sleep_until(next_send_at.into()).await;
+    }
 }

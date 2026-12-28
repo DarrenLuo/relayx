@@ -26,6 +26,7 @@ use conn::{run_conn_bench, ConnBenchConfig};
 use pubsub::{run_pubsub_bench, PubsubBenchConfig, TopologyMode};
 use relayx_proto::{ProtocolVersion, QoS};
 use soak::{run_soak_bench, SoakBenchConfig};
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 #[derive(Debug, Parser)]
@@ -43,7 +44,7 @@ pub(crate) struct Cli {
     sub_host: Option<String>,
 
     /// MQTT protocol version (4 = 3.1.1, 5 = 5.0; defaults to 4 for conn/pubsub, 5 for soak)
-    #[arg(short = 'V', long, global = true)]
+    #[arg(short = 'V', long, alias = "protocol", global = true, value_parser = clap::value_parser!(u8).range(4..=5))]
     proto: Option<u8>,
 
     /// Emit JSON summary only (for automated benchmark scripts)
@@ -177,11 +178,11 @@ pub(crate) enum Command {
         #[arg(short, long, value_enum, default_value_t = TopologyMode::Pair)]
         mode: TopologyMode,
         /// Number of publisher clients
-        #[arg(short = 'p', long, default_value_t = 50)]
-        publishers: usize,
+        #[arg(short = 'p', long, default_value = "50")]
+        publishers: NonZeroUsize,
         /// Number of subscriber clients
-        #[arg(short = 's', long, default_value_t = 50)]
-        subscribers: usize,
+        #[arg(short = 's', long, default_value = "50")]
+        subscribers: NonZeroUsize,
         /// MQTT QoS (0, 1, or 2)
         #[arg(short = 'q', long, default_value_t = 0)]
         qos: u8,
@@ -192,7 +193,7 @@ pub(crate) enum Command {
         #[arg(long, default_value_t = 2)]
         warmup_secs: u64,
         /// Measurement duration in seconds
-        #[arg(short = 'd', long, default_value_t = 10)]
+        #[arg(short = 'd', long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..))]
         duration_secs: u64,
         /// Max in-flight unacked messages per publisher (QoS 1/2)
         #[arg(long, default_value_t = 32)]
@@ -253,7 +254,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     match (&cli.cmd, cli.scenario.as_deref()) {
         (Some(Command::Soak), _) | (None, Some("soak")) => {
             let cfg = build_soak_config(&cli);
-            let _ = run_soak_bench(cfg).await?;
+            if !run_soak_bench(cfg).await?.complete {
+                return Err("soak run incomplete due to worker errors".into());
+            }
         }
         (
             Some(Command::Conn {
@@ -298,8 +301,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 sub_hosts_raw: sub_host,
                 version: resolve_proto(cli.proto, 4),
                 mode: *mode,
-                publishers: *publishers,
-                subscribers: *subscribers,
+                publishers: publishers.get(),
+                subscribers: subscribers.get(),
                 qos: qos_enum,
                 payload_size: (*payload_size).max(16),
                 warmup_secs: *warmup_secs,
