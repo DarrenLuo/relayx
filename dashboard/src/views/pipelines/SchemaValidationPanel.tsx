@@ -279,7 +279,7 @@ export function SchemaValidationPanel({ pollMs, refreshSeq }: { pollMs: number; 
                     }} />
                   </Field>
                   {schemas.length > 0 ? (
-                    <Field label={t.pipelines.schemaPick}>
+                    <Field label={t.pipelines.schemaPick} className="sm:col-span-2">
                       <select value={schemas.some((s) => s.name === chk.value) ? chk.value : ''} onChange={(e) => { if (e.target.value) setCheckVal(idx, e.target.value); }}>
                         <option value="">{t.common.none}</option>
                         {schemas.map((s) => <option key={s.name} value={s.name}>{s.name} ({s.type})</option>)}

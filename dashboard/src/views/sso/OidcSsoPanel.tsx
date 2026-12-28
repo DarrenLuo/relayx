@@ -123,14 +123,16 @@ export function OidcSsoPanel({ config, loaded, onSaved }: OidcSsoPanelProps) {
           <input className="font-mono" value={tokenEndpoint} onChange={(e) => setTokenEndpoint(e.target.value)} placeholder="https://idp.example.com/token" />
         </Field>
         <Field label={t.sso.clientSecret}>
-          <input type="password" autoComplete="new-password" value={clientSecret} onChange={(e) => setClientSecret(e.target.value)}
-            placeholder={config.has_client_secret ? t.sso.keepClientSecret : ''} />
-        </Field>
-        <Field label={t.sso.scopes}>
-          <input className="font-mono" value={scopes} onChange={(e) => setScopes(e.target.value)} />
+          <input
+            type="password"
+            autoComplete="new-password"
+            value={clientSecret}
+            onChange={(e) => setClientSecret(e.target.value)}
+            placeholder={config.has_client_secret ? t.sso.keepClientSecret : ''}
+          />
         </Field>
       </div>
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-[1.5fr_160px_160px_auto] gap-2.5 items-end mb-4">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-[1.4fr_1fr_140px_150px_auto] gap-2.5 items-end mb-4">
         <Field label={t.sso.redirectUri}>
           <input
             className="font-mono"
@@ -138,6 +140,9 @@ export function OidcSsoPanel({ config, loaded, onSaved }: OidcSsoPanelProps) {
             onChange={(e) => setRedirectUri(e.target.value)}
             placeholder="http://127.0.0.1:18083/api/v5/sso/oidc/callback"
           />
+        </Field>
+        <Field label={t.sso.scopes}>
+          <input className="font-mono" value={scopes} onChange={(e) => setScopes(e.target.value)} />
         </Field>
         <Field label={t.sso.roleClaim}>
           <input className="font-mono" value={roleClaim} onChange={(e) => setRoleClaim(e.target.value)} />

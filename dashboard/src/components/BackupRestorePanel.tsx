@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState, type DragEvent } from 'react';
-import { Download, Upload } from 'lucide-react';
+import { AlertTriangle, Download, Upload } from 'lucide-react';
 import { api } from '../lib/api';
 import { fmtJson, fmtNum } from '../lib/format';
 import { useI18n } from '../lib/i18n';
@@ -252,9 +252,10 @@ export function BackupRestorePanel() {
                 ]}
               />
             ) : (
-              <p className="t-sm text-danger">
-                {t.configs.invalidBackup}: {restoreSummary.error || t.configs.invalidJson}
-              </p>
+              <div role="alert" className="callout-danger t-sm flex items-start gap-2 break-words">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                <span>{t.configs.invalidBackup}: {restoreSummary.error || t.configs.invalidJson}</span>
+              </div>
             )
           ) : null}
 
@@ -270,11 +271,16 @@ export function BackupRestorePanel() {
           </div>
 
           {problem && restoreResult && (
-            <div role="alert" className="text-danger t-sm break-words">
-              <strong>{problem}</strong>
-              <ul className="list-disc pl-5">
-                {restoreResult.errors.map((error, index) => <li key={index}>{error}</li>)}
-              </ul>
+            <div role="alert" className="callout-danger t-sm flex flex-col gap-1.5 break-words">
+              <div className="flex items-start gap-2 font-semibold">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                <span>{problem}</span>
+              </div>
+              {restoreResult.errors.length > 0 && (
+                <ul className="list-disc pl-6 space-y-1 max-h-40 overflow-y-auto font-mono text-[0.78rem]">
+                  {restoreResult.errors.map((error, index) => <li key={index}>{error}</li>)}
+                </ul>
+              )}
             </div>
           )}
           {restoreResult ? <pre className="code-box">{fmtJson(restoreResult.imported)}</pre> : null}
@@ -294,6 +300,8 @@ export function BackupRestorePanel() {
           <textarea
             rows={8}
             aria-label={t.configs.inspectRaw}
+            autoCorrect="off"
+            spellCheck={false}
             disabled={restoring}
             value={restoreText}
             onChange={(e) => {

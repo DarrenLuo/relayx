@@ -277,11 +277,33 @@ function ConsoleApp({ syncAuth }: { syncAuth: () => void }) {
   );
 }
 
+function SsoHandoffScreen() {
+  const { t } = useI18n();
+  return (
+    <main role="status" className="min-h-screen flex items-center justify-center bg-canvas text-ink-1 p-6">
+      <div className="w-full max-w-[360px] bg-surface border border-line rounded-lg p-6 flex items-center gap-3.5">
+        <div className="w-8 h-8 rounded-md bg-accent text-accent-ink grid place-items-center font-bold t-sm shrink-0">
+          RX
+        </div>
+        <div className="min-w-0">
+          <div className="t-heading font-semibold text-ink-1">RelayX</div>
+          <p className="t-sm text-ink-2 mt-0.5">{t.login.signingIn}</p>
+        </div>
+      </div>
+    </main>
+  );
+}
+
 export default function App() {
   // A generation also covers rotating credentials under the same username.
   const [authSessionKey, setAuthSessionKey] = useState(0);
   const syncAuth = useCallback(() => setAuthSessionKey((key) => key + 1), []);
   const [exchanging, setExchanging] = useState(isSsoCallback);
+
+  useEffect(() => {
+    const saved = localStorage.getItem(THEME_KEY) || localStorage.getItem(LEGACY_THEME_KEY);
+    document.documentElement.setAttribute('data-theme', saved === 'dark' ? 'dark' : 'light');
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -340,7 +362,7 @@ export default function App() {
   return (
     <I18nProvider>
       <ToastProvider>
-        {exchanging ? <main role="status" className="p-6">Signing in…</main> : (
+        {exchanging ? <SsoHandoffScreen /> : (
           <ConfirmProvider key={authSessionKey}>
             <ConsoleApp syncAuth={syncAuth} />
           </ConfirmProvider>

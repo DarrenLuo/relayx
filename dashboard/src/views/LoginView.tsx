@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { Building2, Eye, EyeOff, KeyRound, Lock, ShieldCheck } from 'lucide-react';
+import { AlertTriangle, Building2, Eye, EyeOff, KeyRound, Lock, ShieldCheck } from 'lucide-react';
 import { api, clearAuth, signInWithApiKey, setDevGuest, setJwtAuth } from '../lib/api';
 import { useI18n } from '../lib/i18n';
 import type { NodeStatus } from '../types/api';
@@ -198,15 +198,25 @@ export function LoginView({ status, theme, onChangeTheme, onAuthenticated }: Log
           </div>
 
           {error ? (
-            <div role="alert" className="mb-4 px-3.5 py-2.5 rounded-md border border-danger bg-danger-soft text-danger t-sm">
-              {error}
+            <div role="alert" className="callout-danger mb-4 t-sm flex items-start gap-2 break-words">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+              <span>{error}</span>
             </div>
           ) : null}
 
           {activeMode === 'basic' ? (
             <form onSubmit={submitApiKey} className="flex flex-col gap-4">
               <Field label={t.login.appId}>
-                <input className="font-mono" value={appId} onChange={(e) => setAppId(e.target.value)} placeholder="app_id" autoFocus />
+                <input
+                  className="font-mono"
+                  value={appId}
+                  onChange={(e) => setAppId(e.target.value)}
+                  placeholder="app_id"
+                  autoCorrect="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  autoFocus
+                />
               </Field>
               <Field label={t.login.secretKey}>
                 <div className="relative flex items-center">
@@ -220,6 +230,7 @@ export function LoginView({ status, theme, onChangeTheme, onAuthenticated }: Log
                   <button
                     type="button"
                     onClick={() => setShowSecret((v) => !v)}
+                    aria-pressed={showSecret}
                     aria-label={showSecret ? t.login.hideSecret : t.login.showSecret}
                     className="absolute right-2 p-1 text-ink-2 hover:text-ink-1 cursor-pointer"
                   >
@@ -229,7 +240,7 @@ export function LoginView({ status, theme, onChangeTheme, onAuthenticated }: Log
               </Field>
               <button type="submit" disabled={busy} className="btn btn-primary w-full py-2">
                 <KeyRound className="w-4 h-4" />
-                <span>{t.login.continueApiKey}</span>
+                <span>{busy ? t.login.signingIn : t.login.continueApiKey}</span>
               </button>
             </form>
           ) : (
@@ -240,6 +251,9 @@ export function LoginView({ status, theme, onChangeTheme, onAuthenticated }: Log
                   onChange={(e) => (isLdap ? setLdapUser(e.target.value) : setUsername(e.target.value))}
                   placeholder={isLdap ? t.login.ldapUsernamePlaceholder : 'admin'}
                   autoComplete="username"
+                  autoCorrect="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
                   autoFocus
                 />
               </Field>
@@ -256,6 +270,7 @@ export function LoginView({ status, theme, onChangeTheme, onAuthenticated }: Log
                   <button
                     type="button"
                     onClick={() => setShowPwd((v) => !v)}
+                    aria-pressed={showPwd}
                     aria-label={showPwd ? t.login.hidePassword : t.login.showPassword}
                     className="absolute right-2 p-1 text-ink-2 hover:text-ink-1 cursor-pointer"
                   >

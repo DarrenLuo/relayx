@@ -51,6 +51,7 @@ export function CommandPalette({ open, onClose, commands }: CommandPaletteProps)
   return (
     <dialog
       ref={dlgRef}
+      {...({ closedby: 'any' } as Record<string, string>)}
       className="native-dialog native-cmd"
       aria-label={t.dialogs.paletteAria}
       onCancel={(e) => {
@@ -58,7 +59,11 @@ export function CommandPalette({ open, onClose, commands }: CommandPaletteProps)
         onClose();
       }}
       onClick={(e) => {
-        if (e.target === dlgRef.current) onClose();
+        const dlg = dlgRef.current;
+        if (!dlg || e.target !== dlg || 'closedBy' in HTMLDialogElement.prototype) return;
+        const rect = dlg.getBoundingClientRect();
+        const inside = rect.top <= e.clientY && e.clientY <= rect.bottom && rect.left <= e.clientX && e.clientX <= rect.right;
+        if (!inside) onClose();
       }}
     >
       {open ? (

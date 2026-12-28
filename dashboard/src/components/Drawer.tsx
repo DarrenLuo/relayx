@@ -24,6 +24,7 @@ export function Drawer({ open, title, subtitle, onClose, children }: DrawerProps
   return (
     <dialog
       ref={ref}
+      {...({ closedby: 'any' } as Record<string, string>)}
       className="native-dialog native-drawer"
       aria-labelledby="drawer-heading"
       onCancel={(e) => {
@@ -31,7 +32,11 @@ export function Drawer({ open, title, subtitle, onClose, children }: DrawerProps
         onClose();
       }}
       onClick={(e) => {
-        if (e.target === ref.current) onClose();
+        const dlg = ref.current;
+        if (!dlg || e.target !== dlg || 'closedBy' in HTMLDialogElement.prototype) return;
+        const rect = dlg.getBoundingClientRect();
+        const inside = rect.top <= e.clientY && e.clientY <= rect.bottom && rect.left <= e.clientX && e.clientX <= rect.right;
+        if (!inside) onClose();
       }}
     >
       {open ? (

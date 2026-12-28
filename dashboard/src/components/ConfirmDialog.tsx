@@ -44,6 +44,7 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
       {children}
       <dialog
         ref={dialogRef}
+        {...({ closedby: 'any' } as Record<string, string>)}
         className="native-dialog native-modal"
         aria-labelledby="confirm-dialog-title"
         onCancel={(e) => {
@@ -51,7 +52,11 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
           settle(false);
         }}
         onClick={(e) => {
-          if (e.target === dialogRef.current) settle(false);
+          const dlg = dialogRef.current;
+          if (!dlg || e.target !== dlg || 'closedBy' in HTMLDialogElement.prototype) return;
+          const rect = dlg.getBoundingClientRect();
+          const inside = rect.top <= e.clientY && e.clientY <= rect.bottom && rect.left <= e.clientX && e.clientX <= rect.right;
+          if (!inside) settle(false);
         }}
       >
         {request ? (

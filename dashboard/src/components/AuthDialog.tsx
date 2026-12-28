@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { X } from 'lucide-react';
+import { Eye, EyeOff, X } from 'lucide-react';
 import { api, getAuthState, signInWithApiKey, setJwtAuth } from '../lib/api';
 import { useI18n } from '../lib/i18n';
 import { SegmentedControl } from './SegmentedControl';
@@ -20,10 +20,12 @@ export function AuthDialog({ open, onClose, onAuthChanged, onSignOut }: AuthDial
   const [mode, setMode] = useState<'jwt' | 'basic'>('jwt');
   const [username, setUsername] = useState('admin');
   const [password, setPassword] = useState('');
+  const [showPwd, setShowPwd] = useState(false);
   const [busy, setBusy] = useState(false);
   const request = useRef<AbortController | null>(null);
   const [appId, setAppId] = useState('');
   const [secretKey, setSecretKey] = useState('');
+  const [showSecret, setShowSecret] = useState(false);
 
   useEffect(() => {
     const dlg = ref.current;
@@ -34,6 +36,8 @@ export function AuthDialog({ open, onClose, onAuthChanged, onSignOut }: AuthDial
     } else {
       setPassword('');
       setSecretKey('');
+      setShowPwd(false);
+      setShowSecret(false);
       setBusy(false);
       dlg.close();
     }
@@ -79,6 +83,7 @@ export function AuthDialog({ open, onClose, onAuthChanged, onSignOut }: AuthDial
   return (
     <dialog
       ref={ref}
+      {...({ closedby: 'any' } as Record<string, string>)}
       className="native-dialog native-modal"
       aria-labelledby="auth-dialog-heading"
       onCancel={(e) => {
@@ -86,7 +91,11 @@ export function AuthDialog({ open, onClose, onAuthChanged, onSignOut }: AuthDial
         onClose();
       }}
       onClick={(e) => {
-        if (e.target === ref.current) onClose();
+        const dlg = ref.current;
+        if (!dlg || e.target !== dlg || 'closedBy' in HTMLDialogElement.prototype) return;
+        const rect = dlg.getBoundingClientRect();
+        const inside = rect.top <= e.clientY && e.clientY <= rect.bottom && rect.left <= e.clientX && e.clientX <= rect.right;
+        if (!inside) onClose();
       }}
     >
       {open ? (
@@ -103,7 +112,11 @@ export function AuthDialog({ open, onClose, onAuthChanged, onSignOut }: AuthDial
             <SegmentedControl
               ariaLabel={t.dialogs.authModeAria}
               value={mode}
-              onChange={setMode}
+              onChange={(m) => {
+                setMode(m);
+                setShowPwd(false);
+                setShowSecret(false);
+              }}
               options={[
                 { value: 'jwt', label: t.dialogs.authJwtTab },
                 { value: 'basic', label: t.dialogs.authBasicTab },
@@ -113,31 +126,70 @@ export function AuthDialog({ open, onClose, onAuthChanged, onSignOut }: AuthDial
               <>
                 <p className="t-sm text-ink-2">{t.dialogs.authJwtHint}</p>
                 <Field label={t.login.username}>
-                  <input value={username} onChange={(e) => setUsername(e.target.value)} autoComplete="username" />
+                  <input
+                    value={username}
+                    onChange={(e) => setUsername(e.target.value)}
+                    autoComplete="username"
+                    autoCorrect="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
+                  />
                 </Field>
                 <Field label={t.login.password}>
-                  <input
-                    type="password"
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    autoComplete="current-password"
-                  />
+                  <div className="relative flex items-center">
+                    <input
+                      type={showPwd ? 'text' : 'password'}
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      autoComplete="current-password"
+                      placeholder={t.login.passwordPlaceholder}
+                      className="!pr-10"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPwd((v) => !v)}
+                      aria-pressed={showPwd}
+                      aria-label={showPwd ? t.login.hidePassword : t.login.showPassword}
+                      className="absolute right-2 p-1 text-ink-2 hover:text-ink-1 cursor-pointer"
+                    >
+                      {showPwd ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
                 </Field>
               </>
             ) : (
               <>
                 <p className="t-sm text-ink-2">{t.dialogs.authBasicHint}</p>
                 <Field label={t.login.appId}>
-                  <input className="font-mono" value={appId} onChange={(e) => setAppId(e.target.value)} placeholder="app_id" />
-                </Field>
-                <Field label={t.login.secretKey}>
                   <input
                     className="font-mono"
-                    type="password"
-                    value={secretKey}
-                    onChange={(e) => setSecretKey(e.target.value)}
-                    placeholder="secret_key"
+                    value={appId}
+                    onChange={(e) => setAppId(e.target.value)}
+                    placeholder="app_id"
+                    autoCorrect="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
                   />
+                </Field>
+                <Field label={t.login.secretKey}>
+                  <div className="relative flex items-center">
+                    <input
+                      className="font-mono !pr-10"
+                      type={showSecret ? 'text' : 'password'}
+                      value={secretKey}
+                      onChange={(e) => setSecretKey(e.target.value)}
+                      placeholder="secret_key"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowSecret((v) => !v)}
+                      aria-pressed={showSecret}
+                      aria-label={showSecret ? t.login.hideSecret : t.login.showSecret}
+                      className="absolute right-2 p-1 text-ink-2 hover:text-ink-1 cursor-pointer"
+                    >
+                      {showSecret ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
                 </Field>
               </>
             )}

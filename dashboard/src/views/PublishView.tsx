@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react';
+import { AlertTriangle, CheckCircle2 } from 'lucide-react';
 import { api } from '../lib/api';
 import { fmtBytes, fmtJson, fmtNum } from '../lib/format';
 import { useI18n } from '../lib/i18n';
@@ -171,13 +172,28 @@ export function PublishView() {
             </button>
           </div>
           {bulkOut && (
-            <div role={bulkOut.failed ? 'alert' : 'status'} className={bulkOut.failed ? 'text-danger mb-3' : 'mb-3'}>
-              <p>{summarize(bulkOut)}</p>
-              {bulkOut.failed > 0 && <ul>
-                {bulkOut.results.map((item, index) => item.status === 'error' && (
-                  <li key={index}>#{index + 1} <code>{item.topic}</code> — {item.reason}</li>
-                ))}
-              </ul>}
+            <div
+              role={bulkOut.failed ? 'alert' : 'status'}
+              className={[bulkOut.failed ? 'callout-danger' : 'callout-ok', 't-sm mb-3 flex flex-col gap-1.5 break-words'].join(' ')}
+            >
+              <div className="flex items-start gap-2 font-semibold">
+                {bulkOut.failed ? (
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                ) : (
+                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                )}
+                <span>{summarize(bulkOut)}</span>
+              </div>
+              {bulkOut.failed > 0 && (
+                <ul className="list-disc pl-6 space-y-1 max-h-40 overflow-y-auto">
+                  {bulkOut.results.map((item, index) => item.status === 'error' && (
+                    <li key={index}>
+                      <span className="font-mono font-semibold">#{index + 1}</span>{' '}
+                      <code className="font-mono">{item.topic}</code>: {item.reason}
+                    </li>
+                  ))}
+                </ul>
+              )}
             </div>
           )}
           <Field label={t.publish.batchResponse}>

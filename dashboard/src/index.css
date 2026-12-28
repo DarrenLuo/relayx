@@ -291,12 +291,34 @@ dialog.native-dialog {
   transition: opacity var(--dur) var(--ease), transform var(--dur) var(--ease);
 }
 
+dialog.native-dialog:modal {
+  overscroll-behavior: contain;
+}
+
 dialog.native-dialog[open] {
   opacity: 1;
 }
 
 dialog.native-dialog::backdrop {
   background-color: var(--backdrop);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.callout-danger {
+  border: 1px solid color-mix(in srgb, var(--danger) 35%, transparent);
+  background-color: var(--danger-soft);
+  color: var(--danger);
+  border-radius: 6px;
+  padding: 10px 14px;
+}
+
+.callout-ok {
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+  background-color: var(--accent-soft);
+  color: var(--ok);
+  border-radius: 6px;
+  padding: 10px 14px;
 }
 
 dialog.native-modal {
