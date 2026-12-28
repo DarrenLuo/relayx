@@ -9,16 +9,18 @@ pub mod migrate;
 #[cfg(test)]
 mod tests;
 
+pub use client::CtlError;
 pub use commands::dispatch;
 
 use crate::cli::{Cli, Commands, OperatorArgs};
-use crate::client::{CtlClient, CtlError};
+use crate::client::CtlClient;
 use relayx_cluster::k8s_operator::{run_operator_loop, K8sClientConfig, OperatorReconciler};
 use std::time::Duration;
 use tokio::sync::watch;
 
 /// Execute a parsed `Cli` command against the management API (or locally for `migrate-config` / `operator`)
-/// and return formatted output text.
+/// and return formatted output text. An unsuccessful operation with a valid
+/// response returns [CtlError::CommandFailed] with both output formats.
 pub async fn execute(cli: Cli) -> Result<String, CtlError> {
     if let Commands::MigrateConfig {
         input,

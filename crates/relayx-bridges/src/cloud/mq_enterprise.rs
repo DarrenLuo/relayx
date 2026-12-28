@@ -347,15 +347,18 @@ async fn await_pulsar_ack<S: AsyncRead + AsyncWrite + Unpin>(
 fn validate_pulsar_ws_ack(data: &[u8], id: &str) -> Result<(), BridgeError> {
     let parsed: Value = serde_json::from_slice(data)
         .map_err(|e| BridgeError::Protocol(format!("invalid Pulsar ACK JSON: {e}")))?;
-    if parsed["result"] != "ok" {
-        let reason = parsed["errorMsg"]
-            .as_str()
-            .unwrap_or("missing or negative result");
+    let result = parsed["result"].as_str().unwrap_or("missing result");
+    if !result.eq_ignore_ascii_case("ok") {
+        let reason = parsed["errorMsg"].as_str().unwrap_or(result);
         return Err(BridgeError::Protocol(format!(
             "Pulsar producer rejected message: {reason}"
         )));
     }
-    if parsed.get("context").is_some_and(|context| context != id) {
+    if parsed
+        .get("context")
+        .filter(|c| !c.is_null())
+        .is_some_and(|context| context != id)
+    {
         return Err(BridgeError::Protocol("Pulsar ACK context mismatch".into()));
     }
     Ok(())

@@ -193,7 +193,11 @@ impl Jt808ConnState {
             Err(err) => {
                 self.stats.errors.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(%err, "JT/T 808 publish failed");
-                0x01
+                if frame.msg_id == msg_id::TERMINAL_REGISTER {
+                    0x04
+                } else {
+                    0x01
+                }
             }
         };
         let response = if frame.msg_id == msg_id::TERMINAL_REGISTER {

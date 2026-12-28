@@ -201,6 +201,8 @@ async fn serve_send_batch(
                 let (accepted, failed) = match inner.connector_name.as_str() {
                     "zero" => (0, 0),
                     "extra" => (count + 1, 0),
+                    "filtered" => (1, 0),
+                    "partial" => (1, 1),
                     "failed" => (0, count),
                     _ => (count, 0),
                 };
@@ -650,7 +652,11 @@ async fn plugin_checks_counts_without_timing_out_a_long_lived_subscription() {
         config: json!({}),
     };
     let msg = BridgeMessage::new("topic", vec![1]);
-    for name in ["zero", "extra", "failed"] {
+    for name in ["extra", "filtered"] {
+        let sink = GrpcPluginSink::new(name, cfg.clone()).unwrap();
+        sink.send_batch(&[msg.clone(), msg.clone()]).await.unwrap();
+    }
+    for name in ["zero", "failed", "partial"] {
         let sink = GrpcPluginSink::new(name, cfg.clone()).unwrap();
         let err = sink.send_one(&msg).await.unwrap_err();
         assert!(

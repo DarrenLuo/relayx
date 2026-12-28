@@ -991,39 +991,34 @@ async fn manager_waits_for_ingress_before_consume_and_ack() {
 
 #[tokio::test]
 async fn kafka_shutdown_mid_fetch_only_advances_successful_handoffs() {
-    for fail in [false, true] {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut cfg = base_kafka_source_cfg(listener.local_addr().unwrap().to_string(), vec![]);
-        cfg.start_offset = KafkaOffsetReset::Offset(20);
-        let records = [b"first".to_vec(), b"second".to_vec()].map(|value| KafkaRecord {
-            timestamp_ms: 1_700_000_000_000,
-            key: None,
-            value,
-            headers: vec![],
-        });
-        let server = spawn_mock_fetch_leader(
-            listener,
-            build_snappy_batch(20, &records),
-            20,
-            Arc::new(AtomicI64::new(-1)),
-        );
-        let source = KafkaSource::new("stop-in-handoff", cfg).unwrap();
-        let (tx, rx) = watch::channel(false);
-        let captured = Arc::new(Mutex::new(Vec::new()));
-        let output = captured.clone();
-        let callback = Arc::new(move |msg: BridgeMessage| {
-            output.lock().push(msg.payload);
-            tx.send(true).unwrap();
-            if fail {
-                panic!("simulated callback failure");
-            }
-        });
-        tokio::time::timeout(Duration::from_secs(3), source.start_ingress(callback, rx))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(*captured.lock(), [b"first".to_vec()]);
-        assert_eq!(source.current_offset(0), Some(if fail { 20 } else { 21 }));
-        server.await.unwrap();
-    }
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut cfg = base_kafka_source_cfg(listener.local_addr().unwrap().to_string(), vec![]);
+    cfg.start_offset = KafkaOffsetReset::Offset(20);
+    let records = [b"first".to_vec(), b"second".to_vec()].map(|value| KafkaRecord {
+        timestamp_ms: 1_700_000_000_000,
+        key: None,
+        value,
+        headers: vec![],
+    });
+    let server = spawn_mock_fetch_leader(
+        listener,
+        build_snappy_batch(20, &records),
+        20,
+        Arc::new(AtomicI64::new(-1)),
+    );
+    let source = KafkaSource::new("stop-in-handoff", cfg).unwrap();
+    let (tx, rx) = watch::channel(false);
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let output = captured.clone();
+    let callback = Arc::new(move |msg: BridgeMessage| {
+        output.lock().push(msg.payload);
+        tx.send(true).unwrap();
+    });
+    tokio::time::timeout(Duration::from_secs(3), source.start_ingress(callback, rx))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(*captured.lock(), [b"first".to_vec()]);
+    assert_eq!(source.current_offset(0), Some(21));
+    server.await.unwrap();
 }

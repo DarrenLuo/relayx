@@ -313,15 +313,21 @@ async fn test_audit_exporter_live_udp_tcp_and_webhook_delivery() {
     wh_task.abort();
 }
 
-#[test]
-fn export_requires_sink_runtime_and_matching_secret_destination() {
+#[tokio::test]
+async fn enabled_without_a_destination_starts_no_workers() {
     let audit = AuditLogger::new(vec![], None);
-    assert!(audit
+    let status = audit
         .configure_export(AuditExportConfig {
             enabled: true,
             ..Default::default()
         })
-        .is_err());
+        .unwrap();
+    assert!(status.enabled && !status.active && !status.worker_running);
+}
+
+#[test]
+fn export_requires_runtime_and_matching_secret_origin() {
+    let audit = AuditLogger::new(vec![], None);
     let cfg = AuditExportConfig {
         enabled: true,
         webhook_url: Some("https://audit.example.com/old".into()),
@@ -331,14 +337,22 @@ fn export_requires_sink_runtime_and_matching_secret_destination() {
     let status = audit.configure_export(cfg.clone()).unwrap();
     assert!(status.enabled && status.has_webhook_auth_header);
     assert!(!status.worker_running && !status.active);
-    let new = audit
-        .configure_export(AuditExportConfig {
-            webhook_url: Some("https://audit.example.com/new".into()),
-            webhook_auth_header: None,
-            ..cfg
-        })
-        .unwrap();
-    assert!(!new.has_webhook_auth_header);
+    for (url, keep) in [
+        ("https://AUDIT.example.com:443/new?q=1", true),
+        ("http://audit.example.com/old", false),
+        ("https://audit.example.com:8443/old", false),
+        ("https://other.example.com/old", false),
+    ] {
+        audit.configure_export(cfg.clone()).unwrap();
+        let new = audit
+            .configure_export(AuditExportConfig {
+                webhook_url: Some(url.into()),
+                webhook_auth_header: None,
+                ..cfg.clone()
+            })
+            .unwrap();
+        assert_eq!(new.has_webhook_auth_header, keep);
+    }
     audit.record(
         "user",
         "event",

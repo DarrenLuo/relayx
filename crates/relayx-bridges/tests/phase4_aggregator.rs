@@ -253,3 +253,78 @@ async fn intervening_flush_does_not_duplicate_failed_threshold_on_retry() {
     retry.unwrap();
     assert_eq!(inner.flushed.lock().len(), 1);
 }
+
+#[tokio::test]
+async fn timer_allows_staging_and_disconnect_owns_the_only_final_upload() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tokio::sync::{watch, Notify};
+    use tokio::time::timeout;
+    #[derive(Default)]
+    struct Blocked {
+        calls: AtomicUsize,
+        started: Notify,
+        received: Mutex<Vec<u8>>,
+    }
+    #[async_trait]
+    impl Connector for Blocked {
+        fn name(&self) -> &str {
+            "blocked"
+        }
+        fn connector_type(&self) -> &'static str {
+            "blocked"
+        }
+        async fn connect(&self) -> Result<(), BridgeError> {
+            Ok(())
+        }
+        async fn disconnect(&self) -> Result<(), BridgeError> {
+            Ok(())
+        }
+        async fn health_check(&self) -> BridgeHealth {
+            BridgeHealth::Connected
+        }
+    }
+    #[async_trait]
+    impl Sink for Blocked {
+        async fn send_batch(&self, batch: &[BridgeMessage]) -> Result<(), BridgeError> {
+            if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                self.started.notify_one();
+                std::future::pending::<()>().await;
+            }
+            *self.received.lock() = batch[0].payload.clone();
+            Err(BridgeError::Timeout)
+        }
+    }
+    let sink = Arc::new(Blocked::default());
+    let agg = Arc::new(
+        BatchAggregatorSink::new(
+            "timer",
+            BatchAggregatorConfig {
+                flush_interval_ms: 10,
+                ..Default::default()
+            },
+            sink.clone(),
+        )
+        .unwrap(),
+    );
+    let (tx, rx) = watch::channel(false);
+    let (first, second) = make_sample_messages();
+    agg.send_one(&first).await.unwrap();
+    let timer = agg.spawn_flush_timer(rx);
+    let limit = Duration::from_secs(2);
+    timeout(limit, sink.started.notified()).await.unwrap();
+    timeout(limit, agg.send_one(&second))
+        .await
+        .unwrap()
+        .unwrap();
+    tx.send(true).unwrap();
+    timeout(limit, timer).await.unwrap().unwrap();
+    assert_eq!(sink.calls.load(Ordering::Relaxed), 1);
+    assert!(matches!(agg.disconnect().await, Err(BridgeError::Timeout)));
+    assert_eq!(sink.calls.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        *sink.received.lock(),
+        relayx_bridges::encode_ndjson_batch(&[first, second])
+    );
+    assert_eq!(agg.buffered_count(), 2);
+}

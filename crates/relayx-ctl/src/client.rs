@@ -24,6 +24,16 @@ pub enum CtlError {
     /// Invalid CLI flag or JSON payload supplied by caller.
     #[error("invalid argument: {0}")]
     InvalidArg(String),
+    /// The API returned a valid response reporting an unsuccessful operation.
+    #[error("{message}")]
+    CommandFailed {
+        /// Brief diagnostic for stderr.
+        message: &'static str,
+        /// Complete API response for machine-readable output.
+        json: Value,
+        /// Human-readable response details.
+        text: String,
+    },
 }
 
 /// Authenticated HTTP client talking to EMQX v5 `/api/v5/*` endpoints.

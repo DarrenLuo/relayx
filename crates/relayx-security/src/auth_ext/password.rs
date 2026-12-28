@@ -103,27 +103,16 @@ pub fn hash_password_with_algo(password: &[u8], salt: &str, algo: PasswordHashAl
 
 /// Reserve digest prefixes even in columns that also accept cleartext.
 pub(crate) fn has_digest_prefix(raw: &str) -> bool {
-    if raw.starts_with('$') {
-        return true;
-    }
-    // Unsupported hash schemes must not silently become literal login passwords.
-    let Some((scheme, _)) = raw.split_once(':') else {
-        return false;
-    };
-    matches!(
-        scheme,
-        "sha256"
-            | "sha512"
-            | "pbkdf2_sha256"
-            | "md5"
-            | "sha1"
-            | "sha384"
-            | "pbkdf2_sha512"
-            | "bcrypt"
-            | "argon2"
-            | "argon2id"
-            | "scrypt"
-    )
+    [
+        "$sha256$",
+        "$sha512$",
+        "$pbkdf2-sha256$",
+        "sha256:",
+        "sha512:",
+        "pbkdf2_sha256:",
+    ]
+    .iter()
+    .any(|prefix| raw.starts_with(prefix))
 }
 
 enum DigestValue<'a> {
@@ -192,9 +181,13 @@ pub(crate) fn parse_digest<'a>(
         (Sha256, separate, hex)
     } else if let Some(hex) = raw.strip_prefix("$sha512$") {
         (Sha512, separate, hex)
-    } else if let Some(rest) = raw.strip_prefix("$pbkdf2-sha256$i=") {
+    } else if let Some(rest) = raw.strip_prefix("$pbkdf2-sha256$") {
         let (n, hex) = rest.split_once('$').ok_or("missing PBKDF2 digest")?;
-        (parse_iterations(n)?, separate, hex)
+        (
+            parse_iterations(n.strip_prefix("i=").unwrap_or(n))?,
+            separate,
+            hex,
+        )
     } else if let Some(rest) = raw.strip_prefix("sha256:") {
         let (salt, hex) = split_salt(rest, separate)?;
         (Sha256, salt, hex)
@@ -213,9 +206,13 @@ pub(crate) fn parse_digest<'a>(
     } else {
         return Err("unsupported or malformed password digest".into());
     };
-    let len = if algo == Sha512 { 128 } else { 64 };
-    if encoded.len() != len {
-        return Err(format!("expected {len} hex characters in password digest"));
+    let valid_length = match algo {
+        Sha256 => encoded.len() == 64,
+        Sha512 => encoded.len() == 128,
+        PasswordHashAlgo::Pbkdf2Sha256 { .. } => (2..=256).contains(&encoded.len()),
+    };
+    if !valid_length {
+        return Err("invalid password digest length".into());
     }
     let bytes = hex::decode(encoded).map_err(|_| "invalid hex in password digest")?;
     Ok(ParsedDigest {
@@ -232,7 +229,8 @@ pub fn verify_password(password: &[u8], salt: &str, stored_hash: &str) -> bool {
     match value {
         DigestValue::Plain(plain) => ct_eq(password, plain.as_bytes()),
         DigestValue::Hash(PasswordHashAlgo::Pbkdf2Sha256 { iterations }, expected) => {
-            let computed = pbkdf2_hmac_sha256(password, salt.as_bytes(), iterations, 32);
+            let computed =
+                pbkdf2_hmac_sha256(password, salt.as_bytes(), iterations, expected.len());
             ct_eq(&computed, &expected)
         }
         DigestValue::Hash(PasswordHashAlgo::Sha256, expected) => {

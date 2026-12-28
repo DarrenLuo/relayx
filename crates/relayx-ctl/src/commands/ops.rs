@@ -6,8 +6,6 @@ use crate::format::{extract_array, format_kv, format_table};
 use crate::migrate;
 use serde_json::{json, Value};
 use std::fs;
-#[cfg(not(windows))]
-use std::fs::rename as replace_backup;
 use std::io::{self, Write};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -296,10 +294,8 @@ pub(super) async fn configs(
     }
 }
 
-// Keep this envelope in sync with relayx-mgmt's BrokerBackupBundle. The server
+// Identify backups without mirroring the server's entire schema. The server
 // validates the individual section records and verifies storage checksums.
-const BACKUP_BUNDLE_FORMAT: &str = "relayx_backup_v1";
-
 fn validate_backup_payload(v: &Value) -> Result<(), CtlError> {
     let fields = v
         .as_object()
@@ -313,30 +309,33 @@ fn validate_backup_payload(v: &Value) -> Result<(), CtlError> {
         ));
     }
 
-    let mut identified = fields.contains_key("version") && fields.contains_key("node");
-    for (key, value) in fields {
-        match key.as_str() {
-            "format" if value == BACKUP_BUNDLE_FORMAT => identified = true,
-            "format" if value == "" => {}
-            "version" | "node" if value.is_string() => {}
-            "exported_at_ms" if value.is_u64() => {}
-            "users" | "acl_rules" | "banned" | "rules" | "auto_subscribe" | "topic_rewrite"
-            | "schemas" | "retained"
-                if value.is_array() =>
-            {
-                identified = true;
-            }
-            _ => {
-                return Err(CtlError::InvalidArg(format!(
-                    "invalid backup field '{key}'"
-                )));
-            }
+    match fields.get("format") {
+        Some(format) if format == "relayx_backup_v1" => return Ok(()),
+        Some(format) if format != "" => {
+            return Err(CtlError::InvalidArg("unsupported backup format".into()));
         }
+        _ => {}
     }
-    if !identified {
-        return Err(CtlError::InvalidArg("unrecognized backup payload".into()));
+    // Legacy unmarked exports need at least one recognizable section or
+    // the original version/node metadata pair. Extra fields pass through.
+    let metadata = v["version"].is_string() && v["node"].is_string();
+    let section = [
+        "users",
+        "acl_rules",
+        "banned",
+        "rules",
+        "auto_subscribe",
+        "topic_rewrite",
+        "schemas",
+        "retained",
+    ]
+    .iter()
+    .any(|key| v[*key].is_array());
+    if metadata || section {
+        Ok(())
+    } else {
+        Err(CtlError::InvalidArg("unrecognized backup payload".into()))
     }
-    Ok(())
 }
 
 fn write_backup_atomic(path: &str, bytes: &[u8]) -> io::Result<()> {
@@ -354,37 +353,11 @@ fn write_backup_atomic(path: &str, bytes: &[u8]) -> io::Result<()> {
     let mut file = options.create_new(true).write(true).open(&temp)?;
     let written = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
-    let result = written.and_then(|()| replace_backup(&temp, path));
+    let result = written.and_then(|()| fs::rename(&temp, path));
     if result.is_err() {
         let _ = fs::remove_file(&temp);
     }
     result
-}
-
-#[cfg(windows)]
-fn replace_backup(temp: &str, path: &str) -> io::Result<()> {
-    let Err(error) = fs::rename(temp, path) else {
-        return Ok(());
-    };
-    // Some Windows filesystems refuse to replace an existing file.
-    // Keep the old file recoverable until the synced replacement is in place.
-    let previous = format!("{temp}.old");
-    if !matches!(
-        error.kind(),
-        io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied
-    ) || !fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && !m.permissions().readonly())
-        || std::path::Path::new(&previous).try_exists()?
-    {
-        return Err(error);
-    }
-    fs::rename(path, &previous)?;
-    if let Err(swap) = fs::rename(temp, path) {
-        fs::rename(&previous, path).map_err(|restore| {
-            io::Error::other(format!("{swap}. Failed to restore '{previous}': {restore}"))
-        })?;
-        return Err(swap);
-    }
-    fs::remove_file(previous)
 }
 
 pub(super) async fn backup(
@@ -427,9 +400,11 @@ pub(super) async fn backup(
                     .as_array()
                     .is_some_and(|errors| !errors.is_empty())
             {
-                return Err(CtlError::InvalidArg(format!(
-                    "backup import incomplete\n{out}"
-                )));
+                return Err(CtlError::CommandFailed {
+                    message: "backup import incomplete",
+                    json: v,
+                    text: out,
+                });
             }
             Ok((v, out))
         }

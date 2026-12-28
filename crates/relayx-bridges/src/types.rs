@@ -279,8 +279,8 @@ pub(crate) fn handoff(
     if *shutdown.borrow() || shutdown.has_changed().is_err() {
         return Err(BridgeError::Stopped);
     }
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb(msg)))
-        .map_err(|_| BridgeError::Protocol("ingress callback panicked".into()))
+    cb(msg);
+    Ok(())
 }
 
 /// Base connector lifecycle & health probe trait.
@@ -341,7 +341,7 @@ pub struct BufferConfig {
     /// Optional directory for segmented disk spillover files.
     #[serde(default)]
     pub disk_dir: Option<PathBuf>,
-    /// Maximum total bytes persisted in `disk_dir`.
+    /// Maximum live spill bytes. Retired prefixes are removed with their segments.
     #[serde(default = "default_max_disk_bytes")]
     pub max_disk_bytes: u64,
     /// Policy applied when all buffer tiers are full.

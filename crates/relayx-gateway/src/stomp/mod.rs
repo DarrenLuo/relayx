@@ -320,9 +320,9 @@ impl StompConnCtx<'_> {
                 .with_body(msg.payload.clone());
             if *mode != AckMode::Auto {
                 if self.unacked.len() >= MAX_UNACKED_DELIVERIES {
-                    return self
-                        .fail("too many outstanding manual acknowledgements")
-                        .await;
+                    // Keep processing ACKs and auto-ack subscriptions while saturated.
+                    self.stats.errors.fetch_add(1, Ordering::Relaxed);
+                    continue;
                 }
                 frame = frame.with_header("ack", &msg_id);
                 self.unacked.push_back((msg_id, sub_id.clone()));
@@ -508,6 +508,10 @@ impl StompConnCtx<'_> {
             return self.fail("ACK/NACK missing id").await;
         };
         let Some(pos) = self.unacked.iter().position(|(ack, _)| ack == id) else {
+            // An unsubscribe or cumulative ACK may already have settled this ID.
+            if frame.command == "ACK" {
+                return true;
+            }
             return self.fail("unknown acknowledgement id").await;
         };
         let (_, sub) = self.unacked.remove(pos).unwrap();

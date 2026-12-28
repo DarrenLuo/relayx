@@ -46,7 +46,7 @@ struct ManagedBridge {
     is_source_only: bool,
 }
 
-const STOP_GRACE: Duration = Duration::from_secs(5);
+const STOP_GRACE: Duration = Duration::from_millis(500);
 
 // CRUD is synchronous, including on current-thread runtimes. Run the workers
 // independently so waiting for an exit never blocks the executor needed to exit.
@@ -66,14 +66,16 @@ fn worker_runtime() -> Result<&'static tokio::runtime::Runtime, BridgeError> {
 }
 
 impl ManagedBridge {
-    fn wait_stopped(&self, grace: Duration) -> Result<(), BridgeError> {
-        match self.done.lock().recv_timeout(grace) {
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(BridgeError::Timeout),
-            _ => {
-                *self.health.write() = BridgeHealth::Stopped;
-                Ok(())
-            }
+    fn wait_stopped(&self, grace: Duration) {
+        if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+            self.done.lock().recv_timeout(grace)
+        {
+            tracing::warn!(id = %self.spec.id, "bridge shutdown grace elapsed");
         }
+        // Fence even a worker still inside a connector call. Late completions
+        // cannot acknowledge a lease after ownership of the directory changes.
+        self.buffer.stop();
+        *self.health.write() = BridgeHealth::Stopped;
     }
 
     fn install_mqtt_callback(&self, cb: &IngressCallback) {
@@ -232,21 +234,8 @@ impl BridgeManager {
         } else {
             None
         };
-        if let Some(dir) = &mut spec.buffer.disk_dir {
-            std::fs::create_dir_all(&*dir)?;
-            *dir = std::fs::canonicalize(&*dir)?;
-            if self
-                .bridges
-                .iter()
-                .any(|b| b.key() != &spec.id && b.buffer.disk_dir() == Some(dir.as_path()))
-            {
-                return Err(BridgeError::Config(
-                    "disk_dir is already assigned to another bridge".into(),
-                ));
-            }
-        }
         let old = self.bridges.get(&spec.id).map(|b| Arc::clone(b.value()));
-        let buffer = self.prepare_buffer(old.as_deref(), &spec)?;
+        let buffer = self.prepare_buffer(old.as_deref(), &mut spec)?;
         let (mqtt_bridge, is_source_only) = match &built {
             BuiltBridge::Sink { mqtt, .. } => (mqtt.clone(), false),
             BuiltBridge::Source(_) => (None, true),
@@ -294,28 +283,63 @@ impl BridgeManager {
     fn prepare_buffer(
         &self,
         old: Option<&ManagedBridge>,
-        spec: &BridgeSpec,
+        spec: &mut BridgeSpec,
     ) -> Result<HybridBuffer, BridgeError> {
-        let Some(old) = old else {
-            return HybridBuffer::new(spec.buffer.clone());
-        };
-        // Validate a distinct destination before disturbing the running worker.
-        let different = old.buffer.disk_dir() != spec.buffer.disk_dir.as_deref();
-        let prepared = different
-            .then(|| HybridBuffer::new(spec.buffer.clone()))
-            .transpose()?;
-        {
-            let mut admitting = old.admitting.write();
-            let bytes = old.buffer.disk_bytes();
-            if bytes > 0 && (different || bytes > spec.buffer.max_disk_bytes) {
-                return Err(BridgeError::Config(
-                    "drain spill backlog before moving or shrinking disk storage".into(),
-                ));
+        if let Some(dir) = &mut spec.buffer.disk_dir {
+            match std::fs::canonicalize(&*dir) {
+                Ok(path) => *dir = path,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
             }
-            self.pause(old, &mut admitting);
+            self.check_directory(&spec.id, dir)?;
         }
-        old.wait_stopped(STOP_GRACE)?;
-        HybridBuffer::replace(&old.buffer, spec.buffer.clone(), prepared)
+        let Some(old) = old else {
+            return self.open_buffer(spec);
+        };
+        let mut admitting = old.admitting.write();
+        let different = old.buffer.disk_dir() != spec.buffer.disk_dir.as_deref();
+        let shrinking = spec.buffer.max_disk_bytes < old.spec.buffer.max_disk_bytes;
+        let bytes = old.buffer.disk_bytes();
+        if (different && bytes > 0) || (shrinking && bytes > spec.buffer.max_disk_bytes) {
+            return Err(BridgeError::Config(
+                "drain spill backlog before moving or shrinking disk storage".into(),
+            ));
+        }
+        // Open a distinct destination only after validating ownership and backlog,
+        // and before stopping a healthy worker in case the open fails.
+        let prepared = different.then(|| self.open_buffer(spec)).transpose()?;
+        self.pause(old, &mut admitting);
+        drop(admitting);
+        old.wait_stopped(STOP_GRACE);
+        Ok(HybridBuffer::replace(
+            &old.buffer,
+            spec.buffer.clone(),
+            prepared,
+        ))
+    }
+
+    fn open_buffer(&self, spec: &mut BridgeSpec) -> Result<HybridBuffer, BridgeError> {
+        if let Some(dir) = &mut spec.buffer.disk_dir {
+            if !dir.try_exists()? {
+                std::fs::create_dir_all(&*dir)?;
+                *dir = std::fs::canonicalize(&*dir)?;
+                self.check_directory(&spec.id, dir)?;
+            }
+        }
+        HybridBuffer::new(spec.buffer.clone())
+    }
+
+    fn check_directory(&self, id: &str, dir: &std::path::Path) -> Result<(), BridgeError> {
+        if self
+            .bridges
+            .iter()
+            .any(|b| b.key() != id && b.buffer.disk_dir() == Some(dir))
+        {
+            return Err(BridgeError::Config(
+                "disk_dir is already assigned to another bridge".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn pause(&self, bridge: &ManagedBridge, admitting: &mut bool) {
@@ -332,13 +356,7 @@ impl BridgeManager {
             return false;
         };
         self.pause(&old, &mut old.admitting.write());
-        if old.wait_stopped(STOP_GRACE).is_err() {
-            tracing::warn!(
-                id,
-                "bridge is still stopping; retaining ownership of spill directory"
-            );
-            return false;
-        }
+        old.wait_stopped(STOP_GRACE);
         self.bridges.remove(id);
         true
     }
@@ -416,12 +434,7 @@ impl BridgeManager {
         self.active_count.store(0, Ordering::Release);
         let start = Instant::now();
         for bridge in all {
-            if bridge
-                .wait_stopped(STOP_GRACE.saturating_sub(start.elapsed()))
-                .is_err()
-            {
-                tracing::warn!(id = %bridge.spec.id, "bridge shutdown grace elapsed");
-            }
+            bridge.wait_stopped(STOP_GRACE.saturating_sub(start.elapsed()));
         }
     }
 }
@@ -532,4 +545,42 @@ fn build_bridge(
         mqtt: None,
         aggregator: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slow_worker_does_not_block_replacement_or_leave_a_deleted_bridge() {
+        let manager = BridgeManager::new();
+        let spec = BridgeSpec {
+            id: "slow".into(),
+            name: "slow".into(),
+            enable: true,
+            topics: vec![],
+            buffer: Default::default(),
+            circuit_breaker: Default::default(),
+            config: BridgeConfig::Webhook(
+                serde_json::from_value(serde_json::json!({
+                    "url": "http://127.0.0.1:1/hook"
+                }))
+                .unwrap(),
+            ),
+        };
+        manager.create_or_update(spec.clone()).unwrap();
+        manager
+            .send_to_bridge("slow", BridgeMessage::new("t", vec![]))
+            .unwrap();
+        // Keep the completion channels open past the grace period.
+        let (_old_worker, old_rx) = std::sync::mpsc::channel();
+        *manager.bridges.get("slow").unwrap().done.lock() = old_rx;
+        assert_eq!(manager.create_or_update(spec).unwrap().metrics.buffered, 1);
+        assert!(manager.has_active_bridges());
+        let (_new_worker, new_rx) = std::sync::mpsc::channel();
+        *manager.bridges.get("slow").unwrap().done.lock() = new_rx;
+        assert!(manager.delete("slow"));
+        assert!(manager.get("slow").is_none());
+        assert!(!manager.has_active_bridges());
+    }
 }

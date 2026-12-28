@@ -563,7 +563,7 @@ pub fn verify_ldap_password(password: &[u8], stored: &str) -> bool {
         let b = plain.as_bytes();
         return b.len() == password.len() && bool::from(b.ct_eq(password));
     }
-    if crate::auth_ext::password::has_digest_prefix(stored) {
+    if stored.starts_with("$plain$") || crate::auth_ext::password::has_digest_prefix(stored) {
         return verify_password(password, "", stored);
     }
     let b = stored.as_bytes();

@@ -1875,6 +1875,20 @@ async fn manager_hot_replacement_keeps_queue_and_reports_failed_admission() {
     spec.buffer.disk_dir = cfg.disk_dir;
     mgr.create_or_update(spec.clone()).unwrap();
     mgr.send_to_bridge("queue", spill_message("d")).unwrap();
+    let mut moved = spec.clone();
+    let other = dir.join("not-created");
+    moved.buffer.disk_dir = Some(other.clone());
+    assert!(mgr.create_or_update(moved).is_err());
+    assert!(!other.exists());
+    let mut duplicate = spec.clone();
+    duplicate.id = "other".into();
+    assert!(mgr.create_or_update(duplicate).is_err());
+    spec.enable = false;
+    assert_eq!(
+        mgr.create_or_update(spec.clone()).unwrap().metrics.buffered,
+        2
+    );
+    spec.enable = true;
     assert_eq!(mgr.create_or_update(spec).unwrap().metrics.buffered, 2);
     mgr.shutdown_all();
     assert!(!mgr.has_active_bridges());
@@ -1975,5 +1989,97 @@ fn lease_commit_preserves_concurrent_tail_append_and_failed_cursor_write() {
     drop(buf);
     let buf = HybridBuffer::new(cfg).unwrap();
     assert_eq!(topics(&buf.pop_batch(5)), ["d"]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn drop_oldest_protects_only_the_leased_prefix_and_preserves_the_tail_on_replacement() {
+    let cfg = BufferConfig {
+        max_memory_items: 3,
+        overflow_policy: OverflowPolicy::DropOldest,
+        ..Default::default()
+    };
+    let buf = HybridBuffer::new(cfg.clone()).unwrap();
+    for topic in ["a", "b", "c"] {
+        buf.push(spill_message(topic));
+    }
+    let lease = buf.pop_leased_batch(1).unwrap().unwrap();
+    for topic in ["d", "e", "f"] {
+        assert_eq!(buf.push(spill_message(topic)), PushResult::DroppedOldest);
+    }
+    assert_eq!(topics(lease.messages()), ["a"]);
+    lease.abort_lease();
+    let lease = buf.pop_leased_batch(2).unwrap().unwrap();
+    assert_eq!(topics(lease.messages()), ["a", "e"]);
+    assert_eq!(buf.push(spill_message("g")), PushResult::DroppedOldest);
+    lease.abort_lease();
+    let prepared = HybridBuffer::new(cfg.clone()).unwrap();
+    buf.stop();
+    let new = HybridBuffer::replace(&buf, cfg, Some(prepared));
+    let lease = new.pop_leased_batch(3).unwrap().unwrap();
+    assert_eq!(topics(lease.messages()), ["a", "e", "g"]);
+    assert_eq!(new.push(spill_message("h")), PushResult::DroppedNewest);
+    lease.commit_lease().unwrap();
+    assert!(new.is_empty());
+}
+
+#[test]
+fn spill_eviction_advances_in_place_and_rolls_back_on_failed_cursor_swap() {
+    let (mut cfg, dir) = spill_config();
+    let bytes = 4 + serde_json::to_vec(&spill_message("a")).unwrap().len() as u64;
+    cfg.max_disk_bytes = 2 * bytes;
+    let buf = HybridBuffer::new(cfg.clone()).unwrap();
+    for topic in ["a", "b", "c"] {
+        buf.push(spill_message(topic));
+    }
+    buf.pop_batch(1);
+    let path = dir.join("seg_000000000001.bin");
+    for topic in ["d", "e", "f"] {
+        assert_eq!(buf.push(spill_message(topic)), PushResult::DroppedOldest);
+    }
+    assert_eq!(buf.disk_bytes(), bytes * 2);
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), bytes * 5);
+    std::fs::create_dir(dir.join("cursor.tmp")).unwrap();
+    assert!(matches!(
+        buf.try_push(spill_message("g")),
+        Err(BridgeError::Io(_))
+    ));
+    std::fs::remove_dir(dir.join("cursor.tmp")).unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), bytes * 5);
+    drop(buf);
+    let buf = HybridBuffer::new(cfg).unwrap();
+    assert_eq!(topics(&buf.pop_batch(1)), ["e"]);
+    assert_eq!(buf.disk_bytes(), bytes);
+    assert_eq!(buf.push(spill_message("h")), PushResult::SpilledToDisk);
+    assert_eq!(topics(&buf.pop_batch(3)), ["f", "h"]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn stopped_worker_cannot_commit_a_transferred_lease() {
+    let (cfg, dir) = spill_config();
+    let buf = HybridBuffer::new(cfg.clone()).unwrap();
+    for topic in ["a", "b", "c"] {
+        buf.push(spill_message(topic));
+    }
+    let lease = buf.pop_leased_batch(2).unwrap().unwrap();
+    buf.stop();
+    let new = HybridBuffer::replace(&buf, cfg, None);
+    assert!(matches!(lease.commit_lease(), Err(BridgeError::Stopped)));
+    assert_eq!(topics(&new.pop_batch(3)), ["a", "b", "c"]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn leased_memory_does_not_pin_an_unleased_disk_head() {
+    let (mut cfg, dir) = spill_config();
+    cfg.max_disk_bytes = 4 + serde_json::to_vec(&spill_message("a")).unwrap().len() as u64;
+    let buf = HybridBuffer::new(cfg).unwrap();
+    buf.push(spill_message("a"));
+    buf.push(spill_message("b"));
+    let lease = buf.pop_leased_batch(1).unwrap().unwrap();
+    assert_eq!(buf.push(spill_message("c")), PushResult::DroppedOldest);
+    lease.commit_lease().unwrap();
+    assert_eq!(topics(&buf.pop_batch(2)), ["c"]);
     std::fs::remove_dir_all(dir).unwrap();
 }

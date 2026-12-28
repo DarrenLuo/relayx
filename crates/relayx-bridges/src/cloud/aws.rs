@@ -245,9 +245,12 @@ impl KinesisSink {
         let resp = self
             .send_signed_rpc("Kinesis_20131202.PutRecords", body.as_bytes())
             .await?;
-        let failed = resp["FailedRecordCount"].as_u64().ok_or_else(|| {
-            BridgeError::Protocol("Kinesis PutRecords missing FailedRecordCount".into())
-        })?;
+        let failed = match resp.get("FailedRecordCount") {
+            None => 0,
+            Some(value) => value.as_u64().ok_or_else(|| {
+                BridgeError::Protocol("Kinesis PutRecords invalid FailedRecordCount".into())
+            })?,
+        };
         if failed == 0 {
             return Ok(vec![true; records.len()]);
         }
@@ -503,23 +506,31 @@ impl DynamoDbSink {
             };
             let tables = unprocessed
                 .as_object()
-                .filter(|map| map.keys().all(|k| k == table))
                 .ok_or_else(|| BridgeError::Protocol("DynamoDB invalid UnprocessedItems".into()))?;
-            let Some(items) = tables.get(table) else {
+            let Some((name, items)) = tables.iter().next() else {
                 return Ok(());
             };
-            let items = items.as_array().ok_or_else(|| {
-                BridgeError::Protocol("DynamoDB invalid unprocessed writes".into())
-            })?;
-            if items.is_empty() {
-                return Ok(());
+            let table_arn =
+                name.starts_with("arn:") && name.rsplit_once('/').is_some_and(|(_, t)| t == table);
+            if tables.len() != 1 || (name != table && !table_arn) {
+                return Err(BridgeError::Protocol("DynamoDB unexpected table".into()));
             }
-            if items.len() > writes.len() || items.iter().any(|item| !writes.contains(item)) {
-                return Err(BridgeError::Protocol(
-                    "DynamoDB returned unknown writes".into(),
-                ));
-            }
-            writes.retain(|w| items.contains(w));
+            // Only PutRequest is submitted. DynamoDB may normalize attribute
+            // values (notably numbers), so retry its representation directly.
+            let items = items
+                .as_array()
+                .filter(|items| {
+                    !items.is_empty()
+                        && items.len() <= writes.len()
+                        && items.iter().all(|item| {
+                            item["PutRequest"]["Item"].is_object()
+                                && item.get("DeleteRequest").is_none()
+                        })
+                })
+                .ok_or_else(|| {
+                    BridgeError::Protocol("DynamoDB invalid unprocessed writes".into())
+                })?;
+            writes.clone_from(items);
             retry_partial("DynamoDB BatchWriteItem", attempt, writes.len()).await?;
             attempt += 1;
         }
