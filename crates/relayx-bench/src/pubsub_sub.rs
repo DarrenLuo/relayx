@@ -121,7 +121,11 @@ async fn run_subscriber_task(
     loop {
         let had_ack = process_subscriber_buffer(&spec, &state, &mut ctx)?;
         if had_ack && !ctx.wbuf.is_empty() {
-            write_counted(&mut stream, &ctx.wbuf, &state.failed_writes).await?;
+            tokio::select! {
+                biased;
+                _ = stop.changed() => break,
+                result = write_counted(&mut stream, &ctx.wbuf, &state.failed_writes) => result?,
+            }
             ctx.wbuf.clear();
         }
         tokio::select! {

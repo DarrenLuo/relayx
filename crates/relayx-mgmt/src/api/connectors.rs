@@ -1,7 +1,7 @@
 //! Three-Layer EMQX v5 Data Integration Resource API:
 //! Connectors (`/api/v5/connectors`), Outbound Actions (`/api/v5/actions`), and Inbound Sources (`/api/v5/sources`).
 
-use crate::api::{api_error, paginated_json, percent_decode, PaginationQuery};
+use crate::api::{api_error, paginated_json, percent_decode, run_lifecycle, PaginationQuery};
 use crate::state::MgmtState;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -179,12 +179,17 @@ pub async fn create_connector(
     }
     let name = cfg.name.clone();
     let kind = cfg.kind.as_str().to_string();
-    match state.broker.bridges.resources().create_connector(cfg) {
-        Ok(view) => {
+    match run_lifecycle(state.broker.bridges.resources(), move |resources| {
+        resources.create_connector(cfg)
+    })
+    .await
+    {
+        Ok(Ok(view)) => {
             state.record_audit("connector.create", &name, "ok", json!({ "kind": kind }));
             (StatusCode::CREATED, Json(connector_view_json(&view)))
         }
-        Err(err) => map_bridge_error(err),
+        Ok(Err(err)) => map_bridge_error(err),
+        Err(response) => response,
     }
 }
 
@@ -226,8 +231,13 @@ pub async fn update_connector(
         && req.description.is_none()
     {
         if let Some(enabled) = req.enabled {
-            return match resources.set_connector_enabled(&name, enabled) {
-                Ok(view) => {
+            let target = name.clone();
+            return match run_lifecycle(resources, move |resources| {
+                resources.set_connector_enabled(&target, enabled)
+            })
+            .await
+            {
+                Ok(Ok(view)) => {
                     state.record_audit(
                         "connector.update",
                         &name,
@@ -236,7 +246,8 @@ pub async fn update_connector(
                     );
                     (StatusCode::OK, Json(connector_view_json(&view)))
                 }
-                Err(err) => map_bridge_error(err),
+                Ok(Err(err)) => map_bridge_error(err),
+                Err(response) => response,
             };
         }
     }
@@ -252,12 +263,18 @@ pub async fn update_connector(
     if let Err(err) = encrypt_connector_secrets(&state.broker.security.vault, &mut next) {
         return err;
     }
-    match resources.update_connector(&name, next) {
-        Ok(view) => {
+    let target = name.clone();
+    match run_lifecycle(resources, move |resources| {
+        resources.update_connector(&target, next)
+    })
+    .await
+    {
+        Ok(Ok(view)) => {
             state.record_audit("connector.update", &name, "ok", json!({}));
             (StatusCode::OK, Json(connector_view_json(&view)))
         }
-        Err(err) => map_bridge_error(err),
+        Ok(Err(err)) => map_bridge_error(err),
+        Err(response) => response,
     }
 }
 
@@ -268,22 +285,23 @@ pub async fn delete_connector(
     Query(q): Query<DeleteConnectorQuery>,
 ) -> impl IntoResponse {
     let name = percent_decode(&name);
-    match state
-        .broker
-        .bridges
-        .resources()
-        .delete_connector(&name, q.force)
+    let target = name.clone();
+    match run_lifecycle(state.broker.bridges.resources(), move |resources| {
+        resources.delete_connector(&target, q.force)
+    })
+    .await
     {
-        Ok(true) => {
+        Ok(Ok(true)) => {
             state.record_audit("connector.delete", &name, "ok", json!({ "force": q.force }));
             (StatusCode::NO_CONTENT, Json(json!({})))
         }
-        Ok(false) => api_error(
+        Ok(Ok(false)) => api_error(
             StatusCode::NOT_FOUND,
             "NOT_FOUND",
             format!("Connector '{}' not found", name),
         ),
-        Err(err) => map_bridge_error(err),
+        Ok(Err(err)) => map_bridge_error(err),
+        Err(response) => response,
     }
 }
 
@@ -336,8 +354,12 @@ pub async fn create_action(
 ) -> impl IntoResponse {
     let name = cfg.name.clone();
     let connector = cfg.connector.clone();
-    match state.broker.bridges.resources().create_action(cfg) {
-        Ok(view) => {
+    match run_lifecycle(state.broker.bridges.resources(), move |resources| {
+        resources.create_action(cfg)
+    })
+    .await
+    {
+        Ok(Ok(view)) => {
             state.record_audit(
                 "action.create",
                 &name,
@@ -346,7 +368,8 @@ pub async fn create_action(
             );
             (StatusCode::CREATED, Json(json!(view)))
         }
-        Err(err) => map_bridge_error(err),
+        Ok(Err(err)) => map_bridge_error(err),
+        Err(response) => response,
     }
 }
 
@@ -389,12 +412,18 @@ pub async fn update_action(
         topics: req.topics.unwrap_or(existing.topics),
         description: req.description.unwrap_or(existing.description),
     };
-    match resources.update_action(&name, next) {
-        Ok(view) => {
+    let target = name.clone();
+    match run_lifecycle(resources, move |resources| {
+        resources.update_action(&target, next)
+    })
+    .await
+    {
+        Ok(Ok(view)) => {
             state.record_audit("action.update", &name, "ok", json!({}));
             (StatusCode::OK, Json(json!(view)))
         }
-        Err(err) => map_bridge_error(err),
+        Ok(Err(err)) => map_bridge_error(err),
+        Err(response) => response,
     }
 }
 
@@ -404,15 +433,22 @@ pub async fn delete_action(
     Path(name): Path<String>,
 ) -> impl IntoResponse {
     let name = percent_decode(&name);
-    if state.broker.bridges.resources().delete_action(&name) {
-        state.record_audit("action.delete", &name, "ok", json!({}));
-        (StatusCode::NO_CONTENT, Json(json!({})))
-    } else {
-        api_error(
+    let target = name.clone();
+    match run_lifecycle(state.broker.bridges.resources(), move |resources| {
+        resources.delete_action(&target)
+    })
+    .await
+    {
+        Ok(true) => {
+            state.record_audit("action.delete", &name, "ok", json!({}));
+            (StatusCode::NO_CONTENT, Json(json!({})))
+        }
+        Ok(false) => api_error(
             StatusCode::NOT_FOUND,
             "NOT_FOUND",
             format!("Action '{}' not found", name),
-        )
+        ),
+        Err(response) => response,
     }
 }
 
@@ -439,8 +475,12 @@ pub async fn create_source(
 ) -> impl IntoResponse {
     let name = cfg.name.clone();
     let connector = cfg.connector.clone();
-    match state.broker.bridges.resources().create_source(cfg) {
-        Ok(view) => {
+    match run_lifecycle(state.broker.bridges.resources(), move |resources| {
+        resources.create_source(cfg)
+    })
+    .await
+    {
+        Ok(Ok(view)) => {
             state.record_audit(
                 "source.create",
                 &name,
@@ -449,7 +489,8 @@ pub async fn create_source(
             );
             (StatusCode::CREATED, Json(json!(view)))
         }
-        Err(err) => map_bridge_error(err),
+        Ok(Err(err)) => map_bridge_error(err),
+        Err(response) => response,
     }
 }
 
@@ -491,12 +532,18 @@ pub async fn update_source(
         parameters: req.parameters.unwrap_or(existing.parameters),
         description: req.description.unwrap_or(existing.description),
     };
-    match resources.update_source(&name, next) {
-        Ok(view) => {
+    let target = name.clone();
+    match run_lifecycle(resources, move |resources| {
+        resources.update_source(&target, next)
+    })
+    .await
+    {
+        Ok(Ok(view)) => {
             state.record_audit("source.update", &name, "ok", json!({}));
             (StatusCode::OK, Json(json!(view)))
         }
-        Err(err) => map_bridge_error(err),
+        Ok(Err(err)) => map_bridge_error(err),
+        Err(response) => response,
     }
 }
 
@@ -506,14 +553,21 @@ pub async fn delete_source(
     Path(name): Path<String>,
 ) -> impl IntoResponse {
     let name = percent_decode(&name);
-    if state.broker.bridges.resources().delete_source(&name) {
-        state.record_audit("source.delete", &name, "ok", json!({}));
-        (StatusCode::NO_CONTENT, Json(json!({})))
-    } else {
-        api_error(
+    let target = name.clone();
+    match run_lifecycle(state.broker.bridges.resources(), move |resources| {
+        resources.delete_source(&target)
+    })
+    .await
+    {
+        Ok(true) => {
+            state.record_audit("source.delete", &name, "ok", json!({}));
+            (StatusCode::NO_CONTENT, Json(json!({})))
+        }
+        Ok(false) => api_error(
             StatusCode::NOT_FOUND,
             "NOT_FOUND",
             format!("Source '{}' not found", name),
-        )
+        ),
+        Err(response) => response,
     }
 }

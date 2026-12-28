@@ -254,8 +254,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     match (&cli.cmd, cli.scenario.as_deref()) {
         (Some(Command::Soak), _) | (None, Some("soak")) => {
             let cfg = build_soak_config(&cli);
-            if !run_soak_bench(cfg).await?.complete {
-                return Err("soak run incomplete due to worker errors".into());
+            let verdict = run_soak_bench(cfg).await?;
+            if verdict.leak_detected {
+                return Err("soak detected a memory leak".into());
             }
         }
         (

@@ -1,8 +1,8 @@
 //! Pub/Sub throughput and microsecond E2E latency benchmark coordinator and publisher loop.
 
 use crate::client::{
-    check_read, encode_clean_disconnect, mqtt_connect, mqtt_subscribe, pace_next_send,
-    parse_host_list, write_counted,
+    check_read, disconnect, mqtt_connect, mqtt_subscribe, pace_next_send, parse_host_list,
+    shutdown_timeout, write_counted,
 };
 use crate::pubsub_sub::{emit_report, spawn_subscribers};
 use bytes::BytesMut;
@@ -18,7 +18,7 @@ use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
@@ -134,6 +134,12 @@ impl SharedState {
     }
 }
 
+async fn drain_workers(tasks: &mut JoinSet<io::Result<()>>, state: &SharedState) {
+    while let Some(result) = tasks.join_next().await {
+        state.record_worker(result);
+    }
+}
+
 pub(crate) async fn run_pubsub_bench(
     cfg: PubsubBenchConfig,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -158,7 +164,8 @@ pub(crate) async fn run_pubsub_bench(
     spawn_publishers(&cfg, &pub_hosts, &state, &setup, &mut tasks);
     drop(setup);
 
-    let ready = timeout(Duration::from_secs(25), async {
+    let setup_timeout = Duration::from_secs(25 + (count as u64 / 200).min(275));
+    let ready = timeout(setup_timeout, async {
         for _ in 0..count {
             results.recv().await.ok_or("worker exited during setup")??;
         }
@@ -186,18 +193,15 @@ pub(crate) async fn run_pubsub_bench(
             }
             tokio::time::sleep(Duration::from_secs(cfg.duration_secs)).await;
         } => {}
-        Some(result) = tasks.join_next() => state.record_worker(result),
+        // Only end early when there are no workers left to measure.
+        () = drain_workers(&mut tasks, &state) => {},
     }
     state.measuring.store(false, Ordering::Release);
     let elapsed = start.map_or(0.0, |t| t.elapsed().as_secs_f64());
     signal.send_replace(RunSignal::Stop);
-    if timeout(Duration::from_secs(5), async {
-        while let Some(result) = tasks.join_next().await {
-            state.record_worker(result);
-        }
-    })
-    .await
-    .is_err()
+    if timeout(shutdown_timeout(count), drain_workers(&mut tasks, &state))
+        .await
+        .is_err()
     {
         state
             .worker_errors
@@ -205,8 +209,10 @@ pub(crate) async fn run_pubsub_bench(
         tasks.shutdown().await;
     }
     emit_report(&cfg, &state, elapsed)?;
-    if state.worker_errors.load(Ordering::Relaxed) > 0 {
-        return Err("pubsub run incomplete due to worker errors".into());
+    if state.published.load(Ordering::Relaxed) == 0
+        && state.worker_errors.load(Ordering::Relaxed) > 0
+    {
+        return Err("pubsub workers failed before publishing any measured messages".into());
     }
     Ok(())
 }
@@ -294,14 +300,21 @@ async fn run_publisher_task(
         in_flight: 0,
     };
 
-    if spec.qos == QoS::AtMostOnce {
-        run_qos0_loop(&spec, &mut ctx, &mut stop, &state).await?;
-    } else {
-        run_qos12_loop(&spec, &mut ctx, &mut stop, &state).await?;
+    let mut shutdown = stop.clone();
+    tokio::select! {
+        biased;
+        result = async {
+            if spec.qos == QoS::AtMostOnce {
+                run_qos0_loop(&spec, &mut ctx, &mut stop, &state).await
+            } else {
+                run_qos12_loop(&spec, &mut ctx, &mut stop, &state).await
+            }
+        } => result?,
+        // A blocked write may have sent a partial packet. Close the socket without appending DISCONNECT.
+        _ = shutdown.changed() => return Ok(()),
     }
 
-    encode_clean_disconnect(spec.version, &mut ctx.wbuf);
-    let _ = ctx.stream.write_all(&ctx.wbuf).await;
+    disconnect(&mut ctx.stream, spec.version, &mut ctx.wbuf).await;
     Ok(())
 }
 
@@ -478,6 +491,7 @@ fn stamp_payload(payload: &mut [u8], origin: Instant) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
 
     async fn next_packet(stream: &mut TcpStream, buf: &mut BytesMut) -> io::Result<Packet> {

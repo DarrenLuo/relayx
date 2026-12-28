@@ -200,8 +200,17 @@ async fn mqtt_subscribe_inner(
     }
 }
 
-/// Encode a clean MQTT `DISCONNECT` packet into `buf`.
-pub(crate) fn encode_clean_disconnect(version: ProtocolVersion, buf: &mut BytesMut) {
+/// Give concurrent workers time to close sockets and merge their results.
+pub(crate) fn shutdown_timeout(workers: usize) -> Duration {
+    Duration::from_secs(5 + (workers as u64 / 1_000).min(55))
+}
+
+/// Best effort only: a peer that stopped reading must not hold up shutdown.
+pub(crate) async fn disconnect(
+    stream: &mut TcpStream,
+    version: ProtocolVersion,
+    buf: &mut BytesMut,
+) {
     buf.clear();
     encode_packet(
         &Packet::Disconnect(DisconnectPacket {
@@ -211,6 +220,7 @@ pub(crate) fn encode_clean_disconnect(version: ProtocolVersion, buf: &mut BytesM
         version,
         buf,
     );
+    let _ = timeout(Duration::from_secs(1), stream.write_all(buf)).await;
 }
 
 pub(crate) async fn pace_next_send(next_send_at: Instant) {

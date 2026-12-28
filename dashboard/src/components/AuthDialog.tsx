@@ -86,6 +86,9 @@ export function AuthDialog({ open, onClose, onAuthChanged, onSignOut }: AuthDial
       {...({ closedby: 'any' } as Record<string, string>)}
       className="native-dialog native-modal"
       aria-labelledby="auth-dialog-heading"
+      onClose={(e) => {
+        if (open && e.target === e.currentTarget && !e.currentTarget.open) onClose();
+      }}
       onCancel={(e) => {
         e.preventDefault();
         onClose();

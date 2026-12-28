@@ -5,7 +5,7 @@
 //! samples broker RSS (`/api/v5/status` + OS process RSS) and HDR latency every interval,
 //! and emits a machine-readable leak verdict JSON (plus optional CSV time series).
 
-use crate::client::parse_host_list;
+use crate::client::{parse_host_list, shutdown_timeout};
 use crate::soak_churn::{run_soak_churner, SoakChurnSpec};
 use crate::soak_sampler::{
     evaluate_leak, round3, sample_broker_rss, write_samples_csv, SoakIntervalSample,
@@ -26,7 +26,6 @@ use tokio::task::JoinHandle;
 
 const RAMP_TIMEOUT_BASE_SECS: u64 = 15;
 const DRAIN_MAX_WAIT: Duration = Duration::from_millis(350);
-const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Configuration for a sustained high-scale MQTT 5.0 soak and memory-leak test.
 #[derive(Debug, Clone)]
@@ -545,7 +544,7 @@ async fn drain_inflight_deliveries(state: &SoakSharedState) {
 }
 
 async fn join_bounded(handles: Vec<JoinHandle<io::Result<()>>>, state: &SoakSharedState) {
-    let deadline = tokio::time::Instant::now() + SHUTDOWN_JOIN_TIMEOUT;
+    let deadline = tokio::time::Instant::now() + shutdown_timeout(handles.len());
     for mut h in handles {
         let err = match tokio::time::timeout_at(deadline, &mut h).await {
             Ok(Ok(Ok(()))) => continue,

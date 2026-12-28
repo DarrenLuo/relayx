@@ -24,6 +24,17 @@ use std::time::Instant;
 /// Schema identifier for portable broker backups, independent of the broker version.
 pub const BACKUP_BUNDLE_FORMAT: &str = "relayx_backup_v1";
 
+const BACKUP_SECTIONS: &[&str] = &[
+    "users",
+    "acl_rules",
+    "banned",
+    "rules",
+    "auto_subscribe",
+    "topic_rewrite",
+    "schemas",
+    "retained",
+];
+
 /// Retained message entry serialized inside a [`BrokerBackupBundle`].
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct BackupRetainedItem {
@@ -38,7 +49,6 @@ pub struct BackupRetainedItem {
 
 /// Complete portable snapshot of broker security, rules, routing, schemas, and retained state.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(deny_unknown_fields)]
 pub struct BrokerBackupBundle {
     /// Backup schema marker, absent in legacy exports.
     #[serde(default)]
@@ -180,9 +190,11 @@ pub async fn import_backup(
     }
 
     // Check presence before serde defaults erase the distinction between missing
-    // and empty sections. Only section fields accept arrays in the strict schema.
+    // and empty sections. Unknown extension arrays alone are not a backup.
     let has_metadata = fields.contains_key("version") && fields.contains_key("node");
-    let has_section = fields.values().any(Value::is_array);
+    let has_section = BACKUP_SECTIONS
+        .iter()
+        .any(|key| fields.get(*key).is_some_and(Value::is_array));
     let mut errors = Vec::new();
     let bundle = match parse_backup_bundle(raw, &mut errors) {
         Ok(b) => b,
@@ -267,7 +279,7 @@ pub async fn import_backup(
 }
 
 // Deserialize each row independently, but leave non-array fields untouched for the
-// strict bundle deserializer. No broker state changes until the envelope is valid.
+// bundle deserializer. No broker state changes until the envelope is valid.
 fn read_rows<T: serde::de::DeserializeOwned>(
     raw: &mut Value,
     section: &str,
@@ -280,8 +292,8 @@ fn read_rows<T: serde::de::DeserializeOwned>(
     let mut accepted = Vec::with_capacity(rows.len());
     for (index, row) in rows.drain(..).enumerate() {
         let result = serde_json::from_value(row)
-            .map_err(|_| "missing or invalid fields")
-            .and_then(|entry| validate(&entry).map(|()| entry));
+            .map_err(|err| err.to_string().chars().take(200).collect::<String>())
+            .and_then(|entry| validate(&entry).map(|()| entry).map_err(str::to_owned));
         match result {
             Ok(entry) => accepted.push(entry),
             Err(reason) => errors.push(format!("{section}[{index}]: {reason}")),

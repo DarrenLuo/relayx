@@ -1,6 +1,6 @@
 //! Data Bridge CRUD and metrics REST handlers (`/api/v5/bridges`, backed by `broker.bridges`).
 
-use crate::api::{api_error, paginated_json, percent_decode, PaginationQuery};
+use crate::api::{api_error, paginated_json, percent_decode, run_lifecycle, PaginationQuery};
 use crate::state::MgmtState;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -134,8 +134,12 @@ pub async fn create_bridge(
         Err(msg) => return api_error(StatusCode::BAD_REQUEST, "BAD_BRIDGE", msg),
     };
     let id = spec.id.clone();
-    match state.broker.bridges.create_or_update(spec) {
-        Ok(view) => {
+    match run_lifecycle(&state.broker.bridges, move |bridges| {
+        bridges.create_or_update(spec)
+    })
+    .await
+    {
+        Ok(Ok(view)) => {
             state.record_audit(
                 "bridge.create",
                 &id,
@@ -144,7 +148,8 @@ pub async fn create_bridge(
             );
             (StatusCode::CREATED, Json(bridge_view_to_json(view)))
         }
-        Err(e) => api_error(StatusCode::BAD_REQUEST, "BAD_BRIDGE", e.to_string()),
+        Ok(Err(e)) => api_error(StatusCode::BAD_REQUEST, "BAD_BRIDGE", e.to_string()),
+        Err(response) => response,
     }
 }
 
@@ -159,12 +164,17 @@ pub async fn update_bridge(
         Ok(s) => s,
         Err(msg) => return api_error(StatusCode::BAD_REQUEST, "BAD_BRIDGE", msg),
     };
-    match state.broker.bridges.create_or_update(spec) {
-        Ok(view) => {
+    match run_lifecycle(&state.broker.bridges, move |bridges| {
+        bridges.create_or_update(spec)
+    })
+    .await
+    {
+        Ok(Ok(view)) => {
             state.record_audit("bridge.update", &id, "ok", json!({ "enable": view.enable }));
             (StatusCode::OK, Json(bridge_view_to_json(view)))
         }
-        Err(e) => api_error(StatusCode::BAD_REQUEST, "BAD_BRIDGE", e.to_string()),
+        Ok(Err(e)) => api_error(StatusCode::BAD_REQUEST, "BAD_BRIDGE", e.to_string()),
+        Err(response) => response,
     }
 }
 
@@ -174,14 +184,21 @@ pub async fn delete_bridge(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let id = percent_decode(&id);
-    if state.broker.bridges.delete(&id) {
-        state.record_audit("bridge.delete", &id, "ok", json!({}));
-        (StatusCode::NO_CONTENT, Json(json!({})))
-    } else {
-        api_error(
+    let target = id.clone();
+    match run_lifecycle(&state.broker.bridges, move |bridges| {
+        bridges.delete(&target)
+    })
+    .await
+    {
+        Ok(true) => {
+            state.record_audit("bridge.delete", &id, "ok", json!({}));
+            (StatusCode::NO_CONTENT, Json(json!({})))
+        }
+        Ok(false) => api_error(
             StatusCode::NOT_FOUND,
             "NOT_FOUND",
             format!("Bridge '{}' not found", id),
-        )
+        ),
+        Err(response) => response,
     }
 }

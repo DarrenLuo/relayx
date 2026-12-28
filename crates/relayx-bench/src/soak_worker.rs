@@ -1,8 +1,7 @@
 //! Concurrent MQTT 5.0 soak benchmark steady workers (P2P/wildcard subscribers and QoS 0/1 publishers).
 
 use crate::client::{
-    check_read, encode_clean_disconnect, mqtt_connect, mqtt_subscribe, pace_next_send,
-    write_counted,
+    check_read, disconnect, mqtt_connect, mqtt_subscribe, pace_next_send, write_counted,
 };
 use crate::pubsub::MAGIC_TAG;
 use bytes::BytesMut;
@@ -251,8 +250,7 @@ pub(crate) async fn run_soak_subscriber(
         }
     }
 
-    encode_clean_disconnect(spec.version, &mut wbuf);
-    let _ = stream.write_all(&wbuf).await;
+    disconnect(&mut stream, spec.version, &mut wbuf).await;
     Ok(())
 }
 
@@ -418,8 +416,7 @@ pub(crate) async fn run_soak_publisher(
         }
     }
 
-    encode_clean_disconnect(spec.version, &mut rt.wbuf);
-    let _ = rt.stream.write_all(&rt.wbuf).await;
+    disconnect(&mut rt.stream, spec.version, &mut rt.wbuf).await;
     Ok(())
 }
 

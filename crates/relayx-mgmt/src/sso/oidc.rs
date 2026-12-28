@@ -37,7 +37,7 @@ pub enum OidcError {
     InvalidToken(String),
     /// The provider could not supply an ID token. Do not echo provider payloads or URLs.
     #[error("OIDC authorization code exchange failed")]
-    ExchangeFailed,
+    ExchangeFailed(String),
 }
 
 /// Configuration for Enterprise OIDC Single Sign-On (`/api/v5/sso`).
@@ -195,6 +195,7 @@ enum OidcResponse<'a> {
 /// Thread-safe Enterprise OIDC SSO manager with bounded CSRF state store & JWKS cache.
 pub struct OidcSsoManager {
     config: RwLock<OidcSsoConfig>,
+    client: Result<reqwest::Client, reqwest::Error>,
     jwks: RwLock<Arc<JwksCache>>,
     pending_states: DashMap<String, PendingOidcState>,
     seq: AtomicU64,
@@ -206,6 +207,11 @@ impl OidcSsoManager {
         let jwks = build_jwks_cache(&cfg);
         Self {
             config: RwLock::new(cfg),
+            // Never forward a code or client secret to a redirect target.
+            client: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(std::time::Duration::from_secs(10))
+                .build(),
             jwks: RwLock::new(jwks),
             pending_states: DashMap::new(),
             seq: AtomicU64::new(1),
@@ -377,14 +383,14 @@ impl OidcSsoManager {
         let token = match response {
             OidcResponse::Token(token) => token,
             OidcResponse::Code(code) => {
-                redeemed = redeem_code(&cfg, code).await?;
+                let client = self.client.as_ref().map_err(|err| {
+                    OidcError::ExchangeFailed(format!("cannot initialize token HTTP client: {err}"))
+                })?;
+                redeemed = redeem_code(client, &cfg, code).await?;
                 redeemed.as_str()
             }
         };
         let now = now_epoch_secs();
-        if now >= pending.expires_at_secs {
-            return Err(OidcError::InvalidState);
-        }
         let claims = verify_id_token(token, &cfg, &jwks, now).await?;
         validate_oidc_claims(&claims, &cfg, &pending.nonce, now)?;
         extract_identity(&claims, &cfg)
@@ -422,7 +428,13 @@ impl OidcSsoManager {
     }
 }
 
-async fn redeem_code(cfg: &OidcSsoConfig, code: &str) -> Result<String, OidcError> {
+async fn redeem_code(
+    client: &reqwest::Client,
+    cfg: &OidcSsoConfig,
+    code: &str,
+) -> Result<String, OidcError> {
+    use OidcError::ExchangeFailed;
+
     #[derive(Deserialize)]
     struct TokenResponse {
         id_token: String,
@@ -433,7 +445,7 @@ async fn redeem_code(cfg: &OidcSsoConfig, code: &str) -> Result<String, OidcErro
         .as_deref()
         .map(str::trim)
         .filter(|url| !url.is_empty())
-        .ok_or(OidcError::ExchangeFailed)?;
+        .ok_or_else(|| ExchangeFailed("missing token_endpoint".into()))?;
     let mut form = vec![
         ("grant_type", "authorization_code"),
         ("code", code),
@@ -443,27 +455,43 @@ async fn redeem_code(cfg: &OidcSsoConfig, code: &str) -> Result<String, OidcErro
     if let Some(secret) = cfg.client_secret.as_deref().filter(|s| !s.is_empty()) {
         form.push(("client_secret", secret));
     }
-    // Never forward a code or client secret to a redirect target.
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|_| OidcError::ExchangeFailed)?;
     let response = client
         .post(endpoint)
         .form(&form)
         .send()
         .await
-        .map_err(|_| OidcError::ExchangeFailed)?;
+        .map_err(|err| {
+            let cause = if err.is_timeout() {
+                "timeout"
+            } else if err.is_connect() {
+                "connection failed"
+            } else {
+                "request failed"
+            };
+            ExchangeFailed(format!("token_endpoint {cause}: {}", err.without_url()))
+        })?;
     if !response.status().is_success() {
-        return Err(OidcError::ExchangeFailed);
+        return Err(ExchangeFailed(format!(
+            "token_endpoint HTTP {}",
+            response.status()
+        )));
     }
     let bytes = relayx_common::http::read_bounded_body(response, 256 * 1024)
         .await
-        .map_err(|_| OidcError::ExchangeFailed)?;
-    serde_json::from_slice::<TokenResponse>(&bytes)
-        .map(|response| response.id_token)
-        .map_err(|_| OidcError::ExchangeFailed)
+        .map_err(|err| ExchangeFailed(format!("token_endpoint response: {err}")))?;
+    let token: TokenResponse = serde_json::from_slice(&bytes).map_err(|err| {
+        // Serde data errors may quote the provider's response. Only log the field and location.
+        if err.is_data() {
+            ExchangeFailed(format!(
+                "missing or invalid id_token at line {} column {}",
+                err.line(),
+                err.column()
+            ))
+        } else {
+            ExchangeFailed(format!("invalid token_endpoint JSON: {err}"))
+        }
+    })?;
+    Ok(token.id_token)
 }
 
 fn build_jwks_cache(cfg: &OidcSsoConfig) -> Arc<JwksCache> {

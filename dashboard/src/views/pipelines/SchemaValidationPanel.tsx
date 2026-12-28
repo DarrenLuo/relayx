@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowDown, ArrowUp, Plus, Trash2 } from 'lucide-react';
 import { api, usePoll } from '../../lib/api';
 import { encPath, fmtJson, fmtNum } from '../../lib/format';
@@ -62,6 +62,26 @@ export function SchemaValidationPanel({ pollMs, refreshSeq }: { pollMs: number; 
   const [draft, setDraft] = useState<RuleDraft>(EMPTY_DRAFT);
   const [dry, setDry] = useState({ rule: '', topic: 'sensors/room1/temp', payload: '{"temp": 42.5, "unit": "C"}', state: 'idle' as 'idle' | 'ok' | 'fail', body: '' });
 
+  const [dryRunning, setDryRunning] = useState(false);
+  const dryRequest = useRef<AbortController | null>(null);
+  const dryRequestId = useRef(0);
+
+  const editDry = useCallback((field: 'rule' | 'topic' | 'payload', value: string) => {
+    ++dryRequestId.current;
+    dryRequest.current?.abort();
+    dryRequest.current = null;
+    setDryRunning(false);
+    setDry((cur) => ({ ...cur, [field]: value, state: 'idle', body: '' }));
+  }, []);
+
+  useEffect(() => () => {
+    ++dryRequestId.current;
+    dryRequest.current?.abort();
+  }, []);
+  useEffect(() => {
+    if (dry.rule && !rules.some((rule) => rule.name === dry.rule)) editDry('rule', '');
+  }, [dry.rule, rules, editDry]);
+
   const load = useCallback(async (signal?: AbortSignal) => {
     const [rRes, sRes] = await Promise.all([
       api<unknown>('/api/v5/schema_validation', { signal }),
@@ -71,8 +91,6 @@ export function SchemaValidationPanel({ pollMs, refreshSeq }: { pollMs: number; 
     const list = extractList<SchemaValidationRule>(rRes);
     setRules(list);
     setSchemas(extractList<SchemaInfo>(sRes));
-    setDry((cur) => cur.rule && !list.some((rule) => rule.name === cur.rule)
-      ? { ...cur, rule: '', state: 'idle', body: '' } : cur);
   }, []);
 
   const reload = usePoll(load, pollMs, true, refreshSeq);
@@ -140,16 +158,30 @@ export function SchemaValidationPanel({ pollMs, refreshSeq }: { pollMs: number; 
   const runDryRun = async () => {
     const selected = rules.find((r) => r.name === dry.rule);
     if (!selected) return notify(t.pipelines.selectRuleHint, 'error');
+    dryRequest.current?.abort();
+    const ctrl = new AbortController();
+    const id = ++dryRequestId.current;
+    dryRequest.current = ctrl;
+    setDryRunning(true);
+    setDry((cur) => ({ ...cur, state: 'idle', body: '' }));
     try {
       const res = await api<ValidationTestResult>('/api/v5/schema_validation/test', {
-        method: 'POST', body: JSON.stringify({ rule_name: dry.rule, topic: dry.topic, payload: dry.payload }),
+        method: 'POST', signal: ctrl.signal,
+        body: JSON.stringify({ rule_name: dry.rule, topic: dry.topic, payload: dry.payload }),
       });
+      if (id !== dryRequestId.current) return;
       const passed = res.passed === true || res.outcome === 'passed' || (typeof res.outcome === 'object' && res.outcome !== null && (res.outcome as { outcome?: string }).outcome === 'passed');
-      setDry((cur) => cur === dry ? { ...cur, state: passed ? 'ok' : 'fail', body: fmtJson(res) } : cur);
+      setDry((cur) => ({ ...cur, state: passed ? 'ok' : 'fail', body: fmtJson(res) }));
     } catch (err) {
+      if (id !== dryRequestId.current || (err instanceof Error && err.name === 'AbortError')) return;
       const msg = err instanceof Error ? err.message : t.pipelines.dryRunFailed;
-      setDry((cur) => cur === dry ? { ...cur, state: 'fail', body: msg } : cur);
+      setDry((cur) => ({ ...cur, state: 'fail', body: msg }));
       notify(msg, 'error');
+    } finally {
+      if (id === dryRequestId.current) {
+        dryRequest.current = null;
+        setDryRunning(false);
+      }
     }
   };
 
@@ -214,15 +246,15 @@ export function SchemaValidationPanel({ pollMs, refreshSeq }: { pollMs: number; 
       >
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-3">
           <Field label={t.pipelines.ruleSelect}>
-            <select value={dry.rule} onChange={(e) => setDry((c) => ({ ...c, rule: e.target.value, body: '', state: 'idle' }))}>
+            <select value={dry.rule} onChange={(e) => editDry('rule', e.target.value)}>
               <option value="">{t.pipelines.selectRuleHint}</option>
               {rules.map((r) => <option key={r.name} value={r.name}>{r.name}</option>)}
             </select>
           </Field>
-          <Field label={t.pipelines.sampleTopic}><input className="font-mono" value={dry.topic} onChange={(e) => setDry((c) => ({ ...c, topic: e.target.value }))} /></Field>
+          <Field label={t.pipelines.sampleTopic}><input className="font-mono" value={dry.topic} onChange={(e) => editDry('topic', e.target.value)} /></Field>
         </div>
-        <Field label={t.pipelines.samplePayload} className="mb-3"><textarea rows={3} value={dry.payload} onChange={(e) => setDry((c) => ({ ...c, payload: e.target.value }))} /></Field>
-        <div className="mb-3"><button type="button" className="btn btn-primary" disabled={!dry.rule} onClick={runDryRun}>{t.pipelines.runDryRun}</button></div>
+        <Field label={t.pipelines.samplePayload} className="mb-3"><textarea rows={3} value={dry.payload} onChange={(e) => editDry('payload', e.target.value)} /></Field>
+        <div className="mb-3"><button type="button" className="btn btn-primary" disabled={!dry.rule || dryRunning} aria-busy={dryRunning} onClick={runDryRun}>{t.pipelines.runDryRun}</button></div>
         <pre className="code-box">{dry.body || t.pipelines.dryRunIdle}</pre>
       </Panel>
 

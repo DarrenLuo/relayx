@@ -54,7 +54,6 @@ export function ClientsView({ pollMs, refreshSeq }: ClientsViewProps) {
 
   const openInspector = async (client: ClientInfo) => {
     inspector.current?.abort();
-    kick.current?.abort();
     const ctrl = new AbortController();
     inspector.current = ctrl;
     setInspected(client);
@@ -84,12 +83,13 @@ export function ClientsView({ pollMs, refreshSeq }: ClientsViewProps) {
       danger: true,
     });
     if (!ok || ctrl.signal.aborted) return;
-    inspector.current?.abort();
+    const kickedInspector = inspected?.clientid === clientId ? inspector.current : null;
+    kickedInspector?.abort();
     try {
       await api(`/api/v5/clients/${encPath(clientId)}`, { method: 'DELETE', signal: ctrl.signal });
       if (ctrl.signal.aborted) return;
       notify(t.clients.kicked.replace('{id}', clientId));
-      if (inspected?.clientid === clientId) setDrawerOpen(false);
+      if (kickedInspector && inspector.current === kickedInspector) setDrawerOpen(false);
       triggerReload();
     } catch (err) {
       if (!ctrl.signal.aborted) notify(err instanceof Error ? err.message : t.clients.kickFailed, 'error');

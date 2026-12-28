@@ -272,16 +272,18 @@ impl MgmtAuthManager {
         {
             return self.verify_jwt(token.trim());
         }
-        if let Some(b64) = trimmed
-            .strip_prefix("Basic ")
-            .or_else(|| trimmed.strip_prefix("basic "))
-        {
-            let decoded = STANDARD.decode(b64.trim()).ok()?;
-            let pair = std::str::from_utf8(&decoded).ok()?;
-            let (k, s) = pair.split_once(':')?;
-            return self.verify_api_key(k, s);
+        self.authenticate_basic(trimmed)
+    }
+
+    pub(crate) fn authenticate_basic(&self, value: &str) -> Option<AuthPrincipal> {
+        let (scheme, b64) = value.trim_start().split_once(' ')?;
+        if !scheme.eq_ignore_ascii_case("basic") {
+            return None;
         }
-        None
+        let decoded = STANDARD.decode(b64.trim()).ok()?;
+        let pair = std::str::from_utf8(&decoded).ok()?;
+        let (k, s) = pair.split_once(':')?;
+        self.verify_api_key(k, s)
     }
 }
 

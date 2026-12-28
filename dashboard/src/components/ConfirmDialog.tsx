@@ -20,6 +20,7 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
 
   const confirm = useCallback<ConfirmFn>((req) => {
     return new Promise<boolean>((resolve) => {
+      resolverRef.current?.(false);
       resolverRef.current = resolve;
       setRequest(req);
     });
@@ -27,10 +28,11 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
 
   const settle = useCallback((result: boolean) => {
     const resolve = resolverRef.current;
+    if (!resolve) return;
     resolverRef.current = null;
-    dialogRef.current?.close();
+    if (dialogRef.current?.open) dialogRef.current.close();
     setRequest(null);
-    resolve?.(result);
+    resolve(result);
   }, []);
 
   useEffect(() => {
@@ -38,6 +40,11 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
     if (!dlg || !request) return;
     if (!dlg.open) dlg.showModal();
   }, [request]);
+
+  useEffect(() => () => {
+    resolverRef.current?.(false);
+    resolverRef.current = null;
+  }, []);
 
   return (
     <ConfirmContext.Provider value={confirm}>
@@ -47,6 +54,9 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
         {...({ closedby: 'any' } as Record<string, string>)}
         className="native-dialog native-modal"
         aria-labelledby="confirm-dialog-title"
+        onClose={(e) => {
+          if (request && !e.currentTarget.open) settle(false);
+        }}
         onCancel={(e) => {
           e.preventDefault();
           settle(false);

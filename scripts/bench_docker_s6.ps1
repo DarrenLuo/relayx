@@ -28,8 +28,9 @@ if ($networks -notcontains $Network) {
 # Keep the broker ID before starting it so partial cluster starts are also cleaned up.
 $createdIds = [System.Collections.Generic.List[string]]::new()
 function Start-BenchContainer {
-    $id = docker create @args
-    if ($LASTEXITCODE -ne 0 -or $id -notmatch '^[0-9a-f]{64}$') {
+    $raw = docker create @args
+    $id = $raw | ForEach-Object { $_.ToString().Trim() } | Where-Object { $_ -match '^[0-9a-f]{64}$' } | Select-Object -Last 1
+    if ($LASTEXITCODE -ne 0 -or -not $id) {
         throw "Failed to create benchmark container"
     }
     $createdIds.Add($id)
@@ -43,14 +44,18 @@ function Start-BenchContainer {
 function Receive-BenchResult($Job) {
     try {
         Wait-Job -Job $Job | Out-Null
-        if ($Job.State -ne "Completed") {
+        if ($Job.State -eq 'Failed' -or $Job.State -eq 'Stopped') {
             throw "Benchmark job $($Job.State). $($Job.ChildJobs[0].JobStateInfo.Reason)"
         }
-        $raw = Receive-Job -Job $Job -ErrorAction Stop | Select-Object -Last 1
-        if ($raw -notmatch '^\s*\{') { throw "Expected a benchmark JSON object" }
-        $obj = $raw | ConvertFrom-Json -ErrorAction Stop
-        if ($null -eq $obj -or $obj -isnot [pscustomobject]) { throw "Invalid benchmark JSON object" }
-        return $obj
+        # Windows PowerShell 5.1 reports native stderr as job errors even on exit 0.
+        $lines = @(Receive-Job -Job $Job -ErrorAction SilentlyContinue)
+        for ($i = $lines.Count - 1; $i -ge 0; $i--) {
+            if ($lines[$i] -notmatch '^\s*\{') { continue }
+            try { $obj = $lines[$i] | ConvertFrom-Json -ErrorAction Stop }
+            catch { continue }
+            if ($obj -is [pscustomobject]) { return $obj }
+        }
+        throw "Expected a benchmark JSON object"
     } finally {
         Remove-Job -Job $Job -Force
     }

@@ -12,6 +12,11 @@ const LEGACY_USER_KEY = 'rust_emqx_user';
 const LEGACY_ROLE_KEY = 'rust_emqx_role';
 const LEGACY_DEV_GUEST_KEY = 'rust_emqx_dev_guest';
 
+const AUTH_KEYS = [
+  TOKEN_KEY, BASIC_KEY, USER_KEY, ROLE_KEY,
+  LEGACY_TOKEN_KEY, LEGACY_BASIC_KEY, LEGACY_USER_KEY, LEGACY_ROLE_KEY,
+];
+
 function readLocal(key: string, legacy: string): string {
   return localStorage.getItem(key) || localStorage.getItem(legacy) || '';
 }
@@ -26,6 +31,35 @@ const authListeners = new Set<() => void>();
 let authPrompted = false;
 let session = new AbortController();
 
+// Old Safari and Firefox need explicit cleanup when a poll finishes before either signal aborts.
+const signalCleanup = new WeakMap<AbortSignal, () => void>();
+
+function combineSignals(a?: AbortSignal, b?: AbortSignal): AbortSignal {
+  if (!a) return b ?? new AbortController().signal;
+  if (!b || a === b || a.aborted) return a;
+  if (b.aborted) return b;
+  if (typeof AbortSignal.any === 'function') return AbortSignal.any([a, b]);
+
+  const ctrl = new AbortController();
+  const abort = (event: Event) => {
+    cleanup();
+    ctrl.abort((event.target as AbortSignal).reason);
+  };
+  const cleanup = () => {
+    a.removeEventListener('abort', abort);
+    b.removeEventListener('abort', abort);
+    signalCleanup.delete(ctrl.signal);
+  };
+  a.addEventListener('abort', abort, { once: true });
+  b.addEventListener('abort', abort, { once: true });
+  signalCleanup.set(ctrl.signal, cleanup);
+  return ctrl.signal;
+}
+
+function checkAborted(signal?: AbortSignal | null): void {
+  if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+}
+
 export function resetSessionRequests(): void {
   session.abort();
   session = new AbortController();
@@ -33,7 +67,7 @@ export function resetSessionRequests(): void {
 }
 
 export function isAuthStorageKey(key: string | null): boolean {
-  return key === null || [TOKEN_KEY, BASIC_KEY, LEGACY_TOKEN_KEY, LEGACY_BASIC_KEY].includes(key);
+  return key === null || AUTH_KEYS.includes(key);
 }
 
 export function onAuthRequired(fn: () => void): () => void {
@@ -78,6 +112,12 @@ export function getAuthState(): AuthState {
   return { mode: 'none', label: 'Sign in' };
 }
 
+export function getAuthFingerprint(): string {
+  const { mode, label, role } = getAuthState();
+  const credential = readLocal(TOKEN_KEY, LEGACY_TOKEN_KEY) || readLocal(BASIC_KEY, LEGACY_BASIC_KEY);
+  return JSON.stringify([mode, credential, label, role]);
+}
+
 export function setJwtAuth(token: string, username: string, role?: string): void {
   resetSessionRequests();
   localStorage.setItem(TOKEN_KEY, token);
@@ -95,14 +135,13 @@ export async function signInWithApiKey(appId: string, secretKey: string, signal?
   if (!appId || appId.includes(':') || !secretKey.trim()) throw new Error('Enter a valid App ID and secret key.');
   const bytes = new TextEncoder().encode(`${appId}:${secretKey}`);
   const basic = btoa(Array.from(bytes, (byte) => String.fromCharCode(byte)).join(''));
-  const requestSignal = signal ? AbortSignal.any([signal, session.signal]) : session.signal;
   const response = await fetch('/api/v5/login/api_key', {
     method: 'POST',
     headers: { authorization: `Basic ${basic}` },
-    signal: requestSignal,
+    signal,
     cache: 'no-store',
   });
-  requestSignal.throwIfAborted();
+  checkAborted(signal);
   if (response.status === 401) throw new Error('Invalid App ID or secret key.');
   if (response.status !== 204) throw new Error(`API key check failed (HTTP ${response.status}).`);
   resetSessionRequests();
@@ -118,10 +157,7 @@ export async function signInWithApiKey(appId: string, secretKey: string, signal?
 
 export function clearAuth(): void {
   resetSessionRequests();
-  for (const k of [
-    TOKEN_KEY, BASIC_KEY, USER_KEY, ROLE_KEY,
-    LEGACY_TOKEN_KEY, LEGACY_BASIC_KEY, LEGACY_USER_KEY, LEGACY_ROLE_KEY,
-  ]) {
+  for (const k of AUTH_KEYS) {
     localStorage.removeItem(k);
   }
   setDevGuest(false);
@@ -142,34 +178,38 @@ export async function api<T = unknown>(path: string, opts: ApiOptions = {}): Pro
   if (token) headers.set('authorization', `Bearer ${token}`);
   else if (basic) headers.set('authorization', `Basic ${basic}`);
 
-  const signal = rest.signal ? AbortSignal.any([rest.signal, session.signal]) : session.signal;
-  const resp = await fetch(path, { ...rest, headers, signal });
-  signal.throwIfAborted();
-  if (resp.status === 401) {
-    if (!silentAuth) {
-      clearAuth();
-      if (!authPrompted) {
-        authPrompted = true;
-        for (const fn of authListeners) fn();
-      }
-    }
-    throw new Error('Authentication required. Please sign in.');
-  }
-  if (resp.status === 204) return {} as T;
-
-  const text = await resp.text();
-  signal.throwIfAborted();
-  let data: unknown = {};
+  const signal = silentAuth ? rest.signal : combineSignals(rest.signal ?? undefined, session.signal);
   try {
-    data = text ? JSON.parse(text) : {};
-  } catch {
-    data = { raw: text };
+    const resp = await fetch(path, { ...rest, headers, signal });
+    checkAborted(signal);
+    if (resp.status === 401) {
+      if (!silentAuth) {
+        clearAuth();
+        if (!authPrompted) {
+          authPrompted = true;
+          for (const fn of authListeners) fn();
+        }
+      }
+      throw new Error('Authentication required. Please sign in.');
+    }
+    if (resp.status === 204) return {} as T;
+
+    const text = await resp.text();
+    checkAborted(signal);
+    let data: unknown = {};
+    try {
+      data = text ? JSON.parse(text) : {};
+    } catch {
+      data = { raw: text };
+    }
+    if (!resp.ok) {
+      const errObj = data as { message?: string; code?: string };
+      throw new Error(errObj.message || errObj.code || `HTTP ${resp.status}`);
+    }
+    return data as T;
+  } finally {
+    if (signal) signalCleanup.get(signal)?.();
   }
-  if (!resp.ok) {
-    const errObj = data as { message?: string; code?: string };
-    throw new Error(errObj.message || errObj.code || `HTTP ${resp.status}`);
-  }
-  return data as T;
 }
 
 export async function apiProbe<T = unknown>(

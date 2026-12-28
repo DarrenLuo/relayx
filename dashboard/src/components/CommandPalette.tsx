@@ -54,6 +54,9 @@ export function CommandPalette({ open, onClose, commands }: CommandPaletteProps)
       {...({ closedby: 'any' } as Record<string, string>)}
       className="native-dialog native-cmd"
       aria-label={t.dialogs.paletteAria}
+      onClose={(e) => {
+        if (open && e.target === e.currentTarget && !e.currentTarget.open) onClose();
+      }}
       onCancel={(e) => {
         e.preventDefault();
         onClose();
