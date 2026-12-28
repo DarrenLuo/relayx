@@ -11,7 +11,8 @@
 
 use super::buffer::LinkSpillBuffer;
 use super::config::{
-    is_inbound_loop, next_backoff_ms, stamp_cluster_hop, ClusterLinkConfig, ClusterLinkMetrics,
+    next_backoff_ms, stamp_cluster_hop, ClusterLinkConfig, ClusterLinkMetrics, CLUSTER_HOPS_PROP,
+    CLUSTER_HOP_COUNT_PROP, DEFAULT_MAX_CLUSTER_HOPS, ORIGIN_CLUSTER_PROP,
 };
 use super::ClusterLinkCallback;
 use crate::protocol::ForwardedMessage;
@@ -606,13 +607,51 @@ async fn ack_inbound_publish(
     }
 }
 
+// The outbound limit rejects a further hop at the budget. Inbound delivery
+// must still accept that final hop, while rejecting malformed counters and loops.
+fn accept_inbound_hop(msg: &mut ForwardedMessage, local: &str, remote: &str) -> bool {
+    let mut visited = 0;
+    let mut stamped = false;
+    for (key, value) in &msg.user_properties {
+        match key.as_str() {
+            ORIGIN_CLUSTER_PROP if value == local => return false,
+            CLUSTER_HOPS_PROP => {
+                for hop in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    if hop == local {
+                        return false;
+                    }
+                    stamped |= hop == remote;
+                    visited += 1;
+                }
+            }
+            CLUSTER_HOP_COUNT_PROP => {
+                let Ok(count) = value.parse::<usize>() else {
+                    return false;
+                };
+                if count > DEFAULT_MAX_CLUSTER_HOPS {
+                    return false;
+                }
+                stamped |= count > 0;
+            }
+            _ => {}
+        }
+    }
+    if visited > DEFAULT_MAX_CLUSTER_HOPS || (!stamped && visited == DEFAULT_MAX_CLUSTER_HOPS) {
+        return false;
+    }
+    if !stamped {
+        // A plain MQTT broker may send a publish without RelayX hop headers.
+        stamp_cluster_hop(msg, remote);
+    }
+    true
+}
+
 fn deliver_inbound_publish(ctx: &RunnerContext, pub_pkt: PublishPacket) {
     let mut msg = publish_to_forwarded(&ctx.config.name, pub_pkt);
-    if is_inbound_loop(&msg, &ctx.local_cluster) {
+    if !accept_inbound_hop(&mut msg, &ctx.local_cluster, ctx.config.target_cluster()) {
         ctx.metrics.loop_prevented.fetch_add(1, Ordering::Relaxed);
         return;
     }
-    stamp_cluster_hop(&mut msg, ctx.config.target_cluster());
     ctx.metrics.received.fetch_add(1, Ordering::Relaxed);
 
     let cb = ctx.callback_slot.read().clone();

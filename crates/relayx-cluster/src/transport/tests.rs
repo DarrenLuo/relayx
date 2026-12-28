@@ -253,6 +253,21 @@ fn writer_cancellation_is_ready_on_first_poll_after_handoff() {
     assert!(closing.poll(&mut cx).is_ready());
 }
 
+#[test]
+fn regression_dispatch_releases_receive_sequence_before_callbacks() {
+    let shard = test_shard();
+    let gen = shard.claim_writer_generation();
+    let ack = shard.deliver_reliable(Some(gen), 1, || {
+        assert_eq!(*shard.last_recv_reliable_seq.try_lock().unwrap(), 1);
+        let next = shard.claim_writer_generation();
+        assert_eq!(shard.deliver_reliable(Some(next), 1, || panic!()), Some(0));
+        assert_eq!(shard.deliver_reliable(Some(next), 2, || panic!()), Some(0));
+    });
+    assert_eq!(ack, Some(1));
+    assert_eq!(shard.deliver_reliable(None, 1, || panic!()), Some(1));
+    assert!(shard.accept_inbound_reliable_seq(2));
+}
+
 #[tokio::test]
 async fn generation_claim_requeues_before_stale_writer_exits() {
     let mut s = test_shard();

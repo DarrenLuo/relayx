@@ -314,12 +314,80 @@ fn oversized_writes_leave_previous_files_intact() -> io::Result<()> {
 }
 
 #[test]
-fn complete_invalid_frames_are_fatal_but_incomplete_payload_is_truncated() -> io::Result<()> {
+fn regression_zeroed_and_garbage_wal_tails_are_truncated() -> io::Result<()> {
+    let dir = temp_dir("zero-tail");
+    let storage = RaftStorage::open(&dir, true)?;
+    storage.append_wal(&[route_entry(1, 1, 1, "keep")])?;
+    let good_len = storage.wal_bytes();
+    let path = storage.wal_path.clone();
+    drop(storage);
+    let mut empty = [0; 12];
+    empty[..4].copy_from_slice(&WAL_MAGIC);
+    for tail in [&[0; 4096][..], &[0xa5; 32], &empty, &empty.repeat(2)] {
+        OpenOptions::new()
+            .append(true)
+            .open(&path)?
+            .write_all(tail)?;
+        let storage = RaftStorage::open(&dir, true)?;
+        let recovered = storage.recover()?;
+        assert_eq!(recovered.truncated_tail_bytes, tail.len() as u64);
+        assert_eq!(recovered.entries[&1], route_entry(1, 1, 1, "keep"));
+        assert_eq!(fs::metadata(&path)?.len(), good_len);
+    }
+    fs::remove_dir_all(dir)
+}
+
+#[test]
+fn damaged_committed_tail_is_not_silently_discarded() -> io::Result<()> {
+    let dir = temp_dir("committed-tail");
+    let storage = RaftStorage::open(&dir, true)?;
+    let entry = route_entry(1, 1, 1, "committed");
+    storage.save_hard_state(&RaftHardState {
+        committed: Some(entry.log_id),
+        ..Default::default()
+    })?;
+    storage.append_wal(&[entry])?;
+    let mut damaged = fs::read(&storage.wal_path)?;
+    damaged[..4].fill(0);
+    fs::write(&storage.wal_path, &damaged)?;
+    assert_eq!(
+        storage.recover().unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert_eq!(fs::read(&storage.wal_path)?, damaged);
+    drop(storage);
+    fs::remove_dir_all(dir)
+}
+
+#[test]
+fn invalid_wal_header_before_another_record_is_fatal() -> io::Result<()> {
+    let dir = temp_dir("bad-middle");
+    let storage = RaftStorage::open(&dir, false)?;
+    storage.append_wal(&[route_entry(1, 1, 1, "first")])?;
+    storage.append_wal(&[route_entry(1, 1, 2, "last")])?;
+    let valid = fs::read(&storage.wal_path)?;
+    for pos in [0, 4, 8] {
+        let mut damaged = valid.clone();
+        damaged[pos..pos + 4].fill(0);
+        fs::write(&storage.wal_path, &damaged)?;
+        assert_eq!(
+            storage.recover().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(fs::read(&storage.wal_path)?, damaged);
+    }
+    drop(storage);
+    fs::remove_dir_all(dir)
+}
+
+#[test]
+fn complete_oversized_frame_is_fatal_but_incomplete_payload_is_truncated() -> io::Result<()> {
     let dir = temp_dir("oversized-read");
     let storage = RaftStorage::open(&dir, false)?;
     storage.append_wal(&[route_entry(1, 1, 1, "keep")])?;
     let good_len = storage.wal_bytes();
-    for len in [0, MAX_WAL_RECORD_BYTES as u32 + 1] {
+    {
+        let len = MAX_WAL_RECORD_BYTES as u32 + 1;
         let mut file = OpenOptions::new().write(true).open(&storage.wal_path)?;
         file.seek(SeekFrom::Start(good_len))?;
         file.write_all(&WAL_MAGIC)?;

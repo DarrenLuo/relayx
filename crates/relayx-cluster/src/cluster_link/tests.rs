@@ -851,6 +851,44 @@ async fn qos2_waits_for_pubcomp_and_replays_pubrel_before_fifo_commit() {
 }
 
 #[tokio::test]
+async fn regression_relayx_hop_count_is_stamped_once_and_eighth_hop_arrives() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let source = ClusterLinkManager::new("source");
+    let target = ClusterLinkManager::new("remote");
+    let callback = Arc::new(RecordingLinkCallback {
+        received: Mutex::new(Vec::new()),
+    });
+    target.set_inbound_callback(callback.clone());
+    let mut cfg = scripted_config(listener.local_addr().unwrap());
+    source.add_link(cfg.clone()).unwrap();
+    let mut outbound = ScriptedPeer::ready(&listener, false).await;
+    cfg.remote_cluster_name = Some("source".into());
+    target.add_link(cfg).unwrap();
+    let mut inbound = ScriptedPeer::ready(&listener, false).await;
+
+    for count in [1, DEFAULT_MAX_CLUSTER_HOPS] {
+        let mut msg = sample_msg("events/test", b"relay");
+        for n in 1..count {
+            stamp_cluster_hop(&mut msg, &format!("prior-{n}"));
+        }
+        assert_eq!(source.forward_publish(&msg), 1);
+        let packet = outbound.publish().await;
+        outbound
+            .puback(packet.packet_id.unwrap(), ReasonCode::Success)
+            .await;
+        inbound.send(Packet::Publish(packet)).await;
+        assert!(matches!(inbound.recv().await, Packet::PubAck(_)));
+        let received = callback.received.lock().pop().unwrap().1;
+        assert!(received
+            .user_properties
+            .contains(&(CLUSTER_HOP_COUNT_PROP.into(), count.to_string())));
+        assert_eq!(target.forward_publish(&received), 0);
+    }
+    source.stop_all();
+    target.stop_all();
+}
+
+#[tokio::test]
 async fn inbound_qos2_duplicate_is_acked_once_per_publish_attempt_and_delivered_once() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mgr = ClusterLinkManager::new("local");
@@ -917,6 +955,14 @@ fn monotonic_hops_and_listener_ingress_stop_alias_loops() {
     mgr.stop_all();
 }
 
+fn wait_wal_health(buffer: &LinkSpillBuffer, healthy: bool) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while buffer.wal_healthy() != healthy {
+        assert!(Instant::now() < deadline, "WAL health did not change");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 #[test]
 fn wal_partial_drain_survives_failed_compaction_and_recovers() {
     let dir = fresh_link_buffer_dir("compaction");
@@ -932,7 +978,7 @@ fn wal_partial_drain_survives_failed_compaction_and_recovers() {
     // Prevent creation of the replacement without touching the live WAL.
     std::fs::create_dir(&temp).unwrap();
     assert!(buffer.pop_committed());
-    assert!(!buffer.wal_healthy());
+    wait_wal_health(&buffer, false);
     assert!(!buffer.push(sample_msg("events/rejected", &[9])));
     assert!(path.is_file());
     drop(buffer);
@@ -1031,9 +1077,10 @@ fn windows_rename_failure_keeps_live_wal_and_retries_compaction() {
         assert!(buffer.pop_committed());
     }
     assert!(path.exists());
-    assert!(!buffer.wal_healthy());
+    wait_wal_health(&buffer, false);
     assert!(!buffer.push(sample_msg("events/blocked", &[9])));
     drop(reader);
+    wait_wal_health(&buffer, true);
     assert!(buffer.push(sample_msg("events/after", &[4])));
     assert!(buffer.wal_healthy());
     drop(buffer);

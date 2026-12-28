@@ -197,6 +197,18 @@ impl RaftStorage {
         let initial_purged = hard_state.as_ref().and_then(|h| h.last_purged_log_id);
         let mut wal_guard = self.wal_lock.lock();
         let wal = self.recover_wal_entries(initial_purged)?;
+        // Never truncate if the damaged suffix could contain a committed entry
+        // that is not already covered by the snapshot or the retained log.
+        if wal.truncated_tail_bytes > 0 {
+            let covered = snapshot.as_ref().and_then(|s| s.meta.last_log_id);
+            if let Some(id) = hard_state.as_ref().and_then(|hs| hs.committed) {
+                if covered.is_none_or(|snap| snap.index < id.index)
+                    && wal.entries.get(&id.index).is_none_or(|e| e.log_id != id)
+                {
+                    return Err(invalid_data("damaged Raft WAL contains committed entries"));
+                }
+            }
+        }
 
         let mut file = OpenOptions::new()
             .create(true)
@@ -476,6 +488,36 @@ enum WalDecodeStep {
     TornTail,
 }
 
+// A torn header gives us no trustworthy length. Look for a subsequent frame
+// before discarding the suffix. Scan only on damage, with bounded memory.
+fn damaged_wal_header(reader: &mut impl Read, mut remaining: u64) -> io::Result<WalDecodeStep> {
+    let mut buf = [0; 8192];
+    let header = WAL_HEADER_BYTES as usize;
+    let mut pending = 0;
+    while remaining >= WAL_HEADER_BYTES {
+        let n = reader.read(&mut buf[pending..])?;
+        if n == 0 {
+            break;
+        }
+        let end = pending + n;
+        for (offset, candidate) in buf[..end].windows(header).enumerate() {
+            if !candidate.starts_with(&WAL_MAGIC) {
+                continue;
+            }
+            let len = u32::from_be_bytes(candidate[4..8].try_into().unwrap()) as usize;
+            if (1..=MAX_WAL_RECORD_BYTES).contains(&len)
+                && (offset + header + len) as u64 <= remaining
+            {
+                return Err(invalid_data("invalid Raft WAL header before end of log"));
+            }
+        }
+        pending = end.min(header - 1);
+        remaining -= (end - pending) as u64;
+        buf.copy_within(end - pending..end, 0);
+    }
+    Ok(WalDecodeStep::TornTail)
+}
+
 // Fatal errors propagate to recover() without opening the WAL for truncation.
 fn decode_next_wal_record(
     reader: &mut impl Read,
@@ -489,10 +531,10 @@ fn decode_next_wal_record(
     reader.read_exact(&mut magic)?;
     reader.read_exact(&mut len)?;
     reader.read_exact(&mut crc)?;
-    if magic != WAL_MAGIC {
-        return Err(invalid_data("invalid Raft WAL magic"));
-    }
     let len = u32::from_be_bytes(len);
+    if magic != WAL_MAGIC || len == 0 {
+        return damaged_wal_header(reader, total_len - offset - WAL_HEADER_BYTES);
+    }
     let Some(end) = offset
         .checked_add(WAL_HEADER_BYTES)
         .and_then(|start| start.checked_add(u64::from(len)))
@@ -500,7 +542,7 @@ fn decode_next_wal_record(
     else {
         return Ok(WalDecodeStep::TornTail);
     };
-    if len == 0 || len as usize > MAX_WAL_RECORD_BYTES {
+    if len as usize > MAX_WAL_RECORD_BYTES {
         return Err(invalid_data(format!(
             "invalid Raft WAL record length {len} at {offset}"
         )));

@@ -126,8 +126,9 @@ impl ClusterEngine {
         if existing.closed.load(Ordering::Acquire) {
             return None;
         }
-        let is_newer_incarnation = remote_info.started_at_ms > existing.info.started_at_ms;
-        let incoming_wins = if is_newer_incarnation {
+        // A restart can move wall time backwards. Use the timestamp only to
+        // distinguish incarnations, and the local link_id to fence old streams.
+        let incoming_wins = if remote_info.started_at_ms != existing.info.started_at_ms {
             true
         } else if is_outbound {
             self.config.node_id > remote_info.node_id

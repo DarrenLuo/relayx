@@ -112,8 +112,8 @@ pub struct ClusterEngine {
     pub(super) shared_strategy: parking_lot::RwLock<SharedDispatchStrategy>,
     /// Set to true after explicit `leave()` to stop auto-redialing until `join()`.
     pub(super) left_cluster: AtomicBool,
-    /// Core authoritative state: monotonic `rlog` sequence number.
-    pub(super) log_seq: AtomicU64,
+    /// Last metadata batch mirrored here, independent of the Raft log index.
+    pub(super) rlog_seq: AtomicU64,
     /// Serializes snapshot cuts, feed registration, post-commit hooks and callback replay.
     replication: parking_lot::Mutex<replication::ReplicationState>,
     /// Core authoritative global client ownership: `client_id -> owner_node_id`.
@@ -260,9 +260,7 @@ impl ClusterEngine {
         let last_applied = shared_sm.last_applied_index();
         if last_applied > 0 {
             shared_sm.with_state(|state| {
-                let mut snap = state.to_cluster_snapshot();
-                snap.seq = last_applied;
-                recovered.snapshot = Some(snap);
+                recovered.snapshot = Some(state.to_cluster_snapshot());
                 recovered.clients = state
                     .clients
                     .iter()
@@ -368,7 +366,7 @@ impl ClusterEngine {
             discovery: parking_lot::RwLock::new(discovery),
             shared_strategy: parking_lot::RwLock::new(shared_strategy),
             left_cluster: AtomicBool::new(false),
-            log_seq: AtomicU64::new(0),
+            rlog_seq: AtomicU64::new(0),
             replication: parking_lot::Mutex::default(),
             core_clients: DashMap::with_hasher(RandomState::new()),
             core_retained: DashMap::with_hasher(RandomState::new()),
@@ -409,7 +407,7 @@ impl ClusterEngine {
         *self.callbacks.write() = Some(cb);
         if self.config.enabled
             && self.shared_sm.is_some()
-            && self.log_seq.load(Ordering::Acquire) > 0
+            && self.rlog_seq.load(Ordering::Acquire) > 0
         {
             // Mirrors represent exactly the callbacks already processed under this barrier.
             // The live state machine may have applied a later batch with hooks still pending.
