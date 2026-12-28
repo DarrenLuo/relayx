@@ -228,3 +228,39 @@ fn session_compaction_failure_retains_closed_segments_and_active_writer() {
     drop(store);
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn automatic_compaction_preserves_appends_and_rotations_across_restart() {
+    let dir = std::env::temp_dir().join(format!("relayx-auto-compact-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let config = DurableSessionConfig {
+        compact_after_ops: 8,
+        segment_max_bytes: 1024,
+        sync_mode: SyncMode::PeriodicMs(50),
+        ..Default::default()
+    };
+    let store = DurableSessionStore::open_with_config(&dir, config).unwrap();
+    for id in 1..=64 {
+        store.save_inbound_qos2("client", id).unwrap();
+        let seq = store
+            .enqueue("client", sample_msg("q", &[id as u8; 80], None))
+            .unwrap();
+        assert_eq!(seq, u64::from(id));
+    }
+    // Dropping the store joins any pending work before a new writer opens.
+    drop(store);
+    assert!(dir.join(SESSION_SNAP_FILE).is_file());
+    let reopened = DurableSessionStore::open(&dir).unwrap();
+    assert_eq!(
+        reopened.load_inbound_qos2("client"),
+        (1..=64).collect::<Vec<_>>()
+    );
+    let messages = reopened.drain_since("client", 0, 128);
+    assert_eq!(messages.len(), 64);
+    for (i, message) in messages.iter().enumerate() {
+        assert_eq!(message.seq, i as u64 + 1);
+        assert_eq!(message.payload, [i as u8 + 1; 80]);
+    }
+    drop(reopened);
+    let _ = fs::remove_dir_all(dir);
+}

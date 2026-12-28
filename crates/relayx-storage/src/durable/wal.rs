@@ -174,7 +174,7 @@ impl WalWriteState {
         self.active.append_frame(bytes, mode, last_sync)
     }
 
-    pub(crate) fn install_snapshot<T: serde::Serialize + serde::de::DeserializeOwned>(
+    pub(crate) fn install_snapshot<T: serde::Serialize>(
         &mut self,
         dir: &Path,
         prefix: &str,
@@ -183,28 +183,9 @@ impl WalWriteState {
         mode: SyncMode,
     ) -> io::Result<()> {
         let cut = self.active.segment_id;
-        let mut payload = cut.to_le_bytes().to_vec();
-        serde_json::to_writer(&mut payload, snapshot).map_err(invalid)?;
-        let frame = encode_frame(KIND_SNAPSHOT, &payload)?;
         let tmp = dir.join(format!("{name}.tmp"));
         let snap = dir.join(name);
-        {
-            let mut file = File::create(&tmp)?;
-            file.write_all(&frame)?;
-            file.flush()?;
-            if mode != SyncMode::OsBuffered {
-                file.sync_all()?;
-            }
-        }
-
-        // Do not overwrite a good fallback with the damaged primary we recovered from.
-        if snap.try_exists()?
-            && decode_snapshot::<T>(&fs::read(&snap)?, name == "state.snap.bin").is_some()
-        {
-            let staging = dir.join(format!("{name}.prev.tmp"));
-            fs::copy(&snap, &staging)?;
-            fs::rename(staging, dir.join(format!("{name}.prev")))?;
-        }
+        write_snapshot(File::create(&tmp)?, snapshot, cut, mode)?;
         let next = new_segment(dir, prefix, cut)?;
         if let Err(err) = fs::rename(tmp, snap) {
             let path = next.path;
@@ -218,6 +199,23 @@ impl WalWriteState {
         }
         Ok(())
     }
+}
+
+pub(super) fn write_snapshot(
+    mut file: File,
+    snapshot: &impl serde::Serialize,
+    cut: u64,
+    mode: SyncMode,
+) -> io::Result<()> {
+    let mut payload = cut.to_le_bytes().to_vec();
+    serde_json::to_writer(&mut payload, snapshot).map_err(invalid)?;
+    let frame = encode_frame(KIND_SNAPSHOT, &payload)?;
+    file.write_all(&frame)?;
+    file.flush()?;
+    if mode != SyncMode::OsBuffered {
+        file.sync_all()?;
+    }
+    Ok(())
 }
 
 fn invalid(e: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
@@ -322,19 +320,26 @@ enum ScanOutcome {
     TornTail(u64),
 }
 
-// A damaged length/magic can obscure the boundary with a subsequent frame.
-// Look for the next binary header before considering a tail disposable.
-fn damaged_tail(file: &mut File, offset: u64, remaining: u64) -> io::Result<ScanOutcome> {
-    if remaining > (MAX_FRAME_PAYLOAD_LEN + FRAME_HEADER_LEN) as u64 {
-        return Err(invalid("corruption before end of segment"));
-    }
-    file.seek(SeekFrom::Start(offset + 1))?;
+// Search after the damaged header (or after the payload on a CRC error).
+// A partial header alone is common in torn batches. Require a complete
+// CRC-valid successor before reporting interior corruption.
+fn damaged_tail(file: &mut File, offset: u64, expected: u8) -> io::Result<ScanOutcome> {
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    if bytes.windows(6).any(|h| {
-        h[..4] == FRAME_MAGIC && h[5] == 0 && matches!(h[4], KIND_WAL_OP | KIND_STREAM_MSG)
-    }) {
-        return Err(invalid("damaged frame before another frame"));
+    let max_frame = MAX_FRAME_PAYLOAD_LEN + FRAME_HEADER_LEN;
+    file.take((2 * max_frame) as u64).read_to_end(&mut bytes)?;
+    for (pos, header) in bytes.windows(FRAME_HEADER_LEN).enumerate() {
+        if header[..4] != FRAME_MAGIC || header[4] != expected || header[5] != 0 {
+            continue;
+        }
+        let len = u32::from_le_bytes([header[6], header[7], header[8], header[9]]) as usize;
+        if len <= MAX_FRAME_PAYLOAD_LEN
+            && bytes
+                .get(pos..pos + FRAME_HEADER_LEN + len)
+                .and_then(decode_single_frame)
+                .is_some()
+        {
+            return Err(invalid("damaged frame before another frame"));
+        }
     }
     Ok(ScanOutcome::TornTail(offset))
 }
@@ -355,25 +360,27 @@ fn scan_segment_file(
             }
             return Err(err);
         }
+        // A zero-filled page can split an uncommitted group write even
+        // if subsequent pages made it to disk.
+        if header == [0; FRAME_HEADER_LEN] {
+            return Ok(ScanOutcome::TornTail(offset));
+        }
         let len_bytes = [header[6], header[7], header[8], header[9]];
         let len = u32::from_le_bytes(len_bytes) as usize;
         let frame_size = FRAME_HEADER_LEN as u64 + len as u64;
         if header[..4] != FRAME_MAGIC || len > MAX_FRAME_PAYLOAD_LEN || frame_size > remaining {
-            return damaged_tail(file, offset, remaining);
+            return damaged_tail(file, offset, expected);
         }
         let crc = u32::from_le_bytes([header[10], header[11], header[12], header[13]]);
         let mut payload = vec![0; len];
         if let Err(err) = file.read_exact(&mut payload) {
             if err.kind() == io::ErrorKind::UnexpectedEof {
-                return damaged_tail(file, offset, remaining);
+                return Ok(ScanOutcome::TornTail(offset));
             }
             return Err(err);
         }
         if compute_crc(header[4], header[5], len_bytes, &payload) != crc {
-            if frame_size < remaining {
-                return Err(invalid("CRC mismatch before end of segment"));
-            }
-            return damaged_tail(file, offset, remaining);
+            return damaged_tail(file, offset, expected);
         }
         if header[4] != expected || header[5] != 0 {
             return Err(invalid("unexpected storage frame kind or flags"));

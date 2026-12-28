@@ -84,13 +84,13 @@ pub(super) fn resolve_client_id(
     }
 }
 
-async fn reserve_connection<'a>(
+fn reserve_connection<'a>(
     broker: &'a Broker,
     input: &mut HandshakeInput,
 ) -> Result<
     (
         Option<crate::cm::ConnectionTaskGuard>,
-        Option<tokio::sync::MutexGuard<'a, ()>>,
+        Option<crate::cm::AutoIdReservation<'a>>,
     ),
     HandshakeErr,
 > {
@@ -100,13 +100,10 @@ async fn reserve_connection<'a>(
         return Err((version, ReasonCode::ServerUnavailable));
     }
     let reservation = if input.assigned_client_id.is_some() {
-        let (id, guard) = broker
-            .cm
-            .reserve_auto_id(broker, input.client_id.as_str())
-            .await;
-        input.assigned_client_id = Some(id.clone());
-        input.client_id = id;
-        Some(guard)
+        let reservation = broker.cm.reserve_auto_id(broker, input.client_id.as_str());
+        input.assigned_client_id = Some(reservation.id.clone());
+        input.client_id = reservation.id.clone();
+        Some(reservation)
     } else {
         None
     };
@@ -120,7 +117,7 @@ pub(super) async fn setup_handshake(
 ) -> Result<HandshakeSession, HandshakeErr> {
     let connect_started = broker.otel.is_enabled().then(std::time::Instant::now);
     let version = input.connect_pkt.protocol_version;
-    let (task, reservation) = reserve_connection(broker, &mut input).await?;
+    let (task, reservation) = reserve_connection(broker, &mut input)?;
     let peer_ip = input.peer.ip().to_string();
 
     notify_exhook_connect(
@@ -197,7 +194,8 @@ pub(super) async fn setup_handshake(
             broker,
             reservation,
         )
-        .await;
+        .await
+        .ok_or((version, ReasonCode::ClientIdentifierNotValid))?;
 
     let open = acquire_namespace_quota(broker, open, resolved_namespace, version).await?;
 

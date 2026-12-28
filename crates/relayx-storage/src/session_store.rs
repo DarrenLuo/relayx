@@ -9,10 +9,11 @@ mod wal;
 #[cfg(test)]
 mod tests;
 
-use crate::durable::wal::{encode_frame, load_snapshot, recover_wal, KIND_WAL_OP};
-use crate::durable::{SyncMode, WalWriteState};
+use crate::durable::compaction::{StoreWal, StoreWriter};
+use crate::durable::wal::{load_snapshot, recover_wal};
+use crate::durable::SyncMode;
 use crate::StoredSub;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::RwLock;
 use relayx_common::time::now_epoch_ms;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -20,6 +21,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use wal::{apply_session_op, ClientBucket, SessionWalOp, SESSION_SEG_PREFIX, SESSION_SNAP_FILE};
 
 /// Offline message spilled to disk for a persistent MQTT session.
@@ -138,20 +140,12 @@ pub struct DurableSessionStats {
     pub corrupted_frames_skipped: u64,
 }
 
-struct SessionWalState {
-    writer: WalWriteState,
-    ops_since_compact: u64,
-}
-
 /// Crash-safe segmented WAL + per-client cursor store for offline MQTT sessions and QoS 1/2 inflight packets.
 pub struct DurableSessionStore {
     dir: PathBuf,
     config: DurableSessionConfig,
-    clients: RwLock<HashMap<String, ClientBucket>>,
-    wal: Mutex<SessionWalState>,
-    compact_lock: Mutex<()>,
-    last_sync_ms: AtomicU64,
-    compactions_completed: AtomicU64,
+    clients: Arc<RwLock<HashMap<String, ClientBucket>>>,
+    wal: StoreWal<ClientBucket>,
     corrupted_frames_skipped: AtomicU64,
 }
 
@@ -190,17 +184,22 @@ impl DurableSessionStore {
             },
         )?;
 
+        let clients = Arc::new(RwLock::new(clients));
+        let snapshot = clients.clone();
+        let wal = StoreWal::new(
+            &dir,
+            SESSION_SEG_PREFIX,
+            SESSION_SNAP_FILE,
+            writer,
+            config.sync_mode,
+            config.compact_after_ops,
+            move || snapshot.read().values().cloned().collect(),
+        )?;
         Ok(Self {
             dir,
             config,
-            clients: RwLock::new(clients),
-            wal: Mutex::new(SessionWalState {
-                writer,
-                ops_since_compact: 0,
-            }),
-            compact_lock: Mutex::new(()),
-            last_sync_ms: AtomicU64::new(now_epoch_ms()),
-            compactions_completed: AtomicU64::new(0),
+            clients,
+            wal,
             corrupted_frames_skipped: AtomicU64::new(corrupted_skipped),
         })
     }
@@ -255,11 +254,7 @@ impl DurableSessionStore {
             client_id: client_id.to_string(),
             msg,
         };
-        let (_, should_compact) = self.write_op_locked(&mut wal, op)?;
-        drop(wal);
-        if should_compact {
-            let _ = self.compact();
-        }
+        self.write_op_locked(&mut wal, op)?;
         Ok(assigned_seq)
     }
 
@@ -413,64 +408,27 @@ impl DurableSessionStore {
             clients: guard.len(),
             total_queued_messages,
             total_inflight_packets,
-            compactions_completed: self.compactions_completed.load(Ordering::Relaxed),
+            compactions_completed: self.wal.completed(),
             corrupted_frames_skipped: self.corrupted_frames_skipped.load(Ordering::Relaxed),
         }
     }
 
     /// Atomically snapshot all persistent sessions to `sessions.snap.bin` and prune obsolete WAL segments.
     pub fn compact(&self) -> io::Result<()> {
-        let _guard = self.compact_lock.lock();
-        let mut wal = self.wal.lock();
-        let records: Vec<_> = self.clients.read().values().cloned().collect();
-        wal.writer.install_snapshot(
-            &self.dir,
-            SESSION_SEG_PREFIX,
-            SESSION_SNAP_FILE,
-            &records,
-            self.config.sync_mode,
-        )?;
-        wal.ops_since_compact = 0;
-        self.compactions_completed.fetch_add(1, Ordering::Relaxed);
-        Ok(())
+        self.wal.compact()
     }
 
     fn append_op(&self, op: SessionWalOp) -> io::Result<usize> {
         let mut wal = self.wal.lock();
-        let (count, should_compact) = self.write_op_locked(&mut wal, op)?;
-        drop(wal);
-        if should_compact {
-            let _ = self.compact();
-        }
-        Ok(count)
+        self.write_op_locked(&mut wal, op)
     }
 
-    fn write_op_locked(
-        &self,
-        wal: &mut SessionWalState,
-        op: SessionWalOp,
-    ) -> io::Result<(usize, bool)> {
-        let raw =
-            serde_json::to_vec(&op).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let frame = encode_frame(KIND_WAL_OP, &raw)?;
-        wal.writer.append(
-            &self.dir,
-            SESSION_SEG_PREFIX,
-            &frame,
-            self.config.segment_max_bytes.max(1024),
-            self.config.sync_mode,
-            &self.last_sync_ms,
-        )?;
-        wal.ops_since_compact += 1;
-        let count = apply_session_op(
+    fn write_op_locked(&self, wal: &mut StoreWriter, op: SessionWalOp) -> io::Result<usize> {
+        self.wal.append(wal, &op, self.config.segment_max_bytes)?;
+        Ok(apply_session_op(
             &mut self.clients.write(),
             op,
             self.config.max_messages_per_client.max(1),
-        );
-        Ok((
-            count,
-            self.config.compact_after_ops > 0
-                && wal.ops_since_compact >= self.config.compact_after_ops,
         ))
     }
 }

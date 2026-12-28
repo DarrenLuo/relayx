@@ -145,15 +145,6 @@ fn dispatch_packet(
             LoopControl::Continue
         }
         Packet::PubRel(rel) => {
-            if let Some(store) = &broker.durable_sessions {
-                if hs.session.is_durable()
-                    && store
-                        .clear_inbound_qos2(hs.session.client_id.as_str(), rel.packet_id)
-                        .is_err()
-                {
-                    return LoopControl::Close;
-                }
-            }
             handle_pubrel(broker, hs, rel.packet_id, write_buf);
             LoopControl::Continue
         }
@@ -256,6 +247,16 @@ fn handle_pubrel(
     packet_id: u16,
     write_buf: &mut BytesMut,
 ) {
+    if let Some(store) = broker
+        .durable_sessions
+        .as_ref()
+        .filter(|_| hs.session.is_durable())
+    {
+        let cid = hs.session.client_id.as_str();
+        if let Err(err) = store.clear_inbound_qos2(cid, packet_id) {
+            tracing::warn!(%err, cid, packet_id, "Failed to clear durable inbound QoS 2 packet");
+        }
+    }
     let existed = hs.session.on_inbound_pubrel(packet_id);
     let rc = if existed {
         ReasonCode::Success

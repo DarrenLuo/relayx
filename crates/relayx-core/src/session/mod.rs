@@ -342,11 +342,13 @@ impl Session {
         dst: &mut BytesMut,
         metrics: &BrokerMetrics,
     ) {
-        if self.has_disk_backlog
-            || !self.pending_replay.is_empty()
-            || (item.delivery.qos != QoS::AtMostOnce
-                && (!self.mqueue.is_empty() || self.window_full()))
-        {
+        let replaying = self.has_disk_backlog || !self.pending_replay.is_empty();
+        let queue = if item.delivery.qos == QoS::AtMostOnce {
+            replaying && self.mqueue_store_qos0
+        } else {
+            replaying || !self.mqueue.is_empty() || self.window_full()
+        };
+        if queue {
             self.enqueue(item, metrics);
         } else if let Err(item) = self.send_new(item, version, max_size, dst, metrics, None) {
             self.mqueue.push_front(item);
@@ -838,6 +840,29 @@ mod tests {
             panic!("missing PUBLISH")
         };
         packet
+    }
+
+    #[test]
+    fn live_qos0_bypasses_replay_when_offline_storage_is_disabled() {
+        let mut s = session(1);
+        s.mqueue_store_qos0 = false;
+        let metrics = BrokerMetrics::default();
+        let mut buf = BytesMut::new();
+        for disk in [true, false] {
+            s.has_disk_backlog = disk;
+            if !disk {
+                s.pending_replay.push_back(1);
+            }
+            s.deliver_to_buf(
+                delivery(QoS::AtMostOnce, b"live"),
+                V5,
+                128,
+                &mut buf,
+                &metrics,
+            );
+            assert_eq!(publish(&mut buf).payload.as_ref(), b"live");
+        }
+        assert_eq!(metrics.snapshot().messages_dropped, 0);
     }
 
     #[test]

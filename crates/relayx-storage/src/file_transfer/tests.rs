@@ -326,6 +326,14 @@ fn coverage_rejects_holes_and_merges_overlaps_and_retries() {
     assert_eq!(std::fs::read(info.path).unwrap(), b"abcdef");
     mgr.init("empty", FileTransferMeta::default()).unwrap();
     mgr.finalize("empty", Some(0), None).unwrap();
+    mgr.init("implicit", FileTransferMeta::default()).unwrap();
+    let info = mgr.finalize("implicit", None, None).unwrap();
+    assert_eq!(fs::metadata(info.path).unwrap().len(), 0);
+    mgr.init("missing", FileTransferMeta::default()).unwrap();
+    assert!(matches!(
+        mgr.finalize("missing", Some(1), None),
+        Err(FileTransferError::SizeMismatch { .. })
+    ));
     let _ = std::fs::remove_dir_all(root);
 }
 

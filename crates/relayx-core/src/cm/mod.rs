@@ -14,7 +14,7 @@ use crate::broker::Broker;
 use crate::router::SessionId;
 use crate::session::Session;
 use ahash::RandomState;
-use dashmap::DashMap;
+use dashmap::{DashMap, DashSet};
 use relayx_proto::{MqttStr, WillMessage};
 use relayx_storage::WalOp;
 use serde::Serialize;
@@ -140,10 +140,38 @@ impl Drop for ConnectionTaskGuard {
     }
 }
 
+/// Keeps only this generated identifier unavailable while authentication runs.
+pub(crate) struct AutoIdReservation<'a> {
+    pending: &'a DashSet<MqttStr, RandomState>,
+    pub(crate) id: MqttStr,
+}
+
+impl Drop for AutoIdReservation<'_> {
+    fn drop(&mut self) {
+        self.pending.remove(&self.id);
+    }
+}
+
+// Serialize operations for the claimed ID while the stripe is released for cluster RPCs.
+struct ClusterClaim<'a> {
+    manager: &'a ConnectionManager,
+    id: &'a MqttStr,
+}
+
+impl Drop for ClusterClaim<'_> {
+    fn drop(&mut self) {
+        if let Some((_, done)) = self.manager.cluster_claims.remove(self.id) {
+            done.notify_waiters();
+        }
+    }
+}
+
 /// Striped registry managing active MQTT connections and parked persistent sessions.
 pub struct ConnectionManager {
     pub(super) active: DashMap<MqttStr, ActiveConn, RandomState>,
     pub(super) parked: DashMap<MqttStr, ParkedSession, RandomState>,
+    pending_auto_ids: DashSet<MqttStr, RandomState>,
+    cluster_claims: DashMap<MqttStr, Arc<Notify>, RandomState>,
     stripes: Vec<Mutex<()>>,
     stripe_hasher: RandomState,
     next_conn_id: AtomicU64,
@@ -168,6 +196,8 @@ impl ConnectionManager {
         Self {
             active: DashMap::with_hasher(RandomState::new()),
             parked: DashMap::with_hasher(RandomState::new()),
+            pending_auto_ids: DashSet::with_hasher(RandomState::new()),
+            cluster_claims: DashMap::with_hasher(RandomState::new()),
             stripes,
             stripe_hasher: RandomState::new(),
             next_conn_id: AtomicU64::new(1),
@@ -181,6 +211,22 @@ impl ConnectionManager {
     pub(super) fn stripe_for(&self, client_id: &str) -> &Mutex<()> {
         let idx = (self.stripe_hasher.hash_one(client_id) as usize) % NUM_STRIPES;
         &self.stripes[idx]
+    }
+
+    async fn lock_client(&self, client_id: &str) -> MutexGuard<'_, ()> {
+        loop {
+            let guard = self.stripe_for(client_id).lock().await;
+            if let Some(done) = self
+                .cluster_claims
+                .get(client_id)
+                .map(|n| n.clone().notified_owned())
+            {
+                drop(guard);
+                done.await;
+            } else {
+                return guard;
+            }
+        }
     }
 
     /// Register before admitting a connection or opening its session.
@@ -205,23 +251,24 @@ impl ConnectionManager {
         }
     }
 
-    /// Hold the client stripe from the absence check through active registration.
-    pub(crate) async fn reserve_auto_id(
-        &self,
-        broker: &Broker,
-        seed: &str,
-    ) -> (MqttStr, MutexGuard<'_, ()>) {
+    fn id_in_use(&self, broker: &Broker, id: &MqttStr) -> bool {
+        self.active.contains_key(id)
+            || self.parked.contains_key(id)
+            || self.cluster_claims.contains_key(id)
+            || broker
+                .durable_sessions
+                .as_ref()
+                .is_some_and(|ds| ds.get_session_meta(id.as_str()).is_some())
+    }
+
+    pub(crate) fn reserve_auto_id(&self, broker: &Broker, seed: &str) -> AutoIdReservation<'_> {
         let mut id = MqttStr::from(seed);
         loop {
-            let guard = self.stripe_for(id.as_str()).lock().await;
-            if !self.active.contains_key(&id)
-                && !self.parked.contains_key(&id)
-                && !broker
-                    .durable_sessions
-                    .as_ref()
-                    .is_some_and(|ds| ds.get_session_meta(id.as_str()).is_some())
-            {
-                return (id, guard);
+            if !self.id_in_use(broker, &id) && self.pending_auto_ids.insert(id.clone()) {
+                return AutoIdReservation {
+                    pending: &self.pending_auto_ids,
+                    id,
+                };
             }
             let node = self.stripe_hasher.hash_one(&broker.cluster.config.node_id);
             let nonce = RandomState::new().hash_one((seed, now_epoch_ms(), node));
@@ -274,25 +321,30 @@ impl ConnectionManager {
         req: OpenSessionRequest,
         broker: &Arc<Broker>,
     ) -> OpenSessionResult {
-        self.open_reserved_session(req, broker, None).await
+        self.open_reserved_session(req, broker, None)
+            .await
+            .expect("only generated identifiers can conflict with a reservation")
     }
 
     pub(crate) async fn open_reserved_session(
         &self,
         req: OpenSessionRequest,
         broker: &Arc<Broker>,
-        reservation: Option<MutexGuard<'_, ()>>,
-    ) -> OpenSessionResult {
-        let assigned = reservation.is_some();
-        let _guard = match reservation {
-            Some(guard) => guard,
-            None => self.stripe_for(req.client_id.as_str()).lock().await,
-        };
+        reservation: Option<AutoIdReservation<'_>>,
+    ) -> Option<OpenSessionResult> {
+        let mut guard = self.lock_client(req.client_id.as_str()).await;
+        // A named client can register during authentication. Never take it
+        // over or substitute a different ID after authorizing this one.
+        if let Some(auto) = &reservation {
+            if auto.id != req.client_id || self.id_in_use(broker, &req.client_id) {
+                return None;
+            }
+        }
 
         let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
         let (control_tx, control_rx) = mpsc::channel(4);
 
-        let taken_session = if assigned {
+        let taken_session = if reservation.is_some() {
             None
         } else {
             self.take_local_or_parked(&req.client_id, req.clean_start, None, broker)
@@ -300,10 +352,20 @@ impl ConnectionManager {
         };
 
         let remote_transfer = if broker.cluster.config.enabled {
-            broker
+            let claim = ClusterClaim {
+                manager: self,
+                id: &req.client_id,
+            };
+            self.cluster_claims
+                .insert(req.client_id.clone(), Arc::new(Notify::new()));
+            drop(guard);
+            let transfer = broker
                 .cluster
                 .claim_and_takeover_client(req.client_id.as_str(), req.clean_start)
-                .await
+                .await;
+            guard = self.stripe_for(req.client_id.as_str()).lock().await;
+            drop(claim);
+            transfer
         } else {
             None
         };
@@ -335,12 +397,13 @@ impl ConnectionManager {
                 let _ = conn.control_tx.try_send(ControlSignal::Shutdown);
             }
         }
-        OpenSessionResult {
+        drop(guard);
+        Some(OpenSessionResult {
             conn_id,
             session,
             session_present,
             control_rx,
-        }
+        })
     }
 
     fn resolve_opened_session(
@@ -414,7 +477,7 @@ impl ConnectionManager {
     /// Kick a locally connected client (used by REST `/api/v5/clients/{clientid}` DELETE).
     pub async fn kick_local(&self, client_id: &str) -> bool {
         let key = MqttStr::from(client_id);
-        let _guard = self.stripe_for(client_id).lock().await;
+        let _guard = self.lock_client(client_id).await;
         let control = self.active.get(&key).map(|conn| conn.control_tx.clone());
         if let Some(control) = control {
             let (tx, rx) = oneshot::channel();
@@ -442,7 +505,7 @@ impl ConnectionManager {
         publish_will: bool,
         broker: &Arc<Broker>,
     ) {
-        let _guard = self.stripe_for(session.client_id.as_str()).lock().await;
+        let _guard = self.lock_client(session.client_id.as_str()).await;
         self.close_current(conn_id, session, publish_will, broker);
     }
 
@@ -457,7 +520,8 @@ impl ConnectionManager {
         mut control: mpsc::Receiver<ControlSignal>,
         broker: &Arc<Broker>,
     ) {
-        let lock = self.stripe_for(session.client_id.as_str()).lock();
+        let client_id = session.client_id.clone();
+        let lock = self.lock_client(client_id.as_str());
         tokio::pin!(lock);
         let _guard = loop {
             tokio::select! {
@@ -581,7 +645,7 @@ impl ConnectionManager {
                     tokio::time::sleep(Duration::from_millis(at.saturating_sub(now_epoch_ms())))
                         .await;
                     let Some(broker) = weak.upgrade() else { return };
-                    let _guard = broker.cm.stripe_for(key.as_str()).lock().await;
+                    let _guard = broker.cm.lock_client(key.as_str()).await;
                     let Some(next) = broker.cm.fire_parked_timer(&key, id, &broker) else {
                         return;
                     };
@@ -678,5 +742,73 @@ fn remove_persisted(cid: &str, broker: &Broker) {
         if let Err(err) = st.append(&WalOp::DelSession(cid.to_owned())) {
             tracing::warn!(cid, %err, "Failed to tombstone legacy session");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(id: &str) -> OpenSessionRequest {
+        OpenSessionRequest {
+            client_id: id.into(),
+            clean_start: true,
+            session_expiry_interval: 0,
+            max_inflight: 1,
+            max_mqueue_len: 1,
+            channel_capacity: 1,
+            will: None,
+            client_meta: ClientInfoView {
+                clientid: id.into(),
+                username: None,
+                node: "local".into(),
+                ip_address: "127.0.0.1".into(),
+                proto_ver: 5,
+                clean_start: true,
+                keepalive: 0,
+                transport: "tcp",
+                connected: true,
+                connected_at: now_epoch_ms(),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_reservation_releases_on_drop_and_never_overwrites_a_named_racer() {
+        let broker = Broker::new(Default::default());
+        let cm = &broker.cm;
+        let id = "generated";
+        let reservation = cm.reserve_auto_id(&broker, id);
+        assert!(cm.stripe_for(id).try_lock().is_ok());
+        assert_ne!(cm.reserve_auto_id(&broker, id).id, id);
+        drop(reservation);
+        let reservation = cm.reserve_auto_id(&broker, id);
+        assert_eq!(reservation.id, id);
+        let named = cm.open_session(request(id), &broker).await;
+        let auto = cm
+            .open_reserved_session(request(id), &broker, Some(reservation))
+            .await;
+        assert!(auto.is_none());
+        assert_eq!(cm.active.get(id).unwrap().conn_id, named.conn_id);
+        assert!(cm.pending_auto_ids.is_empty());
+        assert_ne!(cm.reserve_auto_id(&broker, id).id, id);
+    }
+
+    #[tokio::test]
+    async fn cluster_claim_waits_only_for_its_own_id() {
+        let cm = ConnectionManager::new();
+        let id = MqttStr::from("remote");
+        let claim = ClusterClaim {
+            manager: &cm,
+            id: &id,
+        };
+        cm.cluster_claims
+            .insert(id.clone(), Arc::new(Notify::new()));
+        let wait = cm.lock_client(id.as_str());
+        tokio::pin!(wait);
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        assert!(cm.stripe_for(id.as_str()).try_lock().is_ok());
+        drop(claim);
+        assert!(futures_util::poll!(&mut wait).is_ready());
     }
 }

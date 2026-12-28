@@ -12,6 +12,7 @@
 //!   obsolete WAL segments, and enforces stream segment retention policies & disk quotas.
 
 mod backup;
+pub(crate) mod compaction;
 mod recovery;
 mod streams;
 pub(crate) mod wal;

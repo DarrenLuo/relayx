@@ -1,10 +1,10 @@
-{{- if .Values.pdb.core.enabled }}
+{{- if and .Values.pdb.core.enabled (gt (int .Values.core.replicas) 1) }}
 {{- $quorum := add (div (int .Values.core.replicas) 2) 1 -}}
 {{- $minAvail := $quorum -}}
 {{- if not (kindIs "invalid" .Values.pdb.core.minAvailable) -}}
   {{- $minAvail = int .Values.pdb.core.minAvailable -}}
-  {{- if lt $minAvail $quorum -}}
-    {{- fail (printf "pdb.core.minAvailable (%d) must be >= Raft quorum majority (%d) for core.replicas=%d" $minAvail $quorum (int .Values.core.replicas)) -}}
+  {{- if or (lt $minAvail 0) (gt $minAvail (int .Values.core.replicas)) -}}
+    {{- fail (printf "pdb.core.minAvailable (%d) must be between 0 and core.replicas (%d)" $minAvail (int .Values.core.replicas)) -}}
   {{- end -}}
 {{- end -}}
 apiVersion: policy/v1
