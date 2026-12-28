@@ -85,9 +85,10 @@ pub(super) fn decode_connack_properties(
             0x21 => props.receive_maximum = Some(pr.read_u16()?),
             0x24 => {
                 let v = pr.read_u8()?;
-                if v > 1 {
+                // Older brokers explicitly send 2 instead of omitting this property.
+                if v > 2 {
                     return Err(CodecError::ProtocolError(
-                        "invalid maximum_qos (must be 0 or 1)",
+                        "invalid maximum_qos (must be 0, 1 or 2)",
                     ));
                 }
                 props.maximum_qos = Some(v);

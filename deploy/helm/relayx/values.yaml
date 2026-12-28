@@ -181,7 +181,8 @@ service:
 pdb:
   core:
     enabled: true
-    # null uses the Raft majority, floor(core.replicas / 2) + 1 (2 of 3, 3 of 5).
+    # Single-node cores have no PDB. Otherwise null uses the Raft majority.
+    # A lower override allows voluntary disruptions that can break quorum.
     minAvailable: null
   replicant:
     enabled: true

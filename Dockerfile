@@ -11,7 +11,8 @@ FROM debian:bookworm-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
 RUN groupadd --gid 1000 --system relayx && \
     useradd --uid 1000 --gid 1000 --system --home-dir /var/lib/relayx --shell /usr/sbin/nologin relayx && \
-    install -d -o 1000 -g 1000 /var/lib/relayx /etc/relayx
+    mkdir -p /var/lib/relayx/data /etc/relayx && \
+    chown -R 1000:1000 /var/lib/relayx /etc/relayx
 
 COPY --from=builder /src/target/release/relayx /usr/local/bin/relayx
 COPY --from=builder /src/target/release/relayx-ctl /usr/local/bin/relayx-ctl

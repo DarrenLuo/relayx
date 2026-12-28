@@ -223,7 +223,7 @@ impl ActiveTransfer {
     pub(crate) fn covers(&self, expected: Option<u64>) -> bool {
         let size = expected.unwrap_or(self.max_offset_written);
         if size == 0 {
-            return expected == Some(0) && self.ranges.is_empty();
+            return self.ranges.is_empty();
         }
         self.ranges == [(0, size)]
     }

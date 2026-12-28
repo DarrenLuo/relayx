@@ -674,8 +674,13 @@ fn previous_snapshot_requires_unbroken_wal() {
         .unwrap();
     let segment = wal::segment_path(&dir, "wal-", 2);
     let saved = fs::read(&segment).unwrap();
+    let previous = fs::read(dir.join("state.snap.bin")).unwrap();
     store.compact_now().unwrap();
     drop(store);
+    // Simulate the fallback left on disk by an older release.
+    let prev = dir.join("state.snap.bin.prev");
+    assert!(!prev.exists());
+    fs::write(prev, previous).unwrap();
     fs::write(dir.join("state.snap.bin"), b"bad").unwrap();
     assert_eq!(
         SegmentedDurableStorage::open(&dir).err().unwrap().kind(),
@@ -685,6 +690,34 @@ fn previous_snapshot_requires_unbroken_wal() {
     let store = SegmentedDurableStorage::open(&dir).unwrap();
     assert_eq!(store.load_snapshot().unwrap().retained.len(), 9);
     drop(store);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn active_torn_batch_with_embedded_headers_truncates_to_last_good_frame() {
+    let dir = temp_dir("torn-batch");
+    fs::create_dir_all(&dir).unwrap();
+    let path = wal::segment_path(&dir, "wal-", 1);
+    let frame = encode_frame(
+        KIND_WAL_OP,
+        &serde_json::to_vec(&WalOp::DelRetained("t".into())).unwrap(),
+    )
+    .unwrap();
+    let mut bad_crc = frame.clone();
+    bad_crc[10] ^= 1;
+    let mut embedded = encode_frame(KIND_WAL_OP, &frame).unwrap();
+    embedded[10] ^= 1;
+    let zeroed_page = [vec![0; 4096], frame.clone()].concat();
+    for tail in [zeroed_page, bad_crc, embedded, frame[..12].to_vec()] {
+        let mut bytes = frame.clone();
+        bytes.extend(tail);
+        bytes.extend_from_slice(&frame[..6]);
+        bytes.extend_from_slice(&[0; 4096]);
+        fs::write(&path, bytes).unwrap();
+        let store = SegmentedDurableStorage::open(&dir).unwrap();
+        assert_eq!(store.stats().corrupted_frames_skipped, 1);
+        assert_eq!(fs::read(&path).unwrap(), frame);
+    }
     let _ = fs::remove_dir_all(dir);
 }
 

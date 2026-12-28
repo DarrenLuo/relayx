@@ -10,7 +10,7 @@ fn connack_maximum_qos_wire_values() -> Result<(), CodecError> {
         protocol_version: ProtocolVersion::V5,
         ..Default::default()
     };
-    for qos in [0, 1, 2, u8::MAX] {
+    for qos in [0, 1, 2, 3, u8::MAX] {
         let packet = Packet::ConnAck(crate::packet::ConnAckPacket {
             session_present: false,
             reason_code: ReasonCode::Success,
@@ -24,14 +24,17 @@ fn connack_maximum_qos_wire_values() -> Result<(), CodecError> {
         let wire = [0x20, 5, 0, 0, 2, 0x24, qos];
         if qos <= 1 {
             assert_eq!(buf.as_ref(), wire);
-            assert_eq!(decode_packet(&mut buf, opts)?, Some(packet));
         } else {
             assert_eq!(buf.as_ref(), [0x20, 3, 0, 0, 0]);
-            let mut invalid = BytesMut::from(wire.as_slice());
+        }
+        let mut received = BytesMut::from(wire.as_slice());
+        if qos <= 2 {
+            assert_eq!(decode_packet(&mut received, opts)?, Some(packet));
+        } else {
             assert_eq!(
-                decode_packet(&mut invalid, opts),
+                decode_packet(&mut received, opts),
                 Err(CodecError::ProtocolError(
-                    "invalid maximum_qos (must be 0 or 1)"
+                    "invalid maximum_qos (must be 0, 1 or 2)"
                 ))
             );
         }

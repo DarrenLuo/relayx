@@ -10,7 +10,7 @@ use bytes::Bytes;
 use relayx_proto::{MqttStr, PublishProperties, QoS};
 use relayx_storage::{
     DurableSessionConfig, DurableSessionStore, DurableTimerConfig, DurableTimerStore, LsmConfig,
-    LsmDurableStore, SegmentedDurableStorage, StorageBackend,
+    LsmDurableStore, SegmentedDurableStorage, StorageBackend, SyncMode,
 };
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -111,7 +111,12 @@ fn open_session_store(
     let sess_dir = Path::new(dir).join("sessions");
     let sess_cfg = DurableSessionConfig {
         max_messages_per_client: config.max_mqueue_len.max(10_000),
-        sync_mode: config.storage.effective_sync_mode(),
+        // A single QoS exchange updates the session WAL several times. Batch
+        // its syncs while preserving explicit periodic and OS-buffered policies.
+        sync_mode: match config.storage.effective_sync_mode() {
+            SyncMode::Always => SyncMode::PeriodicMs(50),
+            mode => mode,
+        },
         ..DurableSessionConfig::default()
     };
     match DurableSessionStore::open_with_config(&sess_dir, sess_cfg) {

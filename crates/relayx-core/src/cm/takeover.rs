@@ -108,7 +108,7 @@ impl ConnectionManager {
         broker: &Broker,
     ) -> Option<SessionTransfer> {
         let key = MqttStr::from(client_id);
-        let _guard = self.stripe_for(client_id).lock().await;
+        let _guard = self.lock_client(client_id).await;
 
         let mut sess = self
             .take_local_or_parked(&key, clean_start, None, broker)
@@ -141,7 +141,7 @@ impl ConnectionManager {
     ) -> Option<SessionTransfer> {
         let key = MqttStr::from(client_id);
         let old_conn = {
-            let _guard = self.stripe_for(client_id).lock().await;
+            let _guard = self.lock_client(client_id).await;
             if let Some((_, conn)) = self.active.remove(&key) {
                 conn
             } else {
@@ -159,7 +159,7 @@ impl ConnectionManager {
             }
         };
         let sess = Self::request_handoff(old_conn, false, Some(redirect_addr)).await?;
-        let _guard = self.stripe_for(client_id).lock().await;
+        let _guard = self.lock_client(client_id).await;
         if self.has_local_session(client_id) {
             // A reconnect won the race with the socket handoff. Its records now
             // own the client ID, so only tear down routes for the old session ID.
@@ -213,7 +213,7 @@ impl ConnectionManager {
 
     /// Release the donor checkpoint only if no local reconnect has claimed it.
     pub async fn commit_evicted_session(&self, client_id: &str, broker: &Broker) {
-        let _guard = self.stripe_for(client_id).lock().await;
+        let _guard = self.lock_client(client_id).await;
         if self.has_local_session(client_id) {
             return;
         }
@@ -232,7 +232,7 @@ impl ConnectionManager {
         mut transfer: SessionTransfer,
         broker: &Broker,
     ) -> bool {
-        let _guard = self.stripe_for(&transfer.client_id).lock().await;
+        let _guard = self.lock_client(&transfer.client_id).await;
         if self.has_local_session(&transfer.client_id) {
             return false;
         }
@@ -263,7 +263,7 @@ impl ConnectionManager {
         broker: &Broker,
     ) -> bool {
         let client_id = MqttStr::from(transfer.client_id.clone());
-        let _guard = self.stripe_for(client_id.as_str()).lock().await;
+        let _guard = self.lock_client(client_id.as_str()).await;
 
         if self.active.contains_key(&client_id) {
             return false;

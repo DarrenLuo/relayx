@@ -5,16 +5,17 @@
 //! with atomic snapshot compaction (`timer.snap.bin`) and automatic torn-tail truncation
 //! so scheduled delayed publishes survive abrupt broker crashes and restarts cleanly.
 
-use crate::durable::wal::{encode_frame, load_snapshot, recover_wal, KIND_WAL_OP};
-use crate::durable::{SyncMode, WalWriteState};
-use parking_lot::{Mutex, RwLock};
-use relayx_common::time::now_epoch_ms;
+use crate::durable::compaction::StoreWal;
+use crate::durable::wal::{load_snapshot, recover_wal};
+use crate::durable::SyncMode;
+use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 const TIMER_SEG_PREFIX: &str = "timer-";
 const TIMER_SNAP_FILE: &str = "timer.snap.bin";
@@ -113,23 +114,15 @@ enum TimerWalOp {
     CancelTopic(String),
 }
 
-struct TimerWalState {
-    writer: WalWriteState,
-    ops_since_compact: u64,
-}
-
 /// Crash-safe segmented WAL + atomic compaction store for delayed MQTT publishes.
 pub struct DurableTimerStore {
     dir: PathBuf,
     config: DurableTimerConfig,
-    pending: RwLock<BTreeMap<u64, TimerRecord>>,
-    wal: Mutex<TimerWalState>,
-    compact_lock: Mutex<()>,
-    last_sync_ms: AtomicU64,
+    pending: Arc<RwLock<BTreeMap<u64, TimerRecord>>>,
+    wal: StoreWal<TimerRecord>,
     total_scheduled: AtomicU64,
     total_delivered: AtomicU64,
     total_cancelled: AtomicU64,
-    compactions_completed: AtomicU64,
     corrupted_frames_skipped: AtomicU64,
 }
 
@@ -161,20 +154,25 @@ impl DurableTimerStore {
 
         let recovered_len = pending.len() as u64;
 
+        let pending = Arc::new(RwLock::new(pending));
+        let snapshot = pending.clone();
+        let wal = StoreWal::new(
+            &dir,
+            TIMER_SEG_PREFIX,
+            TIMER_SNAP_FILE,
+            writer,
+            config.sync_mode,
+            config.compact_after_ops,
+            move || snapshot.read().values().cloned().collect(),
+        )?;
         Ok(Self {
             dir,
             config,
-            pending: RwLock::new(pending),
-            wal: Mutex::new(TimerWalState {
-                writer,
-                ops_since_compact: 0,
-            }),
-            compact_lock: Mutex::new(()),
-            last_sync_ms: AtomicU64::new(now_epoch_ms()),
+            pending,
+            wal,
             total_scheduled: AtomicU64::new(recovered_len),
             total_delivered: AtomicU64::new(0),
             total_cancelled: AtomicU64::new(0),
-            compactions_completed: AtomicU64::new(0),
             corrupted_frames_skipped: AtomicU64::new(corrupted_skipped),
         })
     }
@@ -250,61 +248,21 @@ impl DurableTimerStore {
             total_scheduled: self.total_scheduled.load(Ordering::Relaxed),
             total_delivered: self.total_delivered.load(Ordering::Relaxed),
             total_cancelled: self.total_cancelled.load(Ordering::Relaxed),
-            compactions_completed: self.compactions_completed.load(Ordering::Relaxed),
+            compactions_completed: self.wal.completed(),
             corrupted_frames_skipped: self.corrupted_frames_skipped.load(Ordering::Relaxed),
         }
     }
 
     /// Atomically snapshot pending timers into `timer.snap.bin` and remove obsolete WAL segments.
     pub fn compact(&self) -> io::Result<()> {
-        let _guard = self.compact_lock.lock();
-        let mut wal = self.wal.lock();
-        let records: Vec<_> = self.pending.read().values().cloned().collect();
-        wal.writer.install_snapshot(
-            &self.dir,
-            TIMER_SEG_PREFIX,
-            TIMER_SNAP_FILE,
-            &records,
-            self.config.sync_mode,
-        )?;
-        wal.ops_since_compact = 0;
-        self.compactions_completed.fetch_add(1, Ordering::Relaxed);
-        Ok(())
+        self.wal.compact()
     }
 
     fn append_op(&self, op: TimerWalOp) -> io::Result<usize> {
         let mut wal = self.wal.lock();
-        let (count, should_compact) = self.write_op_locked(&mut wal, op)?;
-        drop(wal);
-        if should_compact {
-            let _ = self.compact();
-        }
-        Ok(count)
-    }
-
-    fn write_op_locked(
-        &self,
-        wal: &mut TimerWalState,
-        op: TimerWalOp,
-    ) -> io::Result<(usize, bool)> {
-        let raw =
-            serde_json::to_vec(&op).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let frame = encode_frame(KIND_WAL_OP, &raw)?;
-        wal.writer.append(
-            &self.dir,
-            TIMER_SEG_PREFIX,
-            &frame,
-            self.config.segment_max_bytes.max(1024),
-            self.config.sync_mode,
-            &self.last_sync_ms,
-        )?;
-        wal.ops_since_compact += 1;
-        let count = apply_timer_op(&mut self.pending.write(), op);
-        Ok((
-            count,
-            self.config.compact_after_ops > 0
-                && wal.ops_since_compact >= self.config.compact_after_ops,
-        ))
+        self.wal
+            .append(&mut wal, &op, self.config.segment_max_bytes)?;
+        Ok(apply_timer_op(&mut self.pending.write(), op))
     }
 }
 
