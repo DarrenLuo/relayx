@@ -169,12 +169,38 @@ impl<'a> MigrateContext<'a> {
             self.cfg.cluster_name = v;
             self.mark("cluster.name");
         }
-        if let Some(v) = lookup(self.root, "cluster.discovery_strategy").and_then(|v| v.as_str()) {
-            if !v.eq_ignore_ascii_case("manual") {
-                self.cfg.cluster_enabled = true;
-            }
+        let strategy = lookup(self.root, "cluster.discovery_strategy")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase());
+        if let Some(strategy) = strategy.as_deref() {
+            self.cfg.cluster_enabled = !matches!(strategy, "manual" | "standalone");
             self.mark("cluster.discovery_strategy");
         }
+        // Preserve implicit discovery for older files that omit the strategy.
+        match strategy.as_deref() {
+            Some(s) if s != "static" => self.ignore_discovery("cluster.static.seeds", s),
+            _ => self.map_static_seeds(),
+        }
+        match strategy.as_deref() {
+            Some(s) if s != "dns" => {
+                self.ignore_discovery("cluster.dns.name", s);
+                self.ignore_discovery("cluster.dns.record_type", s);
+            }
+            _ => self.map_dns(),
+        }
+        self.map_cluster_options();
+    }
+
+    fn ignore_discovery(&mut self, key: &str, strategy: &str) {
+        if lookup(self.root, key).is_some() {
+            self.handled.insert(key.to_owned());
+            self.warnings.push(format!(
+                "Ignored dormant {key} because cluster.discovery_strategy is {strategy}."
+            ));
+        }
+    }
+
+    fn map_static_seeds(&mut self) {
         if let Some(arr) = lookup(self.root, "cluster.static.seeds").and_then(|v| v.as_array()) {
             for item in arr {
                 if let Some(s) = item.as_str() {
@@ -192,6 +218,9 @@ impl<'a> MigrateContext<'a> {
             }
             self.mark("cluster.static.seeds");
         }
+    }
+
+    fn map_dns(&mut self) {
         if let Some(v) = lookup(self.root, "cluster.dns.name").and_then(|v| v.as_str()) {
             self.cfg.discovery_dns = Some(v);
             self.cfg.cluster_enabled = true;
@@ -201,6 +230,9 @@ impl<'a> MigrateContext<'a> {
             self.cfg.discovery_dns_type = v.to_ascii_lowercase();
             self.mark("cluster.dns.record_type");
         }
+    }
+
+    fn map_cluster_options(&mut self) {
         if let Some(arr) = lookup(self.root, "cluster.core_nodes").and_then(|v| v.as_array()) {
             for item in arr {
                 if let Some(s) = item.as_str() {
@@ -480,18 +512,11 @@ impl<'a> MigrateContext<'a> {
     }
 
     fn map_retainer(&mut self) {
-        let Some(ret) = self.root.get("retainer") else {
-            return;
-        };
-        self.mark("retainer");
-        if let Some(obj) = ret.as_object() {
-            if obj
-                .get("enable")
-                .and_then(|v| v.as_bool())
-                .is_some_and(|en| !en)
-            {
+        if let Some(enabled) = lookup(self.root, "retainer.enable").and_then(|v| v.as_bool()) {
+            self.mark("retainer.enable");
+            if !enabled {
                 self.warnings.push(
-                    "retainer.enable = false: relayx retainer is always enabled (use ACL rules to restrict retain publishes if needed).".to_string(),
+                    "retainer.enable = false cannot be migrated because RelayX always enables the retainer. Use ACL rules to restrict retained publishes.".to_string(),
                 );
             }
         }

@@ -181,110 +181,75 @@ impl Jt808ConnState {
         let topic = format!("jt808/{}/up/{:04x}", frame.phone, frame.msg_id);
         self.server_seq = self.server_seq.wrapping_add(1);
 
-        let (payload_json, response, close_after) = self.build_uplink_and_reply(&frame);
-        let payload = Bytes::from(payload_json.to_string().into_bytes());
-        if self
+        let payload = Bytes::from(Self::build_uplink(&frame).to_string());
+        let published = self
             .br
-            .publish(&topic, payload, QoS::AtMostOnce, false, &client_id)
-            .is_ok()
-        {
-            self.stats.messages_in.fetch_add(1, Ordering::Relaxed);
-        }
-
-        if write_jt808(stream, &response, &self.stats).await.is_err() {
-            return false;
-        }
-        !close_after
-    }
-
-    fn build_uplink_and_reply(&self, frame: &Jt808Frame) -> (serde_json::Value, Jt808Frame, bool) {
-        let gen_ok = || {
+            .publish(&topic, payload, QoS::AtMostOnce, false, &client_id);
+        let result = match published {
+            Ok(()) => {
+                self.stats.messages_in.fetch_add(1, Ordering::Relaxed);
+                0x00
+            }
+            Err(err) => {
+                self.stats.errors.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(%err, "JT/T 808 publish failed");
+                0x01
+            }
+        };
+        let response = if frame.msg_id == msg_id::TERMINAL_REGISTER {
+            let auth_code = if result == 0 {
+                format!("{}{}", self.config.auth_code_prefix, frame.phone)
+            } else {
+                String::new()
+            };
+            build_registration_response(
+                &frame.phone,
+                self.server_seq,
+                frame.seq,
+                result,
+                &auth_code,
+                self.is_v2019,
+                self.proto_ver,
+            )
+        } else {
             build_general_response(
                 &frame.phone,
                 self.server_seq,
                 frame.seq,
                 frame.msg_id,
-                0x00,
+                result,
                 self.is_v2019,
                 self.proto_ver,
             )
         };
-        match frame.msg_id {
-            msg_id::TERMINAL_REGISTER => {
-                let payload_json = match parse_registration(&frame.body) {
-                    Ok(reg) => json!({
-                        "msg_id": "0100",
-                        "phone": frame.phone,
-                        "seq": frame.seq,
-                        "registration": reg,
-                    }),
-                    Err(_) => json!({
-                        "msg_id": "0100",
-                        "phone": frame.phone,
-                        "seq": frame.seq,
-                        "body_hex": to_hex(&frame.body),
-                    }),
-                };
-                let auth_code = format!("{}{}", self.config.auth_code_prefix, frame.phone);
-                let resp = build_registration_response(
-                    &frame.phone,
-                    self.server_seq,
-                    frame.seq,
-                    0x00,
-                    &auth_code,
-                    self.is_v2019,
-                    self.proto_ver,
-                );
-                (payload_json, resp, false)
-            }
-            msg_id::TERMINAL_HEARTBEAT => (
-                json!({ "msg_id": "0002", "phone": frame.phone, "seq": frame.seq }),
-                gen_ok(),
-                false,
-            ),
-            msg_id::LOCATION_REPORT => {
-                let payload_json = match parse_location_report(&frame.body) {
-                    Ok(loc) => json!({
-                        "msg_id": "0200",
-                        "phone": frame.phone,
-                        "seq": frame.seq,
-                        "location": loc,
-                    }),
-                    Err(_) => json!({
-                        "msg_id": "0200",
-                        "phone": frame.phone,
-                        "seq": frame.seq,
-                        "body_hex": to_hex(&frame.body),
-                    }),
-                };
-                (payload_json, gen_ok(), false)
-            }
-            msg_id::TERMINAL_AUTH => (
-                json!({
-                    "msg_id": "0102",
-                    "phone": frame.phone,
-                    "seq": frame.seq,
-                    "auth_code": String::from_utf8_lossy(&frame.body).into_owned(),
-                }),
-                gen_ok(),
-                false,
-            ),
-            msg_id::TERMINAL_LOGOUT => (
-                json!({ "msg_id": "0003", "phone": frame.phone, "seq": frame.seq }),
-                gen_ok(),
-                true,
-            ),
-            other => (
-                json!({
-                    "msg_id": format!("{:04x}", other),
-                    "phone": frame.phone,
-                    "seq": frame.seq,
-                    "body_hex": to_hex(&frame.body),
-                }),
-                gen_ok(),
-                false,
-            ),
+        if write_jt808(stream, &response, &self.stats).await.is_err() {
+            return false;
         }
+        frame.msg_id != msg_id::TERMINAL_LOGOUT
+    }
+
+    fn build_uplink(frame: &Jt808Frame) -> serde_json::Value {
+        let mut payload = json!({
+            "msg_id": format!("{:04x}", frame.msg_id),
+            "phone": frame.phone,
+            "seq": frame.seq,
+        });
+        match frame.msg_id {
+            msg_id::TERMINAL_REGISTER => match parse_registration(&frame.body) {
+                Ok(reg) => payload["registration"] = json!(reg),
+                Err(_) => payload["body_hex"] = json!(to_hex(&frame.body)),
+            },
+            msg_id::LOCATION_REPORT => match parse_location_report(&frame.body) {
+                Ok(loc) => payload["location"] = json!(loc),
+                Err(_) => payload["body_hex"] = json!(to_hex(&frame.body)),
+            },
+            msg_id::TERMINAL_AUTH => {
+                payload["auth_code"] = json!(String::from_utf8_lossy(&frame.body))
+            }
+            msg_id::TERMINAL_LOGOUT | msg_id::TERMINAL_HEARTBEAT => {}
+            _ => payload["body_hex"] = json!(to_hex(&frame.body)),
+        }
+        payload
     }
 
     async fn send_downlink(&mut self, stream: &mut TcpStream, msg: GatewayMessage) -> bool {

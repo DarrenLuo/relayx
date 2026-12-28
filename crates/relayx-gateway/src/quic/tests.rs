@@ -367,6 +367,7 @@ async fn test_quic_0rtt_replay_guard_rejects_unsubscribe_subscribe_and_qos1() {
             .unwrap();
 
         let session = QuicMqttSession {
+            qos2: Default::default(),
             proto_ver: ProtocolVersion::V5,
             client_id: "c-0rtt".to_string(),
             bridge: br,
@@ -404,4 +405,173 @@ async fn test_quic_0rtt_replay_guard_rejects_unsubscribe_subscribe_and_qos1() {
         .expect("subscription keep/me must still be active and receive qos0 publish");
     assert_eq!(delivered.payload, Bytes::from_static(b"qos0-ok"));
     conn.close(0u32.into(), b"done");
+}
+
+#[tokio::test]
+async fn qos2_uplink_is_shared_across_streams_and_publish_gated() {
+    use relayx_proto::PubRelPacket;
+    let stats = Arc::new(GatewayStats::default());
+    let bridge = Arc::new(crate::stomp::tests::RejectingBridge {
+        prefix: "reject",
+        ..Default::default()
+    });
+    let (_shutdown, rx) = watch::channel(false);
+    let (addr, certs, _) = start_quic_gateway(
+        QuicConfig {
+            listen_addr: "127.0.0.1:0".into(),
+            enable_0rtt: false,
+            ..Default::default()
+        },
+        BridgeHandle::from_arc(bridge),
+        stats.clone(),
+        Arc::default(),
+        rx,
+    )
+    .await
+    .unwrap();
+    let endpoint = make_test_client_endpoint(certs[0].clone(), false);
+    let conn = endpoint.connect(addr, "localhost").unwrap().await.unwrap();
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    let mut buf = BytesMut::new();
+    let ver = ProtocolVersion::V5;
+    connect_mqtt_on_stream(&mut send, &mut recv, &mut buf, ver, "qos2-up").await;
+    let (mut extra_send, mut extra_recv) = conn.open_bi().await.unwrap();
+    let mut extra_buf = BytesMut::new();
+    let publish = |topic: &'static str, dup| {
+        Packet::Publish(PublishPacket {
+            dup,
+            qos: QoS::ExactlyOnce,
+            retain: false,
+            topic: MqttStr::from(topic),
+            packet_id: Some(7),
+            payload: Bytes::new(),
+            properties: None,
+        })
+    };
+    client_send_packet(&mut send, &publish("reject", false), ver).await;
+    let Packet::PubRec(rec) = client_read_packet(&mut recv, &mut buf, ver).await else {
+        panic!()
+    };
+    assert_eq!(rec.reason_code.as_u8(), 0x83);
+    assert_eq!(stats.errors.load(Ordering::Relaxed), 1);
+    for expected in [1, 2] {
+        client_send_packet(&mut send, &publish("ok", false), ver).await;
+        let Packet::PubRec(rec) = client_read_packet(&mut recv, &mut buf, ver).await else {
+            panic!()
+        };
+        assert_eq!(rec.reason_code, ReasonCode::Success);
+        client_send_packet(&mut extra_send, &publish("ok", true), ver).await;
+        assert_eq!(
+            client_read_packet(&mut extra_recv, &mut extra_buf, ver).await,
+            Packet::PubRec(rec)
+        );
+        assert_eq!(stats.messages_in.load(Ordering::Relaxed), expected);
+        client_send_packet(
+            &mut extra_send,
+            &Packet::PubRel(PubRelPacket {
+                packet_id: 7,
+                reason_code: ReasonCode::Success,
+                properties: None,
+            }),
+            ver,
+        )
+        .await;
+        assert!(
+            matches!(client_read_packet(&mut extra_recv, &mut extra_buf, ver).await, Packet::PubComp(comp) if comp.packet_id == 7)
+        );
+    }
+}
+
+#[tokio::test]
+async fn qos2_downlink_releases_until_pubcomp_or_negative_pubrec() {
+    use relayx_proto::{PubCompPacket, PubRecPacket};
+    let bridge = InMemoryBridge::new();
+    let (_shutdown, rx) = watch::channel(false);
+    let (addr, certs, _) = start_quic_gateway(
+        QuicConfig {
+            listen_addr: "127.0.0.1:0".into(),
+            enable_0rtt: false,
+            ..Default::default()
+        },
+        BridgeHandle::from_arc(bridge.clone()),
+        Arc::default(),
+        Arc::default(),
+        rx,
+    )
+    .await
+    .unwrap();
+    let endpoint = make_test_client_endpoint(certs[0].clone(), false);
+    let conn = endpoint.connect(addr, "localhost").unwrap().await.unwrap();
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    let mut buf = BytesMut::new();
+    let ver = ProtocolVersion::V5;
+    connect_mqtt_on_stream(&mut send, &mut recv, &mut buf, ver, "qos2-down").await;
+    client_send_packet(
+        &mut send,
+        &Packet::Subscribe(SubscribePacket {
+            packet_id: 1,
+            properties: None,
+            filters: vec![(
+                MqttStr::from("dn"),
+                SubOptions {
+                    qos: QoS::ExactlyOnce,
+                    ..Default::default()
+                },
+            )],
+        }),
+        ver,
+    )
+    .await;
+    assert!(matches!(
+        client_read_packet(&mut recv, &mut buf, ver).await,
+        Packet::SubAck(_)
+    ));
+    for reject in [false, true] {
+        bridge
+            .publish("dn", Bytes::new(), QoS::ExactlyOnce, false, "src")
+            .unwrap();
+        let Packet::Publish(p) = client_read_packet(&mut recv, &mut buf, ver).await else {
+            panic!()
+        };
+        let packet_id = p.packet_id.unwrap();
+        assert_eq!(p.qos, QoS::ExactlyOnce);
+        let rec = |reason_code| {
+            Packet::PubRec(PubRecPacket {
+                packet_id,
+                reason_code,
+                properties: None,
+            })
+        };
+        if reject {
+            client_send_packet(
+                &mut send,
+                &rec(ReasonCode::ImplementationSpecificError),
+                ver,
+            )
+            .await;
+        } else {
+            for _ in 0..2 {
+                client_send_packet(&mut send, &rec(ReasonCode::Success), ver).await;
+                assert!(
+                    matches!(client_read_packet(&mut recv, &mut buf, ver).await, Packet::PubRel(rel) if rel.packet_id == packet_id)
+                );
+            }
+            client_send_packet(
+                &mut send,
+                &Packet::PubComp(PubCompPacket {
+                    packet_id,
+                    reason_code: ReasonCode::Success,
+                    properties: None,
+                }),
+                ver,
+            )
+            .await;
+        }
+        client_send_packet(&mut send, &rec(ReasonCode::Success), ver).await;
+        client_send_packet(&mut send, &Packet::PingReq, ver).await;
+        assert_eq!(
+            client_read_packet(&mut recv, &mut buf, ver).await,
+            Packet::PingResp
+        );
+    }
 }

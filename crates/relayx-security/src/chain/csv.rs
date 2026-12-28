@@ -3,8 +3,9 @@
 //! Supports optional EMQX header rows (`user_id,password,is_superuser[,salt]` or
 //! `username,password_hash,salt,is_superuser`), quoted fields with embedded commas and
 //! escaped `""` quotes, UTF-8 BOM stripping, plaintext hashing via [`hash_password_with_algo`],
-//! and pre-hashed credential passthrough.
+//! and validation of pre-hashed credentials.
 
+use crate::auth_ext::password::{has_digest_prefix, parse_digest};
 use crate::{generate_salt, hash_password_with_algo, PasswordHashAlgo};
 use relayx_storage::StoredUser;
 use serde::{Deserialize, Serialize};
@@ -216,10 +217,16 @@ fn extract_user_row(fields: &[String], map: ColumnMap) -> Result<ParsedCsvUser, 
         .and_then(|c| fields.get(c))
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let is_prehashed = map.header_is_hashed
-        || password.starts_with("sha256:")
-        || password.starts_with("sha512:")
-        || password.starts_with("pbkdf2_sha256:");
+    let is_prehashed = map.header_is_hashed || has_digest_prefix(&password);
+    let (password, salt) = if is_prehashed {
+        let parsed = parse_digest(&password, salt.as_deref().unwrap_or_default())?;
+        (
+            parsed.canonical(),
+            (!parsed.salt.is_empty()).then(|| parsed.salt.to_owned()),
+        )
+    } else {
+        (password, salt)
+    };
 
     Ok(ParsedCsvUser {
         username,

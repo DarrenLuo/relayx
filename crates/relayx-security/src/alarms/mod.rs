@@ -219,20 +219,20 @@ impl AuditLogger {
 
     /// Validate and apply SIEM audit export settings (`PUT /api/v5/audit/export`).
     ///
-    /// Preserves any existing stored `webhook_auth_header` when omitted or blank in `config`.
+    /// For an unchanged webhook URL, preserves the stored `webhook_auth_header` when omitted or blank in `config`.
     pub fn configure_export(
         &self,
         config: AuditExportConfig,
     ) -> Result<AuditExportStatusView, String> {
-        let prev_cfg = self.exporter.read().config().clone();
+        let mut exporter = self.exporter.write();
         let next_exporter = Arc::new(AuditExporter::from_config(
             config,
-            Some(&prev_cfg),
+            Some(exporter.config()),
             self.hostname.clone(),
         )?);
         let active = next_exporter.is_active();
         let status = next_exporter.status_view();
-        *self.exporter.write() = next_exporter;
+        *exporter = next_exporter;
         self.export_active.store(active, Ordering::Release);
         Ok(status)
     }

@@ -9,7 +9,7 @@
 
 pub mod codec;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use codec::{decode_frame, encode_frame, StompFrame, DEFAULT_MAX_FRAME_SIZE};
 
@@ -17,9 +17,9 @@ use crate::bridge::{now_epoch_ms, BridgeHandle, GatewayClientInfo, GatewayError,
 use crate::manager::GatewayStats;
 use bytes::{Bytes, BytesMut};
 use dashmap::DashMap;
-use relayx_proto::{topic_matches, QoS};
+use relayx_proto::{is_valid_topic_name, topic_matches, QoS};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -29,6 +29,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
+const MAX_UNACKED_DELIVERIES: usize = 4096;
 const MAX_ACTIVE_TRANSACTIONS: usize = 16;
 const MAX_TX_BUFFERED_MESSAGES: usize = 1024;
 
@@ -58,6 +59,13 @@ impl Default for StompConfig {
             default_heartbeat_ms: 0,
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AckMode {
+    Auto,
+    Client,
+    Individual,
 }
 
 struct PendingSend {
@@ -180,10 +188,12 @@ async fn perform_stomp_handshake(
         keepalive: (config.default_heartbeat_ms / 1000) as u16,
         connected_at_ms: now_epoch_ms(),
     };
-    if br.register_client(info.clone()).is_err() {
-        return None;
+    {
+        // Serialize bridge registration with cleanup for this client ID.
+        let entry = clients_registry.entry(client_id.clone());
+        br.register_client(info.clone()).ok()?;
+        entry.insert(info);
     }
-    clients_registry.insert(client_id.clone(), info);
     stats.on_connect();
 
     let hb_header = format!(
@@ -196,9 +206,7 @@ async fn perform_stomp_handshake(
         .with_header("server", "relayx/0.2")
         .with_header("heart-beat", hb_header);
     if write_frame(stream, &connected, stats).await.is_err() {
-        clients_registry.remove(&client_id);
-        br.unregister_client(&client_id);
-        stats.on_disconnect();
+        cleanup_stomp(&client_id, peer, clients_registry, br, stats);
         return None;
     }
     Some(client_id)
@@ -237,6 +245,8 @@ async fn handle_stomp_connection(
         br: &br,
         stream: &mut stream,
         subs: HashMap::new(),
+        unacked: VecDeque::new(),
+        negatively_acked: 0,
         txs: HashMap::new(),
         tx: &tx,
         stats: &stats,
@@ -281,14 +291,16 @@ async fn handle_stomp_connection(
         }
     }
 
-    cleanup_stomp(&client_id, &clients_registry, &bridge, &stats);
+    cleanup_stomp(&client_id, peer, &clients_registry, &br, &stats);
 }
 
 struct StompConnCtx<'a> {
     client_id: &'a str,
     br: &'a Arc<dyn crate::bridge::GatewayBridge>,
     stream: &'a mut TcpStream,
-    subs: HashMap<String, (String, String)>,
+    subs: HashMap<Arc<str>, (String, AckMode)>,
+    unacked: VecDeque<(String, Arc<str>)>,
+    negatively_acked: u64,
     txs: HashMap<String, Vec<PendingSend>>,
     tx: &'a mpsc::Sender<GatewayMessage>,
     stats: &'a Arc<GatewayStats>,
@@ -296,20 +308,25 @@ struct StompConnCtx<'a> {
 
 impl StompConnCtx<'_> {
     async fn deliver_message(&mut self, msg: GatewayMessage) -> bool {
-        let matching_ids: Vec<String> = self
-            .subs
-            .iter()
-            .filter(|(_, (dest, _))| topic_matches(&msg.topic, dest))
-            .map(|(id, _)| id.clone())
-            .collect();
-
-        for sub_id in matching_ids {
+        for (sub_id, (dest, mode)) in &self.subs {
+            if !topic_matches(&msg.topic, dest) {
+                continue;
+            }
             let msg_id = format!("msg-{}", STOMP_MSG_SEQ.fetch_add(1, Ordering::Relaxed));
             let mut frame = StompFrame::new("MESSAGE")
-                .with_header("subscription", sub_id)
-                .with_header("message-id", msg_id)
+                .with_header("subscription", sub_id.as_ref())
+                .with_header("message-id", &msg_id)
                 .with_header("destination", &msg.topic)
                 .with_body(msg.payload.clone());
+            if *mode != AckMode::Auto {
+                if self.unacked.len() >= MAX_UNACKED_DELIVERIES {
+                    return self
+                        .fail("too many outstanding manual acknowledgements")
+                        .await;
+                }
+                frame = frame.with_header("ack", &msg_id);
+                self.unacked.push_back((msg_id, sub_id.clone()));
+            }
             if msg.retain {
                 frame = frame.with_header("retain", "true");
             }
@@ -327,7 +344,7 @@ impl StompConnCtx<'_> {
             "SEND" => self.handle_send(frame).await,
             "SUBSCRIBE" => self.handle_subscribe(&frame).await,
             "UNSUBSCRIBE" => self.handle_unsubscribe(&frame).await,
-            "ACK" | "NACK" => true,
+            "ACK" | "NACK" => self.handle_ack(&frame).await,
             "BEGIN" => self.handle_begin(&frame).await,
             "COMMIT" => self.handle_commit(&frame).await,
             "ABORT" => {
@@ -438,7 +455,15 @@ impl StompConnCtx<'_> {
             .await;
             return false;
         };
-        let ack = frame.header("ack").unwrap_or("auto").to_string();
+        if self.subs.contains_key(id.as_str()) {
+            return self.fail("duplicate subscription id").await;
+        }
+        let ack = match frame.header("ack").unwrap_or("auto") {
+            "auto" => AckMode::Auto,
+            "client" => AckMode::Client,
+            "client-individual" => AckMode::Individual,
+            _ => return self.fail("unknown subscription ack mode").await,
+        };
         let qos = parse_stomp_qos(frame.header("qos"));
         if let Err(e) = self
             .br
@@ -447,7 +472,7 @@ impl StompConnCtx<'_> {
             let _ = send_error(self.stream, &e.to_string(), self.stats).await;
             return false;
         }
-        self.subs.insert(id, (destination.clone(), ack));
+        self.subs.insert(id.into(), (destination.clone(), ack));
         for ret in self.br.match_retained(&destination) {
             let _ = self.tx.try_send(ret);
         }
@@ -463,7 +488,8 @@ impl StompConnCtx<'_> {
             let _ = send_error(self.stream, "UNSUBSCRIBE missing id header", self.stats).await;
             return false;
         };
-        if let Some((dest, _)) = self.subs.remove(&id) {
+        if let Some((dest, _)) = self.subs.remove(id.as_str()) {
+            self.unacked.retain(|(_, sub)| sub.as_ref() != id);
             if !self.subs.values().any(|(d, _)| d == &dest) {
                 let _ = self.br.unsubscribe(&dest, self.client_id);
             }
@@ -471,8 +497,41 @@ impl StompConnCtx<'_> {
         true
     }
 
+    async fn fail(&mut self, message: &str) -> bool {
+        self.stats.errors.fetch_add(1, Ordering::Relaxed);
+        let _ = send_error(self.stream, message, self.stats).await;
+        false
+    }
+
+    async fn handle_ack(&mut self, frame: &StompFrame) -> bool {
+        let Some(id) = frame.header("id").filter(|v| !v.is_empty()) else {
+            return self.fail("ACK/NACK missing id").await;
+        };
+        let Some(pos) = self.unacked.iter().position(|(ack, _)| ack == id) else {
+            return self.fail("unknown acknowledgement id").await;
+        };
+        let (_, sub) = self.unacked.remove(pos).unwrap();
+        let mut count = 1;
+        if self.subs[&sub].1 == AckMode::Client {
+            let before = self.unacked.len();
+            let mut prior = pos;
+            self.unacked.retain(|(_, other)| {
+                let keep = prior == 0 || other != &sub;
+                prior = prior.saturating_sub(1);
+                keep
+            });
+            count += before - self.unacked.len();
+        }
+        if frame.command == "NACK" {
+            self.negatively_acked += count as u64;
+            tracing::warn!(client_id = self.client_id, subscription = %sub, id, count, total = self.negatively_acked,
+                "STOMP deliveries negatively acknowledged");
+        }
+        true
+    }
+
     async fn handle_begin(&mut self, frame: &StompFrame) -> bool {
-        let Some(tx_id) = frame.header("transaction") else {
+        let Some(tx_id) = frame.header("transaction").filter(|id| !id.is_empty()) else {
             let _ = send_error(self.stream, "BEGIN missing transaction header", self.stats).await;
             return false;
         };
@@ -490,27 +549,29 @@ impl StompConnCtx<'_> {
     }
 
     async fn handle_commit(&mut self, frame: &StompFrame) -> bool {
-        let Some(tx_id) = frame.header("transaction") else {
-            return true;
+        let Some(tx_id) = frame.header("transaction").filter(|id| !id.is_empty()) else {
+            return self.fail("COMMIT missing transaction header").await;
         };
         let Some(items) = self.txs.remove(tx_id) else {
-            let _ = send_error(self.stream, "COMMIT unknown transaction", self.stats).await;
-            return false;
+            return self.fail("COMMIT unknown transaction").await;
         };
+        if items
+            .iter()
+            .any(|item| !is_valid_topic_name(&item.destination))
+        {
+            return self.fail("COMMIT invalid destination").await;
+        }
         for item in items {
-            if self
-                .br
-                .publish(
-                    &item.destination,
-                    item.payload,
-                    item.qos,
-                    item.retain,
-                    self.client_id,
-                )
-                .is_ok()
-            {
-                self.stats.messages_in.fetch_add(1, Ordering::Relaxed);
+            if let Err(err) = self.br.publish(
+                &item.destination,
+                item.payload,
+                item.qos,
+                item.retain,
+                self.client_id,
+            ) {
+                return self.fail(&format!("COMMIT publish failed: {err}")).await;
             }
+            self.stats.messages_in.fetch_add(1, Ordering::Relaxed);
         }
         true
     }
@@ -526,14 +587,18 @@ fn parse_stomp_qos(raw: Option<&str>) -> QoS {
 
 fn cleanup_stomp(
     client_id: &str,
+    peer: SocketAddr,
     clients_registry: &DashMap<String, GatewayClientInfo>,
-    bridge: &BridgeHandle,
+    br: &Arc<dyn crate::bridge::GatewayBridge>,
     stats: &GatewayStats,
 ) {
-    clients_registry.remove(client_id);
-    if let Ok(br) = bridge.upgrade() {
+    clients_registry.remove_if(client_id, |_, current| {
+        if current.peer_addr != peer {
+            return false;
+        }
         br.unregister_client(client_id);
-    }
+        true
+    });
     stats.on_disconnect();
 }
 

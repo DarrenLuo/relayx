@@ -184,6 +184,7 @@ async fn handle_connection(
     let mut read_buf = BytesMut::with_capacity(4096);
     let mut tmp = [0u8; 4096];
 
+    let mut read_deadline = tokio::time::Instant::now() + idle_timeout;
     'conn: loop {
         loop {
             match decode_frame(&mut read_buf, max_payload) {
@@ -207,10 +208,11 @@ async fn handle_connection(
         }
 
         tokio::select! {
-            res = tokio::time::timeout(idle_timeout, state.stream.read(&mut tmp)) => {
+            res = tokio::time::timeout_at(read_deadline, state.stream.read(&mut tmp)) => {
                 match res {
                     Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break 'conn,
                     Ok(Ok(n)) => {
+                        read_deadline = tokio::time::Instant::now() + idle_timeout;
                         state.stats.bytes_in.fetch_add(n as u64, Ordering::Relaxed);
                         read_buf.extend_from_slice(&tmp[..n]);
                     }
@@ -250,10 +252,17 @@ impl Gbt32960ConnState {
             return false;
         }
 
-        self.publish_uplink(&frame);
+        let published = self.publish_uplink(&frame);
+        if let Err(err) = &published {
+            self.stats.errors.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(%err, "GB/T 32960 publish failed");
+        }
 
         if frame.response_flag == ResponseFlag::Command {
-            let reply = build_ack_reply(&frame);
+            let mut reply = build_ack_reply(&frame);
+            if published.is_err() {
+                reply.response_flag = ResponseFlag::Error;
+            }
             if self.write_frame(&reply).await.is_err() {
                 return false;
             }
@@ -286,6 +295,7 @@ impl Gbt32960ConnState {
             keepalive: self.config.idle_timeout_secs.min(u16::MAX as u64) as u16,
             connected_at_ms: now_epoch_ms(),
         };
+        let entry = self.clients_registry.entry(frame.vin.clone());
         if self.br.register_client(info.clone()).is_err() {
             return false;
         }
@@ -296,17 +306,19 @@ impl Gbt32960ConnState {
             .subscribe(&dn_filter, QoS::AtMostOnce, &frame.vin, self.tx.clone())
             .is_err()
         {
-            self.br.unregister_client(&frame.vin);
+            if matches!(entry, dashmap::mapref::entry::Entry::Vacant(_)) {
+                self.br.unregister_client(&frame.vin);
+            }
             return false;
         }
 
-        self.clients_registry.insert(frame.vin.clone(), info);
+        entry.insert(info);
         self.stats.on_connect();
         self.vin = Some(frame.vin.clone());
         true
     }
 
-    fn publish_uplink(&self, frame: &Gbt32960Frame) {
+    fn publish_uplink(&self, frame: &Gbt32960Frame) -> Result<(), GatewayError> {
         let topic = format!(
             "{}{}/up/{}",
             self.config.mountpoint,
@@ -334,19 +346,15 @@ impl Gbt32960ConnState {
                 }
             }
         }
-        if self
-            .br
-            .publish(
-                &topic,
-                Bytes::from(body.to_string().into_bytes()),
-                QoS::AtMostOnce,
-                false,
-                &frame.vin,
-            )
-            .is_ok()
-        {
-            self.stats.messages_in.fetch_add(1, Ordering::Relaxed);
-        }
+        self.br.publish(
+            &topic,
+            Bytes::from(body.to_string().into_bytes()),
+            QoS::AtMostOnce,
+            false,
+            &frame.vin,
+        )?;
+        self.stats.messages_in.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 
     async fn send_downlink(&mut self, msg: &GatewayMessage) -> bool {
@@ -380,10 +388,15 @@ impl Gbt32960ConnState {
 
     fn cleanup(&mut self) {
         if let Some(vin) = self.vin.take() {
-            let dn_filter = format!("{}{}/dn/#", self.config.mountpoint, vin);
-            let _ = self.br.unsubscribe(&dn_filter, &vin);
-            self.clients_registry.remove(&vin);
-            self.br.unregister_client(&vin);
+            self.clients_registry.remove_if(&vin, |_, current| {
+                if current.peer_addr != self.peer {
+                    return false;
+                }
+                let dn_filter = format!("{}{}/dn/#", self.config.mountpoint, vin);
+                let _ = self.br.unsubscribe(&dn_filter, &vin);
+                self.br.unregister_client(&vin);
+                true
+            });
             self.stats.on_disconnect();
         }
     }

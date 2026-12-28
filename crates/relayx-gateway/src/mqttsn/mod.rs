@@ -26,9 +26,9 @@ use crate::manager::GatewayStats;
 use crate::udp_guard::{UdpGuardConfig, UdpPeerGuard};
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
@@ -72,7 +72,17 @@ impl Default for MqttSnConfig {
     }
 }
 
+const MAX_REGISTERED_TOPICS: usize = 4096;
+
+enum OutboundQos2Phase {
+    AwaitingPubRec,
+    AwaitingPubComp,
+}
+
 pub(super) struct MqttSnSession {
+    inbound_qos2: HashSet<u16>,
+    outbound_qos2: HashMap<u16, OutboundQos2Phase>,
+    next_msg_id: u16,
     pub(super) client_id: String,
     pub(super) peer_addr: SocketAddr,
     pub(super) keepalive_secs: u16,
@@ -85,18 +95,31 @@ pub(super) struct MqttSnSession {
 }
 
 impl MqttSnSession {
-    pub(super) fn register_topic(&mut self, topic: &str) -> u16 {
+    fn register_topic(&mut self, topic: &str) -> Option<u16> {
         if let Some(&id) = self.topic_to_id.get(topic) {
-            return id;
+            return Some(id);
         }
-        let mut id = self.next_topic_id;
-        if id == 0 || id == u16::MAX {
-            id = 1;
+        if self.topic_to_id.len() >= MAX_REGISTERED_TOPICS
+            || !relayx_proto::is_valid_topic_name(topic)
+        {
+            return None;
         }
-        self.next_topic_id = id.wrapping_add(1).max(1);
+        let id = self.next_topic_id;
+        self.next_topic_id += 1;
         self.id_to_topic.insert(id, topic.to_string());
         self.topic_to_id.insert(topic.to_string(), id);
-        id
+        Some(id)
+    }
+
+    fn allocate_id(&mut self) -> Option<u16> {
+        for _ in 0..u16::MAX {
+            let id = self.next_msg_id;
+            self.next_msg_id = id.wrapping_add(1).max(1);
+            if !self.outbound_qos2.contains_key(&id) {
+                return Some(id);
+            }
+        }
+        None
     }
 }
 
@@ -109,7 +132,6 @@ pub(super) struct MqttSnGatewayCtx {
     pub(super) sessions: Arc<DashMap<SocketAddr, MqttSnSession>>,
     pub(super) peer_by_client: Arc<DashMap<String, SocketAddr>>,
     pub(super) clients_registry: Arc<DashMap<String, GatewayClientInfo>>,
-    pub(super) next_msg_id: Arc<AtomicU16>,
 }
 
 /// Serve the MQTT-SN v1.2 UDP gateway until `shutdown_rx` signals `true`.
@@ -136,7 +158,6 @@ pub async fn start_mqttsn_gateway(
             sessions: Arc::new(DashMap::new()),
             peer_by_client: Arc::new(DashMap::new()),
             clients_registry,
-            next_msg_id: Arc::new(AtomicU16::new(1)),
         };
         let mut recv_buf = vec![0u8; 65_535];
         let mut sweep = tokio::time::interval(Duration::from_secs(15));

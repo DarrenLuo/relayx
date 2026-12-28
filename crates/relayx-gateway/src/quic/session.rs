@@ -5,20 +5,65 @@ use crate::bridge::{now_epoch_ms, GatewayBridge, GatewayClientInfo, GatewayError
 use crate::manager::GatewayStats;
 use bytes::BytesMut;
 use dashmap::DashMap;
+use parking_lot::Mutex;
 use relayx_proto::{
     decode_packet, encode_packet, is_valid_topic_filter, is_valid_topic_name, ConnAckPacket,
     DecodeOptions, MqttStr, Packet, ProtocolVersion, PubAckPacket, PubCompPacket, PubRecPacket,
-    PublishPacket, QoS, ReasonCode, SubAckPacket, SubscribePacket, UnsubAckPacket,
+    PubRelPacket, PublishPacket, QoS, ReasonCode, SubAckPacket, SubscribePacket, UnsubAckPacket,
     UnsubscribePacket,
 };
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
+enum OutboundQos2Phase {
+    AwaitingPubRec,
+    AwaitingPubComp,
+}
+
+#[derive(Default)]
+pub(super) struct Qos2State {
+    inbound_qos2: HashSet<u16>,
+    outbound_qos2: HashMap<u16, OutboundQos2Phase>,
+    last_id: u16,
+}
+
+impl Qos2State {
+    fn allocate_id(&mut self, qos: QoS) -> Option<u16> {
+        for _ in 0..u16::MAX {
+            self.last_id = self.last_id.wrapping_add(1).max(1);
+            if !self.outbound_qos2.contains_key(&self.last_id) {
+                if qos == QoS::ExactlyOnce {
+                    self.outbound_qos2
+                        .insert(self.last_id, OutboundQos2Phase::AwaitingPubRec);
+                }
+                return Some(self.last_id);
+            }
+        }
+        None
+    }
+
+    fn release(&mut self, rec: PubRecPacket) -> Option<Packet> {
+        if rec.reason_code.as_u8() >= 0x80 {
+            self.outbound_qos2.remove(&rec.packet_id);
+            return None;
+        }
+        let phase = self.outbound_qos2.get_mut(&rec.packet_id)?;
+        *phase = OutboundQos2Phase::AwaitingPubComp;
+        Some(Packet::PubRel(PubRelPacket {
+            packet_id: rec.packet_id,
+            reason_code: ReasonCode::Success,
+            properties: None,
+        }))
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct QuicMqttSession {
+    pub(super) qos2: Arc<Mutex<Qos2State>>,
     pub(super) proto_ver: ProtocolVersion,
     pub(super) client_id: String,
     pub(super) bridge: Arc<dyn GatewayBridge>,
@@ -148,7 +193,6 @@ pub(super) async fn run_control_stream_loop(
     mut rx: mpsc::Receiver<GatewayMessage>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    let next_pkt_id = AtomicU16::new(1);
     let mut chunk = vec![0u8; 8192];
 
     'ctrl: loop {
@@ -181,8 +225,11 @@ pub(super) async fn run_control_stream_loop(
                 let packet_id = if msg.qos == QoS::AtMostOnce {
                     None
                 } else {
-                    let id = next_pkt_id.fetch_add(1, Ordering::Relaxed);
-                    Some(if id == 0 { 1 } else { id })
+                    let Some(id) = session.qos2.lock().allocate_id(msg.qos) else {
+                        session.stats.errors.fetch_add(1, Ordering::Relaxed);
+                        break 'ctrl;
+                    };
+                    Some(id)
                 };
                 let pub_pkt = Packet::Publish(PublishPacket {
                     dup: false,
@@ -227,6 +274,7 @@ impl QuicMqttSession {
                     self.stats.errors.fetch_add(1, Ordering::Relaxed);
                     ReasonCode::NotAuthorized
                 } else {
+                    self.qos2.lock().inbound_qos2.remove(&pr.packet_id);
                     ReasonCode::Success
                 };
                 let comp = Packet::PubComp(PubCompPacket {
@@ -236,7 +284,17 @@ impl QuicMqttSession {
                 });
                 self.write_packet(send, &comp).await
             }
-            Packet::PubAck(_) | Packet::PubRec(_) | Packet::PubComp(_) => true,
+            Packet::PubRec(rec) => {
+                let release = self.qos2.lock().release(rec);
+                if let Some(packet) = release {
+                    return self.write_packet(send, &packet).await;
+                }
+                true
+            }
+            Packet::PubComp(comp) => {
+                self.qos2.lock().outbound_qos2.remove(&comp.packet_id);
+                true
+            }
             Packet::Subscribe(sub) => self.handle_subscribe(sub, send).await,
             Packet::Unsubscribe(unsub) => self.handle_unsubscribe(unsub, send).await,
             Packet::PingReq => self.write_packet(send, &Packet::PingResp).await,
@@ -256,20 +314,45 @@ impl QuicMqttSession {
                 .await;
         }
 
-        let res = self.bridge.publish(
-            p.topic.as_str(),
-            p.payload,
-            p.qos,
-            p.retain,
-            &self.client_id,
-        );
-        let rc = if res.is_ok() {
-            self.stats.messages_in.fetch_add(1, Ordering::Relaxed);
-            ReasonCode::Success
+        let (qos, packet_id) = (p.qos, p.packet_id);
+        let rc = self.publish_once(p);
+        self.send_publish_ack(send, qos, packet_id, rc).await
+    }
+
+    fn publish_once(&self, p: PublishPacket) -> ReasonCode {
+        // Serialize the check, synchronous bridge call and insertion across streams.
+        // No session lock is held during QUIC I/O.
+        let mut pending = if p.qos == QoS::ExactlyOnce {
+            let Some(pid) = p.packet_id.filter(|id| *id != 0) else {
+                return ReasonCode::ImplementationSpecificError;
+            };
+            let state = self.qos2.lock();
+            if state.inbound_qos2.contains(&pid) {
+                return ReasonCode::Success;
+            }
+            Some((state, pid))
         } else {
-            ReasonCode::UnspecifiedError
+            None
         };
-        self.send_publish_ack(send, p.qos, p.packet_id, rc).await
+        if self
+            .bridge
+            .publish(
+                p.topic.as_str(),
+                p.payload,
+                p.qos,
+                p.retain,
+                &self.client_id,
+            )
+            .is_err()
+        {
+            self.stats.errors.fetch_add(1, Ordering::Relaxed);
+            return ReasonCode::ImplementationSpecificError;
+        }
+        if let Some((state, pid)) = &mut pending {
+            state.inbound_qos2.insert(*pid);
+        }
+        self.stats.messages_in.fetch_add(1, Ordering::Relaxed);
+        ReasonCode::Success
     }
 
     async fn send_publish_ack(
@@ -279,6 +362,10 @@ impl QuicMqttSession {
         packet_id: Option<u16>,
         reason_code: ReasonCode,
     ) -> bool {
+        // MQTT 3.1.1 cannot encode a negative publish acknowledgement.
+        if reason_code.as_u8() >= 0x80 && self.proto_ver != ProtocolVersion::V5 {
+            return false;
+        }
         match (qos, packet_id) {
             (QoS::AtLeastOnce, Some(pid)) => {
                 let ack = Packet::PubAck(PubAckPacket {

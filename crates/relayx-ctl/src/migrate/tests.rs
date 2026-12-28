@@ -205,3 +205,64 @@ fn test_migrate_full_emqx_v5_hocon_to_valid_toml() {
         .any(|w| w.contains("some_unknown_plugin.knob")));
     assert!(report.warnings.iter().any(|w| w.contains("node.cookie")));
 }
+
+#[test]
+fn only_active_discovery_settings_are_emitted() {
+    for strategy in ["manual", "standalone", "STATIC", "dns"] {
+        let source = format!(
+            r#"
+            cluster.discovery_strategy = {strategy}
+            cluster.static.seeds = ["emqx@dormant.internal"]
+            cluster.dns.name = "nodes.internal"
+            cluster.dns.record_type = srv
+        "#
+        );
+        let report = migrate_hocon_to_toml(&source).unwrap();
+        let parsed: toml::Value = toml::from_str(&report.toml).unwrap();
+        let cluster = &parsed["cluster"];
+        let dns = strategy == "dns";
+        let seeds = strategy == "STATIC";
+        assert_eq!(cluster["enabled"].as_bool(), Some(dns || seeds));
+        assert_eq!(cluster.get("seeds").is_some(), seeds);
+        assert_eq!(cluster.get("discovery_dns").is_some(), dns);
+        assert_eq!(cluster.get("discovery_dns_type").is_some(), dns);
+        let warns = |key: &str| {
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("dormant") && w.contains(key))
+        };
+        assert_eq!(warns("cluster.static.seeds"), !seeds);
+        assert_eq!(warns("cluster.dns.name"), !dns);
+        assert_eq!(warns("cluster.dns.record_type"), !dns);
+    }
+}
+
+#[test]
+fn unhandled_retainer_leaves_are_reported_individually() {
+    let report = migrate_hocon_to_toml(
+        r#"
+        retainer {
+            enable = true
+            msg_expiry_interval = 15s
+            max_retained_messages = 77
+            backend { type = built_in_database }
+        }
+    "#,
+    )
+    .unwrap();
+    for key in [
+        "retainer.msg_expiry_interval",
+        "retainer.max_retained_messages",
+        "retainer.backend.type",
+    ] {
+        assert!(
+            report.warnings.iter().any(|w| w.contains(key)),
+            "{report:?}"
+        );
+    }
+    assert!(!report
+        .warnings
+        .iter()
+        .any(|w| w.contains("retainer.enable")));
+}

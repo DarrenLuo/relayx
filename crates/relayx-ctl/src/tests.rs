@@ -505,3 +505,65 @@ async fn backup_import_validates_before_posting() -> Result<(), Box<dyn std::err
     fs::remove_dir(dir)?;
     Ok(())
 }
+
+#[tokio::test]
+async fn partial_import_returns_failure_with_complete_diagnostics(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let dir = backup_test_dir("partial")?;
+    let path = dir.join("backup.json");
+    fs::write(&path, r#"{"retained":[]}"#)?;
+    for (status, errors) in [
+        ("partial", json!([])),
+        ("failed", json!([])),
+        ("ok", json!([{"row": 5, "message": "invalid record"}])),
+    ] {
+        let result =
+            json!({"status": status, "errors": errors, "imported": {"users": 19, "retained": 11}});
+        let response = result.clone();
+        let app = Router::new().route(
+            "/api/v5/data/import",
+            post(move || async move { Json(response) }),
+        );
+        let (url, server) = mock_api(app).await?;
+        for json in [false, true] {
+            let mut cli = backup_cli(&url, "import", &path)?;
+            cli.json = json;
+            let error = execute(cli).await.unwrap_err().to_string();
+            assert!(
+                error.contains(&serde_json::to_string_pretty(&result)?),
+                "{error}"
+            );
+        }
+        server.abort();
+    }
+    fs::remove_file(path)?;
+    fs::remove_dir(dir)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_audit_test_returns_failure_with_sink_diagnostics(
+) -> Result<(), Box<dyn std::error::Error>> {
+    for key in ["ok", "passed"] {
+        let result = json!({(key): false, "webhook_ok": true, "syslog_udp_ok": false,
+            "latency_ms": 3000, "error": "syslog_udp: dns lookup timed out"});
+        let response = result.clone();
+        let app = Router::new().route(
+            "/api/v5/audit/export/test",
+            post(move || async move { Json(response) }),
+        );
+        let (url, server) = mock_api(app).await?;
+        for json in [false, true] {
+            let mut cli =
+                Cli::try_parse_from(["relayx-ctl", "--url", &url, "audit-export", "test"])?;
+            cli.json = json;
+            let error = execute(cli).await.unwrap_err().to_string();
+            assert!(
+                error.contains(&serde_json::to_string_pretty(&result)?),
+                "{error}"
+            );
+        }
+        server.abort();
+    }
+    Ok(())
+}

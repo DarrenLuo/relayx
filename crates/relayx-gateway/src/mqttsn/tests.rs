@@ -358,3 +358,146 @@ async fn test_mqttsn_unsub_ping_disconnect_and_qos3_short_topic_loopback() {
     assert_eq!(got_short.payload, Bytes::from_static(b"fire-and-forget"));
     let _ = tx_shut.send(true);
 }
+
+#[tokio::test]
+async fn qos2_uplink_retries_rejections_and_deduplicates_until_release() {
+    let stats = Arc::new(GatewayStats::default());
+    let bridge = Arc::new(crate::stomp::tests::RejectingBridge {
+        prefix: "no",
+        ..Default::default()
+    });
+    let (_shutdown, rx) = watch::channel(false);
+    let (addr, _) = start_mqttsn_gateway(
+        MqttSnConfig {
+            listen_addr: "127.0.0.1:0".into(),
+            ..Default::default()
+        },
+        BridgeHandle::from_arc(bridge),
+        stats.clone(),
+        Arc::default(),
+        rx,
+    )
+    .await
+    .unwrap();
+    let sock = connect_sn_client(addr, "qos2-up").await;
+    let publish = |topic, dup| MqttSnPacket::Publish {
+        flags: MqttSnFlags {
+            dup,
+            qos: MqttSnQoS::QoS2,
+            topic_id_type: TopicIdType::Short,
+            ..Default::default()
+        },
+        topic_id: u16::from_be_bytes(topic),
+        msg_id: 7,
+        data: Bytes::new(),
+    };
+    sock.send_to(&encode_packet(&publish(*b"no", false)).unwrap(), addr)
+        .await
+        .unwrap();
+    assert_eq!(
+        send_recv_sn(&sock, addr, &MqttSnPacket::PingReq { client_id: None }).await,
+        MqttSnPacket::PingResp
+    );
+    assert_eq!(stats.errors.load(Ordering::Relaxed), 1);
+    for expected in [1, 2] {
+        for dup in [false, true] {
+            assert_eq!(
+                send_recv_sn(&sock, addr, &publish(*b"ok", dup)).await,
+                MqttSnPacket::PubRec { msg_id: 7 }
+            );
+            assert_eq!(stats.messages_in.load(Ordering::Relaxed), expected);
+        }
+        assert_eq!(
+            send_recv_sn(&sock, addr, &MqttSnPacket::PubRel { msg_id: 7 }).await,
+            MqttSnPacket::PubComp { msg_id: 7 }
+        );
+    }
+    for topic in ["bad/\0", "bad/#", "+"] {
+        let reg = MqttSnPacket::Register {
+            topic_id: 0,
+            msg_id: 8,
+            topic_name: topic.into(),
+        };
+        assert!(matches!(
+            send_recv_sn(&sock, addr, &reg).await,
+            MqttSnPacket::RegAck {
+                return_code: ReturnCode::RejectedInvalidTopicId,
+                ..
+            }
+        ));
+    }
+}
+
+#[tokio::test]
+async fn qos2_downlink_releases_until_pubcomp() {
+    let (addr, bridge, _shutdown) = spawn_test_mqttsn().await;
+    let sock = connect_sn_client(addr, "qos2-down").await;
+    let sub = MqttSnPacket::Subscribe {
+        flags: MqttSnFlags {
+            qos: MqttSnQoS::QoS2,
+            ..Default::default()
+        },
+        msg_id: 9,
+        topic: TopicSelector::Name("dn".into()),
+    };
+    assert!(matches!(
+        send_recv_sn(&sock, addr, &sub).await,
+        MqttSnPacket::SubAck {
+            return_code: ReturnCode::Accepted,
+            ..
+        }
+    ));
+    bridge
+        .publish("dn", Bytes::new(), QoS::ExactlyOnce, false, "src")
+        .unwrap();
+    let MqttSnPacket::Publish { msg_id, flags, .. } = recv_sn(&sock).await else {
+        panic!()
+    };
+    assert_eq!(flags.qos, MqttSnQoS::QoS2);
+    assert_ne!(msg_id, 0);
+    let rec = MqttSnPacket::PubRec { msg_id };
+    for _ in 0..2 {
+        assert_eq!(
+            send_recv_sn(&sock, addr, &rec).await,
+            MqttSnPacket::PubRel { msg_id }
+        );
+    }
+    for pkt in [MqttSnPacket::PubComp { msg_id }, rec] {
+        sock.send_to(&encode_packet(&pkt).unwrap(), addr)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        send_recv_sn(&sock, addr, &MqttSnPacket::PingReq { client_id: None }).await,
+        MqttSnPacket::PingResp
+    );
+}
+
+#[tokio::test]
+async fn registered_topics_are_bounded_and_existing_ids_remain_usable() {
+    let (tx, _rx) = mpsc::channel(1);
+    let mut session = MqttSnSession {
+        client_id: "test".into(),
+        peer_addr: "127.0.0.1:1".parse().unwrap(),
+        keepalive_secs: 10,
+        last_seen: Instant::now(),
+        id_to_topic: HashMap::new(),
+        topic_to_id: HashMap::new(),
+        next_topic_id: 1,
+        next_msg_id: 1,
+        inbound_qos2: HashSet::new(),
+        outbound_qos2: HashMap::new(),
+        tx,
+        delivery_task: tokio::spawn(async {}),
+    };
+    assert_eq!(session.register_topic(""), None);
+    for i in 0..MAX_REGISTERED_TOPICS {
+        assert_eq!(
+            session.register_topic(&format!("t/{i}")),
+            Some(i as u16 + 1)
+        );
+    }
+    assert_eq!(session.register_topic("overflow"), None);
+    assert_eq!(session.register_topic("t/0"), Some(1));
+    assert_eq!(session.id_to_topic.len(), MAX_REGISTERED_TOPICS);
+}

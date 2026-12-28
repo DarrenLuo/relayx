@@ -105,6 +105,7 @@ async fn test_stomp_pubsub_tcp_loopback() {
     let msg = read_next_stomp(&mut sock, &mut rbuf).await;
     assert_eq!(msg.command, "MESSAGE");
     assert_eq!(msg.header("subscription"), Some("sub-1"));
+    assert_eq!(msg.header("ack"), None);
     assert_eq!(msg.body, Bytes::from_static(b"{\"id\":99}"));
 
     let (btx, mut brx) = mpsc::channel(8);
@@ -189,4 +190,181 @@ async fn test_stomp_transactions_and_disconnect_loopback() {
         Some("bye-1")
     );
     let _ = tx_shut.send(true);
+}
+
+/// Shared fault injector for gateway loopback tests. Only the selected topic prefix fails.
+#[derive(Default)]
+pub(crate) struct RejectingBridge {
+    pub(crate) inner: InMemoryBridge,
+    pub(crate) prefix: &'static str,
+}
+
+impl GatewayBridge for RejectingBridge {
+    fn publish(
+        &self,
+        topic: &str,
+        data: Bytes,
+        qos: QoS,
+        retain: bool,
+        id: &str,
+    ) -> Result<(), GatewayError> {
+        if topic.starts_with(self.prefix) {
+            return Err(GatewayError::BridgeUnavailable);
+        }
+        self.inner.publish(topic, data, qos, retain, id)
+    }
+
+    fn subscribe(
+        &self,
+        filter: &str,
+        qos: QoS,
+        id: &str,
+        tx: mpsc::Sender<GatewayMessage>,
+    ) -> Result<(), GatewayError> {
+        self.inner.subscribe(filter, qos, id, tx)
+    }
+    fn unsubscribe(&self, filter: &str, id: &str) -> Result<(), GatewayError> {
+        self.inner.unsubscribe(filter, id)
+    }
+    fn register_client(&self, info: GatewayClientInfo) -> Result<(), GatewayError> {
+        self.inner.register_client(info)
+    }
+    fn unregister_client(&self, id: &str) {
+        self.inner.unregister_client(id);
+    }
+}
+
+#[tokio::test]
+async fn commit_rejects_invalid_and_partial_transactions_without_receipts() {
+    let bridge = Arc::new(RejectingBridge {
+        prefix: "reject",
+        ..Default::default()
+    });
+    let stats = Arc::new(GatewayStats::default());
+    let (_shutdown, rx) = watch::channel(false);
+    let (addr, _) = start_stomp_gateway(
+        StompConfig {
+            listen_addr: "127.0.0.1:0".into(),
+            ..Default::default()
+        },
+        BridgeHandle::from_arc(bridge),
+        stats.clone(),
+        Arc::default(),
+        rx,
+    )
+    .await
+    .unwrap();
+    for (i, tail) in ["", "transaction:missing\n", "invalid/#", "reject"]
+        .iter()
+        .enumerate()
+    {
+        let (mut sock, mut buf) = connect_stomp_client(addr, &format!("commit-{i}")).await;
+        let header = if i < 2 {
+            *tail
+        } else {
+            let frames = format!("BEGIN\ntransaction:t\n\n\0SEND\ntransaction:t\ndestination:ok\n\na\0SEND\ntransaction:t\ndestination:{tail}\n\nb\0");
+            sock.write_all(frames.as_bytes()).await.unwrap();
+            "transaction:t\n"
+        };
+        sock.write_all(format!("COMMIT\n{header}receipt:r\n\n\0").as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(read_next_stomp(&mut sock, &mut buf).await.command, "ERROR");
+        assert!(buf.is_empty());
+        assert_eq!(sock.read_buf(&mut buf).await.unwrap(), 0);
+        assert_eq!(stats.messages_in.load(Ordering::Relaxed), u64::from(i == 3));
+    }
+    assert_eq!(stats.errors.load(Ordering::Relaxed), 4);
+}
+
+#[tokio::test]
+async fn manual_ack_modes_scope_cumulative_and_individual_removal() {
+    let (addr, bridge, _stop) = spawn_test_stomp().await;
+    for mode in ["client", "client-individual"] {
+        let (mut sock, mut buf) = connect_stomp_client(addr, mode).await;
+        for sub in ["a", "b"] {
+            sock.write_all(
+                format!("SUBSCRIBE\nid:{sub}\ndestination:{sub}\nack:{mode}\nreceipt:s\n\n\0")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                read_next_stomp(&mut sock, &mut buf).await.command,
+                "RECEIPT"
+            );
+        }
+        let mut ids = Vec::new();
+        for sub in ["a", "b", "a"] {
+            bridge
+                .publish(sub, Bytes::new(), QoS::AtMostOnce, false, "src")
+                .unwrap();
+            let frame = read_next_stomp(&mut sock, &mut buf).await;
+            ids.push(frame.header("ack").unwrap().to_owned());
+        }
+        assert_ne!(ids[0], ids[2]);
+        for (cmd, id) in [("ACK", &ids[2]), ("NACK", &ids[1]), ("ACK", &ids[0])] {
+            sock.write_all(format!("{cmd}\nid:{id}\nreceipt:ack\n\n\0").as_bytes())
+                .await
+                .unwrap();
+            let cumulative = mode == "client" && id == &ids[0];
+            assert_eq!(
+                read_next_stomp(&mut sock, &mut buf).await.command,
+                if cumulative { "ERROR" } else { "RECEIPT" }
+            );
+        }
+        if mode == "client-individual" {
+            sock.write_all(format!("NACK\nid:{}\nreceipt:dup\n\n\0", ids[1]).as_bytes())
+                .await
+                .unwrap();
+            assert_eq!(read_next_stomp(&mut sock, &mut buf).await.command, "ERROR");
+        }
+    }
+}
+
+#[tokio::test]
+async fn invalid_ack_frames_get_errors() {
+    let (addr, _bridge, _stop) = spawn_test_stomp().await;
+    for command in [
+        "ACK",
+        "NACK",
+        "ACK\nid:bad",
+        "SUBSCRIBE\nid:1\ndestination:a\nack:bad",
+    ] {
+        let (mut sock, mut buf) = connect_stomp_client(addr, "invalid").await;
+        sock.write_all(format!("{command}\nreceipt:r\n\n\0").as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(read_next_stomp(&mut sock, &mut buf).await.command, "ERROR");
+    }
+}
+
+#[tokio::test]
+async fn disconnecting_previous_stomp_connection_keeps_live_subscription() {
+    let (addr, bridge, _stop) = spawn_test_stomp().await;
+    let (mut old, mut old_buf) = connect_stomp_client(addr, "same").await;
+    let (mut live, mut buf) = connect_stomp_client(addr, "same").await;
+    live.write_all(b"SUBSCRIBE\nid:s\ndestination:live\nreceipt:sub\n\n\0")
+        .await
+        .unwrap();
+    assert_eq!(
+        read_next_stomp(&mut live, &mut buf).await.command,
+        "RECEIPT"
+    );
+    old.write_all(b"DISCONNECT\n\n\0").await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), old.read_buf(&mut old_buf))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    assert_eq!(bridge.client_count(), 1);
+    bridge
+        .publish("live", Bytes::new(), QoS::AtMostOnce, false, "src")
+        .unwrap();
+    assert_eq!(
+        read_next_stomp(&mut live, &mut buf).await.command,
+        "MESSAGE"
+    );
 }

@@ -54,7 +54,7 @@ pub fn format_rfc5424(
     )
 }
 
-pub(super) async fn send_syslog_udp(addr: &str, line: &str) -> Result<(), String> {
+pub(super) async fn send_syslog_udp(addr: &str, lines: &[String]) -> Result<(), String> {
     let target = resolve_first_addr(addr).await?;
     let bind_addr = if target.is_ipv6() {
         "[::]:0"
@@ -64,11 +64,16 @@ pub(super) async fn send_syslog_udp(addr: &str, line: &str) -> Result<(), String
     let sock = UdpSocket::bind(bind_addr)
         .await
         .map_err(|e| format!("udp bind failed: {e}"))?;
-    tokio::time::timeout(IO_TIMEOUT, sock.send_to(line.as_bytes(), target))
-        .await
-        .map_err(|_| "udp send timed out".to_string())?
-        .map_err(|e| format!("udp send failed: {e}"))?;
-    Ok(())
+    tokio::time::timeout(IO_TIMEOUT, async {
+        for line in lines {
+            sock.send_to(line.as_bytes(), target)
+                .await
+                .map_err(|e| format!("udp send failed: {e}"))?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| "udp batch send timed out".to_string())?
 }
 
 pub(super) async fn send_syslog_tcp(
