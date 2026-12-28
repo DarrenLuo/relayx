@@ -1,5 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export LC_NUMERIC=C
+# Git Bash must translate host paths (cidfiles) but leave container commands intact.
+if [[ "$OSTYPE" == msys* ]]; then
+  export MSYS2_ARG_CONV_EXCL="${MSYS2_ARG_CONV_EXCL:+$MSYS2_ARG_CONV_EXCL;}/bin/sh;/usr/local/bin/relayx-bench;for "
+fi
 
 # 3-Node Docker Cluster benchmark suite comparing RelayX (1 Core + 2 Replicants) vs EMQX (3 Core)
 # Usage: ./scripts/bench_cluster_3node.sh <relayx|emqx> [--cpus-per-node 2] [--mem-per-node 1536m]
@@ -27,6 +32,11 @@ EOF
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --cluster|--network|--cpus-per-node|--mem-per-node|--image|--out)
+      if [[ $# -lt 2 ]]; then echo "Missing value for $1" >&2; exit 1; fi
+      ;;
+  esac
+  case "$1" in
     --cluster) CLUSTER_KIND="$2"; shift 2 ;;
     --network) NETWORK="$2"; shift 2 ;;
     --cpus-per-node) CPUS_PER_NODE="$2"; shift 2 ;;
@@ -51,6 +61,13 @@ if [[ -z "$OUT_FILE" ]]; then
   OUT_FILE="bench_results_cluster3_${CLUSTER_KIND}.json"
 fi
 
+# Docker accepts fractional CPU limits, but RelayX requires a positive integer.
+WORKERS="$(awk -v cpus="$CPUS_PER_NODE" 'BEGIN {
+  if (cpus !~ /^[0-9]*[.]?[0-9]+$/ || cpus + 0 <= 0) exit 1
+  print int(cpus) + (cpus > int(cpus))
+}')" || { echo "Invalid CPU limit: $CPUS_PER_NODE" >&2; exit 1; }
+RUN_ID="$$-$RANDOM-$RANDOM"
+
 if ! command -v python3 >/dev/null 2>&1 && ! command -v jq >/dev/null 2>&1; then
   echo "Error: either python3 or jq is required to assemble JSON results." >&2
   exit 1
@@ -59,28 +76,36 @@ fi
 PREFIX="remqx"
 if [[ "$CLUSTER_KIND" == "emqx" ]]; then PREFIX="emqx"; fi
 
-CORE_NAME="${PREFIX}-core1"
-REP1_NAME="${PREFIX}-rep1"
-REP2_NAME="${PREFIX}-rep2"
+CORE_NAME="${PREFIX}-core1-${RUN_ID}"
+REP1_NAME="${PREFIX}-rep1-${RUN_ID}"
+REP2_NAME="${PREFIX}-rep2-${RUN_ID}"
 CORE_FQDN="${CORE_NAME}.local"
 REP1_FQDN="${REP1_NAME}.local"
 REP2_FQDN="${REP2_NAME}.local"
 ALL_NODES=("$CORE_NAME" "$REP1_NAME" "$REP2_NAME")
 TMP_DIR="$(mktemp -d)"
 
+# Docker writes the ID on creation, including when a later start step fails.
 cleanup() {
-  for n in "${ALL_NODES[@]}"; do
-    docker rm -f "$n" >/dev/null 2>&1 || true
+  local file id
+  for file in "$TMP_DIR"/*.cid; do
+    [[ -s "$file" ]] || continue
+    id="$(cat "$file")"
+    if [[ "$id" =~ ^[0-9a-f]{64}$ ]]; then
+      docker rm -f "$id" >/dev/null 2>&1 || true
+    fi
   done
   rm -rf "$TMP_DIR"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 now_ms() {
   if command -v python3 >/dev/null 2>&1; then
     python3 -c 'import time; print(int(time.time() * 1000))'
   else
-    date +%s%3N
+    jq -n 'now * 1000 | floor'
   fi
 }
 
@@ -150,25 +175,23 @@ with open(sys.argv[1], "w", encoding="utf-8") as f:
 
 json_get_field() {
   if command -v jq >/dev/null 2>&1; then
-    printf '%s\n' "$1" | jq -r ".$2"
+    printf '%s\n' "$1" | jq -r ".$2" | tr -d '\r'
   else
     python3 -c 'import json, sys; print(json.loads(sys.argv[1])[sys.argv[2]])' "$1" "$2"
   fi
 }
 
-if ! docker network ls --filter "name=^${NETWORK}$" --format "{{.Name}}" | grep -qx "$NETWORK"; then
-  docker network create "$NETWORK" >/dev/null
+if ! docker network inspect "$NETWORK" >/dev/null 2>&1; then
+  docker network create "$NETWORK" >/dev/null || docker network inspect "$NETWORK" >/dev/null
 fi
 
-for n in "${ALL_NODES[@]}"; do docker rm -f "$n" >/dev/null 2>&1 || true; done
-
-echo "Starting 3-node Core+Replicant ${CLUSTER_KIND} cluster (${CPUS_PER_NODE}C/${MEM_PER_NODE} per node)..."
+echo "Starting 3-node ${CLUSTER_KIND} cluster (${CPUS_PER_NODE}C/${MEM_PER_NODE} per node)..."
 T_START="$(now_ms)"
 
 if [[ "$CLUSTER_KIND" == "emqx" ]]; then
   EMQX_IMG="${EMQX_CLUSTER_IMAGE:-emqx/emqx:latest}"
   SEEDS="[emqx@${CORE_FQDN}]"
-  docker run -d --name "$CORE_NAME" --hostname "$CORE_FQDN" --network "$NETWORK" --network-alias "$CORE_FQDN" \
+  docker run -d --cidfile "$TMP_DIR/$CORE_NAME.cid" --name "$CORE_NAME" --hostname "$CORE_FQDN" --network "$NETWORK" --network-alias "$CORE_FQDN" \
     --cpus="$CPUS_PER_NODE" --memory="$MEM_PER_NODE" \
     -e EMQX_NODE__NAME="emqx@${CORE_FQDN}" \
     -e EMQX_NODE__ROLE=core \
@@ -182,7 +205,7 @@ if [[ "$CLUSTER_KIND" == "emqx" ]]; then
     rn="${pair%%:*}"
     rfqdn="${pair##*:}"
     # EMQX OSS supports multi-node clustering with role=core (replicant is Enterprise-only)
-    docker run -d --name "$rn" --hostname "$rfqdn" --network "$NETWORK" --network-alias "$rfqdn" \
+    docker run -d --cidfile "$TMP_DIR/$rn.cid" --name "$rn" --hostname "$rfqdn" --network "$NETWORK" --network-alias "$rfqdn" \
       --cpus="$CPUS_PER_NODE" --memory="$MEM_PER_NODE" \
       -e EMQX_NODE__NAME="emqx@${rfqdn}" \
       -e EMQX_NODE__ROLE=core \
@@ -193,18 +216,18 @@ if [[ "$CLUSTER_KIND" == "emqx" ]]; then
       "$EMQX_IMG" >/dev/null
   done
 else
-  docker run -d --name "$CORE_NAME" --hostname "$CORE_NAME" --network "$NETWORK" \
+  docker run -d --cidfile "$TMP_DIR/$CORE_NAME.cid" --name "$CORE_NAME" --hostname "$CORE_NAME" --network "$NETWORK" \
     --cpus="$CPUS_PER_NODE" --memory="$MEM_PER_NODE" \
     "$BENCH_IMAGE" \
-    --listen 0.0.0.0:1883 --stats-addr 0.0.0.0:18083 --workers "$CPUS_PER_NODE" --max-inflight 32 \
+    --listen 0.0.0.0:1883 --stats-addr 0.0.0.0:18083 --workers "$WORKERS" --max-inflight 32 \
     --cluster --node-id "relayx@${CORE_NAME}" --role core \
     --cluster-bind 0.0.0.0:5369 --cluster-advertise "${CORE_NAME}:5369" --log-level warn >/dev/null
 
   for rn in "$REP1_NAME" "$REP2_NAME"; do
-    docker run -d --name "$rn" --hostname "$rn" --network "$NETWORK" \
+    docker run -d --cidfile "$TMP_DIR/$rn.cid" --name "$rn" --hostname "$rn" --network "$NETWORK" \
       --cpus="$CPUS_PER_NODE" --memory="$MEM_PER_NODE" \
       "$BENCH_IMAGE" \
-      --listen 0.0.0.0:1883 --stats-addr 0.0.0.0:18083 --workers "$CPUS_PER_NODE" --max-inflight 32 \
+      --listen 0.0.0.0:1883 --stats-addr 0.0.0.0:18083 --workers "$WORKERS" --max-inflight 32 \
       --cluster --node-id "relayx@${rn}" --role replicant \
       --cluster-bind 0.0.0.0:5369 --cluster-advertise "${rn}:5369" \
       --seeds "${CORE_NAME}:5369" --log-level warn >/dev/null
@@ -212,7 +235,7 @@ else
 fi
 
 PROBE_CMD="for h in ${CORE_NAME}:1883 ${REP1_NAME}:1883 ${REP2_NAME}:1883; do ok=0; for i in \$(seq 1 150); do out=\$(/usr/local/bin/relayx-bench -H \$h -V 4 --json conn -c 1 --concurrency 1 --hold-secs 0 2>/dev/null || true); if echo \"\$out\" | grep -q 'clients_connected.:1,'; then ok=1; break; fi; sleep 0.3; done; if [ \$ok -eq 0 ]; then exit 1; fi; done; echo ALL_READY"
-if ! READY_OUT="$(docker run --rm --network "$NETWORK" --entrypoint /bin/sh "$BENCH_IMAGE" -c "$PROBE_CMD")" || [[ "$READY_OUT" != *ALL_READY* ]]; then
+if ! READY_OUT="$(docker run --rm --cidfile "$TMP_DIR/probe-$RUN_ID.cid" --network "$NETWORK" --entrypoint /bin/sh "$BENCH_IMAGE" -c "$PROBE_CMD")" || [[ "$READY_OUT" != *ALL_READY* ]]; then
   for n in "${ALL_NODES[@]}"; do
     echo "=== LOGS ${n} ==="
     docker logs --tail 30 "$n" || true
@@ -239,7 +262,7 @@ read -r IDLE_TOTAL_MEM _ <<< "$(get_cluster_mem_cpu)"
 echo "[${CLUSTER_KIND} 3-Node] Ready in ${STARTUP_MS}ms | Total Idle Mem (3 nodes): ${IDLE_TOTAL_MEM} MiB"
 
 TOPOLOGY="1-core + 2-replicants"
-if [[ "$CLUSTER_KIND" == "emqx" ]]; then TOPOLOGY="3-core (EMQX OSS)"; fi
+if [[ "$CLUSTER_KIND" == "emqx" ]]; then TOPOLOGY="3-core"; fi
 
 cat > "$OUT_FILE" <<EOF
 {
@@ -260,7 +283,7 @@ run_cluster_bench() {
   shift 2
   echo "[${CLUSTER_KIND} 3-Node] Running ${key}: ${label}..."
   local out_file="${TMP_DIR}/${key}.out"
-  docker run --rm --network "$NETWORK" --entrypoint /usr/local/bin/relayx-bench "$BENCH_IMAGE" "$@" > "$out_file" &
+  docker run --rm --cidfile "$TMP_DIR/$key.cid" --network "$NETWORK" --entrypoint /usr/local/bin/relayx-bench "$BENCH_IMAGE" "$@" > "$out_file" &
   local job_pid=$!
 
   local peak_mem="0.00"
@@ -291,7 +314,16 @@ run_cluster_bench() {
 
 REP1="${REP1_NAME}:1883"
 REP2="${REP2_NAME}:1883"
-ALL3="${CORE_NAME}:1883,${REP1_NAME}:1883,${REP2_NAME}:1883"
+MESH_PUB=("${CORE_NAME}:1883" "$REP1" "$REP2")
+MESH_SUB=("$REP1" "$REP2" "${CORE_NAME}:1883")
+for ((i=0; i<60; i++)); do
+  if [[ "${MESH_PUB[i%3]}" == "${MESH_SUB[i%3]}" ]]; then
+    echo "Mesh pair $i must cross nodes" >&2
+    exit 1
+  fi
+done
+PUB_HOSTS="$(IFS=,; echo "${MESH_PUB[*]}")"
+SUB_HOSTS="$(IFS=,; echo "${MESH_SUB[*]}")"
 
 run_cluster_bench "c2_cross_qos0" "100% Cross-Node QoS 0 (30p@rep1 -> 30s@rep2, 64B, v3.1.1)" \
   -H "$REP1" --sub-host "$REP2" -V 4 --json pubsub --mode pair \
@@ -302,7 +334,7 @@ run_cluster_bench "c3_cross_qos1" "100% Cross-Node QoS 1 (30p@rep1 -> 30s@rep2, 
   -p 30 -s 30 -q 1 -S 64 --inflight 32 --warmup-secs 2 -d 8
 
 run_cluster_bench "c4_mesh_qos1_v5" "3-Node Balanced Mesh QoS 1 (60p@all3 -> 60s@all3, inflight=32, 64B, v5.0)" \
-  -H "$ALL3" --sub-host "$ALL3" -V 5 --json pubsub --mode pair \
+  -H "$PUB_HOSTS" --sub-host "$SUB_HOSTS" -V 5 --json pubsub --mode pair \
   -p 60 -s 60 -q 1 -S 64 --inflight 32 --warmup-secs 2 -d 8
 
 run_cluster_bench "c5_cross_latency_v5" "100% Cross-Node E2E Latency (12p@rep1 -> 12s@rep2, 6k msg/s, QoS 1, 256B, v5.0)" \

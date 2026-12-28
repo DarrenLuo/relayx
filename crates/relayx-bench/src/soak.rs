@@ -119,6 +119,10 @@ pub(crate) struct SoakVerdict {
     pub rss_slope_mb_per_min: f64,
     pub sent_msgs: u64,
     pub acked_msgs: u64,
+    pub rejected_acks: u64,
+    pub failed_writes: u64,
+    pub worker_errors: u64,
+    pub complete: bool,
     pub recv_msgs: u64,
     pub dropped_msgs: u64,
     pub broker_dropped_delta: u64,
@@ -130,6 +134,8 @@ pub(crate) struct SoakVerdict {
     pub p99_us: u64,
     pub max_us: u64,
     pub leak_detected: bool,
+    pub leak_verdict: &'static str,
+    pub valid_rss_samples: usize,
     pub leak_threshold_pct: f64,
     pub samples: Vec<SoakIntervalSample>,
 }
@@ -200,9 +206,9 @@ pub(crate) async fn run_soak_bench(
     if state.connected_peak.load(Ordering::Relaxed) == 0 {
         let _ = stop_pub_tx.send(true);
         let _ = stop_sub_tx.send(true);
-        join_bounded(pub_handles).await;
-        join_bounded(churn_handles).await;
-        join_bounded(sub_handles).await;
+        join_bounded(pub_handles, &state).await;
+        join_bounded(churn_handles, &state).await;
+        join_bounded(sub_handles, &state).await;
         return Err("no soak clients could connect to target broker".into());
     }
 
@@ -232,7 +238,7 @@ pub(crate) async fn run_soak_bench(
     .await;
 
     let _ = stop_pub_tx.send(true);
-    join_bounded(pub_handles).await;
+    join_bounded(pub_handles, &state).await;
     drain_inflight_deliveries(&state).await;
 
     let elapsed_secs = measure_start.elapsed().as_secs_f64();
@@ -245,8 +251,8 @@ pub(crate) async fn run_soak_bench(
     samples.push(final_sample);
 
     let _ = stop_sub_tx.send(true);
-    join_bounded(churn_handles).await;
-    join_bounded(sub_handles).await;
+    join_bounded(churn_handles, &state).await;
+    join_bounded(sub_handles, &state).await;
 
     let verdict = build_verdict(&cfg, &state, &tracker, samples, elapsed_secs);
     if let Some(ref csv_path) = cfg.csv_out {
@@ -374,6 +380,10 @@ fn build_verdict(
         rss_slope_mb_per_min: leak.rss_slope_mb_per_min,
         sent_msgs: sent,
         acked_msgs: acked,
+        rejected_acks: state.rejected_acks.load(Ordering::Relaxed),
+        failed_writes: state.failed_writes.load(Ordering::Relaxed),
+        worker_errors: state.worker_errors.load(Ordering::Relaxed),
+        complete: state.worker_errors.load(Ordering::Relaxed) == 0,
         recv_msgs: recv,
         dropped_msgs,
         broker_dropped_delta,
@@ -385,6 +395,8 @@ fn build_verdict(
         p99_us: lat.p99_us,
         max_us: lat.max_us,
         leak_detected: leak.leak_detected,
+        leak_verdict: leak.leak_verdict,
+        valid_rss_samples: leak.valid_rss_samples,
         leak_threshold_pct: cfg.leak_threshold_pct,
         samples,
     }
@@ -430,6 +442,16 @@ fn spawn_soak_subscribers(
     handles
 }
 
+/// None keeps the MQTT session idle. Some(0) is the explicit unlimited mode.
+pub(crate) fn publisher_rate(total: u64, publishers: usize, index: usize) -> Option<u64> {
+    if total == 0 {
+        return Some(0);
+    }
+    let n = publishers as u64;
+    let rate = total / n + u64::from((index as u64) < total % n);
+    (rate > 0).then_some(rate)
+}
+
 fn spawn_soak_publishers(
     cfg: &SoakBenchConfig,
     topo: SoakTopology,
@@ -439,11 +461,6 @@ fn spawn_soak_publishers(
     state: &Arc<SoakSharedState>,
 ) -> Vec<JoinHandle<io::Result<()>>> {
     let pid = std::process::id();
-    let per_pub_rate = if cfg.pub_rate == 0 {
-        0
-    } else {
-        (cfg.pub_rate / (topo.publishers as u64)).max(1)
-    };
     let mut handles = Vec::with_capacity(topo.publishers);
 
     for i in 0..topo.publishers {
@@ -458,7 +475,7 @@ fn spawn_soak_publishers(
             qos1_pct: cfg.qos1_pct.min(100),
             wildcard_pct: cfg.wildcard_pct.min(100),
             payload_size: cfg.payload_size.max(16),
-            rate_per_pub: per_pub_rate,
+            rate_per_pub: publisher_rate(cfg.pub_rate, topo.publishers, i),
         };
         handles.push(tokio::spawn(run_soak_publisher(
             spec,
@@ -527,11 +544,21 @@ async fn drain_inflight_deliveries(state: &SoakSharedState) {
     }
 }
 
-async fn join_bounded(handles: Vec<JoinHandle<io::Result<()>>>) {
+async fn join_bounded(handles: Vec<JoinHandle<io::Result<()>>>, state: &SoakSharedState) {
     let deadline = tokio::time::Instant::now() + SHUTDOWN_JOIN_TIMEOUT;
     for mut h in handles {
-        if tokio::time::timeout_at(deadline, &mut h).await.is_err() {
-            h.abort();
+        let err = match tokio::time::timeout_at(deadline, &mut h).await {
+            Ok(Ok(Ok(()))) => continue,
+            Ok(Ok(Err(e))) => e,
+            Ok(Err(e)) => io::Error::other(e),
+            Err(_) => {
+                h.abort();
+                let _ = h.await;
+                io::Error::new(io::ErrorKind::TimedOut, "soak worker shutdown timeout")
+            }
+        };
+        if state.worker_errors.fetch_add(1, Ordering::Relaxed) == 0 {
+            eprintln!("soak worker failed: {err}");
         }
     }
 }
@@ -569,7 +596,7 @@ fn emit_verdict(verdict: &SoakVerdict, json_out: bool) -> Result<(), Box<dyn std
         println!("{}", serde_json::to_string(verdict)?);
     } else {
         println!(
-            "[soak:verdict] host={} v{} peak_conns={}/{} dur={:.1}s rss={:.2}->{:.2}MB (peak={:.2}MB growth={:+.2}% slope={:+.3}MB/min src={}) | sent={} recv={} dropped={} churn={} | p50={}us p95={}us p99={}us max={}us | leak_detected={}",
+            "[soak:verdict] host={} v{} peak_conns={}/{} dur={:.1}s rss={:.2}->{:.2}MB (peak={:.2}MB growth={:+.2}% slope={:+.3}MB/min src={}) | sent={} recv={} dropped={} churn={} | p50={}us p95={}us p99={}us max={}us | leak_verdict={} valid_rss_samples={} rejected_acks={} worker_errors={}",
             verdict.host,
             verdict.proto,
             verdict.connected_peak,
@@ -589,7 +616,10 @@ fn emit_verdict(verdict: &SoakVerdict, json_out: bool) -> Result<(), Box<dyn std
             verdict.p95_us,
             verdict.p99_us,
             verdict.max_us,
-            verdict.leak_detected
+            verdict.leak_verdict,
+            verdict.valid_rss_samples,
+            verdict.rejected_acks,
+            verdict.worker_errors
         );
     }
     Ok(())

@@ -1,7 +1,7 @@
 //! Subscriber worker tasks and result reporting for the Pub/Sub benchmark scenario.
 
-use crate::client::{mqtt_connect, mqtt_subscribe};
-use crate::pubsub::{read_or_stop, PubsubBenchConfig, SharedState, TopologyMode, MAGIC_TAG};
+use crate::client::{check_read, write_counted};
+use crate::pubsub::{PubsubBenchConfig, Setup, SharedState, TopologyMode, MAGIC_TAG};
 use bytes::BytesMut;
 use hdrhistogram::Histogram;
 use relayx_proto::{
@@ -12,15 +12,15 @@ use serde::Serialize;
 use std::io;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use tokio::io::AsyncWriteExt;
-use tokio::sync::{watch, Barrier};
-use tokio::task::JoinHandle;
+use tokio::io::AsyncReadExt;
+use tokio::task::JoinSet;
 
 #[derive(Serialize)]
 struct PubsubReport {
     scenario: &'static str,
     mode: TopologyMode,
     host: String,
+    sub_host: String,
     proto: u8,
     publishers: usize,
     subscribers: usize,
@@ -30,6 +30,9 @@ struct PubsubReport {
     duration_secs: f64,
     published: u64,
     acked: u64,
+    rejected_acks: u64,
+    failed_writes: u64,
+    worker_errors: u64,
     received: u64,
     pub_rate: f64,
     recv_rate: f64,
@@ -56,10 +59,9 @@ pub(crate) fn spawn_subscribers(
     cfg: &PubsubBenchConfig,
     hosts: &[String],
     state: &Arc<SharedState>,
-    barrier: &Arc<Barrier>,
-    stop_rx: &watch::Receiver<bool>,
-) -> Vec<JoinHandle<io::Result<()>>> {
-    let mut handles = Vec::with_capacity(cfg.subscribers);
+    setup: &Setup,
+    tasks: &mut JoinSet<io::Result<()>>,
+) {
     for i in 0..cfg.subscribers {
         let spec = SubscriberSpec {
             host: hosts[i % hosts.len()].clone(),
@@ -69,15 +71,8 @@ pub(crate) fn spawn_subscribers(
             qos: cfg.qos,
             rate_per_pub: cfg.rate_per_pub,
         };
-        let state = Arc::clone(state);
-        let barrier = Arc::clone(barrier);
-        let stop = stop_rx.clone();
-
-        handles.push(tokio::spawn(async move {
-            run_subscriber_task(spec, barrier, stop, state).await
-        }));
+        tasks.spawn(run_subscriber_task(spec, setup.clone(), Arc::clone(state)));
     }
-    handles
 }
 
 fn subscriber_filter(mode: TopologyMode, prefix: &str, idx: usize) -> String {
@@ -100,15 +95,18 @@ struct SubLoopCtx {
 
 async fn run_subscriber_task(
     spec: SubscriberSpec,
-    barrier: Arc<Barrier>,
-    mut stop: watch::Receiver<bool>,
+    setup: Setup,
     state: Arc<SharedState>,
 ) -> io::Result<()> {
-    let (mut stream, mut rbuf) = mqtt_connect(&spec.host, spec.version, &spec.cid, 120).await?;
+    let (mut stream, mut rbuf, mut stop) = setup
+        .connect(
+            &spec.host,
+            &spec.cid,
+            spec.version,
+            Some((&spec.filter, spec.qos)),
+        )
+        .await?;
     rbuf.reserve(64 * 1024);
-    mqtt_subscribe(&mut stream, &mut rbuf, spec.version, &spec.filter, spec.qos).await?;
-    barrier.wait().await;
-
     let mut ctx = SubLoopCtx {
         rbuf,
         wbuf: BytesMut::with_capacity(4096),
@@ -123,11 +121,13 @@ async fn run_subscriber_task(
     loop {
         let had_ack = process_subscriber_buffer(&spec, &state, &mut ctx)?;
         if had_ack && !ctx.wbuf.is_empty() {
-            stream.write_all(&ctx.wbuf).await?;
+            write_counted(&mut stream, &ctx.wbuf, &state.failed_writes).await?;
             ctx.wbuf.clear();
         }
-        if *stop.borrow() || !read_or_stop(&mut stream, &mut ctx.rbuf, &mut stop).await? {
-            break;
+        tokio::select! {
+            biased;
+            _ = stop.changed() => break,
+            read = stream.read_buf(&mut ctx.rbuf) => check_read(read?)?,
         }
     }
 
@@ -168,6 +168,9 @@ fn process_subscriber_buffer(
                     &mut ctx.wbuf,
                 );
                 had_ack = true;
+            }
+            Packet::Disconnect(_) => {
+                return Err(io::Error::other("broker disconnected subscriber"))
             }
             _ => {}
         }
@@ -245,6 +248,7 @@ pub(crate) fn emit_report(
         scenario: "pubsub",
         mode: cfg.mode,
         host: cfg.pub_hosts_raw.clone(),
+        sub_host: cfg.sub_hosts_raw.clone(),
         proto: cfg.version as u8,
         publishers: cfg.publishers,
         subscribers: cfg.subscribers,
@@ -254,6 +258,9 @@ pub(crate) fn emit_report(
         duration_secs: elapsed,
         published: pub_cnt,
         acked: state.acked.load(Ordering::Relaxed),
+        rejected_acks: state.rejected_acks.load(Ordering::Relaxed),
+        failed_writes: state.failed_writes.load(Ordering::Relaxed),
+        worker_errors: state.worker_errors.load(Ordering::Relaxed),
         received: recv_cnt,
         pub_rate: (pub_cnt as f64) / elapsed.max(1e-6),
         recv_rate: (recv_cnt as f64) / elapsed.max(1e-6),
@@ -270,7 +277,7 @@ pub(crate) fn emit_report(
         println!("{}", serde_json::to_string(&report)?);
     } else {
         println!(
-            "[pubsub:{:?}] host={} v{} qos={} pub={} sub={} size={}B | pub={:.0}/s recv={:.0}/s (total pub={} recv={}) | E2E lat: p50={}us p95={}us p99={}us p99.9={}us max={}us",
+            "[pubsub:{:?}] host={} v{} qos={} pub={} sub={} size={}B | pub={:.0}/s recv={:.0}/s (total pub={} recv={} acked={} rejected_acks={} failed_writes={} worker_errors={}) | E2E lat: p50={}us p95={}us p99={}us p99.9={}us max={}us",
             report.mode,
             report.host,
             report.proto,
@@ -282,6 +289,10 @@ pub(crate) fn emit_report(
             report.recv_rate,
             report.published,
             report.received,
+            report.acked,
+            report.rejected_acks,
+            report.failed_writes,
+            report.worker_errors,
             report.lat_p50_us,
             report.lat_p95_us,
             report.lat_p99_us,

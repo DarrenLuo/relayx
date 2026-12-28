@@ -1,6 +1,9 @@
 //! Concurrent MQTT 5.0 soak benchmark steady workers (P2P/wildcard subscribers and QoS 0/1 publishers).
 
-use crate::client::{encode_clean_disconnect, mqtt_connect, mqtt_subscribe};
+use crate::client::{
+    check_read, encode_clean_disconnect, mqtt_connect, mqtt_subscribe, pace_next_send,
+    write_counted,
+};
 use crate::pubsub::MAGIC_TAG;
 use bytes::BytesMut;
 use hdrhistogram::Histogram;
@@ -47,6 +50,9 @@ pub(crate) struct SoakSharedState {
     pub connect_failures: AtomicU64,
     pub sent_msgs: AtomicU64,
     pub acked_msgs: AtomicU64,
+    pub rejected_acks: AtomicU64,
+    pub failed_writes: AtomicU64,
+    pub worker_errors: AtomicU64,
     pub recv_msgs: AtomicU64,
     pub churn_reconnects: AtomicU64,
     pub settled_clients: AtomicUsize,
@@ -65,6 +71,9 @@ impl SoakSharedState {
             connect_failures: AtomicU64::new(0),
             sent_msgs: AtomicU64::new(0),
             acked_msgs: AtomicU64::new(0),
+            rejected_acks: AtomicU64::new(0),
+            failed_writes: AtomicU64::new(0),
+            worker_errors: AtomicU64::new(0),
             recv_msgs: AtomicU64::new(0),
             churn_reconnects: AtomicU64::new(0),
             settled_clients: AtomicUsize::new(0),
@@ -160,7 +169,7 @@ pub(crate) struct SoakPubSpec {
     pub qos1_pct: usize,
     pub wildcard_pct: usize,
     pub payload_size: usize,
-    pub rate_per_pub: u64,
+    pub rate_per_pub: Option<u64>,
 }
 
 /// Build the subscription filter for wildcard group `group` (alternates `+` and `#`).
@@ -224,7 +233,7 @@ pub(crate) async fn run_soak_subscriber(
             lat_batch.clear();
         }
         if !wbuf.is_empty() {
-            stream.write_all(&wbuf).await?;
+            write_counted(&mut stream, &wbuf, &state.failed_writes).await?;
             wbuf.clear();
         }
         if *stop.borrow() {
@@ -232,19 +241,13 @@ pub(crate) async fn run_soak_subscriber(
         }
         tokio::select! {
             biased;
-            _ = stop.changed() => {
-                if *stop.borrow() {
-                    break;
-                }
-            }
-            res = stream.read_buf(&mut rbuf) => {
-                if res? == 0 {
-                    break;
-                }
-            }
+            _ = stop.changed() => break,
             _ = ping_tick.tick() => {
-                send_pingreq(&mut stream, spec.version, &mut wbuf).await?;
+                send_pingreq(&mut stream, spec.version, &mut wbuf).await.inspect_err(|_| {
+                    state.failed_writes.fetch_add(1, Ordering::Relaxed);
+                })?;
             }
+            res = stream.read_buf(&mut rbuf) => check_read(res?)?,
         }
     }
 
@@ -346,8 +349,6 @@ struct SoakPubRuntime {
     next_pid: u16,
     in_flight: usize,
     seq: u64,
-    interval_ns: u64,
-    next_send_at: Instant,
     opts: DecodeOptions,
 }
 
@@ -379,27 +380,41 @@ pub(crate) async fn run_soak_publisher(
         next_pid: 1,
         in_flight: 0,
         seq: spec.pub_idx as u64,
-        interval_ns: 1_000_000_000u64.checked_div(spec.rate_per_pub).unwrap_or(0),
-        next_send_at: Instant::now(),
         opts: DecodeOptions {
             protocol_version: spec.version,
             max_packet_size: 1024 * 1024,
         },
     };
 
+    // Idle publishers still service the socket and maintain the requested session count.
+    let interval_ns = 1_000_000_000u64
+        .checked_div(spec.rate_per_pub.unwrap_or(0))
+        .unwrap_or(0);
+    let mut next_send_at = Instant::now();
+    let mut ping = tokio::time::interval(PING_INTERVAL);
+    ping.tick().await;
+    consume_pub_acks(&mut rt, &state)?;
     while !*stop.borrow() {
-        if rt.interval_ns > 0
-            && !pace_or_stop(&mut rt.next_send_at, rt.interval_ns, &mut stop).await
-        {
-            break;
-        }
-        if !ensure_inflight_headroom(&mut rt, &mut stop, &state).await? {
-            break;
-        }
-        publish_one_soak_frame(&spec, &mut rt, &state).await?;
-        drain_pub_acks_nonblocking(&mut rt, &state)?;
-        if rt.interval_ns == 0 {
-            tokio::task::yield_now().await;
+        tokio::select! {
+            biased;
+            _ = stop.changed() => break,
+            _ = ping.tick() => {
+                send_pingreq(&mut rt.stream, spec.version, &mut rt.wbuf).await.inspect_err(|_| {
+                    state.failed_writes.fetch_add(1, Ordering::Relaxed);
+                })?;
+            }
+            read = rt.stream.read_buf(&mut rt.rbuf) => {
+                check_read(read?)?;
+                consume_pub_acks(&mut rt, &state)?;
+            }
+            () = pace_next_send(next_send_at), if spec.rate_per_pub.is_some() && rt.in_flight < MAX_INFLIGHT_QOS1 => {
+                publish_one_soak_frame(&spec, &mut rt, &state).await?;
+                if interval_ns == 0 {
+                    tokio::task::yield_now().await;
+                } else {
+                    next_send_at = (next_send_at + Duration::from_nanos(interval_ns)).max(Instant::now());
+                }
+            }
         }
     }
 
@@ -419,54 +434,6 @@ async fn connect_with_permit(
         .await
         .map_err(|_| io::Error::other("ramp semaphore closed"))?;
     mqtt_connect(host, version, cid, KEEP_ALIVE_SECS).await
-}
-
-async fn pace_or_stop(
-    next_send_at: &mut Instant,
-    interval_ns: u64,
-    stop: &mut watch::Receiver<bool>,
-) -> bool {
-    let now = Instant::now();
-    if *next_send_at > now {
-        tokio::select! {
-            biased;
-            _ = stop.changed() => {
-                if *stop.borrow() {
-                    return false;
-                }
-            }
-            () = tokio::time::sleep(*next_send_at - now) => {}
-        }
-    }
-    if *stop.borrow() {
-        return false;
-    }
-    *next_send_at = (*next_send_at + Duration::from_nanos(interval_ns)).max(Instant::now());
-    true
-}
-
-async fn ensure_inflight_headroom(
-    rt: &mut SoakPubRuntime,
-    stop: &mut watch::Receiver<bool>,
-    state: &SoakSharedState,
-) -> io::Result<bool> {
-    while rt.in_flight >= MAX_INFLIGHT_QOS1 {
-        tokio::select! {
-            biased;
-            _ = stop.changed() => {
-                if *stop.borrow() {
-                    return Ok(false);
-                }
-            }
-            res = rt.stream.read_buf(&mut rt.rbuf) => {
-                if res? == 0 {
-                    return Ok(false);
-                }
-                consume_pub_acks(rt, state)?;
-            }
-        }
-    }
-    Ok(true)
 }
 
 async fn publish_one_soak_frame(
@@ -489,7 +456,6 @@ async fn publish_one_soak_frame(
     let (qos, packet_id) = if use_qos1 {
         let pid = rt.next_pid;
         rt.next_pid = if pid == u16::MAX { 1 } else { pid + 1 };
-        rt.in_flight += 1;
         (QoS::AtLeastOnce, Some(pid))
     } else {
         (QoS::AtMostOnce, None)
@@ -510,7 +476,10 @@ async fn publish_one_soak_frame(
         spec.version,
         &mut rt.wbuf,
     );
-    rt.stream.write_all(&rt.wbuf).await?;
+    write_counted(&mut rt.stream, &rt.wbuf, &state.failed_writes).await?;
+    if use_qos1 {
+        rt.in_flight += 1;
+    }
     rt.wbuf.clear();
     if measuring {
         state.sent_msgs.fetch_add(1, Ordering::Relaxed);
@@ -532,27 +501,25 @@ fn choose_publish_topic(spec: &SoakPubSpec, seq: u64) -> String {
     }
 }
 
-fn drain_pub_acks_nonblocking(rt: &mut SoakPubRuntime, state: &SoakSharedState) -> io::Result<()> {
-    loop {
-        match rt.stream.try_read_buf(&mut rt.rbuf) {
-            Ok(0) => break,
-            Ok(_) => consume_pub_acks(rt, state)?,
-            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
-}
-
 fn consume_pub_acks(rt: &mut SoakPubRuntime, state: &SoakSharedState) -> io::Result<()> {
     while let Some(pkt) = decode_packet(&mut rt.rbuf, rt.opts)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?
     {
-        if matches!(pkt, Packet::PubAck(_) | Packet::PubComp(_)) {
-            rt.in_flight = rt.in_flight.saturating_sub(1);
-            if state.measuring.load(Ordering::Relaxed) {
-                state.acked_msgs.fetch_add(1, Ordering::Relaxed);
+        let reason = match pkt {
+            Packet::PubAck(ack) => ack.reason_code,
+            Packet::Disconnect(_) => {
+                return Err(io::Error::other("broker disconnected soak publisher"))
             }
+            _ => continue,
+        };
+        rt.in_flight = rt.in_flight.saturating_sub(1);
+        if state.measuring.load(Ordering::Relaxed) {
+            let counter = if reason.as_u8() >= 0x80 {
+                &state.rejected_acks
+            } else {
+                &state.acked_msgs
+            };
+            counter.fetch_add(1, Ordering::Relaxed);
         }
     }
     Ok(())

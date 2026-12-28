@@ -57,6 +57,8 @@ pub(crate) struct LeakSummary {
     pub rss_growth_pct: f64,
     pub rss_slope_mb_per_min: f64,
     pub leak_detected: bool,
+    pub leak_verdict: &'static str,
+    pub valid_rss_samples: usize,
 }
 
 /// Parse Linux `/proc/<pid>/status` content and return `VmRSS` in MiB.
@@ -281,16 +283,7 @@ pub(crate) fn evaluate_leak(samples: &[SoakIntervalSample], threshold_pct: f64) 
         .map(|s| (s.elapsed_secs as f64, s.rss_mb))
         .collect();
 
-    let Some(&(_, first_mb)) = valid.first() else {
-        return LeakSummary {
-            rss_start_mb: 0.0,
-            rss_end_mb: 0.0,
-            rss_peak_mb: 0.0,
-            rss_growth_pct: 0.0,
-            rss_slope_mb_per_min: 0.0,
-            leak_detected: false,
-        };
-    };
+    let first_mb = valid.first().map_or(0.0, |p| p.1);
     let last_mb = valid.last().map_or(first_mb, |p| p.1);
     let peak_mb = valid.iter().map(|p| p.1).fold(0.0_f64, f64::max);
 
@@ -302,6 +295,8 @@ pub(crate) fn evaluate_leak(samples: &[SoakIntervalSample], threshold_pct: f64) 
             rss_growth_pct: 0.0,
             rss_slope_mb_per_min: 0.0,
             leak_detected: false,
+            leak_verdict: "inconclusive",
+            valid_rss_samples: valid.len(),
         };
     }
 
@@ -326,6 +321,12 @@ pub(crate) fn evaluate_leak(samples: &[SoakIntervalSample], threshold_pct: f64) 
         rss_growth_pct: round3(growth_pct),
         rss_slope_mb_per_min: round3(slope_per_min),
         leak_detected,
+        leak_verdict: if leak_detected {
+            "leak_detected"
+        } else {
+            "pass"
+        },
+        valid_rss_samples: valid.len(),
     }
 }
 

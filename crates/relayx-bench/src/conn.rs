@@ -3,14 +3,15 @@
 use crate::client::{encode_clean_disconnect, mqtt_connect, parse_host_list};
 use bytes::BytesMut;
 use hdrhistogram::Histogram;
-use parking_lot::Mutex;
 use relayx_proto::ProtocolVersion;
 use serde::Serialize;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::io;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::AsyncWriteExt;
-use tokio::sync::Semaphore;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::{watch, Semaphore};
+use tokio::task::JoinSet;
 
 pub(crate) struct ConnBenchConfig {
     pub host: String,
@@ -39,71 +40,54 @@ struct ConnReport {
 }
 
 pub(crate) async fn run_conn_bench(cfg: ConnBenchConfig) -> Result<(), Box<dyn std::error::Error>> {
-    let sem = Arc::new(Semaphore::new(cfg.concurrency.max(1)));
-    let connected = Arc::new(AtomicU64::new(0));
-    let failed = Arc::new(AtomicU64::new(0));
-    let hist = Arc::new(Mutex::new(Histogram::<u64>::new(3)?));
-    let streams = Arc::new(Mutex::new(Vec::with_capacity(cfg.clients)));
     let hosts = parse_host_list(&cfg.host);
-
+    if hosts.is_empty() {
+        return Err("at least one broker host is required".into());
+    }
+    let sem = Arc::new(Semaphore::new(cfg.concurrency.max(1)));
+    let mut h = Histogram::<u64>::new(3)?;
+    let mut pending = JoinSet::new();
+    let mut held = JoinSet::new();
+    let (stop, _) = watch::channel(false);
     let start = Instant::now();
-    let mut handles = Vec::with_capacity(cfg.clients);
     for i in 0..cfg.clients {
         let sem = Arc::clone(&sem);
         let host = hosts[i % hosts.len()].clone();
         let cid = format!("{}-{i}", cfg.prefix);
-        let connected = Arc::clone(&connected);
-        let failed = Arc::clone(&failed);
-        let hist = Arc::clone(&hist);
-        let streams = Arc::clone(&streams);
         let version = cfg.version;
-
-        handles.push(tokio::spawn(async move {
-            let Ok(_permit) = sem.acquire().await else {
-                return;
-            };
+        pending.spawn(async move {
+            let _permit = sem.acquire().await.map_err(io::Error::other)?;
             let t0 = Instant::now();
-            match mqtt_connect(&host, version, &cid, 120).await {
-                Ok((stream, _)) => {
-                    let us = t0.elapsed().as_micros() as u64;
-                    connected.fetch_add(1, Ordering::Relaxed);
-                    let _ = hist.lock().record(us.max(1));
-                    streams.lock().push(stream);
-                }
-                Err(_) => {
-                    failed.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        }));
+            let (stream, _) = mqtt_connect(&host, version, &cid, 120).await?;
+            Ok::<_, io::Error>((stream, t0.elapsed().as_micros() as u64))
+        });
     }
 
-    for h in handles {
-        let _ = h.await;
+    let mut conn_ok = 0;
+    while let Some(result) = pending.join_next().await {
+        if let Ok((stream, us)) = result? {
+            conn_ok += 1;
+            h.record(us.max(1))?;
+            // Keep early connections alive even during a slow ramp-up.
+            held.spawn(hold_connection(stream, cfg.version, stop.subscribe()));
+        }
     }
-
     let elapsed = start.elapsed().as_secs_f64();
     if cfg.hold_secs > 0 {
         tokio::time::sleep(Duration::from_secs(cfg.hold_secs)).await;
     }
-
-    let mut held = std::mem::take(&mut *streams.lock());
-    let mut disc_buf = BytesMut::with_capacity(4);
-    encode_clean_disconnect(cfg.version, &mut disc_buf);
-    let disc_bytes = disc_buf.freeze();
-    for s in &mut held {
-        let _ = s.write_all(&disc_bytes).await;
+    stop.send_replace(true);
+    while let Some(result) = held.join_next().await {
+        result??;
     }
-    drop(held);
 
-    let conn_ok = connected.load(Ordering::Relaxed);
-    let h = hist.lock();
     let report = ConnReport {
         scenario: "conn",
         host: cfg.host,
         proto: cfg.version as u8,
         clients_target: cfg.clients,
         clients_connected: conn_ok,
-        clients_failed: failed.load(Ordering::Relaxed),
+        clients_failed: cfg.clients as u64 - conn_ok,
         elapsed_secs: elapsed,
         cps: (conn_ok as f64) / elapsed.max(1e-6),
         connect_p50_us: h.value_at_quantile(0.50),
@@ -130,5 +114,30 @@ pub(crate) async fn run_conn_bench(cfg: ConnBenchConfig) -> Result<(), Box<dyn s
             report.connect_max_us
         );
     }
+    Ok(())
+}
+
+async fn hold_connection(
+    mut stream: TcpStream,
+    version: ProtocolVersion,
+    mut stop: watch::Receiver<bool>,
+) -> io::Result<()> {
+    let mut buf = BytesMut::new();
+    let mut incoming = [0u8; 256];
+    let mut ping = tokio::time::interval(Duration::from_secs(60));
+    ping.tick().await;
+    loop {
+        tokio::select! {
+            _ = stop.changed() => break,
+            _ = ping.tick() => {
+                buf.clear();
+                relayx_proto::encode_packet(&relayx_proto::Packet::PingReq, version, &mut buf);
+                tokio::time::timeout(Duration::from_secs(5), stream.write_all(&buf)).await??;
+            }
+            read = stream.read(&mut incoming) => crate::client::check_read(read?)?,
+        }
+    }
+    encode_clean_disconnect(version, &mut buf);
+    let _ = tokio::time::timeout(Duration::from_secs(1), stream.write_all(&buf)).await;
     Ok(())
 }

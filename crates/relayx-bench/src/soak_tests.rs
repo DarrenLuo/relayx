@@ -187,6 +187,19 @@ fn test_decode_chunked_body_rejects_overflow_and_malformed_chunks() {
 fn test_evaluate_leak_stable_growing_spike_and_empty() {
     let empty = evaluate_leak(&[], 15.0);
     assert!(!empty.leak_detected);
+    assert_eq!(empty.leak_verdict, "inconclusive");
+    assert_eq!(empty.valid_rss_samples, 0);
+    let single = evaluate_leak(
+        &[
+            sample_row(0, 0.0),
+            sample_row(1, f64::NAN),
+            sample_row(2, 100.0),
+        ],
+        15.0,
+    );
+    assert!(!single.leak_detected);
+    assert_eq!(single.leak_verdict, "inconclusive");
+    assert_eq!(single.valid_rss_samples, 1);
     assert_eq!(empty.rss_growth_pct, 0.0);
 
     let stable = evaluate_leak(
@@ -199,6 +212,8 @@ fn test_evaluate_leak_stable_growing_spike_and_empty() {
         15.0,
     );
     assert!(!stable.leak_detected);
+    assert_eq!(stable.leak_verdict, "pass");
+    assert_eq!(stable.valid_rss_samples, 4);
     assert_eq!(stable.rss_start_mb, 100.0);
     assert_eq!(stable.rss_end_mb, 103.0);
     assert_eq!(stable.rss_growth_pct, 3.0);
@@ -213,6 +228,7 @@ fn test_evaluate_leak_stable_growing_spike_and_empty() {
         15.0,
     );
     assert!(leaking.leak_detected);
+    assert_eq!(leaking.leak_verdict, "leak_detected");
     assert_eq!(leaking.rss_growth_pct, 40.0);
     assert!(leaking.rss_slope_mb_per_min > 0.0);
 
@@ -348,6 +364,11 @@ async fn test_soak_end_to_end_live_mqtt5_mock_broker_stable() {
         "dropped_msgs",
         "p99_us",
         "leak_detected",
+        "leak_verdict",
+        "valid_rss_samples",
+        "failed_writes",
+        "rejected_acks",
+        "worker_errors",
     ] {
         assert!(json_val.get(key).is_some(), "missing verdict key: {key}");
     }
@@ -397,4 +418,120 @@ async fn test_soak_end_to_end_detects_simulated_rss_leak() {
     assert!(verdict.leak_detected);
     assert!(verdict.rss_end_mb > verdict.rss_start_mb);
     assert!(verdict.rss_growth_pct > 15.0);
+}
+
+fn pubsub_config(host: &str) -> crate::pubsub::PubsubBenchConfig {
+    crate::pubsub::PubsubBenchConfig {
+        pub_hosts_raw: host.into(),
+        sub_hosts_raw: host.into(),
+        version: ProtocolVersion::V5,
+        mode: crate::pubsub::TopologyMode::Pair,
+        publishers: 1,
+        subscribers: 1,
+        qos: relayx_proto::QoS::AtLeastOnce,
+        payload_size: 16,
+        warmup_secs: 0,
+        duration_secs: 10,
+        inflight_max: 4,
+        batch_size: 1,
+        rate_per_pub: 20,
+        topic_prefix: "test".into(),
+        json_out: true,
+    }
+}
+
+#[test]
+fn rejects_invalid_pubsub_options() {
+    for flag in [
+        "--publishers",
+        "--subscribers",
+        "--duration-secs",
+        "--protocol",
+        "--proto",
+    ] {
+        assert!(
+            Cli::try_parse_from(["bench", "pubsub", flag, "0"]).is_err(),
+            "{flag}"
+        );
+    }
+    assert!(Cli::try_parse_from(["bench", "pubsub", "--protocol", "5"]).is_ok());
+}
+
+#[tokio::test]
+async fn rejects_empty_broker_lists() {
+    use crate::conn::{run_conn_bench, ConnBenchConfig};
+    let cfg = ConnBenchConfig {
+        host: " , ".into(),
+        version: ProtocolVersion::V5,
+        clients: 1,
+        concurrency: 1,
+        hold_secs: 0,
+        prefix: "test".into(),
+        json_out: true,
+    };
+    assert!(run_conn_bench(cfg).await.is_err());
+    for (publish, subscribe) in [(",", "localhost:1883"), ("localhost:1883", " , ")] {
+        let mut cfg = pubsub_config(publish);
+        cfg.sub_hosts_raw = subscribe.into();
+        let err = crate::pubsub::run_pubsub_bench(cfg).await.unwrap_err();
+        assert!(err.to_string().contains("host"));
+    }
+}
+
+#[tokio::test]
+async fn pubsub_setup_eof_aborts_other_workers() -> Result<(), Box<dyn std::error::Error>> {
+    let (working, _stop) = spawn_mock_mqtt5_broker().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let mut cfg = pubsub_config(&working.to_string());
+    cfg.publishers = 2;
+    cfg.pub_hosts_raw = format!("{working},{}", listener.local_addr()?);
+    let bad = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await?;
+        socket.read_u8().await
+    });
+    let result =
+        tokio::time::timeout(Duration::from_secs(2), crate::pubsub::run_pubsub_bench(cfg)).await?;
+    assert!(result.is_err());
+    bad.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn empty_or_rejected_suback_is_permission_denied() -> std::io::Result<()> {
+    use crate::client::mqtt_subscribe;
+    for codes in [vec![], vec![0x80], vec![0x01, 0x87]] {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let mut client = tokio::net::TcpStream::connect(listener.local_addr()?).await?;
+        let (mut broker, _) = listener.accept().await?;
+        let mut ack = vec![0x90, 3 + codes.len() as u8, 0, 1, 0];
+        ack.extend(codes);
+        broker.write_all(&ack).await?;
+        let result = mqtt_subscribe(
+            &mut client,
+            &mut bytes::BytesMut::new(),
+            ProtocolVersion::V5,
+            "test",
+            relayx_proto::QoS::AtLeastOnce,
+        )
+        .await;
+        assert_eq!(
+            result.unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn aggregate_soak_publisher_budget_is_exact() {
+    use crate::soak::publisher_rate;
+    for rate in [1, 449, 450, 451, 2000] {
+        let active: Vec<_> = (0..450)
+            .filter_map(|i| publisher_rate(rate, 450, i))
+            .collect();
+        assert_eq!(active.len(), rate.min(450) as usize);
+        assert_eq!(active.iter().sum::<u64>(), rate);
+        assert!(!active.contains(&0));
+    }
+    assert!((0..450).all(|i| publisher_rate(0, 450, i) == Some(0)));
 }

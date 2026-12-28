@@ -1,6 +1,9 @@
 //! Pub/Sub throughput and microsecond E2E latency benchmark coordinator and publisher loop.
 
-use crate::client::{encode_clean_disconnect, mqtt_connect, parse_host_list};
+use crate::client::{
+    check_read, encode_clean_disconnect, mqtt_connect, mqtt_subscribe, pace_next_send,
+    parse_host_list, write_counted,
+};
 use crate::pubsub_sub::{emit_report, spawn_subscribers};
 use bytes::BytesMut;
 use clap::ValueEnum;
@@ -17,8 +20,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{watch, Barrier};
-use tokio::task::JoinHandle;
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinSet;
+use tokio::time::timeout;
 
 pub(crate) const MAGIC_TAG: u64 = 0x5245_4D51_5854_5321; // "REMQXTS!"
 
@@ -55,61 +59,156 @@ pub(crate) struct SharedState {
     pub measuring: AtomicBool,
     pub published: AtomicU64,
     pub acked: AtomicU64,
+    pub rejected_acks: AtomicU64,
+    pub failed_writes: AtomicU64,
+    pub worker_errors: AtomicU64,
     pub received: AtomicU64,
     pub global_hist: Mutex<Histogram<u64>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunSignal {
+    Wait,
+    Go,
+    Abort,
+    Stop,
+}
+
+#[derive(Clone)]
+pub(crate) struct Setup {
+    ready: mpsc::Sender<Result<(), String>>,
+    signal: watch::Receiver<RunSignal>,
+}
+
+impl Setup {
+    pub(crate) async fn connect(
+        mut self,
+        host: &str,
+        cid: &str,
+        version: ProtocolVersion,
+        subscription: Option<(&str, QoS)>,
+    ) -> io::Result<(TcpStream, BytesMut, watch::Receiver<RunSignal>)> {
+        let result: io::Result<_> = async {
+            let (mut stream, mut buf) = mqtt_connect(host, version, cid, 120).await?;
+            if let Some((filter, qos)) = subscription {
+                mqtt_subscribe(&mut stream, &mut buf, version, filter, qos).await?;
+            }
+            Ok((stream, buf))
+        }
+        .await;
+        let status = result
+            .as_ref()
+            .map(|_| ())
+            .map_err(|e| format!("{cid} at {host}: {e}"));
+        let _ = self.ready.send(status).await;
+        // A worker lost during setup must close its channel, even while peers wait.
+        drop(self.ready);
+        let (stream, buf) = result?;
+        if self.signal.changed().await.is_err() || *self.signal.borrow() != RunSignal::Go {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "setup aborted"));
+        }
+        Ok((stream, buf, self.signal))
+    }
+}
+
+impl SharedState {
+    fn new() -> io::Result<Self> {
+        Ok(Self {
+            origin: Instant::now(),
+            measuring: AtomicBool::new(false),
+            published: AtomicU64::new(0),
+            acked: AtomicU64::new(0),
+            rejected_acks: AtomicU64::new(0),
+            failed_writes: AtomicU64::new(0),
+            worker_errors: AtomicU64::new(0),
+            received: AtomicU64::new(0),
+            global_hist: Mutex::new(Histogram::<u64>::new(3).map_err(io::Error::other)?),
+        })
+    }
+
+    fn record_worker(&self, result: Result<io::Result<()>, tokio::task::JoinError>) {
+        if let Err(err) = result.map_err(io::Error::other).and_then(|r| r) {
+            self.worker_errors.fetch_add(1, Ordering::Relaxed);
+            eprintln!("pubsub worker failed: {err}");
+        }
+    }
 }
 
 pub(crate) async fn run_pubsub_bench(
     cfg: PubsubBenchConfig,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let state = Arc::new(SharedState {
-        origin: Instant::now(),
-        measuring: AtomicBool::new(false),
-        published: AtomicU64::new(0),
-        acked: AtomicU64::new(0),
-        received: AtomicU64::new(0),
-        global_hist: Mutex::new(Histogram::<u64>::new(3)?),
-    });
-    let (stop_pub_tx, stop_pub_rx) = watch::channel(false);
-    let (stop_sub_tx, stop_sub_rx) = watch::channel(false);
-
-    let sub_barrier = Arc::new(Barrier::new(cfg.subscribers + 1));
     let sub_hosts = parse_host_list(&cfg.sub_hosts_raw);
-    let sub_handles = spawn_subscribers(&cfg, &sub_hosts, &state, &sub_barrier, &stop_sub_rx);
-    sub_barrier.wait().await;
-
-    let pub_barrier = Arc::new(Barrier::new(cfg.publishers + 1));
     let pub_hosts = parse_host_list(&cfg.pub_hosts_raw);
-    let pub_handles = spawn_publishers(&cfg, &pub_hosts, &state, &pub_barrier, &stop_pub_rx);
-    pub_barrier.wait().await;
-
-    if cfg.warmup_secs > 0 {
-        tokio::time::sleep(Duration::from_secs(cfg.warmup_secs)).await;
+    if sub_hosts.is_empty() || pub_hosts.is_empty() {
+        return Err("at least one publisher and subscriber host is required".into());
     }
+    if cfg.publishers == 0 || cfg.subscribers == 0 || cfg.duration_secs == 0 {
+        return Err("publishers, subscribers and duration must be positive".into());
+    }
+    let state = Arc::new(SharedState::new()?);
+    let count = cfg.publishers + cfg.subscribers;
+    let (ready, mut results) = mpsc::channel(count);
+    let (signal, receiver) = watch::channel(RunSignal::Wait);
+    let setup = Setup {
+        ready,
+        signal: receiver,
+    };
+    let mut tasks = JoinSet::new();
+    spawn_subscribers(&cfg, &sub_hosts, &state, &setup, &mut tasks);
+    spawn_publishers(&cfg, &pub_hosts, &state, &setup, &mut tasks);
+    drop(setup);
 
-    let measure_start = Instant::now();
-    state.measuring.store(true, Ordering::Release);
-    tokio::time::sleep(Duration::from_secs(cfg.duration_secs)).await;
-    let measure_elapsed = measure_start.elapsed().as_secs_f64();
-    state.measuring.store(false, Ordering::Release);
-
-    let _ = stop_pub_tx.send(true);
-    join_workers("pub", pub_handles).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let _ = stop_sub_tx.send(true);
-    join_workers("sub", sub_handles).await;
-
-    emit_report(&cfg, &state, measure_elapsed)
-}
-
-async fn join_workers(label: &str, handles: Vec<JoinHandle<io::Result<()>>>) {
-    for (idx, h) in handles.into_iter().enumerate() {
-        match h.await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => eprintln!("{label}[{idx}] error: {e}"),
-            Err(e) => eprintln!("{label}[{idx}] panic: {e}"),
+    let ready = timeout(Duration::from_secs(25), async {
+        for _ in 0..count {
+            results.recv().await.ok_or("worker exited during setup")??;
         }
+        Ok::<(), String>(())
+    })
+    .await
+    .unwrap_or_else(|_| Err("pubsub setup deadline expired".into()));
+    if let Err(err) = ready {
+        signal.send_replace(RunSignal::Abort);
+        tasks.shutdown().await;
+        return Err(err.into());
     }
+
+    let mut start = None;
+    tokio::select! {
+        () = async {
+            if cfg.warmup_secs > 0 {
+                signal.send_replace(RunSignal::Go);
+                tokio::time::sleep(Duration::from_secs(cfg.warmup_secs)).await;
+            }
+            start = Some(Instant::now());
+            state.measuring.store(true, Ordering::Release);
+            if cfg.warmup_secs == 0 {
+                signal.send_replace(RunSignal::Go);
+            }
+            tokio::time::sleep(Duration::from_secs(cfg.duration_secs)).await;
+        } => {}
+        Some(result) = tasks.join_next() => state.record_worker(result),
+    }
+    state.measuring.store(false, Ordering::Release);
+    let elapsed = start.map_or(0.0, |t| t.elapsed().as_secs_f64());
+    signal.send_replace(RunSignal::Stop);
+    if timeout(Duration::from_secs(5), async {
+        while let Some(result) = tasks.join_next().await {
+            state.record_worker(result);
+        }
+    })
+    .await
+    .is_err()
+    {
+        state
+            .worker_errors
+            .fetch_add(tasks.len() as u64, Ordering::Relaxed);
+        tasks.shutdown().await;
+    }
+    emit_report(&cfg, &state, elapsed)?;
+    if state.worker_errors.load(Ordering::Relaxed) > 0 {
+        return Err("pubsub run incomplete due to worker errors".into());
+    }
+    Ok(())
 }
 
 struct PublisherSpec {
@@ -128,10 +227,9 @@ fn spawn_publishers(
     cfg: &PubsubBenchConfig,
     hosts: &[String],
     state: &Arc<SharedState>,
-    barrier: &Arc<Barrier>,
-    stop_rx: &watch::Receiver<bool>,
-) -> Vec<JoinHandle<io::Result<()>>> {
-    let mut handles = Vec::with_capacity(cfg.publishers);
+    setup: &Setup,
+    tasks: &mut JoinSet<io::Result<()>>,
+) {
     for i in 0..cfg.publishers {
         let spec = PublisherSpec {
             host: hosts[i % hosts.len()].clone(),
@@ -144,14 +242,8 @@ fn spawn_publishers(
             batch_size: cfg.batch_size,
             rate_per_pub: cfg.rate_per_pub,
         };
-        let state = Arc::clone(state);
-        let barrier = Arc::clone(barrier);
-        let stop = stop_rx.clone();
-        handles.push(tokio::spawn(async move {
-            run_publisher_task(spec, barrier, stop, state).await
-        }));
+        tasks.spawn(run_publisher_task(spec, setup.clone(), Arc::clone(state)));
     }
-    handles
 }
 
 fn publisher_topic(mode: TopologyMode, prefix: &str, idx: usize, subscribers: usize) -> String {
@@ -181,13 +273,13 @@ struct PubLoopCtx {
 
 async fn run_publisher_task(
     spec: PublisherSpec,
-    barrier: Arc<Barrier>,
-    mut stop: watch::Receiver<bool>,
+    setup: Setup,
     state: Arc<SharedState>,
 ) -> io::Result<()> {
-    let (stream, mut rbuf) = mqtt_connect(&spec.host, spec.version, &spec.cid, 120).await?;
+    let (stream, mut rbuf, mut stop) = setup
+        .connect(&spec.host, &spec.cid, spec.version, None)
+        .await?;
     rbuf.reserve(16 * 1024);
-    barrier.wait().await;
 
     let mut payload = vec![0x61u8; spec.payload_size];
     payload[0..8].copy_from_slice(&MAGIC_TAG.to_le_bytes());
@@ -203,7 +295,7 @@ async fn run_publisher_task(
     };
 
     if spec.qos == QoS::AtMostOnce {
-        run_qos0_loop(&spec, &mut ctx, &stop, &state).await?;
+        run_qos0_loop(&spec, &mut ctx, &mut stop, &state).await?;
     } else {
         run_qos12_loop(&spec, &mut ctx, &mut stop, &state).await?;
     }
@@ -216,14 +308,17 @@ async fn run_publisher_task(
 async fn run_qos0_loop(
     spec: &PublisherSpec,
     ctx: &mut PubLoopCtx,
-    stop: &watch::Receiver<bool>,
+    stop: &mut watch::Receiver<RunSignal>,
     state: &SharedState,
 ) -> io::Result<()> {
-    while !*stop.borrow() {
+    while *stop.borrow() == RunSignal::Go {
         let count = if ctx.interval_ns > 0 {
-            if !pace_next_send(&mut ctx.next_send_at, ctx.interval_ns, stop).await {
-                break;
+            tokio::select! {
+                biased;
+                _ = stop.changed() => break,
+                () = pace_next_send(ctx.next_send_at) => {}
             }
+            ctx.next_send_at += Duration::from_nanos(ctx.interval_ns);
             1
         } else {
             spec.batch_size
@@ -244,7 +339,7 @@ async fn run_qos0_loop(
                 &mut ctx.wbuf,
             );
         }
-        ctx.stream.write_all(&ctx.wbuf).await?;
+        write_counted(&mut ctx.stream, &ctx.wbuf, &state.failed_writes).await?;
         ctx.wbuf.clear();
         if state.measuring.load(Ordering::Relaxed) {
             state.published.fetch_add(count as u64, Ordering::Relaxed);
@@ -259,7 +354,7 @@ async fn run_qos0_loop(
 async fn run_qos12_loop(
     spec: &PublisherSpec,
     ctx: &mut PubLoopCtx,
-    stop: &mut watch::Receiver<bool>,
+    stop: &mut watch::Receiver<RunSignal>,
     state: &SharedState,
 ) -> io::Result<()> {
     let opts = DecodeOptions {
@@ -267,27 +362,19 @@ async fn run_qos12_loop(
         max_packet_size: 1024 * 1024,
     };
 
-    while !*stop.borrow() {
-        if ctx.interval_ns > 0
-            && !pace_next_send(&mut ctx.next_send_at, ctx.interval_ns, stop).await
-        {
-            break;
-        }
+    while *stop.borrow() == RunSignal::Go {
         let avail = spec.inflight_max.saturating_sub(ctx.in_flight);
-        let send_quota = if ctx.interval_ns > 0 {
-            1.min(avail)
-        } else {
-            avail
-        };
-        if send_quota > 0 {
-            send_qos12_batch(spec, ctx, send_quota, state).await?;
-        }
-        if ctx.in_flight >= spec.inflight_max || ctx.interval_ns > 0 {
-            if !read_or_stop(&mut ctx.stream, &mut ctx.rbuf, stop).await? {
-                break;
+        // A pending ACK must not block the next scheduled publish until the window is full.
+        tokio::select! {
+            biased;
+            _ = stop.changed() => break,
+            read = ctx.stream.read_buf(&mut ctx.rbuf) => check_read(read?)?,
+            () = pace_next_send(ctx.next_send_at), if avail > 0 => {
+                let quota = if ctx.interval_ns == 0 { avail } else { 1 };
+                send_qos12_batch(spec, ctx, quota, state).await?;
+                ctx.next_send_at += Duration::from_nanos(ctx.interval_ns);
+                continue;
             }
-        } else {
-            drain_nonblocking_reads(&ctx.stream, &mut ctx.rbuf)?;
         }
         process_publisher_acks(
             &mut ctx.rbuf,
@@ -298,7 +385,7 @@ async fn run_qos12_loop(
             state,
         )?;
         if !ctx.wbuf.is_empty() {
-            ctx.stream.write_all(&ctx.wbuf).await?;
+            write_counted(&mut ctx.stream, &ctx.wbuf, &state.failed_writes).await?;
             ctx.wbuf.clear();
         }
     }
@@ -328,15 +415,15 @@ async fn send_qos12_batch(
             spec.version,
             &mut ctx.wbuf,
         );
-        ctx.in_flight += 1;
     }
+    write_counted(&mut ctx.stream, &ctx.wbuf, &state.failed_writes).await?;
+    ctx.wbuf.clear();
+    ctx.in_flight += send_quota;
     if state.measuring.load(Ordering::Relaxed) {
         state
             .published
             .fetch_add(send_quota as u64, Ordering::Relaxed);
     }
-    ctx.stream.write_all(&ctx.wbuf).await?;
-    ctx.wbuf.clear();
     Ok(())
 }
 
@@ -351,13 +438,10 @@ fn process_publisher_acks(
     while let Some(pkt) = decode_packet(rbuf, opts)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?
     {
-        match pkt {
-            Packet::PubAck(_) | Packet::PubComp(_) => {
-                *in_flight = in_flight.saturating_sub(1);
-                if state.measuring.load(Ordering::Relaxed) {
-                    state.acked.fetch_add(1, Ordering::Relaxed);
-                }
-            }
+        let reason = match pkt {
+            Packet::PubAck(ack) => ack.reason_code,
+            Packet::PubComp(comp) => comp.reason_code,
+            Packet::PubRec(rec) if rec.reason_code.as_u8() >= 0x80 => rec.reason_code,
             Packet::PubRec(rec) => {
                 encode_packet(
                     &Packet::PubRel(PubRelPacket {
@@ -368,57 +452,197 @@ fn process_publisher_acks(
                     version,
                     wbuf,
                 );
+                continue;
             }
-            _ => {}
+            Packet::Disconnect(_) => return Err(io::Error::other("broker disconnected publisher")),
+            _ => continue,
+        };
+        *in_flight = in_flight.saturating_sub(1);
+        if state.measuring.load(Ordering::Relaxed) {
+            let counter = if reason.as_u8() >= 0x80 {
+                &state.rejected_acks
+            } else {
+                &state.acked
+            };
+            counter.fetch_add(1, Ordering::Relaxed);
         }
     }
     Ok(())
 }
 
-async fn pace_next_send(
-    next_send_at: &mut Instant,
-    interval_ns: u64,
-    stop: &watch::Receiver<bool>,
-) -> bool {
-    let now = Instant::now();
-    if *next_send_at > now {
-        tokio::time::sleep(*next_send_at - now).await;
-    }
-    if *stop.borrow() {
-        return false;
-    }
-    *next_send_at += Duration::from_nanos(interval_ns);
-    true
-}
-
-pub(crate) async fn read_or_stop(
-    stream: &mut TcpStream,
-    rbuf: &mut BytesMut,
-    stop: &mut watch::Receiver<bool>,
-) -> io::Result<bool> {
-    tokio::select! {
-        biased;
-        res = stream.read_buf(rbuf) => match res {
-            Ok(0) => Ok(false),
-            Ok(_) => Ok(true),
-            Err(e) => Err(e),
-        },
-        _ = stop.changed() => Ok(!*stop.borrow()),
-    }
-}
-
-fn drain_nonblocking_reads(stream: &TcpStream, rbuf: &mut BytesMut) -> io::Result<()> {
-    loop {
-        match stream.try_read_buf(rbuf) {
-            Ok(0) => return Ok(()),
-            Ok(_) => {}
-            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
-            Err(e) => return Err(e),
-        }
-    }
-}
-
 fn stamp_payload(payload: &mut [u8], origin: Instant) {
     let ts = origin.elapsed().as_micros() as u64;
     payload[8..16].copy_from_slice(&ts.to_le_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    async fn next_packet(stream: &mut TcpStream, buf: &mut BytesMut) -> io::Result<Packet> {
+        let opts = DecodeOptions {
+            protocol_version: ProtocolVersion::V5,
+            max_packet_size: 4096,
+        };
+        loop {
+            if let Some(packet) = decode_packet(buf, opts).map_err(io::Error::other)? {
+                return Ok(packet);
+            }
+            check_read(stream.read_buf(buf).await?)?;
+        }
+    }
+
+    fn publisher(host: String, qos: QoS) -> PublisherSpec {
+        PublisherSpec {
+            host,
+            cid: "paced".into(),
+            topic: "bench/1".into(),
+            version: ProtocolVersion::V5,
+            qos,
+            payload_size: 16,
+            inflight_max: 3,
+            batch_size: 1,
+            rate_per_pub: 50,
+        }
+    }
+
+    async fn reject_after_full_window(qos: QoS, ack: u8) -> io::Result<()> {
+        let broker = TcpListener::bind("127.0.0.1:0").await?;
+        let spec = publisher(broker.local_addr()?.to_string(), qos);
+        let state = Arc::new(SharedState::new()?);
+        state.measuring.store(true, Ordering::Release);
+        let (ready, mut result) = mpsc::channel(1);
+        let (go, signal) = watch::channel(RunSignal::Wait);
+        let worker = tokio::spawn(run_publisher_task(
+            spec,
+            Setup { ready, signal },
+            state.clone(),
+        ));
+
+        let (mut stream, _) = broker.accept().await?;
+        let mut buf = BytesMut::new();
+        assert!(matches!(
+            next_packet(&mut stream, &mut buf).await?,
+            Packet::Connect(_)
+        ));
+        stream.write_all(&[0x20, 3, 0, 0, 0]).await?;
+        assert_eq!(result.recv().await, Some(Ok(())));
+        go.send_replace(RunSignal::Go);
+        // Withhold all ACKs until three paced messages arrive, then free exactly one slot.
+        for id in 1..=3 {
+            assert!(matches!(next_packet(&mut stream, &mut buf).await?,
+                Packet::Publish(p) if p.packet_id == Some(id)));
+        }
+        stream.write_all(&[ack, 4, 0, 1, 0x87, 0]).await?;
+        // Receiving PUBLISH next also rules out a PUBREL in response to negative PUBREC.
+        assert!(matches!(next_packet(&mut stream, &mut buf).await?,
+            Packet::Publish(p) if p.packet_id == Some(4)));
+        go.send_replace(RunSignal::Stop);
+        worker.await??;
+        assert_eq!(state.published.load(Ordering::Relaxed), 4);
+        assert_eq!(state.rejected_acks.load(Ordering::Relaxed), 1);
+        assert_eq!(state.acked.load(Ordering::Relaxed), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn paced_qos1_fills_window_and_counts_negative_puback() -> io::Result<()> {
+        timeout(
+            Duration::from_secs(2),
+            reject_after_full_window(QoS::AtLeastOnce, 0x40),
+        )
+        .await?
+    }
+
+    #[tokio::test]
+    async fn negative_pubrec_releases_slot_without_pubrel() -> io::Result<()> {
+        timeout(
+            Duration::from_secs(2),
+            reject_after_full_window(QoS::ExactlyOnce, 0x50),
+        )
+        .await?
+    }
+
+    #[tokio::test]
+    async fn soak_negative_puback_and_eof_between_ticks() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use crate::soak_worker::{run_soak_publisher, SoakPubSpec, SoakSharedState};
+        use tokio::sync::Semaphore;
+
+        let broker = TcpListener::bind("127.0.0.1:0").await?;
+        let spec = SoakPubSpec {
+            host: broker.local_addr()?.to_string(),
+            cid: "soak-pub".into(),
+            version: ProtocolVersion::V5,
+            topic_prefix: "soak".into(),
+            pub_idx: 0,
+            p2p_subs: 1,
+            wild_subs: 0,
+            qos1_pct: 100,
+            wildcard_pct: 0,
+            payload_size: 16,
+            rate_per_pub: Some(1),
+        };
+        let state = Arc::new(SoakSharedState::new()?);
+        state.measuring.store(true, Ordering::Release);
+        let (_stop, rx) = watch::channel(false);
+        let worker = tokio::spawn(run_soak_publisher(
+            spec,
+            Arc::new(Semaphore::new(1)),
+            rx,
+            state.clone(),
+        ));
+        timeout(Duration::from_secs(2), async {
+            let (mut stream, _) = broker.accept().await?;
+            let mut buf = BytesMut::new();
+            assert!(matches!(
+                next_packet(&mut stream, &mut buf).await?,
+                Packet::Connect(_)
+            ));
+            stream.write_all(&[0x20, 3, 0, 0, 0]).await?;
+            assert!(matches!(
+                next_packet(&mut stream, &mut buf).await?,
+                Packet::Publish(_)
+            ));
+            stream.write_all(&[0x40, 4, 0, 1, 0x87, 0]).await?;
+            stream.shutdown().await?;
+            assert_eq!(
+                worker.await?.unwrap_err().kind(),
+                io::ErrorKind::UnexpectedEof
+            );
+            Ok::<_, io::Error>(())
+        })
+        .await??;
+        assert_eq!(state.sent_msgs.load(Ordering::Relaxed), 1);
+        assert_eq!(state.rejected_acks.load(Ordering::Relaxed), 1);
+        assert_eq!(state.acked_msgs.load(Ordering::Relaxed), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_batch_is_not_counted_as_sent() -> io::Result<()> {
+        let broker = TcpListener::bind("127.0.0.1:0").await?;
+        let spec = publisher(broker.local_addr()?.to_string(), QoS::AtLeastOnce);
+        let mut stream = TcpStream::connect(&spec.host).await?;
+        let _connection = broker.accept().await?;
+        stream.shutdown().await?;
+        let state = SharedState::new()?;
+        state.measuring.store(true, Ordering::Release);
+        let mut ctx = PubLoopCtx {
+            stream,
+            rbuf: BytesMut::new(),
+            wbuf: BytesMut::new(),
+            payload: vec![0; 16],
+            interval_ns: 0,
+            next_send_at: Instant::now(),
+            next_pid: 1,
+            in_flight: 0,
+        };
+        assert!(send_qos12_batch(&spec, &mut ctx, 3, &state).await.is_err());
+        assert_eq!(ctx.in_flight, 0);
+        assert_eq!(state.published.load(Ordering::Relaxed), 0);
+        assert_eq!(state.failed_writes.load(Ordering::Relaxed), 1);
+        Ok(())
+    }
 }
