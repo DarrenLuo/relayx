@@ -95,8 +95,8 @@ fn test_hybrid_buffer_memory_disk_spillover_and_recovery() {
     {
         let buf2 = HybridBuffer::new(cfg).unwrap();
         let rest = buf2.pop_batch(10);
-        assert!(!rest.is_empty());
-        assert_eq!(rest.last().unwrap().topic, "t/4");
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].topic, "t/4");
         assert_eq!(buf2.disk_bytes(), 0);
     }
 
@@ -1712,4 +1712,268 @@ async fn test_pg_wire_scram_sha256_tls_and_extended_query() {
         .await
         .unwrap();
     tls_srv.await.unwrap();
+}
+
+fn spill_config() -> (BufferConfig, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!(
+        "relayx-spill-{}",
+        BridgeMessage::new("", vec![]).id
+    ));
+    (
+        BufferConfig {
+            max_memory_items: 1,
+            disk_dir: Some(dir.clone()),
+            ..Default::default()
+        },
+        dir,
+    )
+}
+
+fn spill_message(topic: &str) -> BridgeMessage {
+    let mut msg = BridgeMessage::new(topic, vec![1]);
+    msg.id = topic.to_string();
+    msg.timestamp_ms = 42;
+    msg
+}
+
+fn topics(messages: &[BridgeMessage]) -> Vec<&str> {
+    messages.iter().map(|m| m.topic.as_str()).collect()
+}
+
+#[test]
+fn spill_drop_oldest_with_memory_head_and_disk_head() {
+    for memory_head in [true, false] {
+        let (mut cfg, dir) = spill_config();
+        let bytes = 4 + serde_json::to_vec(&spill_message("a")).unwrap().len() as u64;
+        cfg.max_disk_bytes = bytes * 2;
+        let buf = HybridBuffer::new(cfg.clone()).unwrap();
+        for topic in ["a", "b", "c"] {
+            buf.push(spill_message(topic));
+        }
+        if !memory_head {
+            assert_eq!(topics(&buf.pop_batch(1)), ["a"]);
+        }
+        assert_eq!(buf.push(spill_message("d")), PushResult::DroppedOldest);
+        assert_eq!(buf.disk_bytes(), 2 * bytes);
+        if memory_head {
+            assert_eq!(buf.len(), 3);
+            assert_eq!(topics(&buf.pop_batch(10)), ["b", "c", "d"]);
+        } else {
+            assert_eq!(buf.len(), 2);
+            drop(buf);
+            let buf = HybridBuffer::new(cfg).unwrap();
+            assert_eq!(topics(&buf.pop_batch(10)), ["c", "d"]);
+            assert_eq!((buf.len(), buf.disk_bytes()), (0, 0));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn spill_lease_abort_retry_and_restart_preserve_prefix_order() {
+    let (cfg, dir) = spill_config();
+    let buf = HybridBuffer::new(cfg.clone()).unwrap();
+    for topic in ["a", "b", "c", "d"] {
+        buf.push(spill_message(topic));
+    }
+    let lease = buf.pop_leased_batch(10).unwrap().unwrap();
+    assert_eq!(topics(lease.messages()), ["a", "b", "c", "d"]);
+    assert!(buf.disk_bytes() > 0);
+    lease.abort_lease();
+    let batch = buf.pop_batch(3);
+    assert_eq!(topics(&batch), ["a", "b", "c"]);
+    assert_eq!(buf.requeue_front(batch), 0);
+    let lease = buf.pop_leased_batch(2).unwrap().unwrap();
+    assert_eq!(topics(lease.messages()), ["a", "b"]);
+    lease.commit_lease().unwrap();
+    let lease = buf.pop_leased_batch(2).unwrap().unwrap();
+    assert_eq!(topics(lease.messages()), ["c", "d"]);
+    assert!(buf.disk_bytes() > 0);
+    drop(lease);
+    drop(buf);
+    let buf = HybridBuffer::new(cfg).unwrap();
+    assert_eq!(topics(&buf.pop_batch(5)), ["c", "d"]);
+    assert!(buf.is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn spill_oversize_transient_failure_and_truncated_tail() {
+    let (mut cfg, dir) = spill_config();
+    cfg.max_disk_bytes = 1024;
+    let buf = HybridBuffer::new(cfg.clone()).unwrap();
+    buf.push(spill_message("a"));
+    let oversized = BridgeMessage::new("long", vec![1; 1024]);
+    assert!(matches!(
+        buf.try_push(oversized),
+        Err(BridgeError::Serialization(_))
+    ));
+    assert_eq!(buf.len(), 1);
+    buf.push(spill_message("b"));
+    buf.push(spill_message("c"));
+    buf.pop_batch(1);
+    let path = dir.join("seg_000000000001.bin");
+    let hidden = dir.join("unavailable");
+    std::fs::rename(&path, &hidden).unwrap();
+    assert!(matches!(buf.pop_leased_batch(1), Err(BridgeError::Io(_))));
+    assert_eq!(buf.len(), 2);
+    std::fs::rename(&hidden, &path).unwrap();
+    let bytes = buf.disk_bytes();
+    drop(buf);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(bytes - 1)
+        .unwrap();
+    let buf = HybridBuffer::new(cfg).unwrap();
+    assert_eq!((buf.len(), buf.disk_bytes()), (1, bytes / 2));
+    assert_eq!(topics(&buf.pop_batch(2)), ["b"]);
+    assert!(std::fs::read_dir(&dir).unwrap().any(|e| e
+        .unwrap()
+        .path()
+        .extension()
+        .is_some_and(|ext| ext == "corrupt")));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn manager_hot_replacement_keeps_queue_and_reports_failed_admission() {
+    let mgr = BridgeManager::new();
+    let mut spec = BridgeSpec {
+        id: "queue".into(),
+        name: "queue".into(),
+        enable: true,
+        topics: vec![],
+        buffer: BufferConfig {
+            max_memory_items: 1,
+            batch_size: 10,
+            batch_time_ms: 60_000,
+            overflow_policy: OverflowPolicy::DropNewest,
+            ..Default::default()
+        },
+        circuit_breaker: CircuitBreakerConfig::default(),
+        config: BridgeConfig::Webhook(
+            serde_json::from_value(serde_json::json!({
+                "url": "http://127.0.0.1:1/hook"
+            }))
+            .unwrap(),
+        ),
+    };
+    mgr.create_or_update(spec.clone()).unwrap();
+    mgr.send_to_bridge("queue", spill_message("a")).unwrap();
+    assert!(matches!(
+        mgr.send_to_bridge("queue", spill_message("b")),
+        Err(BridgeError::BufferFull)
+    ));
+    spec.buffer.overflow_policy = OverflowPolicy::DropOldest;
+    let view = mgr.create_or_update(spec.clone()).unwrap();
+    assert_eq!(view.metrics.buffered, 1);
+    mgr.send_to_bridge("queue", spill_message("c")).unwrap();
+    assert_eq!(mgr.get("queue").unwrap().metrics.dropped, 1);
+    let (cfg, dir) = spill_config();
+    spec.buffer.disk_dir = cfg.disk_dir;
+    mgr.create_or_update(spec.clone()).unwrap();
+    mgr.send_to_bridge("queue", spill_message("d")).unwrap();
+    assert_eq!(mgr.create_or_update(spec).unwrap().metrics.buffered, 2);
+    mgr.shutdown_all();
+    assert!(!mgr.has_active_bridges());
+    assert!(matches!(
+        mgr.send_to_bridge("queue", spill_message("e")),
+        Err(BridgeError::Stopped)
+    ));
+    assert!(mgr.delete("queue"));
+    assert!(!mgr.has_active_bridges());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_backoff_aborts_lease_and_releases_half_open_probe() {
+    struct Offline(tokio::sync::Notify);
+    #[async_trait::async_trait]
+    impl Connector for Offline {
+        fn name(&self) -> &str {
+            "offline"
+        }
+        fn connector_type(&self) -> &'static str {
+            "offline"
+        }
+        async fn connect(&self) -> Result<(), BridgeError> {
+            Ok(())
+        }
+        async fn disconnect(&self) -> Result<(), BridgeError> {
+            Ok(())
+        }
+        async fn health_check(&self) -> BridgeHealth {
+            BridgeHealth::Stopped
+        }
+    }
+    #[async_trait::async_trait]
+    impl Sink for Offline {
+        async fn send_batch(&self, _: &[BridgeMessage]) -> Result<(), BridgeError> {
+            self.0.notify_one();
+            Err(BridgeError::Connection("offline".into()))
+        }
+    }
+    let (mut cfg, dir) = spill_config();
+    cfg.batch_size = 3;
+    cfg.retry_backoff_ms = 5_000;
+    let buffer = Arc::new(HybridBuffer::new(cfg.clone()).unwrap());
+    for topic in ["a", "b", "c"] {
+        buffer.push(spill_message(topic));
+    }
+    let breaker = Arc::new(CircuitBreaker::new(CircuitBreakerConfig {
+        enabled: true,
+        failure_threshold: 1,
+        reset_timeout_ms: 1,
+        half_open_max_probes: 1,
+    }));
+    breaker.try_acquire().unwrap().record_failure();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let sink = Arc::new(Offline(tokio::sync::Notify::new()));
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let worker = tokio::spawn(run_sink_worker(
+        sink.clone(),
+        buffer.clone(),
+        breaker.clone(),
+        Arc::new(BridgeMetrics::default()),
+        Arc::new(parking_lot::RwLock::new(BridgeHealth::Stopped)),
+        cfg,
+        rx,
+    ));
+    tokio::time::timeout(Duration::from_secs(2), sink.0.notified())
+        .await
+        .unwrap();
+    tx.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), worker)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(breaker.metrics().half_open_in_flight, 0);
+    assert_eq!(breaker.state(), CircuitState::HalfOpen);
+    assert_eq!(topics(&buffer.pop_batch(4)), ["a", "b", "c"]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn lease_commit_preserves_concurrent_tail_append_and_failed_cursor_write() {
+    let (cfg, dir) = spill_config();
+    let buf = HybridBuffer::new(cfg.clone()).unwrap();
+    for topic in ["a", "b"] {
+        buf.push(spill_message(topic));
+    }
+    let lease = buf.pop_leased_batch(2).unwrap().unwrap();
+    assert_eq!(buf.push(spill_message("c")), PushResult::SpilledToDisk);
+    std::fs::create_dir(dir.join("cursor.tmp")).unwrap();
+    assert!(matches!(lease.commit_lease(), Err(BridgeError::Io(_))));
+    assert_eq!(buf.len(), 3);
+    std::fs::remove_dir(dir.join("cursor.tmp")).unwrap();
+    let lease = buf.pop_leased_batch(3).unwrap().unwrap();
+    assert_eq!(topics(lease.messages()), ["a", "b", "c"]);
+    assert_eq!(buf.push(spill_message("d")), PushResult::SpilledToDisk);
+    lease.commit_lease().unwrap();
+    drop(buf);
+    let buf = HybridBuffer::new(cfg).unwrap();
+    assert_eq!(topics(&buf.pop_batch(5)), ["d"]);
+    std::fs::remove_dir_all(dir).unwrap();
 }

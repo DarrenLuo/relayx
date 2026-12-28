@@ -238,6 +238,7 @@ impl RabbitMqSource {
                 return Ok(());
             }
             let maybe_msg = tokio::select! {
+                biased;
                 _ = stop_rx.changed() => return Ok(()),
                 msg = rx.recv() => msg,
             };
@@ -251,7 +252,7 @@ impl RabbitMqSource {
             };
             let delivery_tag = deliver.delivery_tag();
             let msg = self.deliver_to_bridge_message(&deliver, content);
-            callback(msg);
+            crate::types::handoff(callback, msg, stop_rx)?;
             if !self.config.auto_ack {
                 let ack = BasicAckArguments::new(delivery_tag, false);
                 tokio::time::timeout(timeout, channel.basic_ack(ack))
@@ -322,7 +323,12 @@ impl Source for RabbitMqSource {
             if *stop_rx.borrow() {
                 return Ok(());
             }
-            match self.open_and_subscribe().await {
+            let session = tokio::select! {
+                biased;
+                _ = stop_rx.changed() => return Ok(()),
+                session = self.open_and_subscribe() => session,
+            };
+            match session {
                 Ok((conn, channel, mut rx)) => {
                     if let Err(err) = self
                         .run_consume_session(&channel, &mut rx, &callback, &mut stop_rx)

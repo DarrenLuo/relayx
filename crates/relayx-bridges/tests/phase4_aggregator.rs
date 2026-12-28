@@ -173,3 +173,83 @@ async fn test_batch_aggregator_csv_ndjson_and_bridge_manager_registration() {
         .unwrap();
     assert_eq!(view.bridge_type, "elasticsearch");
 }
+
+#[tokio::test]
+async fn failed_threshold_upload_retried_by_worker_contains_one_jsonl_record() {
+    use relayx_bridges::{run_sink_worker, BridgeMetrics, CircuitBreaker, HybridBuffer};
+    use std::time::Duration;
+    let inner = Arc::new(CaptureSink {
+        flushed: Mutex::new(Vec::new()),
+        fail_next: Mutex::new(true),
+    });
+    let agg = Arc::new(
+        BatchAggregatorSink::new(
+            "retry",
+            BatchAggregatorConfig {
+                max_records: 1,
+                ..Default::default()
+            },
+            inner.clone(),
+        )
+        .unwrap(),
+    );
+    let cfg = BufferConfig {
+        batch_size: 1,
+        max_retries: 1,
+        retry_backoff_ms: 5,
+        ..Default::default()
+    };
+    let buffer = Arc::new(HybridBuffer::new(cfg.clone()).unwrap());
+    let msg = make_sample_messages().0;
+    buffer.push(msg.clone());
+    let metrics = Arc::new(BridgeMetrics::default());
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let worker = tokio::spawn(run_sink_worker(
+        agg,
+        buffer,
+        Arc::new(CircuitBreaker::new(Default::default())),
+        metrics.clone(),
+        Arc::new(parking_lot::RwLock::new(BridgeHealth::Stopped)),
+        cfg,
+        rx,
+    ));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while metrics.snapshot().sent != 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    tx.send(true).unwrap();
+    worker.await.unwrap();
+    assert_eq!(metrics.snapshot().retried, 1);
+    let uploaded = inner.flushed.lock();
+    assert_eq!(uploaded.len(), 1);
+    assert_eq!(
+        uploaded[0].payload,
+        relayx_bridges::encode_ndjson_batch(&[msg])
+    );
+}
+
+#[tokio::test]
+async fn intervening_flush_does_not_duplicate_failed_threshold_on_retry() {
+    let inner = Arc::new(CaptureSink {
+        flushed: Mutex::new(vec![]),
+        fail_next: Mutex::new(true),
+    });
+    let agg = BatchAggregatorSink::new(
+        "retry",
+        BatchAggregatorConfig {
+            max_records: 1,
+            ..Default::default()
+        },
+        inner.clone(),
+    )
+    .unwrap();
+    let msg = make_sample_messages().0;
+    assert!(agg.send_one(&msg).await.is_err());
+    let (flushed, retry) = tokio::join!(agg.flush(), agg.send_one(&msg));
+    assert_eq!(flushed.unwrap(), 1);
+    retry.unwrap();
+    assert_eq!(inner.flushed.lock().len(), 1);
+}

@@ -12,6 +12,7 @@ use crate::types::{BridgeError, BridgeHealth, BridgeMessage, Connector, Sink};
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -180,6 +181,7 @@ fn csv_escape_field(field: &str) -> String {
 #[derive(Default)]
 struct PendingBatch {
     messages: Vec<BridgeMessage>,
+    ids: HashSet<String>,
     approx_bytes: usize,
     opened_at: Option<Instant>,
 }
@@ -195,6 +197,9 @@ pub struct BatchAggregatorSink {
     config: BatchAggregatorConfig,
     inner: Arc<dyn Sink>,
     pending: Mutex<PendingBatch>,
+    // Serializes uploads, including timer and shutdown. Remember the last failed
+    // submission if an explicit/timer flush succeeds before its worker retries.
+    dispatch: tokio::sync::Mutex<HashSet<String>>,
     dropped: AtomicU64,
 }
 
@@ -215,6 +220,7 @@ impl BatchAggregatorSink {
             config,
             inner,
             pending: Mutex::new(PendingBatch::default()),
+            dispatch: tokio::sync::Mutex::default(),
             dropped: AtomicU64::new(0),
         })
     }
@@ -247,16 +253,8 @@ impl BatchAggregatorSink {
 
     /// Force-flush all currently buffered messages to the downstream sink.
     pub async fn flush(&self) -> Result<usize, BridgeError> {
-        let taken = {
-            let mut guard = self.pending.lock();
-            if guard.messages.is_empty() {
-                return Ok(0);
-            }
-            guard.approx_bytes = 0;
-            guard.opened_at = None;
-            std::mem::take(&mut guard.messages)
-        };
-        self.dispatch_taken(taken).await
+        let _guard = self.dispatch.lock().await;
+        self.flush_locked().await
     }
 
     /// Spawn a background timer task flushing elapsed time windows cleanly until `shutdown`.
@@ -307,18 +305,29 @@ impl BatchAggregatorSink {
             .unwrap_or(false)
     }
 
-    async fn dispatch_taken(&self, taken: Vec<BridgeMessage>) -> Result<usize, BridgeError> {
-        let count = taken.len();
-        let payload = match &self.config.format {
-            AggregateFormat::Ndjson => encode_ndjson_batch(&taken),
-            AggregateFormat::Csv {
-                columns,
-                include_header,
-            } => encode_csv_batch(&taken, columns, *include_header),
+    async fn flush_locked(&self) -> Result<usize, BridgeError> {
+        // Keep records staged until success, including if the future is cancelled.
+        let (count, topic, client_id, payload) = {
+            let pending = self.pending.lock();
+            let Some(first) = pending.messages.first() else {
+                return Ok(0);
+            };
+            let payload = match &self.config.format {
+                AggregateFormat::Ndjson => encode_ndjson_batch(&pending.messages),
+                AggregateFormat::Csv {
+                    columns,
+                    include_header,
+                } => encode_csv_batch(&pending.messages, columns, *include_header),
+            };
+            (
+                pending.messages.len(),
+                render_message_template(&self.config.topic_template, first),
+                first.client_id.clone(),
+                payload,
+            )
         };
-        let topic = render_message_template(&self.config.topic_template, &taken[0]);
         let mut agg = BridgeMessage::new(topic, payload);
-        agg.client_id = taken[0].client_id.clone();
+        agg.client_id = client_id;
         agg.metadata = serde_json::json!({
             "aggregated_count": count,
             "format": match self.config.format {
@@ -327,23 +336,9 @@ impl BatchAggregatorSink {
             },
         });
 
-        match self.inner.send_one(&agg).await {
-            Ok(()) => Ok(count),
-            Err(e) => {
-                // Re-prepend failed messages under a hard cap so sustained outages cannot OOM.
-                let mut guard = self.pending.lock();
-                let added_bytes: usize = taken.iter().map(record_approx_bytes).sum();
-                let mut restored = taken;
-                restored.append(&mut guard.messages);
-                guard.messages = restored;
-                guard.approx_bytes = guard.approx_bytes.saturating_add(added_bytes);
-                if guard.opened_at.is_none() {
-                    guard.opened_at = Some(Instant::now());
-                }
-                self.enforce_buffer_cap(&mut guard);
-                Err(e)
-            }
-        }
+        self.inner.send_one(&agg).await?;
+        *self.pending.lock() = PendingBatch::default();
+        Ok(count)
     }
 
     fn enforce_buffer_cap(&self, pending: &mut PendingBatch) {
@@ -357,7 +352,9 @@ impl BatchAggregatorSink {
             drop_n += 1;
         }
         if drop_n > 0 {
-            pending.messages.drain(0..drop_n);
+            for msg in pending.messages.drain(0..drop_n) {
+                pending.ids.remove(&msg.id);
+            }
             pending.approx_bytes = pending.messages.iter().map(record_approx_bytes).sum();
             self.dropped.fetch_add(drop_n as u64, Ordering::Relaxed);
             if pending.messages.is_empty() {
@@ -382,8 +379,10 @@ impl Connector for BatchAggregatorSink {
     }
 
     async fn disconnect(&self) -> Result<(), BridgeError> {
-        let _ = self.flush().await;
-        self.inner.disconnect().await
+        let _guard = self.dispatch.lock().await;
+        let flushed = self.flush_locked().await;
+        self.inner.disconnect().await?;
+        flushed.map(|_| ())
     }
 
     async fn health_check(&self) -> BridgeHealth {
@@ -397,27 +396,36 @@ impl Sink for BatchAggregatorSink {
         if batch.is_empty() {
             return Ok(());
         }
-        let to_flush = {
+        let mut retry_ids = self.dispatch.lock().await;
+        let should_flush = {
             let mut guard = self.pending.lock();
-            if guard.opened_at.is_none() {
-                guard.opened_at = Some(Instant::now());
-            }
             for msg in batch {
+                if !msg.id.is_empty()
+                    && (retry_ids.contains(&msg.id) || !guard.ids.insert(msg.id.clone()))
+                {
+                    continue;
+                }
+                guard.opened_at.get_or_insert_with(Instant::now);
                 guard.approx_bytes = guard.approx_bytes.saturating_add(record_approx_bytes(msg));
                 guard.messages.push(msg.clone());
             }
             self.enforce_buffer_cap(&mut guard);
-            if Self::should_flush(&guard, &self.config) {
-                guard.approx_bytes = 0;
-                guard.opened_at = None;
-                Some(std::mem::take(&mut guard.messages))
-            } else {
-                None
-            }
+            Self::should_flush(&guard, &self.config)
         };
 
-        if let Some(taken) = to_flush {
-            self.dispatch_taken(taken).await?;
+        retry_ids.clear();
+        if should_flush {
+            {
+                let staged = self.pending.lock();
+                retry_ids.extend(
+                    batch
+                        .iter()
+                        .filter(|m| staged.ids.contains(&m.id))
+                        .map(|m| m.id.clone()),
+                );
+            }
+            self.flush_locked().await?;
+            retry_ids.clear();
         }
         Ok(())
     }

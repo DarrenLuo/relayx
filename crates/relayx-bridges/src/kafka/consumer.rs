@@ -441,9 +441,14 @@ impl KafkaSource {
         fallback_addr: &str,
         partitions: &[i32],
         cb: &IngressCallback,
+        shutdown: &watch::Receiver<bool>,
+        mut group: Option<&mut GroupSession>,
     ) -> Result<usize, BridgeError> {
         let mut delivered = 0usize;
         for &partition in partitions {
+            if *shutdown.borrow() {
+                break;
+            }
             let leader = self
                 .cached_partition_leader(partition)
                 .unwrap_or_else(|| fallback_addr.to_string());
@@ -480,16 +485,25 @@ impl KafkaSource {
                         part.partition, part.error_code
                     )));
                 }
-                let mut next_offset = fetch_offset;
                 for rec in part.records {
+                    if *shutdown.borrow() {
+                        break;
+                    }
                     if rec.offset < fetch_offset {
                         continue;
                     }
-                    next_offset = rec.offset.saturating_add(1);
-                    cb(self.build_bridge_message(part.partition, rec));
+                    let next_offset = rec.offset.saturating_add(1);
+                    crate::types::handoff(
+                        cb,
+                        self.build_bridge_message(part.partition, rec),
+                        shutdown,
+                    )?;
+                    self.offsets.insert(part.partition, next_offset);
+                    if let Some(grp) = group.as_mut() {
+                        grp.dirty_offsets.insert(part.partition);
+                    }
                     delivered += 1;
                 }
-                self.offsets.insert(part.partition, next_offset);
             }
         }
         if delivered > 0 {
@@ -523,7 +537,11 @@ impl KafkaSource {
                 *group_session = Some(self.join_consumer_group(gid).await?);
             }
         }
-        if streams.is_empty() {
+        if streams.is_empty()
+            && !group_session
+                .as_ref()
+                .is_some_and(|g| g.assigned_partitions.is_empty())
+        {
             let (addr, stream) = self.connect_any_bootstrap().await?;
             *fallback_addr = addr.clone();
             streams.insert(addr, stream);
@@ -575,10 +593,12 @@ impl Source for KafkaSource {
         let mut group_session: Option<GroupSession> = None;
 
         while !*shutdown.borrow() {
-            if let Err(e) = self
-                .ensure_ready(&mut group_session, &mut streams, &mut fallback_addr)
-                .await
-            {
+            let setup = tokio::select! {
+                biased;
+                _ = shutdown.changed() => break,
+                result = self.ensure_ready(&mut group_session, &mut streams, &mut fallback_addr) => result,
+            };
+            if let Err(e) = setup {
                 tracing::warn!(bridge = %self.name, error = %e, "Kafka source setup failed; retrying");
                 if sleep_or_shutdown(&mut shutdown, poll_delay).await {
                     break;
@@ -590,9 +610,11 @@ impl Source for KafkaSource {
                 .as_ref()
                 .map(|g| g.assigned_partitions.clone())
                 .unwrap_or_else(|| self.configured_partitions());
+            let stop = shutdown.clone();
             let count = tokio::select! {
+                biased;
                 _ = shutdown.changed() => break,
-                res = self.poll_partitions(&mut streams, &fallback_addr, &partitions, &cb) => match res {
+                res = self.poll_partitions(&mut streams, &fallback_addr, &partitions, &cb, &stop, group_session.as_mut()) => match res {
                     Ok(n) => n,
                     Err(e) => {
                         tracing::warn!(bridge = %self.name, error = %e, "Kafka source fetch error; resetting streams");
@@ -605,18 +627,23 @@ impl Source for KafkaSource {
             };
 
             if let Some(grp) = group_session.as_mut() {
-                if let Err(e) = self.maintain_group_session(grp, count).await {
+                if let Err(e) = self.maintain_group_session(grp).await {
                     tracing::warn!(bridge = %self.name, group_id = %grp.group_id, error = %e, "Kafka group maintenance failed; rejoining");
                     group_session = None;
                 }
             }
-            if count == 0 && sleep_or_shutdown(&mut shutdown, poll_delay).await {
+            let delay = if partitions.is_empty() {
+                Duration::from_millis(self.config.heartbeat_interval_ms.max(20))
+            } else {
+                poll_delay
+            };
+            if count == 0 && sleep_or_shutdown(&mut shutdown, delay).await {
                 break;
             }
         }
 
         if let Some(mut grp) = group_session {
-            if grp.dirty_offsets {
+            if !grp.dirty_offsets.is_empty() {
                 if let Err(e) = self.commit_group_offsets(&mut grp).await {
                     tracing::warn!(bridge = %self.name, group_id = %grp.group_id, error = %e, "Final Kafka OffsetCommit on shutdown failed");
                 }
@@ -629,7 +656,7 @@ impl Source for KafkaSource {
 
 async fn sleep_or_shutdown(shutdown: &mut watch::Receiver<bool>, delay: Duration) -> bool {
     tokio::select! {
-        _ = shutdown.changed() => *shutdown.borrow(),
+        _ = shutdown.changed() => true,
         _ = tokio::time::sleep(delay) => false,
     }
 }

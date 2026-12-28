@@ -938,3 +938,221 @@ async fn test_rocketmq_grpc_and_http_fallback_loopback() {
         .unwrap();
     assert!(http_log.lock().iter().any(|r| r.path == "/v5/messages"));
 }
+
+#[tokio::test]
+async fn pulsar_control_frames_require_a_matching_producer_ack() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cfg: PulsarSinkConfig = serde_json::from_value(json!({
+        "endpoint": format!("ws://{}", listener.local_addr().unwrap()), "topic": "events",
+        "timeout_ms": 1500
+    }))
+    .unwrap();
+    let sink = PulsarSink::new("ws", cfg).unwrap();
+    let server = tokio::spawn(async move {
+        for i in 0..3 {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+            let frame = ws.next().await.unwrap().unwrap();
+            let sent: Value = serde_json::from_slice(&frame.into_data()).unwrap();
+            ws.send(WsMessage::Ping(vec![1, 2].into())).await.unwrap();
+            assert_eq!(
+                ws.next().await.unwrap().unwrap(),
+                WsMessage::Pong(vec![1, 2].into())
+            );
+            ws.send(WsMessage::Pong(vec![3].into())).await.unwrap();
+            if i == 0 {
+                ws.close(None).await.unwrap();
+            } else {
+                let context = if i == 1 {
+                    json!("wrong")
+                } else {
+                    sent["context"].clone()
+                };
+                let ack = json!({"result": "ok", "context": context}).to_string();
+                ws.send(WsMessage::Binary(ack.into_bytes().into()))
+                    .await
+                    .unwrap();
+            }
+        }
+    });
+    let msg = sample_msg("topic", "cid", b"payload");
+    assert!(matches!(
+        sink.send_one(&msg).await,
+        Err(BridgeError::Connection(_))
+    ));
+    assert!(matches!(
+        sink.send_one(&msg).await,
+        Err(BridgeError::Protocol(_))
+    ));
+    sink.send_one(&msg).await.unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn dynamo_preserves_rendered_keys_and_retries_only_unprocessed_writes() {
+    let (addr, log) = spawn_http_mock(|req| {
+        let body: Value = serde_json::from_str(&req.body).unwrap();
+        let writes = body["RequestItems"]["table"].as_array().unwrap();
+        let pending = if writes.len() == 2 {
+            vec![writes[1].clone()]
+        } else {
+            vec![]
+        };
+        (
+            "200 OK",
+            json!({"UnprocessedItems":{"table":pending}}).to_string(),
+        )
+    })
+    .await;
+    let mut cfg: DynamoDbSinkConfig = serde_json::from_value(json!({
+        "endpoint":format!("http://{addr}"), "table_name":"table", "access_key_id":"id",
+        "secret_access_key":"secret", "region":"us-east-1", "partition_key_attr":"topic",
+        "partition_key_template":"${clientid}", "sort_key_attr":"payload", "sort_key_template":"${topic}"
+    })).unwrap();
+    let ddb = DynamoDbSink::new("table", cfg.clone()).unwrap();
+    cfg.sort_key_attr = Some("topic".into());
+    assert!(DynamoDbSink::new("invalid", cfg).is_err());
+    let batch = [
+        sample_msg("x", "a", b"first"),
+        sample_msg("y", "b", b"second"),
+        sample_msg("x", "a", b"third"),
+    ];
+    let item = ddb.build_item(&batch[0]);
+    assert_eq!(item["topic"]["S"], "a");
+    assert_eq!(item["payload"]["S"], "x");
+    ddb.send_batch(&batch).await.unwrap();
+    let writes: Vec<_> = log
+        .lock()
+        .iter()
+        .map(|r| serde_json::from_str::<Value>(&r.body).unwrap()["RequestItems"]["table"].clone())
+        .collect();
+    assert_eq!(writes.len(), 3);
+    assert_eq!(writes[0].as_array().unwrap().len(), 2);
+    assert_eq!(writes[1], json!([writes[0][1]]));
+    assert_eq!(writes[2][0]["PutRequest"]["Item"]["topic"]["S"], "a");
+}
+
+#[tokio::test]
+async fn kinesis_skips_completed_chunks_and_successful_positions() {
+    let (addr, log) = spawn_http_mock(|req| {
+        let body: Value = serde_json::from_str(&req.body).unwrap();
+        let count = body["Records"].as_array().unwrap().len();
+        let response = if count == 2 {
+            json!({"FailedRecordCount":1,"Records":[{"ShardId":"a"},{"ErrorCode":"Throttled"}]})
+        } else {
+            json!({"FailedRecordCount":0,"Records":vec![json!({"ShardId":"a"});count]})
+        };
+        ("200 OK", response.to_string())
+    })
+    .await;
+    let cfg: KinesisSinkConfig = serde_json::from_value(json!({
+        "endpoint":format!("http://{addr}"),"stream_name":"stream","region":"us-east-1",
+        "access_key_id":"id","secret_access_key":"secret"
+    }))
+    .unwrap();
+    let sink = KinesisSink::new("stream", cfg).unwrap();
+    let batch: Vec<_> = (0..502)
+        .map(|i| sample_msg("topic", &format!("key-{i}"), b"data"))
+        .collect();
+    sink.send_batch(&batch).await.unwrap();
+    let records: Vec<_> = log
+        .lock()
+        .iter()
+        .map(|r| serde_json::from_str::<Value>(&r.body).unwrap()["Records"].clone())
+        .collect();
+    assert_eq!(records.len(), 3);
+    assert_eq!(records[0].as_array().unwrap().len(), 500);
+    assert_eq!(records[1].as_array().unwrap().len(), 2);
+    assert_eq!(records[2], json!([records[1][1]]));
+    assert_eq!(records[2][0]["PartitionKey"], "key-501");
+}
+
+#[tokio::test]
+async fn malformed_success_is_not_an_aws_ack() {
+    let (addr, _) = spawn_http_mock(|_| ("200 OK", "not json".into())).await;
+    let cfg = json!({
+        "endpoint":format!("http://{addr}"),"stream_name":"stream","table_name":"table",
+        "region":"us-east-1","access_key_id":"id","secret_access_key":"secret"
+    });
+    let ddb = DynamoDbSink::new("table", serde_json::from_value(cfg.clone()).unwrap()).unwrap();
+    let kin = KinesisSink::new("stream", serde_json::from_value(cfg).unwrap()).unwrap();
+    let batch = [sample_msg("a", "a", b"data"), sample_msg("b", "b", b"data")];
+    assert!(matches!(
+        ddb.send_batch(&batch).await,
+        Err(BridgeError::Protocol(_))
+    ));
+    assert!(matches!(
+        kin.send_batch(&batch).await,
+        Err(BridgeError::Protocol(_))
+    ));
+}
+
+#[tokio::test]
+async fn s3_singleton_and_retried_aggregate_put_identical_jsonl() {
+    use relayx_bridges::{
+        BatchAggregatorConfig, BridgeSpec, BufferConfig, S3AggregatorBridgeConfig, S3Sink,
+        S3SinkConfig,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    let requests = AtomicUsize::new(0);
+    let (addr, log) = spawn_http_mock(move |_| {
+        // Accept the direct singleton, fail the first aggregate, then accept the retry.
+        if requests.fetch_add(1, Ordering::SeqCst) == 1 {
+            ("503 Service Unavailable", "retry".into())
+        } else {
+            ("200 OK", String::new())
+        }
+    })
+    .await;
+    let s3: S3SinkConfig = serde_json::from_value(json!({
+        "endpoint":format!("http://{addr}"),"region":"us-east-1","bucket":"archive",
+        "access_key_id":"id","secret_access_key":"secret-value","session_token":"token-value",
+        "aggregate_batch":true
+    }))
+    .unwrap();
+    let debug = format!("{s3:?}");
+    assert!(!debug.contains("secret-value") && !debug.contains("token-value"));
+    let msg = sample_msg("topic", "client", b"data");
+    S3Sink::new("single", s3.clone())
+        .unwrap()
+        .send_one(&msg)
+        .await
+        .unwrap();
+    let mgr = BridgeManager::new();
+    mgr.create_or_update(BridgeSpec {
+        id: "archive".into(),
+        name: "archive".into(),
+        enable: true,
+        topics: vec![],
+        buffer: BufferConfig {
+            batch_size: 1,
+            retry_backoff_ms: 5,
+            ..Default::default()
+        },
+        circuit_breaker: Default::default(),
+        config: BridgeConfig::S3Aggregator(S3AggregatorBridgeConfig {
+            s3,
+            aggregator: BatchAggregatorConfig {
+                max_records: 1,
+                ..Default::default()
+            },
+        }),
+    })
+    .unwrap();
+    mgr.send_to_bridge("archive", msg.clone()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while mgr.get("archive").unwrap().metrics.sent == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    mgr.shutdown_all();
+    assert_eq!(mgr.get("archive").unwrap().metrics.retried, 1);
+    let requests = log.lock();
+    assert_eq!(requests.len(), 3);
+    for req in requests.iter() {
+        assert_eq!(req.body, format!("{}\n", msg.to_template_value()));
+    }
+}

@@ -1,11 +1,11 @@
-//! Bounded memory + disk spillover queue (`HybridBuffer`) and async batch runner (`BridgeRunner`).
+//! Bounded memory and disk spillover queue with a lease-based async sink worker.
 
 use crate::circuit_breaker::CircuitBreaker;
 use crate::types::{
     BridgeError, BridgeHealth, BridgeMessage, BridgeMetrics, BufferConfig, OverflowPolicy, Sink,
 };
 use parking_lot::Mutex;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -29,6 +29,9 @@ pub enum PushResult {
     DroppedNewest,
 }
 
+/// The serialized payload and its four-byte length prefix must fit in the disk budget.
+const MAX_SPILL_RECORD_BYTES: u64 = 32 * 1024 * 1024;
+
 struct DiskSpillState {
     dir: PathBuf,
     max_disk_bytes: u64,
@@ -36,7 +39,6 @@ struct DiskSpillState {
     disk_item_count: usize,
     segments: VecDeque<SegmentMeta>,
     next_seg_id: u64,
-    read_offset: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -44,168 +46,481 @@ struct SegmentMeta {
     id: u64,
     path: PathBuf,
     size_bytes: u64,
+    offset: u64,
+    remaining: usize,
+}
+
+impl SegmentMeta {
+    fn copy_live(&self, target: &mut File) -> Result<(), BridgeError> {
+        let mut file = File::open(&self.path)?;
+        file.seek(SeekFrom::Start(self.offset))?;
+        if std::io::copy(&mut file, target)? != self.size_bytes - self.offset {
+            return Err(BridgeError::Io(std::io::ErrorKind::UnexpectedEof.into()));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct DiskRead {
+    count: usize,
+    end_offset: u64,
+}
+
+fn record_limit(max_disk_bytes: u64) -> u64 {
+    MAX_SPILL_RECORD_BYTES.min(max_disk_bytes.saturating_sub(4))
+}
+
+fn encode_record(msg: &BridgeMessage, budget: u64) -> Result<Vec<u8>, BridgeError> {
+    let mut record = vec![0; 4];
+    serde_json::to_writer(&mut record, msg)
+        .map_err(|e| BridgeError::Serialization(e.to_string()))?;
+    let size = record.len() - 4;
+    if size as u64 > record_limit(budget) {
+        return Err(BridgeError::Serialization(format!(
+            "spill record of {size} bytes exceeds limit {}",
+            record_limit(budget)
+        )));
+    }
+    record[..4].copy_from_slice(&(size as u32).to_be_bytes());
+    Ok(record)
+}
+
+// EOF is clean only at the known segment boundary. Ordinary I/O failures
+// propagate unchanged so a temporary access error cannot discard records.
+fn read_record(
+    file: &mut File,
+    offset: u64,
+    size: u64,
+    budget: u64,
+) -> Result<(BridgeMessage, u64), BridgeError> {
+    let mut header = [0; 4];
+    file.read_exact(&mut header)?;
+    let len = u64::from(u32::from_be_bytes(header));
+    if len > record_limit(budget) || len + 4 > size.saturating_sub(offset) {
+        return Err(BridgeError::Serialization(format!(
+            "invalid spill length {len} at {offset}"
+        )));
+    }
+    let mut bytes = vec![0; len as usize];
+    file.read_exact(&mut bytes)?;
+    let msg = serde_json::from_slice(&bytes)
+        .map_err(|e| BridgeError::Serialization(format!("bad spill record at {offset}: {e}")))?;
+    Ok((msg, offset + 4 + len))
+}
+
+fn corrupt(err: &BridgeError) -> bool {
+    matches!(err, BridgeError::Serialization(_))
+        || matches!(err, BridgeError::Io(e) if e.kind() == std::io::ErrorKind::UnexpectedEof)
 }
 
 impl DiskSpillState {
-    fn open(dir: PathBuf, max_disk_bytes: u64) -> std::io::Result<Self> {
+    fn open(dir: PathBuf, max_disk_bytes: u64) -> Result<Self, BridgeError> {
         fs::create_dir_all(&dir)?;
-        let mut existing = Vec::new();
+        let mut ids = Vec::new();
         for entry in fs::read_dir(&dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
-                if let Some(rest) = fname
-                    .strip_prefix("seg_")
-                    .and_then(|s| s.strip_suffix(".bin"))
-                {
-                    if let Ok(id) = rest.parse::<u64>() {
-                        let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                        existing.push(SegmentMeta {
-                            id,
-                            path,
-                            size_bytes,
-                        });
-                    }
-                }
+            let name = entry?.file_name();
+            if let Some(id) = name
+                .to_str()
+                .and_then(|s| s.strip_prefix("seg_"))
+                .and_then(|s| s.strip_suffix(".bin"))
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                ids.push(id);
             }
         }
-        existing.sort_by_key(|s| s.id);
-        let next_seg_id = existing.last().map(|s| s.id + 1).unwrap_or(1);
-        let total_disk_bytes: u64 = existing.iter().map(|s| s.size_bytes).sum();
-        let disk_item_count = count_records_in_segments(&existing);
-
-        Ok(Self {
+        ids.sort_unstable();
+        let next_seg_id = ids.last().copied().unwrap_or(0).saturating_add(1);
+        let cursor: Vec<(u64, u64)> = match fs::read(dir.join("cursor.meta")) {
+            Ok(data) => serde_json::from_slice(&data)
+                .map_err(|e| BridgeError::Serialization(format!("invalid spill cursor: {e}")))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                ids.iter().map(|id| (*id, 0)).collect()
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let mut disk = Self {
             dir,
             max_disk_bytes,
-            total_disk_bytes,
-            disk_item_count,
-            segments: VecDeque::from(existing),
+            total_disk_bytes: 0,
+            disk_item_count: 0,
+            segments: VecDeque::new(),
             next_seg_id,
-            read_offset: 0,
-        })
+        };
+        let mut segments = VecDeque::new();
+        for (id, offset) in cursor {
+            if let Some(seg) = disk.recover_segment(id, offset)? {
+                segments.push_back(seg);
+            }
+        }
+        disk.install(segments)?;
+        // A crash between publishing the cursor and unlinking retired files
+        // must never resurrect an acknowledged prefix.
+        let active: HashSet<_> = disk.segments.iter().map(|s| s.id).collect();
+        for id in ids {
+            if !active.contains(&id) {
+                disk.unlink(&disk.path(id));
+            }
+        }
+        Ok(disk)
     }
 
-    fn append(&mut self, msg: &BridgeMessage) -> Result<(), BridgeError> {
-        let payload =
-            serde_json::to_vec(msg).map_err(|e| BridgeError::Serialization(e.to_string()))?;
-        let record_len = 4u64 + payload.len() as u64;
-        if self.total_disk_bytes.saturating_add(record_len) > self.max_disk_bytes {
-            return Err(BridgeError::BufferFull);
+    fn path(&self, id: u64) -> PathBuf {
+        self.dir.join(format!("seg_{id:012}.bin"))
+    }
+
+    fn recover_segment(&self, id: u64, offset: u64) -> Result<Option<SegmentMeta>, BridgeError> {
+        let path = self.path(id);
+        let mut file = File::open(&path)?;
+        let mut size_bytes = file.metadata()?.len();
+        if offset > size_bytes {
+            return Err(BridgeError::Serialization(format!(
+                "cursor beyond spill segment {id}"
+            )));
         }
-
-        let need_new_seg = self
-            .segments
-            .back()
-            .map(|s| s.size_bytes >= MAX_SEGMENT_BYTES)
-            .unwrap_or(true);
-
-        if need_new_seg {
-            let id = self.next_seg_id;
-            self.next_seg_id += 1;
-            let path = self.dir.join(format!("seg_{:012}.bin", id));
-            self.segments.push_back(SegmentMeta {
-                id,
-                path,
-                size_bytes: 0,
-            });
+        file.seek(SeekFrom::Start(offset))?;
+        let mut pos = offset;
+        let mut remaining = 0;
+        while pos < size_bytes {
+            match read_record(&mut file, pos, size_bytes, self.max_disk_bytes) {
+                Ok((_, end)) => {
+                    remaining += 1;
+                    pos = end;
+                }
+                Err(e) if corrupt(&e) => {
+                    drop(file);
+                    self.quarantine(&path, &e)?;
+                    // Keep the complete unacknowledged prefix of a torn append.
+                    OpenOptions::new().write(true).open(&path)?.set_len(pos)?;
+                    size_bytes = pos;
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
         }
+        Ok((remaining > 0).then_some(SegmentMeta {
+            id,
+            path,
+            size_bytes,
+            offset,
+            remaining,
+        }))
+    }
 
-        let back = self.segments.back_mut().ok_or(BridgeError::BufferFull)?;
-        let mut f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&back.path)?;
-        let len_u32 = payload.len() as u32;
-        f.write_all(&len_u32.to_be_bytes())?;
-        f.write_all(&payload)?;
-        f.flush()?;
-
-        back.size_bytes += record_len;
-        self.total_disk_bytes += record_len;
-        self.disk_item_count += 1;
+    fn quarantine(&self, path: &Path, err: &BridgeError) -> Result<(), BridgeError> {
+        let backup = path.with_extension(format!("{}.corrupt", crate::types::now_ms()));
+        fs::copy(path, &backup)?;
+        tracing::error!(?path, ?backup, error = %err, "quarantined damaged spill segment");
         Ok(())
     }
 
-    fn pop_up_to(&mut self, max_items: usize) -> Vec<BridgeMessage> {
-        let mut out = Vec::new();
-        while out.len() < max_items {
-            let Some(front) = self.segments.front().cloned() else {
-                break;
-            };
-            let Ok(mut f) = File::open(&front.path) else {
-                self.remove_front_segment();
-                continue;
-            };
-            if f.seek(SeekFrom::Start(self.read_offset)).is_err() {
-                self.remove_front_segment();
-                continue;
-            }
+    fn unlink(&self, path: &Path) {
+        if let Err(e) = fs::remove_file(path) {
+            tracing::warn!(?path, error = %e, "could not remove retired spill segment");
+        }
+    }
 
-            let mut seg_exhausted = false;
-            while out.len() < max_items {
-                let mut len_buf = [0u8; 4];
-                match f.read_exact(&mut len_buf) {
-                    Ok(()) => {}
-                    Err(_) => {
-                        seg_exhausted = true;
-                        break;
+    // Segment membership and read positions form one atomic commit. Appends to
+    // an existing tail are recovered by scanning past the committed position.
+    fn install(&mut self, next: VecDeque<SegmentMeta>) -> Result<(), BridgeError> {
+        let cursor: Vec<_> = next.iter().map(|s| (s.id, s.offset)).collect();
+        let tmp = self.dir.join("cursor.tmp");
+        let mut file = File::create(&tmp)?;
+        serde_json::to_writer(&mut file, &cursor)
+            .map_err(|e| BridgeError::Serialization(e.to_string()))?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(tmp, self.dir.join("cursor.meta"))?;
+        #[cfg(unix)]
+        if let Err(e) = File::open(&self.dir).and_then(|dir| dir.sync_all()) {
+            tracing::warn!(error = %e, "spill directory sync failed");
+        }
+        self.total_disk_bytes = next.iter().map(|s| s.size_bytes).sum();
+        self.disk_item_count = next.iter().map(|s| s.remaining).sum();
+        let old = std::mem::replace(&mut self.segments, next);
+        let active: HashSet<_> = self.segments.iter().map(|s| s.id).collect();
+        for seg in old {
+            if !active.contains(&seg.id) {
+                self.unlink(&seg.path);
+            }
+        }
+        Ok(())
+    }
+
+    // Failed staging/rename must not leak unaccounted files until the next restart.
+    fn transaction(
+        &mut self,
+        op: impl FnOnce(&mut Self) -> Result<(), BridgeError>,
+    ) -> Result<(), BridgeError> {
+        let first = self.next_seg_id;
+        let result = op(self);
+        if result.is_err() {
+            for id in first..self.next_seg_id {
+                let path = self.path(id);
+                if path.is_file() {
+                    self.unlink(&path);
+                }
+            }
+        }
+        result
+    }
+
+    fn stage(
+        &mut self,
+        remaining: usize,
+        write: impl FnOnce(&mut File) -> Result<(), BridgeError>,
+    ) -> Result<SegmentMeta, BridgeError> {
+        let id = self.next_seg_id;
+        let next = id.checked_add(1).ok_or(BridgeError::BufferFull)?;
+        let path = self.path(id);
+        let mut file = File::create_new(&path)?;
+        self.next_seg_id = next;
+        write(&mut file)?;
+        file.sync_all()?;
+        let size_bytes = file.metadata()?.len();
+        Ok(SegmentMeta {
+            id,
+            path,
+            offset: 0,
+            remaining,
+            size_bytes,
+        })
+    }
+
+    fn append(&mut self, msg: &BridgeMessage, leased: bool) -> Result<(), BridgeError> {
+        let data = encode_record(msg, self.max_disk_bytes)?;
+        let bytes = data.len() as u64;
+        if self.total_disk_bytes.saturating_add(bytes) > self.max_disk_bytes {
+            // A partial commit may have freed enough space in the head. A lease
+            // pins byte offsets, so defer physical compaction while it is active.
+            let reclaim = self.segments.front().map_or(0, |s| s.offset);
+            if leased || self.total_disk_bytes - reclaim + bytes > self.max_disk_bytes {
+                return Err(BridgeError::BufferFull);
+            }
+            return self.append_compacted(self.segments.clone(), &data);
+        }
+        if let Some(seg) = self
+            .segments
+            .back_mut()
+            .filter(|s| s.size_bytes < MAX_SEGMENT_BYTES)
+        {
+            let mut file = OpenOptions::new().append(true).open(&seg.path)?;
+            if let Err(e) = file.write_all(&data).and_then(|()| file.sync_data()) {
+                file.set_len(seg.size_bytes)?;
+                return Err(e.into());
+            }
+            seg.size_bytes += bytes;
+            seg.remaining += 1;
+            self.total_disk_bytes += bytes;
+            self.disk_item_count += 1;
+            return Ok(());
+        }
+        let mut next = self.segments.clone();
+        next.push_back(self.stage(1, |f| Ok(f.write_all(&data)?))?);
+        self.install(next)
+    }
+
+    fn peek(
+        &mut self,
+        count: usize,
+        out: &mut Vec<BridgeMessage>,
+    ) -> Result<DiskRead, BridgeError> {
+        let mut read = DiskRead::default();
+        for (index, seg) in self.segments.iter().enumerate() {
+            if read.count == count {
+                break;
+            }
+            let mut file = File::open(&seg.path)?;
+            file.seek(SeekFrom::Start(seg.offset))?;
+            let mut pos = seg.offset;
+            while read.count < count && pos < seg.size_bytes {
+                match read_record(&mut file, pos, seg.size_bytes, self.max_disk_bytes) {
+                    Ok((msg, end)) => {
+                        out.push(msg);
+                        read.count += 1;
+                        read.end_offset = end;
+                        pos = end;
                     }
-                }
-                let rec_len = u32::from_be_bytes(len_buf) as usize;
-                if rec_len > 32 * 1024 * 1024 {
-                    seg_exhausted = true;
-                    break;
-                }
-                let mut data = vec![0u8; rec_len];
-                if f.read_exact(&mut data).is_err() {
-                    seg_exhausted = true;
-                    break;
-                }
-                self.read_offset += 4 + rec_len as u64;
-                self.disk_item_count = self.disk_item_count.saturating_sub(1);
-                if let Ok(msg) = serde_json::from_slice::<BridgeMessage>(&data) {
-                    out.push(msg);
+                    Err(e) if corrupt(&e) => {
+                        drop(file);
+                        let mut next = self.segments.clone();
+                        match self.recover_segment(seg.id, seg.offset)? {
+                            Some(valid) => next[index] = valid,
+                            None => {
+                                next.remove(index);
+                            }
+                        }
+                        self.install(next)?;
+                        return Err(e);
+                    }
+                    Err(e) => return Err(e),
                 }
             }
+        }
+        Ok(read)
+    }
 
-            if seg_exhausted || self.read_offset >= front.size_bytes {
-                self.remove_front_segment();
-            } else {
+    fn advanced(&self, read: &DiskRead) -> VecDeque<SegmentMeta> {
+        let mut next = self.segments.clone();
+        let mut left = read.count;
+        while let Some(head) = next.front_mut() {
+            if left == 0 {
                 break;
             }
-        }
-        out
-    }
-
-    fn remove_front_segment(&mut self) {
-        if let Some(front) = self.segments.pop_front() {
-            self.total_disk_bytes = self.total_disk_bytes.saturating_sub(front.size_bytes);
-            let _ = fs::remove_file(&front.path);
-            self.read_offset = 0;
-        }
-    }
-}
-
-fn count_records_in_segments(segs: &[SegmentMeta]) -> usize {
-    let mut count = 0usize;
-    for s in segs {
-        if let Ok(mut f) = File::open(&s.path) {
-            let mut len_buf = [0u8; 4];
-            while f.read_exact(&mut len_buf).is_ok() {
-                let rec_len = u32::from_be_bytes(len_buf) as i64;
-                if f.seek(SeekFrom::Current(rec_len)).is_err() {
-                    break;
-                }
-                count += 1;
+            if left < head.remaining {
+                head.remaining -= left;
+                head.offset = read.end_offset;
+                break;
             }
+            left -= head.remaining;
+            next.pop_front();
         }
+        next
     }
-    count
+
+    // Reclaim consumed space without overwriting the live head. The next cursor
+    // publishes the compacted segment and its replacement tail together.
+    fn compact_head(&mut self, next: &mut VecDeque<SegmentMeta>) -> Result<(), BridgeError> {
+        if let Some(head) = next.front_mut().filter(|s| s.offset > 0) {
+            *head = self.stage(head.remaining, |file| head.copy_live(file))?;
+        }
+        Ok(())
+    }
+
+    fn replace_oldest(&mut self, msg: &BridgeMessage) -> Result<(), BridgeError> {
+        let data = encode_record(msg, self.max_disk_bytes)?;
+        let first = self.peek(1, &mut Vec::new())?;
+        let next = self.advanced(&first);
+        let live: u64 = next.iter().map(|s| s.size_bytes - s.offset).sum();
+        if live + data.len() as u64 > self.max_disk_bytes {
+            return Err(BridgeError::BufferFull);
+        }
+        self.append_compacted(next, &data)
+    }
+
+    fn append_compacted(
+        &mut self,
+        mut next: VecDeque<SegmentMeta>,
+        data: &[u8],
+    ) -> Result<(), BridgeError> {
+        // Bound the number of files even during sustained DropOldest overflow.
+        // Only the partially consumed head and a short tail need rewriting.
+        let tail = if next
+            .back()
+            .is_some_and(|s| s.size_bytes - s.offset < MAX_SEGMENT_BYTES)
+        {
+            next.pop_back()
+        } else {
+            None
+        };
+        self.compact_head(&mut next)?;
+        let remaining = tail.as_ref().map_or(1, |s| s.remaining + 1);
+        next.push_back(self.stage(remaining, |file| {
+            if let Some(tail) = tail {
+                tail.copy_live(file)?;
+            }
+            Ok(file.write_all(data)?)
+        })?);
+        self.install(next)
+    }
+
+    fn prepend(
+        &mut self,
+        messages: &VecDeque<BridgeMessage>,
+        start: usize,
+    ) -> Result<(), BridgeError> {
+        let mut next = self.segments.clone();
+        self.compact_head(&mut next)?;
+        let mut available = self
+            .max_disk_bytes
+            .saturating_sub(next.iter().map(|s| s.size_bytes).sum());
+        let budget = self.max_disk_bytes;
+        let prefix = self.stage(messages.len() - start, |file| {
+            for msg in messages.iter().skip(start) {
+                let data = encode_record(msg, budget)?;
+                available = available
+                    .checked_sub(data.len() as u64)
+                    .ok_or(BridgeError::BufferFull)?;
+                file.write_all(&data)?;
+            }
+            Ok(())
+        })?;
+        next.push_front(prefix);
+        self.install(next)
+    }
 }
 
+#[derive(Default)]
 struct BufferInner {
+    // Logical order is memory -> disk -> tail. A full disk can leave a free
+    // memory slot after DropOldest, but newer records cannot jump the backlog.
     memory: VecDeque<BridgeMessage>,
     disk: Option<DiskSpillState>,
+    tail: VecDeque<BridgeMessage>,
+    leased: bool,
+}
+
+impl BufferInner {
+    fn disk_len(&self) -> usize {
+        self.disk.as_ref().map_or(0, |disk| disk.disk_item_count)
+    }
+
+    fn len(&self) -> usize {
+        self.memory.len() + self.disk_len() + self.tail.len()
+    }
+
+    fn push(
+        &mut self,
+        msg: BridgeMessage,
+        config: &BufferConfig,
+    ) -> Result<PushResult, BridgeError> {
+        let cap = config.max_memory_items.max(1);
+        if self.disk_len() == 0 && self.tail.is_empty() && self.memory.len() < cap {
+            self.memory.push_back(msg);
+            return Ok(PushResult::QueuedMemory);
+        }
+
+        if self.leased && !self.tail.is_empty() {
+            return Ok(PushResult::DroppedNewest);
+        }
+        if let Some(disk) = &mut self.disk {
+            let oldest_tail = self.tail.front().unwrap_or(&msg);
+            match disk.transaction(|d| d.append(oldest_tail, self.leased)) {
+                Ok(()) => {
+                    if self.tail.pop_front().is_some() {
+                        self.tail.push_back(msg);
+                    }
+                    return Ok(PushResult::SpilledToDisk);
+                }
+                Err(BridgeError::BufferFull) => {}
+                Err(e) => return Err(e),
+            }
+        }
+
+        // Never steal the in-flight head. Eviction is only successful when the
+        // new message is admitted and exactly one previous item is retired.
+        if self.leased || config.overflow_policy == OverflowPolicy::DropNewest {
+            return Ok(PushResult::DroppedNewest);
+        }
+        if self.memory.pop_front().is_some() {
+            if self.disk_len() == 0 && self.tail.is_empty() {
+                self.memory.push_back(msg);
+            } else {
+                self.tail.push_back(msg);
+            }
+        } else if self.disk_len() > 0 {
+            let disk = self.disk.as_mut().ok_or(BridgeError::BufferFull)?;
+            disk.transaction(|d| d.replace_oldest(self.tail.front().unwrap_or(&msg)))?;
+            if self.tail.pop_front().is_some() {
+                self.tail.push_back(msg);
+            }
+        } else if self.tail.pop_front().is_some() {
+            self.tail.push_back(msg);
+        } else {
+            return Ok(PushResult::DroppedNewest);
+        }
+        Ok(PushResult::DroppedOldest)
+    }
 }
 
 /// Thread-safe bounded memory queue with optional disk spillover.
@@ -215,131 +530,208 @@ pub struct HybridBuffer {
     notify: Notify,
 }
 
+/// A single outstanding FIFO reservation. Dropping it aborts the delivery,
+/// including when the worker future is cancelled.
+pub struct BatchLease<'a> {
+    buffer: &'a HybridBuffer,
+    messages: Vec<BridgeMessage>,
+    memory_count: usize,
+    disk_read: DiskRead,
+    settled: bool,
+}
+
+impl BatchLease<'_> {
+    /// Borrow the reserved messages in delivery order.
+    pub fn messages(&self) -> &[BridgeMessage] {
+        &self.messages
+    }
+
+    /// Durably acknowledge this batch before releasing its queue slots.
+    pub fn commit_lease(self) -> Result<(), BridgeError> {
+        self.commit().map(drop)
+    }
+
+    fn commit(mut self) -> Result<Vec<BridgeMessage>, BridgeError> {
+        let mut inner = self.buffer.inner.lock();
+        if self.disk_read.count > 0 {
+            let disk = inner.disk.as_mut().ok_or(BridgeError::Stopped)?;
+            disk.install(disk.advanced(&self.disk_read))?;
+        }
+        inner.memory.drain(..self.memory_count);
+        inner
+            .tail
+            .drain(..self.messages.len() - self.memory_count - self.disk_read.count);
+        if inner.disk_len() == 0 {
+            let mut tail = std::mem::take(&mut inner.tail);
+            inner.memory.append(&mut tail);
+        }
+        inner.leased = false;
+        self.settled = true;
+        Ok(std::mem::take(&mut self.messages))
+    }
+
+    /// Release the reservation without changing either tier or the durable cursor.
+    pub fn abort_lease(self) {
+        drop(self);
+    }
+}
+
+impl Drop for BatchLease<'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.buffer.inner.lock().leased = false;
+            self.buffer.notify.notify_one();
+        }
+    }
+}
+
 impl HybridBuffer {
-    /// Create a new [`HybridBuffer`] and open/recover any configured disk spillover directory.
+    /// Create a new buffer and recover any configured spillover directory.
     pub fn new(config: BufferConfig) -> Result<Self, BridgeError> {
-        let disk = match &config.disk_dir {
-            Some(dir) => Some(DiskSpillState::open(dir.clone(), config.max_disk_bytes)?),
-            None => None,
-        };
+        let disk = config
+            .disk_dir
+            .clone()
+            .map(|dir| DiskSpillState::open(dir, config.max_disk_bytes))
+            .transpose()?;
         Ok(Self {
             config,
             inner: Mutex::new(BufferInner {
-                memory: VecDeque::new(),
                 disk,
+                ..Default::default()
             }),
             notify: Notify::new(),
         })
     }
 
-    /// Push a message into memory or disk spillover according to configured bounds and overflow policy.
+    /// Reuse the stopped worker's queue, including both memory tiers. Open a new
+    /// spill directory only after the previous worker has released its lease.
+    pub(crate) fn replace(
+        old: &Self,
+        config: BufferConfig,
+        prepared: Option<Self>,
+    ) -> Result<Self, BridgeError> {
+        let mut inner = old.inner.lock();
+        if inner.leased {
+            return Err(BridgeError::Stopped);
+        }
+        if let Some(new) = prepared {
+            debug_assert_eq!(inner.disk_len(), 0);
+            new.inner.lock().memory = std::mem::take(&mut inner.memory);
+            return Ok(new);
+        }
+        if let Some(disk) = &mut inner.disk {
+            disk.max_disk_bytes = config.max_disk_bytes;
+        }
+        Ok(Self {
+            config,
+            inner: Mutex::new(std::mem::take(&mut *inner)),
+            notify: Notify::new(),
+        })
+    }
+
+    /// Push a message with explicit spill encoding and I/O errors.
+    pub fn try_push(&self, msg: BridgeMessage) -> Result<PushResult, BridgeError> {
+        let result = self.inner.lock().push(msg, &self.config)?;
+        if result != PushResult::DroppedNewest {
+            self.notify.notify_one();
+        }
+        Ok(result)
+    }
+
+    /// Push a message, reporting any failed admission as DroppedNewest.
     pub fn push(&self, msg: BridgeMessage) -> PushResult {
-        let mut guard = self.inner.lock();
-        let cap = self.config.max_memory_items.max(1);
-
-        // Preserve FIFO ordering: if disk already holds spilled messages, keep appending to disk
-        let has_disk_backlog = guard
-            .disk
-            .as_ref()
-            .map(|d| d.disk_item_count > 0)
-            .unwrap_or(false);
-
-        if guard.memory.len() < cap && !has_disk_backlog {
-            guard.memory.push_back(msg);
-            drop(guard);
-            self.notify.notify_one();
-            return PushResult::QueuedMemory;
-        }
-
-        if let Some(disk) = guard.disk.as_mut() {
-            if disk.append(&msg).is_ok() {
-                drop(guard);
-                self.notify.notify_one();
-                return PushResult::SpilledToDisk;
-            }
-        }
-
-        match self.config.overflow_policy {
-            OverflowPolicy::DropOldest => {
-                if !guard.memory.is_empty() {
-                    guard.memory.pop_front();
-                    guard.memory.push_back(msg);
-                } else if let Some(disk) = guard.disk.as_mut() {
-                    disk.remove_front_segment();
-                    let _ = disk.append(&msg);
-                }
-                drop(guard);
-                self.notify.notify_one();
-                PushResult::DroppedOldest
-            }
-            OverflowPolicy::DropNewest => PushResult::DroppedNewest,
-        }
+        self.try_push(msg).unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "bridge spill admission failed");
+            PushResult::DroppedNewest
+        })
     }
 
-    /// Pop up to `max_items` messages in FIFO order from memory first, then disk spillover segments.
+    /// Reserve a FIFO batch without moving its acknowledged cursor.
+    pub fn pop_leased_batch(
+        &self,
+        max_items: usize,
+    ) -> Result<Option<BatchLease<'_>>, BridgeError> {
+        let mut inner = self.inner.lock();
+        if inner.leased || max_items == 0 || inner.len() == 0 {
+            return Ok(None);
+        }
+        let mut messages: Vec<_> = inner.memory.iter().take(max_items).cloned().collect();
+        let memory_count = messages.len();
+        let disk_read = match &mut inner.disk {
+            Some(disk) => disk.peek(max_items - memory_count, &mut messages)?,
+            None => DiskRead::default(),
+        };
+        messages.extend(inner.tail.iter().take(max_items - messages.len()).cloned());
+        inner.leased = true;
+        Ok(Some(BatchLease {
+            buffer: self,
+            messages,
+            memory_count,
+            disk_read,
+            settled: false,
+        }))
+    }
+
+    /// Immediately acknowledge and return a FIFO batch for non-worker callers.
     pub fn pop_batch(&self, max_items: usize) -> Vec<BridgeMessage> {
-        let mut guard = self.inner.lock();
-        let mut batch = Vec::with_capacity(max_items.min(1024));
-
-        while batch.len() < max_items {
-            if let Some(m) = guard.memory.pop_front() {
-                batch.push(m);
-            } else {
-                break;
+        match self.pop_leased_batch(max_items) {
+            Ok(Some(lease)) => lease.commit().unwrap_or_else(|e| {
+                tracing::error!(error = %e, "spill cursor commit failed");
+                Vec::new()
+            }),
+            Ok(None) => Vec::new(),
+            Err(e) => {
+                tracing::error!(error = %e, "spill read failed");
+                Vec::new()
             }
         }
-
-        if batch.len() < max_items {
-            if let Some(disk) = guard.disk.as_mut() {
-                let remaining = max_items - batch.len();
-                let spilled = disk.pop_up_to(remaining);
-                batch.extend(spilled);
-            }
-        }
-
-        batch
     }
 
-    /// Requeue a failed batch at the front of memory queue so retries preserve ordering.
+    /// Restore an explicitly popped prefix. Worker retries use lease abort instead.
     pub fn requeue_front(&self, batch: Vec<BridgeMessage>) -> usize {
-        let mut guard = self.inner.lock();
-        let cap = self.config.max_memory_items.max(1);
-        let mut requeued = 0usize;
-        let mut dropped = 0usize;
+        let mut inner = self.inner.lock();
+        if inner.leased {
+            return batch.len();
+        }
         for msg in batch.into_iter().rev() {
-            if guard.memory.len() < cap {
-                guard.memory.push_front(msg);
-                requeued += 1;
-            } else {
-                dropped += 1;
+            inner.memory.push_front(msg);
+        }
+        let cap = self
+            .config
+            .max_memory_items
+            .max(1)
+            .saturating_sub(inner.tail.len());
+        let BufferInner { memory, disk, .. } = &mut *inner;
+        if memory.len() > cap {
+            if let Some(disk) = disk {
+                match disk.transaction(|d| d.prepend(memory, cap)) {
+                    Ok(()) => memory.truncate(cap),
+                    Err(e) => tracing::warn!(error = %e, "keeping retry prefix in memory"),
+                }
             }
         }
-        drop(guard);
-        if requeued > 0 {
-            self.notify.notify_one();
-        }
-        dropped
+        drop(inner);
+        self.notify.notify_one();
+        0
     }
 
-    /// Total number of buffered messages across memory and disk spillover.
+    /// Total unacknowledged messages across both tiers, including any lease.
     pub fn len(&self) -> usize {
-        let guard = self.inner.lock();
-        guard.memory.len() + guard.disk.as_ref().map(|d| d.disk_item_count).unwrap_or(0)
+        self.inner.lock().len()
     }
 
-    /// Return `true` when neither memory nor disk holds any buffered messages.
+    /// Return true when no unacknowledged messages remain.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    /// Current total bytes occupied by disk spillover segments.
+    /// Current total bytes occupied by active disk segments.
     pub fn disk_bytes(&self) -> u64 {
         self.inner
             .lock()
             .disk
             .as_ref()
-            .map(|d| d.total_disk_bytes)
-            .unwrap_or(0)
+            .map_or(0, |d| d.total_disk_bytes)
     }
 
     /// Configured disk spillover directory path, if enabled.
@@ -349,14 +741,72 @@ impl HybridBuffer {
 
     /// Await until at least one message is queued in the buffer.
     pub async fn wait_for_data(&self) {
-        if !self.is_empty() {
-            return;
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.is_empty() {
+                return;
+            }
+            notified.await;
         }
-        self.notify.notified().await;
     }
 }
 
-/// Async batching worker driving a `Sink` with `HybridBuffer`, `CircuitBreaker`, retries, and health tracking.
+async fn retry_delivery(
+    sink: &dyn Sink,
+    batch: &[BridgeMessage],
+    config: &BufferConfig,
+    metrics: &BridgeMetrics,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<(), BridgeError> {
+    for attempt in 0..=config.max_retries {
+        if attempt > 0 {
+            let backoff = config
+                .retry_backoff_ms
+                .saturating_mul(1u64 << attempt.min(6));
+            tokio::select! {
+                biased;
+                _ = shutdown.changed() => return Err(BridgeError::Stopped),
+                _ = tokio::time::sleep(Duration::from_millis(backoff.min(10_000))) => {}
+            }
+            metrics
+                .retried
+                .fetch_add(batch.len() as u64, Ordering::Relaxed);
+        }
+        let result = tokio::select! {
+            biased;
+            _ = shutdown.changed() => return Err(BridgeError::Stopped),
+            result = sink.send_batch(batch) => result,
+        };
+        if result.is_ok() || attempt == config.max_retries {
+            return result;
+        }
+    }
+    unreachable!("at least one delivery attempt")
+}
+
+async fn batch_ready(
+    buffer: &HybridBuffer,
+    config: &BufferConfig,
+    shutdown: &mut watch::Receiver<bool>,
+) -> bool {
+    if *shutdown.borrow() || shutdown.has_changed().is_err() {
+        return false;
+    }
+    tokio::select! {
+        biased;
+        _ = shutdown.changed() => false,
+        _ = async {
+            buffer.wait_for_data().await;
+            if buffer.len() < config.batch_size.max(1) {
+                tokio::time::sleep(Duration::from_millis(config.batch_time_ms.max(1))).await;
+            }
+        } => true,
+    }
+}
+
+/// Async batching worker driving a sink with durable delivery leases and cancellable retries.
 pub async fn run_sink_worker(
     sink: Arc<dyn Sink>,
     buffer: Arc<HybridBuffer>,
@@ -367,107 +817,89 @@ pub async fn run_sink_worker(
     mut shutdown: watch::Receiver<bool>,
 ) {
     *health.write() = BridgeHealth::Connecting;
-    match sink.connect().await {
-        Ok(()) => {
-            *health.write() = BridgeHealth::Connected;
-        }
-        Err(e) => {
-            *health.write() = BridgeHealth::Disconnected {
-                reason: e.to_string(),
-            };
-        }
-    }
-
+    let connected = tokio::select! {
+        biased;
+        _ = shutdown.changed() => Err(BridgeError::Stopped),
+        result = sink.connect() => result,
+    };
+    *health.write() = match connected {
+        Ok(()) => BridgeHealth::Connected,
+        Err(e) => BridgeHealth::Disconnected {
+            reason: e.to_string(),
+        },
+    };
     let batch_size = buffer_cfg.batch_size.max(1);
-    let batch_wait = Duration::from_millis(buffer_cfg.batch_time_ms.max(1));
-
-    loop {
-        if *shutdown.borrow() {
-            break;
-        }
-
-        if buffer.is_empty() {
-            tokio::select! {
-                _ = buffer.wait_for_data() => {}
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() {
-                        break;
-                    }
-                }
-            }
-        }
-
-        // Wait briefly to accumulate a batch if fewer than batch_size items are queued
-        if buffer.len() < batch_size && !*shutdown.borrow() {
-            tokio::select! {
-                _ = tokio::time::sleep(batch_wait) => {}
-                _ = shutdown.changed() => {}
-            }
-        }
-
-        if !breaker.allow_request() {
+    while batch_ready(&buffer, &buffer_cfg, &mut shutdown).await {
+        let Some(permit) = breaker.try_acquire() else {
             *health.write() = BridgeHealth::Disconnected {
                 reason: "circuit breaker open".into(),
             };
             tokio::select! {
-                _ = tokio::time::sleep(Duration::from_millis(200)) => {}
-                _ = shutdown.changed() => {}
+                _ = shutdown.changed() => break,
+                _ = tokio::time::sleep(Duration::from_millis(200)) => continue,
             }
-            continue;
-        }
-
-        let batch = buffer.pop_batch(batch_size);
+        };
+        let lease = match buffer.pop_leased_batch(batch_size) {
+            Ok(Some(lease)) => lease,
+            Ok(None) => continue,
+            Err(e) => {
+                metrics.record_error(e.to_string());
+                *health.write() = BridgeHealth::Disconnected {
+                    reason: e.to_string(),
+                };
+                tokio::select! {
+                    _ = shutdown.changed() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(200)) => continue,
+                }
+            }
+        };
+        let count = lease.messages().len() as u64;
+        metrics.inflight.fetch_add(count, Ordering::Relaxed);
+        metrics.buffered.store(
+            (buffer.len() as u64).saturating_sub(count),
+            Ordering::Relaxed,
+        );
+        let delivery = retry_delivery(
+            &*sink,
+            lease.messages(),
+            &buffer_cfg,
+            &metrics,
+            &mut shutdown,
+        )
+        .await;
+        metrics.inflight.fetch_sub(count, Ordering::Relaxed);
+        let result = match delivery {
+            Ok(()) => lease.commit_lease(),
+            Err(e) => {
+                lease.abort_lease();
+                Err(e)
+            }
+        };
         metrics
             .buffered
             .store(buffer.len() as u64, Ordering::Relaxed);
-        if batch.is_empty() {
-            continue;
-        }
-
-        let batch_len = batch.len() as u64;
-        metrics.inflight.fetch_add(batch_len, Ordering::Relaxed);
-
-        let mut delivered = false;
-        let mut last_err = String::new();
-        for attempt in 0..=buffer_cfg.max_retries {
-            if attempt > 0 {
-                metrics.retried.fetch_add(batch_len, Ordering::Relaxed);
-                let backoff = buffer_cfg
-                    .retry_backoff_ms
-                    .saturating_mul(1u64 << attempt.min(6));
-                tokio::time::sleep(Duration::from_millis(backoff.min(10_000))).await;
+        match result {
+            Ok(()) => {
+                permit.record_success();
+                metrics.record_sent(count);
+                *health.write() = BridgeHealth::Connected;
             }
-
-            match sink.send_batch(&batch).await {
-                Ok(()) => {
-                    breaker.record_success();
-                    metrics.record_sent(batch_len);
-                    *health.write() = BridgeHealth::Connected;
-                    delivered = true;
-                    break;
-                }
-                Err(e) => {
-                    last_err = e.to_string();
+            Err(BridgeError::Stopped) if *shutdown.borrow() || shutdown.has_changed().is_err() => {
+                break
+            }
+            Err(e) => {
+                permit.record_failure();
+                metrics.record_error(e.to_string());
+                *health.write() = BridgeHealth::Disconnected {
+                    reason: e.to_string(),
+                };
+                tokio::select! {
+                    _ = shutdown.changed() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(buffer_cfg.retry_backoff_ms.clamp(1, 10_000))) => {}
                 }
             }
-        }
-
-        metrics.inflight.fetch_sub(batch_len, Ordering::Relaxed);
-
-        if !delivered {
-            breaker.record_failure();
-            metrics.record_error(last_err.clone());
-            *health.write() = BridgeHealth::Disconnected { reason: last_err };
-            let dropped = buffer.requeue_front(batch);
-            if dropped > 0 {
-                metrics.dropped.fetch_add(dropped as u64, Ordering::Relaxed);
-            }
-            metrics
-                .buffered
-                .store(buffer.len() as u64, Ordering::Relaxed);
         }
     }
-
     let _ = sink.disconnect().await;
     *health.write() = BridgeHealth::Stopped;
 }

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 /// Configuration for [`S3Sink`].
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct S3SinkConfig {
     /// Endpoint URL, e.g. `https://s3.us-east-1.amazonaws.com` or `http://127.0.0.1:9000` (MinIO).
     pub endpoint: String,
@@ -43,6 +43,27 @@ pub struct S3SinkConfig {
     /// HTTP request timeout in milliseconds.
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
+}
+
+impl std::fmt::Debug for S3SinkConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("S3SinkConfig")
+            .field("endpoint", &self.endpoint)
+            .field("region", &self.region)
+            .field("bucket", &self.bucket)
+            .field("access_key_id", &self.access_key_id)
+            .field("secret_access_key", &"[REDACTED]")
+            .field(
+                "session_token",
+                &self.session_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("key_template", &self.key_template)
+            .field("path_style", &self.path_style)
+            .field("aggregate_batch", &self.aggregate_batch)
+            .field("content_type", &self.content_type)
+            .field("timeout_ms", &self.timeout_ms)
+            .finish()
+    }
 }
 
 fn default_key_template() -> String {
@@ -355,14 +376,9 @@ impl Sink for S3Sink {
             return Ok(());
         }
 
-        if self.config.aggregate_batch && batch.len() > 1 {
+        if self.config.aggregate_batch {
             let key = render_message_template(&self.config.key_template, &batch[0]);
-            let mut body = Vec::with_capacity(batch.len() * 128);
-            for msg in batch {
-                let line = serde_json::to_vec(&msg.to_template_value()).unwrap_or_default();
-                body.extend_from_slice(&line);
-                body.push(b'\n');
-            }
+            let body = crate::aggregator::encode_ndjson_batch(batch);
             return self.put_object(&key, body).await;
         }
 

@@ -198,10 +198,16 @@ async fn serve_send_batch(
             async move {
                 let inner = r.into_inner();
                 let count = inner.messages.len() as u64;
+                let (accepted, failed) = match inner.connector_name.as_str() {
+                    "zero" => (0, 0),
+                    "extra" => (count + 1, 0),
+                    "failed" => (0, count),
+                    _ => (count, 0),
+                };
                 batches.lock().push(inner);
                 Ok(Response::new(SendBatchResponse {
-                    accepted: count,
-                    failed: 0,
+                    accepted,
+                    failed,
                     error_message: String::new(),
                 }))
             }
@@ -222,11 +228,15 @@ async fn serve_subscribe(req: http::Request<BoxBody>) -> http::Response<BoxBody>
                 .and_then(Value::as_str)
                 .unwrap_or("erp/inbound")
                 .to_string();
+            let slow = inner.source_name == "slow";
+            if slow {
+                tokio::time::sleep(Duration::from_millis(450)).await;
+            }
             let mut hdrs = HashMap::new();
             hdrs.insert("x-src".into(), inner.source_name);
             let msgs = vec![
                 Ok(SourceMessage {
-                    id: "s-1".into(),
+                    id: if slow { String::new() } else { "s-1".into() },
                     topic: topic.clone(),
                     payload: br#"{"order":101}"#.to_vec(),
                     qos: 1,
@@ -235,12 +245,16 @@ async fn serve_subscribe(req: http::Request<BoxBody>) -> http::Response<BoxBody>
                     headers: hdrs.clone(),
                 }),
                 Ok(SourceMessage {
-                    id: "s-2".into(),
+                    id: if slow { String::new() } else { "s-2".into() },
                     topic,
                     payload: br#"{"order":102}"#.to_vec(),
                     qos: 0,
                     retain: true,
-                    timestamp_ms: 1_700_000_200_000,
+                    timestamp_ms: if slow {
+                        1_700_000_100_000
+                    } else {
+                        1_700_000_200_000
+                    },
                     headers: hdrs,
                 }),
             ];
@@ -515,6 +529,8 @@ async fn test_grpc_plugin_source_streaming_subscribe_e2e() {
 
     let got = received.lock().clone();
     assert_eq!(got.len(), 2);
+    assert_eq!(got[0].id, "s-1");
+    assert_eq!(got[1].id, "s-2");
     assert_eq!(got[0].topic, "erp/inbound/orders");
     assert_eq!(got[0].payload, br#"{"order":101}"#);
     assert_eq!(got[1].payload, br#"{"order":102}"#);
@@ -618,4 +634,42 @@ async fn test_grpc_plugin_authenticate_and_authorize_rpcs() {
         .await
         .unwrap();
     assert_eq!(z_deny.decision, PluginAuthDecision::Deny);
+}
+
+#[tokio::test]
+async fn plugin_checks_counts_without_timing_out_a_long_lived_subscription() {
+    use relayx_bridges::{
+        BridgeError, GrpcPluginSink, GrpcPluginSinkConfig, GrpcPluginSource, Sink, Source,
+    };
+    let (addr, _) = spawn_mock_plugin().await;
+    let cfg = GrpcPluginSinkConfig {
+        plugin_id: "demo".into(),
+        endpoint: Some(format!("http://{addr}")),
+        tls_ca_pem: None,
+        timeout_ms: 250,
+        config: json!({}),
+    };
+    let msg = BridgeMessage::new("topic", vec![1]);
+    for name in ["zero", "extra", "failed"] {
+        let sink = GrpcPluginSink::new(name, cfg.clone()).unwrap();
+        let err = sink.send_one(&msg).await.unwrap_err();
+        assert!(
+            matches!(err,BridgeError::Protocol(ref reason) if reason.contains("accepted") && reason.contains("failed"))
+        );
+    }
+    let source = GrpcPluginSource::new("slow", cfg).unwrap();
+    let (_stop, rx) = tokio::sync::watch::channel(false);
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let capture = received.clone();
+    tokio::time::timeout(
+        Duration::from_secs(4),
+        source.start_ingress(Arc::new(move |msg| capture.lock().push(msg)), rx),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let messages = received.lock();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0].timestamp_ms, messages[1].timestamp_ms);
+    assert_ne!(messages[0].id, messages[1].id);
 }

@@ -879,3 +879,151 @@ async fn test_rabbitmq_source_single_pass_template_and_channel_close() {
     assert_eq!(msgs.len(), 1);
     assert_eq!(msgs[0].topic, "rmq/${routing_key}/rk1");
 }
+
+#[tokio::test]
+async fn idle_group_member_heartbeats_without_fetching_the_other_members_partition() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut cfg = base_kafka_source_cfg(addr.to_string(), vec![]);
+    cfg.group_id = Some("two-members".into());
+    cfg.poll_interval_ms = 30_000;
+    let source = KafkaSource::new("idle", cfg).unwrap();
+    let (tx, rx) = watch::channel(false);
+    let task = tokio::spawn(async move {
+        source
+            .start_ingress(Arc::new(|_| panic!("idle delivery")), rx)
+            .await
+            .unwrap();
+        source
+    });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let (mut boot, _) = listener.accept().await.unwrap();
+        let (key, cid, body) = read_kafka_frame(&mut boot).await.unwrap();
+        assert_eq!(key, 10);
+        write_kafka_frame(
+            &mut boot,
+            &encode_group_response(key, cid, &body, addr.port().into()),
+        )
+        .await;
+        let (mut coord, _) = listener.accept().await.unwrap();
+        let (key, cid, body) = read_kafka_frame(&mut coord).await.unwrap();
+        assert_eq!(key, 11);
+        let mut join = encode_group_response(key, cid, &body, 0);
+        // Make this test client the leader but second in the partition rotation.
+        join.truncate(join.len() - 12);
+        join.put_i32(2);
+        for id in [b"m2", b"m1"] {
+            join.put_i16(2);
+            join.put_slice(id);
+            join.put_i32(0);
+        }
+        write_kafka_frame(&mut coord, &join).await;
+        let (key, cid, body) = read_kafka_frame(&mut coord).await.unwrap();
+        assert_eq!(key, 14);
+        let owned = encode_consumer_protocol_assignment(&[("events", &[0])]);
+        let idle = encode_consumer_protocol_assignment(&[("events", &[])]);
+        let mut expected = BytesMut::new();
+        expected.put_i32(2);
+        for (member, assignment) in [(b"m2", &owned), (b"m1", &idle)] {
+            expected.put_i16(2);
+            expected.put_slice(member);
+            expected.put_i32(assignment.len() as i32);
+            expected.put_slice(assignment);
+        }
+        assert!(body.ends_with(&expected));
+        let mut sync = BytesMut::new();
+        sync.put_i32(cid);
+        sync.put_i32(0);
+        sync.put_i16(0);
+        sync.put_i32(idle.len() as i32);
+        sync.put_slice(&idle);
+        write_kafka_frame(&mut coord, &sync).await;
+        for _ in 0..2 {
+            let (key, cid, body) = tokio::select! {
+                frame = read_kafka_frame(&mut coord) => frame.unwrap(),
+                _ = listener.accept() => panic!("idle member opened a fetch connection"),
+            };
+            assert_eq!(key, 12);
+            write_kafka_frame(&mut coord, &encode_group_response(key, cid, &body, 0)).await;
+        }
+        tx.send(true).unwrap();
+        assert_eq!(task.await.unwrap().current_offset(0), None);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn manager_waits_for_ingress_before_consume_and_ack() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cfg = sample_rmq_source_cfg(listener.local_addr().unwrap().to_string());
+    let mgr = BridgeManager::new();
+    mgr.create_or_update(BridgeSpec {
+        id: "gated".into(),
+        name: "gated".into(),
+        enable: true,
+        topics: vec![],
+        buffer: BufferConfig::default(),
+        circuit_breaker: CircuitBreakerConfig::default(),
+        config: BridgeConfig::RabbitmqSource(cfg),
+    })
+    .unwrap();
+    assert!(!mgr.has_active_bridges());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), listener.accept())
+            .await
+            .is_err()
+    );
+    let broker = spawn_mock_rmq_consumer_broker(listener);
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let captured = received.clone();
+    mgr.set_ingress_callback(Arc::new(move |msg| captured.lock().push(msg)));
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(4), broker)
+            .await
+            .unwrap()
+            .unwrap(),
+        42
+    );
+    assert_eq!(received.lock().len(), 1);
+    mgr.shutdown_all();
+}
+
+#[tokio::test]
+async fn kafka_shutdown_mid_fetch_only_advances_successful_handoffs() {
+    for fail in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = base_kafka_source_cfg(listener.local_addr().unwrap().to_string(), vec![]);
+        cfg.start_offset = KafkaOffsetReset::Offset(20);
+        let records = [b"first".to_vec(), b"second".to_vec()].map(|value| KafkaRecord {
+            timestamp_ms: 1_700_000_000_000,
+            key: None,
+            value,
+            headers: vec![],
+        });
+        let server = spawn_mock_fetch_leader(
+            listener,
+            build_snappy_batch(20, &records),
+            20,
+            Arc::new(AtomicI64::new(-1)),
+        );
+        let source = KafkaSource::new("stop-in-handoff", cfg).unwrap();
+        let (tx, rx) = watch::channel(false);
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let output = captured.clone();
+        let callback = Arc::new(move |msg: BridgeMessage| {
+            output.lock().push(msg.payload);
+            tx.send(true).unwrap();
+            if fail {
+                panic!("simulated callback failure");
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(3), source.start_ingress(callback, rx))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(*captured.lock(), [b"first".to_vec()]);
+        assert_eq!(source.current_offset(0), Some(if fail { 20 } else { 21 }));
+        server.await.unwrap();
+    }
+}

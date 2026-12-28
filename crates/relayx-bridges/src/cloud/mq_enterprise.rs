@@ -223,13 +223,14 @@ impl PulsarSink {
                     }
                 }
             }
-            ws.send(WsMessage::Text(frame.to_string().into()))
-                .await
-                .map_err(|e| BridgeError::Connection(format!("Pulsar WS send failed: {e}")))?;
-            let ack = tokio::time::timeout(timeout, ws.next())
-                .await
-                .map_err(|_| BridgeError::Timeout)?;
-            validate_pulsar_ws_ack(ack)?;
+            tokio::time::timeout(timeout, async {
+                ws.send(WsMessage::Text(frame.to_string().into()))
+                    .await
+                    .map_err(|e| BridgeError::Connection(format!("Pulsar WS send failed: {e}")))?;
+                await_pulsar_ack(&mut ws, &msg.id).await
+            })
+            .await
+            .map_err(|_| BridgeError::Timeout)??;
         }
         let _ = ws.close(None).await;
         Ok(())
@@ -316,30 +317,46 @@ impl PulsarSink {
     }
 }
 
-fn validate_pulsar_ws_ack(
-    frame: Option<Result<WsMessage, tokio_tungstenite::tungstenite::Error>>,
+async fn await_pulsar_ack<S: AsyncRead + AsyncWrite + Unpin>(
+    ws: &mut tokio_tungstenite::WebSocketStream<S>,
+    id: &str,
 ) -> Result<(), BridgeError> {
-    let Some(Ok(msg)) = frame else {
-        return Err(BridgeError::Protocol(
-            "Pulsar WebSocket closed before ACK".into(),
-        ));
-    };
-    let text = match msg {
-        WsMessage::Text(t) => t.to_string(),
-        WsMessage::Binary(b) => String::from_utf8_lossy(&b).into_owned(),
-        _ => return Ok(()),
-    };
-    let parsed: Value = serde_json::from_str(&text)
+    loop {
+        match ws.next().await {
+            Some(Ok(WsMessage::Ping(data))) => ws
+                .send(WsMessage::Pong(data))
+                .await
+                .map_err(|e| BridgeError::Connection(format!("Pulsar WS pong failed: {e}")))?,
+            Some(Ok(WsMessage::Pong(_) | WsMessage::Frame(_))) => continue,
+            None | Some(Ok(WsMessage::Close(_))) => {
+                return Err(BridgeError::Connection(
+                    "Pulsar WebSocket closed before ACK".into(),
+                ))
+            }
+            Some(Err(e)) => {
+                return Err(BridgeError::Connection(format!(
+                    "Pulsar WS read failed: {e}"
+                )))
+            }
+            Some(Ok(WsMessage::Text(t))) => return validate_pulsar_ws_ack(t.as_bytes(), id),
+            Some(Ok(WsMessage::Binary(b))) => return validate_pulsar_ws_ack(&b, id),
+        }
+    }
+}
+
+fn validate_pulsar_ws_ack(data: &[u8], id: &str) -> Result<(), BridgeError> {
+    let parsed: Value = serde_json::from_slice(data)
         .map_err(|e| BridgeError::Protocol(format!("invalid Pulsar ACK JSON: {e}")))?;
-    let res = parsed.get("result").and_then(Value::as_str).unwrap_or("");
-    if !res.eq_ignore_ascii_case("ok") {
-        let err_msg = parsed
-            .get("errorMsg")
-            .and_then(Value::as_str)
-            .unwrap_or(res);
+    if parsed["result"] != "ok" {
+        let reason = parsed["errorMsg"]
+            .as_str()
+            .unwrap_or("missing or negative result");
         return Err(BridgeError::Protocol(format!(
-            "Pulsar producer rejected message: {err_msg}"
+            "Pulsar producer rejected message: {reason}"
         )));
+    }
+    if parsed.get("context").is_some_and(|context| context != id) {
+        return Err(BridgeError::Protocol("Pulsar ACK context mismatch".into()));
     }
     Ok(())
 }

@@ -16,6 +16,7 @@ use super::group::{
 };
 use super::transport::KafkaStream;
 use crate::types::BridgeError;
+use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -27,7 +28,7 @@ pub(super) struct GroupSession {
     pub(super) assigned_partitions: Vec<i32>,
     pub(super) last_heartbeat: Instant,
     pub(super) last_commit: Instant,
-    pub(super) dirty_offsets: bool,
+    pub(super) dirty_offsets: HashSet<i32>,
 }
 
 impl KafkaSource {
@@ -51,13 +52,11 @@ impl KafkaSource {
                 &leader_assignments,
             )
             .await?;
-        let effective_parts = if assigned.is_empty() {
-            self.configured_partitions()
-        } else {
-            assigned
-        };
-        self.fetch_committed_offsets(&mut coord, group_id, &effective_parts)
-            .await?;
+        // An idle member still belongs to this generation and must heartbeat.
+        if !assigned.is_empty() {
+            self.fetch_committed_offsets(&mut coord, group_id, &assigned)
+                .await?;
+        }
 
         let now = Instant::now();
         Ok(GroupSession {
@@ -65,10 +64,10 @@ impl KafkaSource {
             coordinator: coord,
             generation_id: jg.generation_id,
             member_id: jg.member_id,
-            assigned_partitions: effective_parts,
+            assigned_partitions: assigned,
             last_heartbeat: now,
             last_commit: now,
-            dirty_offsets: false,
+            dirty_offsets: HashSet::new(),
         })
     }
 
@@ -246,10 +245,11 @@ impl KafkaSource {
         let pairs: Vec<(i32, i64)> = grp
             .assigned_partitions
             .iter()
+            .filter(|p| grp.dirty_offsets.contains(*p))
             .filter_map(|p| self.offsets.get(p).map(|o| (*p, *o)))
             .collect();
         if pairs.is_empty() {
-            grp.dirty_offsets = false;
+            grp.dirty_offsets.clear();
             return Ok(());
         }
         let cid = self.corr_id.fetch_add(1, Ordering::Relaxed);
@@ -281,24 +281,20 @@ impl KafkaSource {
             }
         }
         grp.last_commit = Instant::now();
-        grp.dirty_offsets = false;
+        grp.dirty_offsets.clear();
         Ok(())
     }
 
     pub(super) async fn maintain_group_session(
         &self,
         grp: &mut GroupSession,
-        delivered: usize,
     ) -> Result<(), BridgeError> {
-        if delivered > 0 {
-            grp.dirty_offsets = true;
-        }
         let hb_interval = Duration::from_millis(self.config.heartbeat_interval_ms.max(20));
         if grp.last_heartbeat.elapsed() >= hb_interval {
             self.send_group_heartbeat(grp).await?;
         }
         let commit_interval = Duration::from_millis(self.config.auto_commit_interval_ms.max(20));
-        if grp.dirty_offsets && grp.last_commit.elapsed() >= commit_interval {
+        if !grp.dirty_offsets.is_empty() && grp.last_commit.elapsed() >= commit_interval {
             self.commit_group_offsets(grp).await?;
         }
         Ok(())

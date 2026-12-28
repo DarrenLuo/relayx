@@ -149,9 +149,16 @@ impl Sink for GrpcPluginSink {
                     .await?
             }
         };
-        if outcome.failed > 0 {
-            return Err(BridgeError::Protocol(outcome.error_message.unwrap_or_else(
-                || format!("gRPC plugin reported {} failed message(s)", outcome.failed),
+        if outcome.failed != 0 || outcome.accepted != batch.len() as u64 {
+            return Err(BridgeError::Protocol(format!(
+                "gRPC plugin SendBatch expected {} messages, accepted {}, failed {}: {}",
+                batch.len(),
+                outcome.accepted,
+                outcome.failed,
+                outcome
+                    .error_message
+                    .as_deref()
+                    .unwrap_or("incomplete acknowledgement")
             )));
         }
         Ok(())
@@ -249,23 +256,32 @@ impl Source for GrpcPluginSource {
         callback: IngressCallback,
         mut stop: watch::Receiver<bool>,
     ) -> Result<(), BridgeError> {
-        let mut stream = match &self.backend {
-            PluginBackend::Registry(reg) => {
-                reg.subscribe(&self.cfg.plugin_id, &self.name, &self.cfg.config)
-                    .await?
+        if *stop.borrow() {
+            return Ok(());
+        }
+        let subscribe = async {
+            match &self.backend {
+                PluginBackend::Registry(reg) => {
+                    reg.subscribe(&self.cfg.plugin_id, &self.name, &self.cfg.config)
+                        .await
+                }
+                PluginBackend::Direct(client) => {
+                    client.subscribe(&self.name, &self.cfg.config).await
+                }
             }
-            PluginBackend::Direct(client) => client.subscribe(&self.name, &self.cfg.config).await?,
+        };
+        let mut stream = tokio::select! {
+            biased;
+            _ = stop.changed() => return Ok(()),
+            result = subscribe => result?,
         };
         loop {
             tokio::select! {
-                _ = stop.changed() => {
-                    if *stop.borrow() {
-                        break;
-                    }
-                }
+                biased;
+                _ = stop.changed() => break,
                 next = stream.message() => {
                     match next {
-                        Ok(Some(msg)) => callback(source_msg_to_bridge(msg)),
+                        Ok(Some(msg)) => crate::types::handoff(&callback, source_msg_to_bridge(msg), &stop)?,
                         Ok(None) => break,
                         Err(status) => {
                             return Err(BridgeError::Protocol(format!(
@@ -299,7 +315,7 @@ fn source_msg_to_bridge(m: SourceMessage) -> BridgeMessage {
     headers.sort_by(|a, b| a.0.cmp(&b.0));
     BridgeMessage {
         id: if m.id.is_empty() {
-            format!("plugin-{ts}")
+            BridgeMessage::next_id(ts)
         } else {
             m.id
         },
