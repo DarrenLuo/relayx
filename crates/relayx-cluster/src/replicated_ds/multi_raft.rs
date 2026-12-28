@@ -121,13 +121,24 @@ fn verify_layout(dir: &Path, shard_count: u16) -> io::Result<()> {
             ),
         )
     };
-    if path.try_exists()? {
-        let manifest: DsManifest = serde_json::from_slice(&fs::read(path)?)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        if manifest != expected {
-            return Err(mismatch());
+    let check_existing = || {
+        // An exclusive creator may still be writing the small JSON document.
+        // Only retry incomplete input, never an incompatible layout.
+        let mut retries = 10;
+        loop {
+            match serde_json::from_slice::<DsManifest>(&fs::read(&path)?) {
+                Ok(manifest) if manifest == expected => return Ok(()),
+                Ok(_) => return Err(mismatch()),
+                Err(e) if e.is_eof() && retries > 0 => {
+                    retries -= 1;
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(e) => return Err(io::Error::new(io::ErrorKind::InvalidData, e)),
+            }
         }
-        return Ok(());
+    };
+    if path.try_exists()? {
+        return check_existing();
     }
 
     // Legacy directories must be the exact contiguous set, not just the same count.
@@ -148,21 +159,19 @@ fn verify_layout(dir: &Path, shard_count: u16) -> io::Result<()> {
         return Err(mismatch());
     }
 
-    // Publish only a fully synced file. A concurrent opener cannot replace
-    // a manifest created with a different shard count.
-    static STAGING_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let id = STAGING_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = dir.join(format!("ds_manifest.{}.{id}.tmp", std::process::id()));
-    let mut file = fs::File::create_new(&tmp)?;
-    let result = (|| {
-        file.write_all(&serde_json::to_vec(&expected)?)?;
-        file.flush()?;
-        file.sync_all()?;
+    // Atomically claim the final name even on volumes without hard links.
+    let bytes = serde_json::to_vec(&expected)?;
+    let mut file = match fs::File::create_new(&path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return check_existing(),
+        Err(e) => return Err(e),
+    };
+    if let Err(e) = file.write_all(&bytes) {
         drop(file);
-        fs::hard_link(&tmp, path)
-    })();
-    let _ = fs::remove_file(tmp);
-    result
+        let _ = fs::remove_file(path);
+        return Err(e);
+    }
+    file.sync_all()
 }
 
 struct ShardHandle {
@@ -567,6 +576,37 @@ mod tests {
         dir
     }
 
+    #[test]
+    fn concurrent_manifest_creation_preserves_the_winning_layout() {
+        let dir = fresh_dir("manifest-race");
+        fs::create_dir_all(&dir).unwrap();
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8)
+                .map(|i| {
+                    let count = 1 + i % 2;
+                    let (dir, start) = (&dir, &start);
+                    scope.spawn(move || {
+                        start.wait();
+                        (count, verify_layout(dir, count))
+                    })
+                })
+                .collect();
+            for worker in workers {
+                let (count, result) = worker.join().unwrap();
+                let manifest: DsManifest =
+                    serde_json::from_slice(&fs::read(dir.join("ds_manifest.json")).unwrap())
+                        .unwrap();
+                if count == manifest.shard_count {
+                    result.unwrap();
+                } else {
+                    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+                }
+            }
+        });
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn reject_manifest_mismatch_before_shard_start() {
         let dir = fresh_dir("manifest");
@@ -589,6 +629,40 @@ mod tests {
         )
         .unwrap();
         rejected().await;
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn startup_replays_committed_suffix_over_an_older_applied_batch() {
+        use openraft::{storage::RaftStateMachine, RaftSnapshotBuilder};
+
+        let dir = fresh_dir("committed-suffix");
+        let engine = MultiRaftDsEngine::open("node", 1, &dir).await.unwrap();
+        engine.append("s", vec![1], 10).await.unwrap();
+        let parts = &engine.shards[0].parts;
+        let mut sm = ShardLsmStateMachine::new(parts.clone());
+        let earlier = sm.build_snapshot().await.unwrap();
+        engine.append("s", vec![2], 20).await.unwrap();
+        engine.ack_cursor("s", "reader", 2).await.unwrap();
+        engine.shutdown().await;
+
+        // Model loss of the latest unsynced apply batch while retaining the
+        // synced log and commit watermark, including the consumer cursor.
+        sm.install_snapshot(&earlier.meta, earlier.snapshot)
+            .await
+            .unwrap();
+        assert!(parts.persisted_replay_target().unwrap() > earlier.meta.last_log_id.unwrap().index);
+        assert_eq!(parts.record_count(), 1);
+        assert_eq!(parts.read_cursor("s", "reader").unwrap(), 0);
+        drop((sm, engine));
+
+        let reopened = MultiRaftDsEngine::open("node", 1, &dir).await.unwrap();
+        let records = reopened.query_time_range("s", 0, 30, 10).unwrap();
+        assert_eq!(records.iter().map(|r| r.seq).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(reopened.read_cursor("s", "reader").unwrap(), 2);
+        assert_eq!(reopened.append("s", vec![3], 30).await.unwrap(), 3);
+        reopened.shutdown().await;
+        drop(reopened);
         let _ = fs::remove_dir_all(dir);
     }
 

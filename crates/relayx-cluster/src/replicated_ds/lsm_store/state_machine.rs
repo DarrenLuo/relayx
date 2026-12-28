@@ -362,10 +362,9 @@ impl RaftStateMachine<ShardRaftTypeConfig> for ShardLsmStateMachine {
             META_KEY_RECORD_COUNT,
             new_count.to_be_bytes(),
         );
+        // Data and last_applied commit atomically. Startup replays any missing
+        // suffix from the already synced Raft log and committed watermark.
         batch.commit().map_err(|e| sm_io_err(ErrorVerb::Write, e))?;
-        self.parts.persist_if_enabled().map_err(|e| {
-            StorageError::from_io_error(ErrorSubject::StateMachine, ErrorVerb::Write, e)
-        })?;
         self.parts.record_count.store(new_count, Ordering::Release);
         Ok(outcomes)
     }

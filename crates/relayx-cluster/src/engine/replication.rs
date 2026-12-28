@@ -149,8 +149,7 @@ impl ClusterEngine {
         for e in &entries {
             self.apply_rlog_locally(e, fire_cb);
         }
-        let seq = self.log_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        self.broadcast_rlog(&mut state, seq, entries);
+        self.broadcast_rlog(&mut state, entries);
     }
 
     pub(super) async fn run_raft_writer_task(
@@ -257,7 +256,7 @@ impl ClusterEngine {
     }
 
     /// Mirror a committed OpenRaft entry into local `ClusterEngine` maps, callbacks, and Replicants.
-    pub(super) fn apply_committed_outcome(&self, log_index: u64, outcome: ApplyOutcome) {
+    pub(super) fn apply_committed_outcome(&self, _log_index: u64, outcome: ApplyOutcome) {
         let mut state = self.replication.lock();
         let mut rlog_to_replicants = Vec::new();
 
@@ -312,21 +311,19 @@ impl ClusterEngine {
             }
         }
 
-        self.log_seq.store(log_index, Ordering::Release);
         if !rlog_to_replicants.is_empty() {
-            self.broadcast_rlog(&mut state, log_index, rlog_to_replicants);
+            self.broadcast_rlog(&mut state, rlog_to_replicants);
         }
     }
 
     /// Mirror a full installed OpenRaft snapshot into local maps and all active feeds.
     pub(super) fn apply_installed_state_machine(&self, sm: &CoreStateMachine) {
         let mut state = self.replication.lock();
-        let mut snap = sm.to_cluster_snapshot();
-        snap.seq = self
-            .shared_sm
-            .as_ref()
-            .map_or(0, |s| s.last_applied_index());
-        self.apply_snapshot_and_metadata(snap, CapabilityFlags::ALL_CURRENT, true);
+        self.apply_snapshot_and_metadata(
+            sm.to_cluster_snapshot(),
+            CapabilityFlags::ALL_CURRENT,
+            true,
+        );
         self.mq.hydrate_from_state(&sm.queues, &sm.ds);
         self.streams.hydrate_from_state(&sm.streams, &sm.ds);
         self.core_clients.clear();
@@ -380,7 +377,7 @@ impl ClusterEngine {
             return;
         }
         let mut state = self.replication.lock();
-        let previous = self.log_seq.load(Ordering::Acquire);
+        let previous = self.rlog_seq.load(Ordering::Acquire);
         if !self.is_current_link(link) || seq <= previous {
             return;
         }
@@ -391,7 +388,7 @@ impl ClusterEngine {
         for entry in entries {
             self.apply_rlog_locally(&entry, true);
         }
-        self.log_seq.store(seq, Ordering::Release);
+        self.rlog_seq.store(seq, Ordering::Release);
         state.source = Some((
             link.info.node_id.clone(),
             link.info.started_at_ms,
@@ -535,20 +532,13 @@ impl ClusterEngine {
         let Some(sm) = &self.shared_sm else {
             return self.mirror_snapshot();
         };
-        // SharedCoreState exposes the index and state via separate read guards.
-        // Validate the cut without recursively locking a writer-preferring RwLock.
-        loop {
-            let seq = sm.last_applied_index();
-            let mut snap = sm.with_state(CoreStateMachine::to_cluster_snapshot);
-            if seq == sm.last_applied_index() {
-                snap.seq = seq;
-                return snap;
-            }
-        }
+        // The persisted rlog_seq and its data share one read guard. The state
+        // machine can be ahead of our mirror while post-apply hooks are pending.
+        sm.with_state(CoreStateMachine::to_cluster_snapshot)
     }
 
     fn mirror_snapshot(&self) -> ClusterSnapshot {
-        let seq = self.log_seq.load(Ordering::Acquire);
+        let seq = self.rlog_seq.load(Ordering::Acquire);
         let retained: Vec<ForwardedMessage> = self
             .core_retained
             .iter()
@@ -632,7 +622,7 @@ impl ClusterEngine {
             self.replace_stream_definitions(&snap, caps);
         }
         self.notify_snapshot(snap, acl_present);
-        self.log_seq.store(seq, Ordering::Release);
+        self.rlog_seq.store(seq, Ordering::Release);
     }
 
     // Core hydration restores DS contents too. A Replicant receives only the
@@ -688,7 +678,9 @@ impl ClusterEngine {
         }
     }
 
-    fn broadcast_rlog(&self, state: &mut ReplicationState, seq: u64, entries: Vec<RlogEntry>) {
+    fn broadcast_rlog(&self, state: &mut ReplicationState, entries: Vec<RlogEntry>) {
+        // Match CoreStateMachine's one sequence per non-empty metadata batch.
+        let seq = self.rlog_seq.fetch_add(1, Ordering::Release) + 1;
         for link in self
             .links
             .iter()
@@ -713,21 +705,12 @@ impl ClusterEngine {
         if seq <= previous {
             return; // The snapshot already covered this batch of post-apply hooks.
         }
-        // Blank, membership, client and DS indexes have no metadata. Send
-        // explicit empty batches for them, including capability-filtered cuts.
-        // Coalesce long runs with a fresh snapshot instead of flooding the link.
-        if seq - previous > 64 {
-            self.send_full_snapshot(state, link);
+        if seq != previous + 1 {
+            link.require_resnapshot("missing metadata batch");
             return;
         }
-        for index in previous + 1..seq {
-            if !link.send_sync_frame(ClusterFrame::RlogBatch {
-                seq: index,
-                entries: Vec::new(),
-            }) {
-                return;
-            }
-        }
+        // A real batch still advances this peer's cursor if its negotiated
+        // capabilities filter out every entry.
         let caps = link.negotiation.negotiated_capabilities;
         let frame = maybe_compress_rlog_frame(
             ClusterFrame::RlogBatch {

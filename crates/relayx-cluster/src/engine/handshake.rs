@@ -101,7 +101,7 @@ impl ClusterEngine {
 
         self.ingest_discovered_peers(&remote_info, &peers);
         let snap = self.decode_snapshot(snapshot, compressed_snapshot)?;
-        self.attach_primary(&remote_info, negotiation, stream, true, snap, None)?;
+        self.attach_primary(&remote_info, negotiation, stream, true, snap, None);
         self.maybe_propose_member_added(&remote_info);
         Ok(remote_info)
     }
@@ -180,7 +180,7 @@ impl ClusterEngine {
             };
         let ack = self.snapshot_ack(snap, negotiated_caps, self.collect_known_peers());
         write_frame(&mut stream, &ack).await?;
-        self.attach_primary(&remote_info, negotiation, stream, false, None, joining)?;
+        self.attach_primary(&remote_info, negotiation, stream, false, None, joining);
         self.maybe_propose_member_added(&remote_info);
         Ok(())
     }
@@ -220,25 +220,12 @@ impl ClusterEngine {
         outbound: bool,
         snapshot: Option<ClusterSnapshot>,
         joining: Option<JoiningFeed>,
-    ) -> io::Result<()> {
+    ) {
         let mut state = self.replication.lock();
-        let existing = self
-            .links
-            .get(&remote.node_id)
-            .map(|l| (l.link_id, l.info.started_at_ms));
-        if existing.is_some_and(|(_, start)| start > remote.started_at_ms)
-            || state.source.as_ref().is_some_and(|(id, start, _)| {
-                id == &remote.node_id && *start > remote.started_at_ms
-            })
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "obsolete peer incarnation",
-            ));
-        }
+        let existing = self.links.get(&remote.node_id).map(|l| l.link_id);
         let link = self.attach_peer_stream(remote.clone(), negotiation, stream, outbound);
-        if existing.is_some_and(|(id, _)| id == link.link_id) {
-            return Ok(()); // Lost the simultaneous-dial tie. Ignore its snapshot too.
+        if existing == Some(link.link_id) {
+            return; // Lost the simultaneous-dial tie. Ignore its snapshot too.
         }
         if self.config.role == NodeRole::Core && remote.role == NodeRole::Replicant {
             if let Some(joining) = joining {
@@ -260,7 +247,6 @@ impl ClusterEngine {
                 });
             }
         }
-        Ok(())
     }
 
     fn finish_join(&self, state: &mut ReplicationState, link: &PeerLink, mut joining: JoiningFeed) {
@@ -321,7 +307,7 @@ impl ClusterEngine {
         if self.config.role != NodeRole::Replicant || !self.is_current_link(link) {
             return;
         }
-        let previous = self.log_seq.load(std::sync::atomic::Ordering::Acquire);
+        let previous = self.rlog_seq.load(std::sync::atomic::Ordering::Acquire);
         // The active source can reinstall a cut or restart from an older one.
         // A lagging second Core must never roll a healthy feed back.
         let same_source = state
@@ -329,7 +315,7 @@ impl ClusterEngine {
             .as_ref()
             .is_some_and(|(id, start, generation)| {
                 id == &link.info.node_id
-                    && (link.info.started_at_ms > *start
+                    && (link.info.started_at_ms != *start
                         || *generation == link.link_id
                         || snap.seq == previous)
             });
@@ -434,6 +420,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn regression_restarted_primary_can_have_an_earlier_clock() {
+        let (rep, _, _stop) =
+            spawn_bpapi_node("rep", NodeRole::Replicant, vec![], BpapiConfig::default()).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bp = &rep.options.bpapi;
+        let connect = async |started_at_ms| {
+            let peer = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            let node = crate::protocol::NodeInfo {
+                node_id: "core".into(),
+                role: NodeRole::Core,
+                cluster_addr: listener.local_addr().unwrap().to_string(),
+                started_at_ms,
+                ..rep.self_info.clone()
+            };
+            rep.handle_inbound_primary(
+                node,
+                bp.protocol_min,
+                bp.protocol_max,
+                bp.capabilities,
+                crate::tls::ClusterStream::Plain(stream),
+            )
+            .await
+            .unwrap();
+            (peer, Arc::clone(rep.links.get("core").unwrap().value()))
+        };
+        let (_old_socket, old) = connect(200).await;
+        let install = |link: &super::PeerLink, seq| {
+            rep.receive_snapshot(
+                link,
+                link.info.clone(),
+                Some(ClusterSnapshot {
+                    seq,
+                    ..Default::default()
+                }),
+                None,
+            );
+        };
+        install(&old, 5);
+        let (_new_socket, new) = connect(100).await;
+        assert_ne!(old.link_id, new.link_id);
+        assert!(old.closed.load(Ordering::Acquire));
+        install(&new, 2);
+        install(&old, 10);
+        assert_eq!(rep.rlog_seq.load(Ordering::Acquire), 2);
+    }
+
+    #[tokio::test]
     async fn gap_and_overflow_reconnect_at_committed_cut_and_reject_old_generation() {
         let (core, addr, _stop_core) =
             spawn_bpapi_node("core", NodeRole::Core, vec![], BpapiConfig::default()).await;
@@ -449,16 +485,13 @@ mod tests {
         core.replicate_user_put(user.clone());
         wait_for(|| !core.list_replicated_users().is_empty()).await;
         let snap = core.export_core_snapshot();
-        assert_eq!(
-            snap.seq,
-            core.shared_sm.as_ref().unwrap().last_applied_index()
-        );
-        assert!(snap.seq > 1); // Includes membership and blank entries.
+        assert_eq!(snap.seq, 1);
+        assert!(core.shared_sm.as_ref().unwrap().last_applied_index() > snap.seq);
         rep.try_join(&addr.to_string()).await.unwrap();
         let old = Arc::clone(rep.links.get("core").unwrap().value());
-        let cut = rep.log_seq.load(Ordering::Acquire);
+        let cut = rep.rlog_seq.load(Ordering::Acquire);
         rep.receive_rlog(&old, cut + 2, vec![RlogEntry::UserDel("live".into())]);
-        assert_eq!(rep.log_seq.load(Ordering::Acquire), cut);
+        assert_eq!(rep.rlog_seq.load(Ordering::Acquire), cut);
         assert_eq!(rep.list_replicated_users(), std::slice::from_ref(&user));
         assert!(old.closed.load(Ordering::Acquire));
         wait_for(|| {
@@ -491,7 +524,7 @@ mod tests {
             .links
             .get("rep")
             .is_some_and(|l| l.link_id != link.link_id));
-        assert!(rep.log_seq.load(Ordering::Acquire) > cut);
+        assert!(rep.rlog_seq.load(Ordering::Acquire) > cut);
     }
 
     #[tokio::test]
@@ -521,7 +554,7 @@ mod tests {
         );
         assert!(!rep.routes.has_remote_routes());
         rep.receive_snapshot(&link, core.self_info.clone(), Some(snap(30)), None);
-        assert_eq!(rep.log_seq.load(Ordering::Acquire), 30);
+        assert_eq!(rep.rlog_seq.load(Ordering::Acquire), 30);
         assert!(rep.routes.has_remote_routes());
         assert_eq!(rep.routes.local_route_ops().len(), 1);
         let reserved = link

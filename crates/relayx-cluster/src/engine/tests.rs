@@ -284,6 +284,86 @@ async fn wait_for_leader(nodes: &[(&Arc<ClusterEngine>, &str)], min_peers: usize
     panic!("cluster did not elect a single Raft leader");
 }
 
+#[tokio::test]
+async fn regression_client_churn_sends_one_incremental_route_batch() {
+    let (core, _cb, addr, _stop) =
+        spawn_engine("core", NodeRole::Core, vec![], ClusterOptions::default()).await;
+    wait_for_leader(&[(&core, "core")], 0).await;
+    let raft = core.raft_handle().unwrap();
+    // Read the Replicant's actual wire feed so a replacement snapshot or an empty
+    // padding batch cannot masquerade as successful route delivery.
+    let mut feed = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let bp = &core.options.bpapi;
+    peer::write_frame(
+        &mut feed,
+        &ClusterFrame::Hello {
+            node: NodeInfo {
+                node_id: "rep".into(),
+                role: NodeRole::Replicant,
+                cluster_addr: "127.0.0.1:1".into(),
+                ..core.self_info.clone()
+            },
+            protocol_min: bp.protocol_min,
+            protocol_max: bp.protocol_max,
+            capabilities: bp.capabilities,
+        },
+    )
+    .await
+    .unwrap();
+    let ClusterFrame::HelloAck {
+        snapshot: Some(snap),
+        ..
+    } = peer::read_frame(&mut feed).await.unwrap()
+    else {
+        panic!("missing initial snapshot");
+    };
+    let timeout = Duration::from_secs(4);
+    for i in 0..100 {
+        for cmd in [
+            RaftCommand::RegisterClient {
+                client_id: i.to_string(),
+                node_id: "rep".into(),
+            },
+            RaftCommand::UnregisterClient {
+                client_id: i.to_string(),
+                node_id: "rep".into(),
+            },
+        ] {
+            raft.propose(cmd, timeout).await.unwrap();
+        }
+    }
+    assert!(core.core_clients.is_empty());
+    let route = RlogEntry::RouteAdd {
+        filter: "churn/#".into(),
+        node_id: "core".into(),
+    };
+    raft.propose(
+        RaftCommand::ApplyRlog {
+            origin_node: None,
+            entries: vec![route.clone()],
+        },
+        timeout,
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(timeout, async {
+        loop {
+            match peer::read_frame(&mut feed).await.unwrap() {
+                ClusterFrame::Heartbeat { .. } => continue,
+                ClusterFrame::RlogBatch { seq, entries } => {
+                    assert_eq!(seq, snap.seq + 1);
+                    assert_eq!(entries, [route]);
+                    break;
+                }
+                other => panic!("unexpected feed frame {other:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(core.export_core_snapshot().seq, snap.seq + 1);
+}
+
 fn seed_sample_metadata(rep1: &ClusterEngine) {
     rep1.replicate_user_put(ReplicatedUser {
         username: "iot_admin".into(),

@@ -34,7 +34,7 @@ use dashmap::DashMap;
 use runner::{run_link_loop, RunnerContext};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, LazyLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 /// Callback invoked when a remote Cluster Link receives a non-loop MQTT message.
@@ -52,6 +52,8 @@ static LINK_RUNTIME: LazyLock<std::io::Result<tokio::runtime::Runtime>> = LazyLo
         .enable_all()
         .build()
 });
+
+const STOP_TIMEOUT: Duration = Duration::from_millis(500);
 
 struct ActiveLink {
     config: ClusterLinkConfig,
@@ -179,10 +181,10 @@ impl ClusterLinkManager {
     /// Stop and remove a registered Cluster Link by name.
     pub fn remove_link(&self, name: &str) -> Result<(), ClusterError> {
         let _guard = self.lifecycle.lock();
-        self.stop_locked(name)
+        self.stop_locked(name, STOP_TIMEOUT)
     }
 
-    fn stop_locked(&self, name: &str) -> Result<(), ClusterError> {
+    fn stop_locked(&self, name: &str, timeout: Duration) -> Result<(), ClusterError> {
         // Never hold a map guard while waiting: inbound callbacks may publish.
         let link = self
             .links
@@ -190,9 +192,7 @@ impl ClusterLinkManager {
             .map(|e| Arc::clone(e.value()))
             .ok_or_else(|| ClusterError::LinkNotFound(name.to_owned()))?;
         let _ = link.shutdown_tx.send(true);
-        if let Err(mpsc::RecvTimeoutError::Timeout) =
-            link.stopped.lock().recv_timeout(Duration::from_secs(3))
-        {
+        if let Err(mpsc::RecvTimeoutError::Timeout) = link.stopped.lock().recv_timeout(timeout) {
             // Keep the name reserved until a later stop observes completion.
             return Err(ClusterError::Timeout(format!(
                 "stopping cluster link {name}"
@@ -208,14 +208,14 @@ impl ClusterLinkManager {
     pub fn update_link(&self, cfg: ClusterLinkConfig) -> Result<(), ClusterError> {
         let tls = Self::prepare(&cfg)?;
         let _guard = self.lifecycle.lock();
-        self.stop_locked(&cfg.name)?;
+        self.stop_locked(&cfg.name, STOP_TIMEOUT)?;
         self.start_locked(cfg, tls)
     }
 
     /// Forward a locally published message to all matching remote Cluster Links.
     ///
     /// Messages are enqueued into each matching link's FIFO [`LinkSpillBuffer`] so publishes
-    /// survive temporary remote disconnects. Disk-backed links sync before acceptance.
+    /// survive temporary remote disconnects. Disk-backed links batch their WAL syncs.
     pub fn forward_publish(&self, msg: &ForwardedMessage) -> usize {
         if !self.has_links() {
             return 0;
@@ -299,9 +299,19 @@ impl ClusterLinkManager {
     /// Gracefully stop and remove all active Cluster Links.
     pub fn stop_all(&self) {
         let _guard = self.lifecycle.lock();
-        let names: Vec<String> = self.links.iter().map(|e| e.key().clone()).collect();
+        let deadline = Instant::now() + STOP_TIMEOUT;
+        let names: Vec<String> = self
+            .links
+            .iter()
+            .map(|e| {
+                let _ = e.shutdown_tx.send(true);
+                e.key().clone()
+            })
+            .collect();
         for name in names {
-            if let Err(err) = self.stop_locked(&name) {
+            if let Err(err) =
+                self.stop_locked(&name, deadline.saturating_duration_since(Instant::now()))
+            {
                 tracing::error!(%err, "Cluster Link shutdown failed");
             }
         }

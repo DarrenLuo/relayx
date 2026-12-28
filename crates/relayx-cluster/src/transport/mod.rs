@@ -224,6 +224,7 @@ pub struct DataChannelShard {
     writer_gen: AtomicU64,
     stream_attached: AtomicBool,
     last_recv_reliable_seq: Mutex<u64>,
+    dispatched_reliable_seq: AtomicU64,
     writer_changed: Notify,
     closed: AtomicBool,
 }
@@ -243,6 +244,7 @@ impl DataChannelShard {
             writer_gen: AtomicU64::new(0),
             stream_attached: AtomicBool::new(false),
             last_recv_reliable_seq: Mutex::new(0),
+            dispatched_reliable_seq: AtomicU64::new(0),
             writer_changed: Notify::new(),
             closed: AtomicBool::new(false),
         }
@@ -260,7 +262,7 @@ impl DataChannelShard {
 
     /// Claim ownership of the writer loop for this shard, returning a new generation token.
     pub fn claim_writer_generation(&self) -> u64 {
-        // Fence delivery and popping together. The old socket need not exit first.
+        // Fence sequence reservation and popping together. The old socket need not exit first.
         let _inbound = self.last_recv_reliable_seq.lock();
         let mut st = self.reliable.lock();
         self.requeue_locked(&mut st);
@@ -465,7 +467,7 @@ impl DataChannelShard {
         accepted
     }
 
-    /// Serialize delivery across old and new readers. ACK only after dispatch completes.
+    /// Reserve a contiguous batch, then run broker code without a shard lock.
     pub(crate) fn deliver_reliable(
         &self,
         gen: Option<u64>,
@@ -476,11 +478,17 @@ impl DataChannelShard {
         if gen.is_some_and(|g| !self.is_current_writer(g)) {
             return None;
         }
-        if last.checked_add(1) == Some(seq) {
-            deliver();
-            *last = seq;
+        // A replacement reader must not ACK or overtake a callback still in
+        // progress on the old socket. It can replay from the completed prefix.
+        let dispatched = self.dispatched_reliable_seq.load(Ordering::Acquire);
+        if dispatched != *last || last.checked_add(1) != Some(seq) {
+            return Some(dispatched);
         }
-        Some(*last)
+        *last = seq;
+        drop(last);
+        deliver();
+        self.dispatched_reliable_seq.store(seq, Ordering::Release);
+        Some(seq)
     }
 
     /// Pop the next ready outbound frame (`ForwardReliableBatch` prioritized when credits available,
@@ -498,29 +506,24 @@ impl DataChannelShard {
             work_notified.as_mut().enable();
             credit_notified.as_mut().enable();
 
-            let (frame, blocked_on_window, wake_producers) = {
+            let (reliable, blocked_on_window, wake_producers) = {
                 let mut st = self.reliable.lock();
                 if !self.is_current_writer(writer_gen) {
                     return None;
                 }
-                let (reliable, blocked, wake) =
-                    self.try_pop_reliable_frame(&mut st, batch_max, window_max, high);
-                if reliable.is_some() {
-                    self.metrics
-                        .qos12_sent_batches
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                (
-                    reliable.or_else(|| self.try_pop_qos0_frame(batch_max)),
-                    blocked,
-                    wake,
-                )
+                self.try_pop_reliable_frame(&mut st, batch_max, window_max, high)
             };
             if wake_producers {
                 self.space_notify.notify_waiters();
             }
-            if frame.is_some() {
-                return frame;
+            if reliable.is_some() {
+                self.metrics
+                    .qos12_sent_batches
+                    .fetch_add(1, Ordering::Relaxed);
+                return reliable;
+            }
+            if let Some(frame) = self.try_pop_qos0_frame(batch_max, writer_gen) {
+                return Some(frame);
             }
 
             if blocked_on_window {
@@ -626,9 +629,9 @@ impl DataChannelShard {
         (Some(frame), false, wake_producers)
     }
 
-    fn try_pop_qos0_frame(&self, batch_max: usize) -> Option<ClusterFrame> {
+    fn try_pop_qos0_frame(&self, batch_max: usize, writer_gen: u64) -> Option<ClusterFrame> {
         let mut q = self.qos0.lock();
-        if q.is_empty() {
+        if q.is_empty() || !self.is_current_writer(writer_gen) {
             return None;
         }
         let take = batch_len(q.iter(), batch_max, QOS0_HEADER);
