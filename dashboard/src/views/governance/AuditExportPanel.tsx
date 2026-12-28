@@ -49,7 +49,8 @@ export function AuditExportPanel({ pollMs, refreshSeq }: AuditExportPanelProps) 
         setBatchSize(String(data.batch_size ?? 50));
         setFlushMs(String(data.flush_interval_ms ?? 1000));
       }
-    } catch {
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
       setUnavailable(true);
     }
   }, []);
@@ -58,6 +59,8 @@ export function AuditExportPanel({ pollMs, refreshSeq }: AuditExportPanelProps) 
 
   const saveConfig = async () => {
     setSaving(true);
+    const parsed = Number(facility);
+    const fac = facility.trim() && Number.isFinite(parsed) ? Math.min(23, Math.max(0, Math.trunc(parsed))) : 16;
     try {
       await api('/api/v5/audit/export', {
         method: 'PUT',
@@ -65,7 +68,7 @@ export function AuditExportPanel({ pollMs, refreshSeq }: AuditExportPanelProps) 
           enabled,
           syslog_udp_addr: syslogUdp.trim() || null,
           syslog_tcp_addr: syslogTcp.trim() || null,
-          syslog_facility: Math.min(23, Math.max(0, Number(facility) || 16)),
+          syslog_facility: fac,
           syslog_app_name: appName.trim() || 'relayx',
           webhook_url: webhookUrl.trim() || null,
           webhook_auth_header: webhookAuth.trim() ? webhookAuth.trim() : null,

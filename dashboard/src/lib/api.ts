@@ -24,6 +24,17 @@ export interface AuthState {
 
 const authListeners = new Set<() => void>();
 let authPrompted = false;
+let session = new AbortController();
+
+export function resetSessionRequests(): void {
+  session.abort();
+  session = new AbortController();
+  authPrompted = false;
+}
+
+export function isAuthStorageKey(key: string | null): boolean {
+  return key === null || [TOKEN_KEY, BASIC_KEY, LEGACY_TOKEN_KEY, LEGACY_BASIC_KEY].includes(key);
+}
 
 export function onAuthRequired(fn: () => void): () => void {
   authListeners.add(fn);
@@ -68,27 +79,45 @@ export function getAuthState(): AuthState {
 }
 
 export function setJwtAuth(token: string, username: string, role?: string): void {
+  resetSessionRequests();
   localStorage.setItem(TOKEN_KEY, token);
   localStorage.setItem(USER_KEY, username);
   if (role) localStorage.setItem(ROLE_KEY, role);
   else localStorage.removeItem(ROLE_KEY);
   localStorage.removeItem(BASIC_KEY);
   localStorage.removeItem(LEGACY_BASIC_KEY);
+  localStorage.removeItem(LEGACY_ROLE_KEY);
   setDevGuest(false);
   authPrompted = false;
 }
 
-export function setBasicAuth(appId: string, secretKey: string): void {
-  localStorage.setItem(BASIC_KEY, btoa(`${appId}:${secretKey}`));
+export async function signInWithApiKey(appId: string, secretKey: string, signal?: AbortSignal): Promise<void> {
+  if (!appId || appId.includes(':') || !secretKey.trim()) throw new Error('Enter a valid App ID and secret key.');
+  const bytes = new TextEncoder().encode(`${appId}:${secretKey}`);
+  const basic = btoa(Array.from(bytes, (byte) => String.fromCharCode(byte)).join(''));
+  const requestSignal = signal ? AbortSignal.any([signal, session.signal]) : session.signal;
+  const response = await fetch('/api/v5/login/api_key', {
+    method: 'POST',
+    headers: { authorization: `Basic ${basic}` },
+    signal: requestSignal,
+    cache: 'no-store',
+  });
+  requestSignal.throwIfAborted();
+  if (response.status === 401) throw new Error('Invalid App ID or secret key.');
+  if (response.status !== 204) throw new Error(`API key check failed (HTTP ${response.status}).`);
+  resetSessionRequests();
+  localStorage.setItem(BASIC_KEY, basic);
   localStorage.setItem(USER_KEY, appId);
   localStorage.removeItem(ROLE_KEY);
   localStorage.removeItem(TOKEN_KEY);
   localStorage.removeItem(LEGACY_TOKEN_KEY);
+  localStorage.removeItem(LEGACY_ROLE_KEY);
   setDevGuest(false);
   authPrompted = false;
 }
 
 export function clearAuth(): void {
+  resetSessionRequests();
   for (const k of [
     TOKEN_KEY, BASIC_KEY, USER_KEY, ROLE_KEY,
     LEGACY_TOKEN_KEY, LEGACY_BASIC_KEY, LEGACY_USER_KEY, LEGACY_ROLE_KEY,
@@ -113,7 +142,9 @@ export async function api<T = unknown>(path: string, opts: ApiOptions = {}): Pro
   if (token) headers.set('authorization', `Bearer ${token}`);
   else if (basic) headers.set('authorization', `Basic ${basic}`);
 
-  const resp = await fetch(path, { ...rest, headers });
+  const signal = rest.signal ? AbortSignal.any([rest.signal, session.signal]) : session.signal;
+  const resp = await fetch(path, { ...rest, headers, signal });
+  signal.throwIfAborted();
   if (resp.status === 401) {
     if (!silentAuth) {
       clearAuth();
@@ -127,6 +158,7 @@ export async function api<T = unknown>(path: string, opts: ApiOptions = {}): Pro
   if (resp.status === 204) return {} as T;
 
   const text = await resp.text();
+  signal.throwIfAborted();
   let data: unknown = {};
   try {
     data = text ? JSON.parse(text) : {};
@@ -161,33 +193,31 @@ export function usePoll(
 ): () => void {
   const taskRef = useRef(task);
   taskRef.current = task;
-  const ctrlRef = useRef<AbortController | null>(null);
-  const timerRef = useRef<number | null>(null);
-
-  const runNow = useCallback(() => {
-    if (timerRef.current !== null) {
-      window.clearTimeout(timerRef.current);
-      timerRef.current = null;
-    }
-    ctrlRef.current?.abort();
-    const ctrl = new AbortController();
-    ctrlRef.current = ctrl;
-
-    taskRef.current(ctrl.signal).catch((err: unknown) => {
-      if (err instanceof DOMException && err.name === 'AbortError') return;
-      console.warn('Poll cycle error:', err);
-    }).finally(() => {
-      if (ctrl.signal.aborted || !enabled || intervalMs <= 0 || document.hidden) return;
-      timerRef.current = window.setTimeout(runNow, intervalMs);
-    });
-  }, [enabled, intervalMs]);
+  const activeRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     if (!enabled) return undefined;
+    let current: AbortController | undefined;
+    let timer: number | undefined;
+    const runNow = () => {
+      if (activeRef.current !== runNow) return;
+      window.clearTimeout(timer);
+      current?.abort();
+      const ctrl = new AbortController();
+      current = ctrl;
+      taskRef.current(ctrl.signal).catch((err: unknown) => {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        console.warn('Poll cycle error:', err);
+      }).finally(() => {
+        if (activeRef.current !== runNow || ctrl.signal.aborted || intervalMs <= 0 || document.hidden) return;
+        timer = window.setTimeout(runNow, intervalMs);
+      });
+    };
+    activeRef.current = runNow;
     runNow();
     const onVis = () => {
       if (document.hidden) {
-        if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+        window.clearTimeout(timer);
       } else if (intervalMs > 0) {
         runNow();
       }
@@ -195,10 +225,11 @@ export function usePoll(
     document.addEventListener('visibilitychange', onVis);
     return () => {
       document.removeEventListener('visibilitychange', onVis);
-      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
-      ctrlRef.current?.abort();
+      activeRef.current = null;
+      window.clearTimeout(timer);
+      current?.abort();
     };
-  }, [enabled, intervalMs, refreshKey, runNow]);
+  }, [enabled, intervalMs, refreshKey]);
 
-  return runNow;
+  return useCallback(() => activeRef.current?.(), []);
 }

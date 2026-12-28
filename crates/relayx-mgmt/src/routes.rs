@@ -43,6 +43,7 @@ fn ui_and_probe_routes() -> Router<Arc<MgmtState>> {
 fn auth_routes() -> Router<Arc<MgmtState>> {
     Router::new()
         .route("/api/v5/login", post(api::security::login))
+        .route("/api/v5/login/api_key", post(api::check_api_key))
         .route("/api/v5/logout", post(api::security::logout))
         .route("/api/v5/users", get(api::security::list_dashboard_users))
         .route(
@@ -79,7 +80,11 @@ fn sso_routes() -> Router<Arc<MgmtState>> {
             get(api::sso::get_sso_config).put(api::sso::update_sso_config),
         )
         .route("/api/v5/sso/oidc/login", get(api::sso::oidc_login))
-        .route("/api/v5/sso/oidc/callback", post(api::sso::oidc_callback))
+        .route("/api/v5/sso/exchange", post(api::sso::exchange))
+        .route(
+            "/api/v5/sso/oidc/callback",
+            get(api::sso::oidc_redirect).post(api::sso::oidc_callback),
+        )
         .route(
             "/api/v5/sso/saml",
             get(api::sso::get_saml_config).put(api::sso::update_saml_config),
@@ -92,6 +97,9 @@ fn sso_routes() -> Router<Arc<MgmtState>> {
             get(api::sso::get_ldap_sso_config).put(api::sso::update_ldap_sso_config),
         )
         .route("/api/v5/sso/ldap/login", post(api::sso::ldap_sso_login))
+        .layer(axum::Extension(Arc::new(
+            crate::sso::SsoExchangeStore::default(),
+        )))
 }
 
 fn core_routes() -> Router<Arc<MgmtState>> {

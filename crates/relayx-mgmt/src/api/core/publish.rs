@@ -1,6 +1,6 @@
 //! HTTP Publish, Bulk Publish, Retained Messages, and Delayed Messages REST handlers.
 
-use crate::api::{api_error, paginated_json, percent_decode, PaginationQuery};
+use crate::api::{api_error, paginated_json, PaginationQuery};
 use crate::state::MgmtState;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -85,6 +85,7 @@ pub async fn http_publish_bulk(
     };
 
     let mut results = Vec::with_capacity(items.len());
+    let mut published = 0usize;
     let mut delivered_total = 0usize;
     let mut dropped_total = 0usize;
 
@@ -97,7 +98,14 @@ pub async fn http_publish_bulk(
             }));
             continue;
         }
-        let qos = QoS::from_u8(req.qos).unwrap_or(QoS::AtMostOnce);
+        let Some(qos) = QoS::from_u8(req.qos) else {
+            results.push(json!({
+                "topic": req.topic,
+                "status": "error",
+                "reason": "invalid MQTT QoS (expected 0, 1, or 2)",
+            }));
+            continue;
+        };
         let topic_str = req.topic.clone();
         let msg = Arc::new(Message {
             topic: MqttStr::from(req.topic),
@@ -109,6 +117,7 @@ pub async fn http_publish_bulk(
             created_at: Instant::now(),
         });
         let res = state.broker.publish_from_client(msg, "http_api_bulk", None);
+        published += 1;
         delivered_total += res.delivered;
         dropped_total += res.dropped;
         results.push(json!({
@@ -119,11 +128,12 @@ pub async fn http_publish_bulk(
         }));
     }
 
-    let count = results.len();
+    let failed = results.len() - published;
     (
         StatusCode::OK,
         Json(json!({
-            "published": count,
+            "published": published,
+            "failed": failed,
             "delivered_total": delivered_total,
             "dropped_total": dropped_total,
             "results": results,
@@ -157,9 +167,8 @@ pub async fn list_retained_messages(
 /// Fetch a single retained message by topic (`GET /api/v5/retainer/messages/{*topic}`).
 pub async fn get_retained_message(
     State(state): State<Arc<MgmtState>>,
-    Path(raw_topic): Path<String>,
+    Path(topic): Path<String>,
 ) -> impl IntoResponse {
-    let topic = percent_decode(&raw_topic);
     if let Some(m) = state
         .broker
         .retainer
@@ -180,9 +189,8 @@ pub async fn get_retained_message(
 /// Delete a retained message by topic (`DELETE /api/v5/retainer/messages/{*topic}`).
 pub async fn delete_retained_message(
     State(state): State<Arc<MgmtState>>,
-    Path(raw_topic): Path<String>,
+    Path(topic): Path<String>,
 ) -> impl IntoResponse {
-    let topic = percent_decode(&raw_topic);
     if !state.broker.delete_retained(&topic) {
         return api_error(
             StatusCode::NOT_FOUND,
@@ -302,9 +310,8 @@ pub async fn create_delayed_message(
 /// Cancel a pending delayed publish by numeric `msgid` or topic (`DELETE /api/v5/delayed/messages/{*topic}`).
 pub async fn delete_delayed_message(
     State(state): State<Arc<MgmtState>>,
-    Path(raw_key): Path<String>,
+    Path(key): Path<String>,
 ) -> impl IntoResponse {
-    let key = percent_decode(&raw_key);
     let mut removed = false;
     if let Ok(msgid) = key.parse::<u64>() {
         removed = state.broker.delayed.delete_delayed(msgid);

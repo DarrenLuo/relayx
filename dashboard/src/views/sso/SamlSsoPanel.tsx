@@ -85,6 +85,8 @@ export function SamlSsoPanel({ config, loaded, onSaved }: SamlSsoPanelProps) {
           default_role: defaultRole,
           role_mapping: roleMapping,
           want_assertions_signed: wantSigned,
+          state_ttl_secs: config.state_ttl_secs,
+          max_pending_states: config.max_pending_states,
           clock_skew_secs: Math.max(0, Number(clockSkew) || 0),
         }),
       });
@@ -192,7 +194,7 @@ export function SamlSsoPanel({ config, loaded, onSaved }: SamlSsoPanelProps) {
       </div>
 
       <div className="mb-4">
-        <button type="button" disabled={saving} className="btn btn-primary" onClick={save}>
+        <button type="button" disabled={!loaded || saving} className="btn btn-primary" onClick={save}>
           {t.sso.saveSaml}
         </button>
       </div>

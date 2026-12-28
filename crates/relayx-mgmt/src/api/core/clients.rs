@@ -1,6 +1,6 @@
 //! Connected MQTT clients, active subscriptions, and cluster routing table REST handlers.
 
-use crate::api::{api_error, paginated_json, percent_decode, PaginationQuery};
+use crate::api::{api_error, paginated_json, PaginationQuery};
 use crate::state::MgmtState;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -51,7 +51,6 @@ pub async fn get_client(
     State(state): State<Arc<MgmtState>>,
     Path(clientid): Path<String>,
 ) -> impl IntoResponse {
-    let clientid = percent_decode(&clientid);
     match state.broker.cm.get_client(&clientid) {
         Some(c) => (StatusCode::OK, Json(json!(c))),
         None => api_error(
@@ -67,7 +66,6 @@ pub async fn kick_client(
     State(state): State<Arc<MgmtState>>,
     Path(clientid): Path<String>,
 ) -> impl IntoResponse {
-    let clientid = percent_decode(&clientid);
     if state.broker.kick_client(&clientid).await {
         state.record_audit("client.kick", &clientid, "ok", json!({}));
         (StatusCode::NO_CONTENT, Json(json!({})))
@@ -103,7 +101,7 @@ pub async fn list_subscriptions(
     let mut subs = state.broker.list_subscriptions();
 
     if let Some(t) = &q.topic {
-        subs.retain(|s| s.topic == *t || topic_matches(&s.topic, t));
+        subs.retain(|s| s.topic == *t || topic_matches(t, &s.topic));
     }
     if let Some(c) = &q.clientid {
         subs.retain(|s| s.clientid == *c);
@@ -121,7 +119,6 @@ pub async fn list_client_subscriptions(
     Path(clientid): Path<String>,
     Query(p): Query<PaginationQuery>,
 ) -> Json<Value> {
-    let clientid = percent_decode(&clientid);
     let subs = state.broker.list_client_subscriptions(&clientid);
     Json(paginated_json(subs, p.page, p.limit))
 }

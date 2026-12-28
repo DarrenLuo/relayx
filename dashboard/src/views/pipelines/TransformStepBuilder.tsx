@@ -60,8 +60,9 @@ export async function reorderPipelineRule(basePath: string, names: string[], idx
 
 export function normalizeOp(raw: TransformOpSpec | Record<string, unknown>): TransformOpSpec {
   const rec = raw as Record<string, unknown>;
-  const rawOp = typeof rec.op === 'string' ? rec.op : 'decode_json';
-  const op = OP_ALIASES[rawOp] ?? (OP_LIST.includes(rawOp as TransformOpType) ? (rawOp as TransformOpType) : 'decode_json');
+  const rawOp = typeof rec.op === 'string' ? rec.op : '';
+  const op = Object.hasOwn(OP_ALIASES, rawOp) ? OP_ALIASES[rawOp] : rawOp;
+  if (!isKnownOp(op)) return { ...rec, op };
   const str = (k: string) => (typeof rec[k] === 'string' ? (rec[k] as string) : undefined);
   return {
     op,
@@ -79,8 +80,12 @@ export function normalizeOp(raw: TransformOpSpec | Record<string, unknown>): Tra
 }
 
 export function serializeStep(s: TransformOpSpec): TransformOpSpec {
+  if (!isKnownOp(s.op)) return { ...s };
   if (s.op === 'decode_protobuf' || s.op === 'decode_avro') return { op: s.op, schema: (s.schema || '').trim() };
-  if (s.op === 'set_field') return { op: s.op, path: (s.path || '').trim(), value: s.value ?? '' };
+  if (s.op === 'set_field') {
+    const value = s.valueDraft === undefined ? s.value : parseFieldValue(s.valueDraft);
+    return { op: s.op, path: (s.path || '').trim(), value: value === undefined ? '' : value };
+  }
   if (s.op === 'copy_field' || s.op === 'rename_field') return { op: s.op, from: (s.from || '').trim(), to: (s.to || '').trim() };
   if (s.op === 'drop_field') return { op: s.op, path: (s.path || '').trim() };
   if (s.op === 'set_topic') return { op: s.op, template: (s.template || '').trim() };
@@ -128,18 +133,18 @@ export function extractTransformPreview(res: TransformTestResult) {
 }
 
 function parseFieldValue(raw: string): unknown {
-  const s = raw.trim();
-  if (s === 'true') return true;
-  if (s === 'false') return false;
-  if (s === 'null') return null;
-  if (s !== '' && Number.isFinite(Number(s)) && !s.startsWith('0x')) return Number(s);
-  if ((s.startsWith('{') && s.endsWith('}')) || (s.startsWith('[') && s.endsWith(']'))) {
-    try { return JSON.parse(s) as unknown; } catch { return raw; }
-  }
-  return raw;
+  try { return JSON.parse(raw) as unknown; } catch { return raw; }
 }
 
-const fmtVal = (v: unknown) => (v === undefined || v === null ? '' : typeof v === 'string' ? v : JSON.stringify(v));
+function isKnownOp(op: string): op is TransformOpType {
+  return OP_LIST.some((item) => item === op);
+}
+
+function fmtVal(value: unknown): string {
+  if (value === undefined) return '';
+  if (typeof value === 'string' && parseFieldValue(value) === value) return value;
+  return JSON.stringify(value);
+}
 
 export function TransformStepBuilder({
   steps,
@@ -185,6 +190,7 @@ export function TransformStepBuilder({
   );
 
   const renderParams = (s: TransformOpSpec, i: number) => {
+    if (!isKnownOp(s.op)) return <pre className="code-box">{JSON.stringify(s, null, 2)}</pre>;
     if (s.op === 'decode_json' || s.op === 'encode_json') return <p className="t-sm text-ink-3">{t.pipelines.opNoParams}</p>;
     if (s.op === 'decode_protobuf' || s.op === 'decode_avro') {
       return (
@@ -203,7 +209,10 @@ export function TransformStepBuilder({
         </div>
       );
     }
-    if (s.op === 'set_field') return pair(t.pipelines.fieldPath, s.path || '', 'meta.region', (path) => update(i, { ...s, path }), t.pipelines.fieldValue, fmtVal(s.value), '${clientid}', (v) => update(i, { ...s, value: parseFieldValue(v) }));
+    if (s.op === 'set_field') return pair(
+      t.pipelines.fieldPath, s.path || '', 'meta.region', (path) => update(i, { ...s, path }),
+      t.pipelines.fieldValue, s.valueDraft ?? fmtVal(s.value), '${clientid}', (valueDraft) => update(i, { ...s, valueDraft }),
+    );
     if (s.op === 'copy_field' || s.op === 'rename_field') return pair(t.pipelines.fieldFrom, s.from || '', 'temp', (from) => update(i, { ...s, from }), t.pipelines.fieldTo, s.to || '', 'temperature_c', (to) => update(i, { ...s, to }));
     if (s.op === 'drop_field') return <Field label={t.pipelines.fieldPath}><input className="font-mono" value={s.path || ''} onChange={(e) => update(i, { ...s, path: e.target.value })} placeholder="debug.secret" /></Field>;
     if (s.op === 'set_topic') return <Field label={t.pipelines.topicTemplate}><input className="font-mono" value={s.template || ''} onChange={(e) => update(i, { ...s, template: e.target.value })} placeholder="v2/${topic}" /></Field>;
@@ -235,6 +244,7 @@ export function TransformStepBuilder({
                 <div className="flex items-center gap-2 min-w-0 flex-1">
                   <span className="font-mono t-sm font-semibold text-ink-2 tabular-nums shrink-0">#{idx + 1}</span>
                   <select aria-label={t.pipelines.stepsCol} value={step.op} onChange={(e) => update(idx, STEP_DEFAULTS[e.target.value as TransformOpType]())}>
+                    {!isKnownOp(step.op) && <option value={step.op} disabled>{step.op}</option>}
                     {OP_LIST.map((op) => <option key={op} value={op}>{opLabels[op]}</option>)}
                   </select>
                 </div>

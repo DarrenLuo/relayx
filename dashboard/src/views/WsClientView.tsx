@@ -20,10 +20,11 @@ const randomClientId = () => `relayx-ws-${Math.random().toString(36).slice(2, 8)
 function defaultWsUrl(): string {
   const proto = window.location.protocol === 'https:' ? 'wss' : 'ws';
   const host = window.location.hostname || '127.0.0.1';
-  return `${proto}://${host}:8083/mqtt`;
+  return `${proto}://${host}:${proto === 'wss' ? 8084 : 8083}/mqtt`;
 }
 
 function mqttMatches(filter: string, topic: string): boolean {
+  if (topic.startsWith('$') && (filter.startsWith('+') || filter.startsWith('#'))) return false;
   if (filter === '#' || filter === topic) return true;
   const fParts = filter.split('/');
   const tParts = topic.split('/');
@@ -128,9 +129,9 @@ export function WsClientView() {
     const topic = subTopic.trim();
     if (!client || connState !== 'connected' || !topic) return;
     const qos = Number(subQos) as 0 | 1 | 2;
-    client.subscribe(topic, { qos }, (err) => {
-      if (err) {
-        notify(err.message, 'error');
+    client.subscribe(topic, { qos }, (err, granted) => {
+      if (err || !granted?.length || granted[0]?.qos === 128) {
+        notify(err?.message ?? t.wsClient.subscriptionRejected, 'error');
         return;
       }
       setSubs((prev) => {

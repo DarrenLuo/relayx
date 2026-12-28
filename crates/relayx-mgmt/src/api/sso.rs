@@ -3,16 +3,17 @@
 
 use crate::api::api_error;
 use crate::sso::{
-    LdapLoginReq, LdapSsoConfig, LdapSsoError, OidcCallbackReq, OidcError, OidcSsoConfig,
-    SamlAcsReq, SamlError, SamlSsoConfig,
+    LdapLoginReq, LdapSsoConfig, LdapSsoError, OidcCallbackReq, OidcError, OidcIdentity,
+    OidcSsoConfig, SamlAcsReq, SamlError, SamlSsoConfig, SsoExchangeStore,
 };
 use crate::state::MgmtState;
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{rejection::QueryRejection, FromRequest, Query, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
-use axum::response::IntoResponse;
-use axum::Json;
-use relayx_common::url::percent_decode;
+use axum::response::{IntoResponse, Redirect, Response};
+use axum::{Extension, Form, Json};
+use relayx_common::url::{percent_decode, percent_encode_segment};
+use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
 
@@ -53,20 +54,156 @@ pub async fn oidc_login(State(state): State<Arc<MgmtState>>) -> impl IntoRespons
     }
 }
 
-/// `POST /api/v5/sso/oidc/callback`: verify CSRF state + OIDC ID Token (HS256 or RS256 JWKS)
-/// and mint an RBAC-scoped Dashboard JWT.
-pub async fn oidc_callback(
+#[derive(Deserialize)]
+pub(crate) struct ExchangeRequest {
+    code: String,
+}
+
+/// Redeem a browser handoff once, without requiring a prior dashboard session.
+pub(crate) async fn exchange(
+    Extension(store): Extension<Arc<SsoExchangeStore>>,
+    Json(request): Json<ExchangeRequest>,
+) -> Response {
+    match store.consume(&request.code) {
+        Some(session) => ([(header::CACHE_CONTROL, "no-store")], Json(session)).into_response(),
+        None => api_error(
+            StatusCode::UNAUTHORIZED,
+            "INVALID_SSO_CODE",
+            "Invalid or expired sign-in code",
+        )
+        .into_response(),
+    }
+}
+
+fn login_error(message: &str) -> Response {
+    let location = format!("/#login?sso_error={}", percent_encode_segment(message));
+    Redirect::to(&location).into_response()
+}
+
+fn handoff(
+    store: &SsoExchangeStore,
+    token: String,
+    username: String,
+    role: String,
+    provider: &'static str,
+    subject: String,
+) -> Response {
+    let Some(code) = store.issue(token, username, role, provider, subject) else {
+        return login_error("Unable to complete sign-in. Please try again.");
+    };
+    let location = format!("/#sso-callback?code={code}&provider={provider}");
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Redirect::to(&location),
+    )
+        .into_response()
+}
+
+// Wildcards alone indicate API clients. For OIDC form_post honor an explicit JSON preference.
+fn accepts_html(headers: &HeaderMap, prefer_json: bool) -> bool {
+    let (mut html, mut json) = (0.0_f32, 0.0_f32);
+    for header in headers.get_all(header::ACCEPT) {
+        for item in header.to_str().unwrap_or_default().split(',') {
+            let mut parts = item.split(';');
+            let media = parts.next().unwrap_or_default().trim();
+            let q = parts
+                .find_map(|p| p.trim().strip_prefix("q="))
+                .map_or(1.0, |q| q.parse::<f32>().unwrap_or_default());
+            if media.eq_ignore_ascii_case("text/html") {
+                html = html.max(q);
+            } else if media.eq_ignore_ascii_case("application/json") {
+                json = json.max(q);
+            }
+        }
+    }
+    html > 0.0 && (!prefer_json || html >= json)
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct OidcBrowserCallback {
+    state: String,
+    code: String,
+    id_token: String,
+    error: Option<String>,
+}
+
+/// The GET binding accepts authorization codes only, never ID tokens in the URL.
+pub(crate) async fn oidc_redirect(
     State(state): State<Arc<MgmtState>>,
-    Json(req): Json<OidcCallbackReq>,
-) -> impl IntoResponse {
-    let identity = match state.sso.verify_callback(&req).await {
+    Extension(store): Extension<Arc<SsoExchangeStore>>,
+    query: Result<Query<OidcBrowserCallback>, QueryRejection>,
+) -> Response {
+    let Ok(Query(req)) = query else {
+        return login_error("Invalid OIDC callback.");
+    };
+    if req.error.is_some() {
+        return login_error("The identity provider declined OIDC sign-in.");
+    }
+    if req.code.is_empty() || req.state.is_empty() || !req.id_token.is_empty() {
+        return login_error("Missing or invalid OIDC code or state.");
+    }
+    let verified = state.sso.verify_code(&req.state, &req.code).await;
+    finish_oidc(&state, Some(&store), verified)
+}
+
+/// Retain Axum's JSON extraction and rejection behavior for API clients.
+pub(crate) async fn oidc_callback(
+    State(state): State<Arc<MgmtState>>,
+    Extension(store): Extension<Arc<SsoExchangeStore>>,
+    request: Request,
+) -> Response {
+    let is_form = request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|ct| ct.split(';').next())
+        .is_some_and(|ct| {
+            ct.trim()
+                .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+        });
+    if !is_form {
+        let Json(req) = match Json::<OidcCallbackReq>::from_request(request, &()).await {
+            Ok(req) => req,
+            Err(err) => return err.into_response(),
+        };
+        return finish_oidc(&state, None, state.sso.verify_callback(&req).await);
+    }
+
+    let browser = accepts_html(request.headers(), true);
+    let req = Form::<OidcBrowserCallback>::from_request(request, &()).await;
+    let verified = match req {
+        Ok(Form(req)) if req.error.is_none() && !req.id_token.is_empty() => {
+            state
+                .sso
+                .verify_callback(&OidcCallbackReq {
+                    state: req.state,
+                    id_token: req.id_token,
+                })
+                .await
+        }
+        Ok(Form(req)) if req.error.is_none() && !req.code.is_empty() => {
+            state.sso.verify_code(&req.state, &req.code).await
+        }
+        _ => Err(OidcError::ExchangeFailed),
+    };
+    finish_oidc(&state, browser.then_some(store.as_ref()), verified)
+}
+
+fn finish_oidc(
+    state: &MgmtState,
+    browser: Option<&SsoExchangeStore>,
+    verified: Result<OidcIdentity, OidcError>,
+) -> Response {
+    let identity = match verified {
         Ok(id) => id,
-        Err(OidcError::Disabled) => {
+        Err(OidcError::Disabled) if browser.is_none() => {
             return api_error(
                 StatusCode::BAD_REQUEST,
                 "SSO_DISABLED",
                 "OIDC SSO is not enabled",
-            );
+            )
+            .into_response();
         }
         Err(err) => {
             state.record_audit(
@@ -75,7 +212,11 @@ pub async fn oidc_callback(
                 "denied",
                 json!({ "error": err.to_string() }),
             );
-            return api_error(StatusCode::UNAUTHORIZED, "SSO_AUTH_FAILED", err.to_string());
+            if browser.is_some() {
+                return login_error("OIDC sign-in failed. Please try again.");
+            }
+            return api_error(StatusCode::UNAUTHORIZED, "SSO_AUTH_FAILED", err.to_string())
+                .into_response();
         }
     };
 
@@ -83,13 +224,8 @@ pub async fn oidc_callback(
         .auth
         .mint_sso_token(&identity.username, identity.role.clone())
     else {
-        return api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "TOKEN_SIGN_FAILED",
-            "Failed to mint dashboard session JWT",
-        );
+        return token_failure(browser.is_some());
     };
-
     let role_name = identity.role.as_str();
     state.record_audit(
         "sso.oidc.login",
@@ -97,17 +233,37 @@ pub async fn oidc_callback(
         "ok",
         json!({ "subject": identity.subject, "role": role_name }),
     );
-    (
-        StatusCode::OK,
-        Json(json!({
-            "token": token,
-            "username": identity.username,
-            "subject": identity.subject,
-            "role": role_name,
-            "provider": "oidc",
-            "version": env!("CARGO_PKG_VERSION"),
-        })),
+    if let Some(store) = browser {
+        return handoff(
+            store,
+            token,
+            identity.username,
+            role_name,
+            "oidc",
+            identity.subject,
+        );
+    }
+    Json(json!({
+        "token": token,
+        "username": identity.username,
+        "subject": identity.subject,
+        "role": role_name,
+        "provider": "oidc",
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
+    .into_response()
+}
+
+fn token_failure(browser: bool) -> Response {
+    if browser {
+        return login_error("Could not create a dashboard session.");
+    }
+    api_error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "TOKEN_SIGN_FAILED",
+        "Failed to mint dashboard session JWT",
     )
+    .into_response()
 }
 
 // ----------------------------------------------------------------------------
@@ -174,14 +330,19 @@ pub async fn saml_login(State(state): State<Arc<MgmtState>>) -> impl IntoRespons
 
 /// `POST /api/v5/sso/saml/acs`: Assertion Consumer Service verifying SAMLResponse (JSON or HTTP-POST form)
 /// and minting an RBAC-scoped Dashboard HS256 JWT.
-pub async fn saml_acs(
+pub(crate) async fn saml_acs(
     State(state): State<Arc<MgmtState>>,
+    Extension(store): Extension<Arc<SsoExchangeStore>>,
     headers: HeaderMap,
     body: Bytes,
-) -> impl IntoResponse {
+) -> Response {
+    let browser = accepts_html(&headers, false);
     let req = match parse_saml_acs_body(&headers, &body) {
         Ok(r) => r,
-        Err(msg) => return api_error(StatusCode::BAD_REQUEST, "BAD_SAML_REQUEST", msg),
+        Err(_) if browser => return login_error("Invalid SAML sign-in response."),
+        Err(msg) => {
+            return api_error(StatusCode::BAD_REQUEST, "BAD_SAML_REQUEST", msg).into_response()
+        }
     };
 
     let identity = match state
@@ -189,12 +350,13 @@ pub async fn saml_acs(
         .verify_acs_response(&req.saml_response, &req.relay_state)
     {
         Ok(id) => id,
-        Err(SamlError::Disabled) => {
+        Err(SamlError::Disabled) if !browser => {
             return api_error(
                 StatusCode::BAD_REQUEST,
                 "SAML_DISABLED",
                 "SAML 2.0 SSO is not enabled",
-            );
+            )
+            .into_response();
         }
         Err(err) => {
             state.record_audit(
@@ -203,11 +365,15 @@ pub async fn saml_acs(
                 "denied",
                 json!({ "error": err.to_string() }),
             );
+            if browser {
+                return login_error("SAML sign-in failed. Please try again.");
+            }
             return api_error(
                 StatusCode::UNAUTHORIZED,
                 "SAML_AUTH_FAILED",
                 err.to_string(),
-            );
+            )
+            .into_response();
         }
     };
 
@@ -215,11 +381,7 @@ pub async fn saml_acs(
         .auth
         .mint_sso_token(&identity.username, identity.role.clone())
     else {
-        return api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "TOKEN_SIGN_FAILED",
-            "Failed to mint dashboard session JWT",
-        );
+        return token_failure(browser);
     };
 
     let role_name = identity.role.as_str();
@@ -229,6 +391,16 @@ pub async fn saml_acs(
         "ok",
         json!({ "name_id": identity.name_id, "role": role_name }),
     );
+    if browser {
+        return handoff(
+            &store,
+            token,
+            identity.username,
+            role_name,
+            "saml",
+            identity.name_id,
+        );
+    }
     (
         StatusCode::OK,
         Json(json!({
@@ -240,6 +412,7 @@ pub async fn saml_acs(
             "version": env!("CARGO_PKG_VERSION"),
         })),
     )
+        .into_response()
 }
 
 fn parse_saml_acs_body(headers: &HeaderMap, body: &Bytes) -> Result<SamlAcsReq, String> {

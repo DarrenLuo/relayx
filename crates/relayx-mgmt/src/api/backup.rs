@@ -10,7 +10,7 @@ use axum::Json;
 use bytes::Bytes;
 use relayx_cluster::{ReplicatedAclRule, ReplicatedBanned, ReplicatedRule, ReplicatedUser};
 use relayx_core::router::Message;
-use relayx_proto::{is_valid_topic_name, MqttStr, QoS};
+use relayx_proto::{is_valid_topic_filter, is_valid_topic_name, MqttStr, QoS};
 use relayx_rule_engine::SchemaDefinition;
 use relayx_storage::{
     StoredAclRule, StoredAutoSubscribeRule, StoredBanned, StoredRule, StoredTopicRewriteRule,
@@ -183,7 +183,8 @@ pub async fn import_backup(
     // and empty sections. Only section fields accept arrays in the strict schema.
     let has_metadata = fields.contains_key("version") && fields.contains_key("node");
     let has_section = fields.values().any(Value::is_array);
-    let bundle: BrokerBackupBundle = match serde_json::from_value(raw) {
+    let mut errors = Vec::new();
+    let bundle = match parse_backup_bundle(raw, &mut errors) {
         Ok(b) => b,
         Err(e) => return api_error(StatusCode::BAD_REQUEST, "BAD_BACKUP", e.to_string()),
     };
@@ -208,7 +209,6 @@ pub async fn import_backup(
 
     let broker = &state.broker;
     let clustered = broker.cluster.config.enabled;
-    let mut errors: Vec<String> = Vec::new();
 
     let (users_imported, acls_imported, banned_imported) = import_security_section(
         broker,
@@ -239,15 +239,128 @@ pub async fn import_backup(
         "schemas": schemas_imported,
         "retained": retained_imported,
     });
-    state.record_audit("data.import", "broker", "ok", summary.clone());
+    let total_imported = users_imported
+        + acls_imported
+        + banned_imported
+        + rules_imported
+        + auto_sub_imported
+        + rewrite_imported
+        + schemas_imported
+        + retained_imported;
+    let outcome = if errors.is_empty() {
+        "ok"
+    } else if total_imported > 0 {
+        "partial"
+    } else {
+        "failed"
+    };
+    state.record_audit("data.import", "broker", outcome, summary.clone());
 
     (
         StatusCode::OK,
         Json(json!({
+            "status": outcome,
             "imported": summary,
             "errors": errors,
         })),
     )
+}
+
+// Deserialize each row independently, but leave non-array fields untouched for the
+// strict bundle deserializer. No broker state changes until the envelope is valid.
+fn read_rows<T: serde::de::DeserializeOwned>(
+    raw: &mut Value,
+    section: &str,
+    errors: &mut Vec<String>,
+    validate: impl Fn(&T) -> Result<(), &'static str>,
+) -> Vec<T> {
+    let Some(rows) = raw.get_mut(section).and_then(Value::as_array_mut) else {
+        return Vec::new();
+    };
+    let mut accepted = Vec::with_capacity(rows.len());
+    for (index, row) in rows.drain(..).enumerate() {
+        let result = serde_json::from_value(row)
+            .map_err(|_| "missing or invalid fields")
+            .and_then(|entry| validate(&entry).map(|()| entry));
+        match result {
+            Ok(entry) => accepted.push(entry),
+            Err(reason) => errors.push(format!("{section}[{index}]: {reason}")),
+        }
+    }
+    accepted
+}
+
+fn parse_backup_bundle(
+    mut raw: Value,
+    errors: &mut Vec<String>,
+) -> serde_json::Result<BrokerBackupBundle> {
+    Ok(BrokerBackupBundle {
+        users: read_rows(&mut raw, "users", errors, |u: &StoredUser| {
+            if u.username.trim().is_empty() {
+                return Err("blank username");
+            }
+            if u.password_hash.trim().is_empty() {
+                return Err("missing password hash");
+            }
+            Ok(())
+        }),
+        acl_rules: read_rows(&mut raw, "acl_rules", errors, |r: &StoredAclRule| {
+            if r.id.trim().is_empty() || r.topic.trim().is_empty() {
+                return Err("id and topic are required");
+            }
+            if !matches!(r.permission.to_ascii_lowercase().as_str(), "allow" | "deny") {
+                return Err("invalid ACL permission");
+            }
+            if !matches!(
+                r.action.to_ascii_lowercase().as_str(),
+                "publish" | "subscribe" | "all"
+            ) {
+                return Err("invalid ACL action");
+            }
+            Ok(())
+        }),
+        banned: read_rows(&mut raw, "banned", errors, |b: &StoredBanned| {
+            if b.who.trim().is_empty() {
+                return Err("blank who");
+            }
+            if !matches!(
+                b.as_type.as_str(),
+                "clientid" | "username" | "peerhost" | "peerhost_net"
+            ) {
+                return Err("invalid ban type");
+            }
+            Ok(())
+        }),
+        auto_subscribe: read_rows(
+            &mut raw,
+            "auto_subscribe",
+            errors,
+            |a: &StoredAutoSubscribeRule| {
+                if a.topic.trim().is_empty() || !is_valid_topic_filter(&a.topic) {
+                    return Err("invalid topic filter");
+                }
+                if a.qos > 2 || a.rh > 2 {
+                    return Err("QoS and retain handling must be 0, 1, or 2");
+                }
+                Ok(())
+            },
+        ),
+        topic_rewrite: read_rows(
+            &mut raw,
+            "topic_rewrite",
+            errors,
+            |r: &StoredTopicRewriteRule| {
+                if !is_valid_topic_filter(&r.source_topic) || r.dest_topic.trim().is_empty() {
+                    return Err("invalid source or destination topic");
+                }
+                Ok(())
+            },
+        ),
+        rules: read_rows(&mut raw, "rules", errors, |_| Ok(())),
+        schemas: read_rows(&mut raw, "schemas", errors, |_| Ok(())),
+        retained: read_rows(&mut raw, "retained", errors, |_| Ok(())),
+        ..serde_json::from_value(raw)?
+    })
 }
 
 fn import_storage_backup_crc32(state: &MgmtState, raw: &Value) -> (StatusCode, Json<Value>) {
@@ -268,7 +381,7 @@ fn import_storage_backup_crc32(state: &MgmtState, raw: &Value) -> (StatusCode, J
             state.record_audit("data.import", "broker", "ok", summary.clone());
             (
                 StatusCode::OK,
-                Json(json!({ "imported": summary, "errors": [] })),
+                Json(json!({ "status": "ok", "imported": summary, "errors": [] })),
             )
         }
         Err(e) => api_error(StatusCode::BAD_REQUEST, "BAD_BACKUP", e.to_string()),
@@ -284,9 +397,6 @@ fn import_security_section(
 ) -> (usize, usize, usize) {
     let mut users_imported = 0usize;
     for u in users {
-        if u.username.trim().is_empty() {
-            continue;
-        }
         broker.security.upsert_stored_user(u.clone());
         if clustered {
             broker.cluster.replicate_user_put(ReplicatedUser {
@@ -301,9 +411,6 @@ fn import_security_section(
 
     let mut acls_imported = 0usize;
     for r in acl_rules {
-        if r.id.trim().is_empty() || r.topic.trim().is_empty() {
-            continue;
-        }
         broker.security.add_acl_rule(r.clone());
         if clustered {
             broker.cluster.replicate_acl_put(ReplicatedAclRule {
@@ -321,9 +428,6 @@ fn import_security_section(
 
     let mut banned_imported = 0usize;
     for b in banned {
-        if b.who.trim().is_empty() {
-            continue;
-        }
         broker.security.ban(
             b.as_type.clone(),
             b.who.clone(),
@@ -382,12 +486,9 @@ fn import_rules_and_routing(
         }
     }
 
-    let mut auto_sub_imported = 0usize;
+    let auto_sub_imported = auto_subscribe.len();
     for a in auto_subscribe {
-        if !a.topic.trim().is_empty() {
-            broker.security.auto_subscribe.add_rule(a);
-            auto_sub_imported += 1;
-        }
+        broker.security.auto_subscribe.add_rule(a);
     }
 
     let mut rewrite_imported = 0usize;
@@ -423,13 +524,17 @@ fn import_retained_messages(
     let mut retained_imported = 0usize;
     for ret in retained {
         if !is_valid_topic_name(&ret.topic) {
-            errors.push(format!("retained invalid topic '{}'", ret.topic));
+            errors.push(format!("retained: invalid topic '{}'", ret.topic));
             continue;
         }
+        let Some(qos) = QoS::from_u8(ret.qos) else {
+            errors.push(format!("retained '{}': invalid QoS {}", ret.topic, ret.qos));
+            continue;
+        };
         let msg = Arc::new(Message {
             topic: MqttStr::from(ret.topic),
             payload: Bytes::from(ret.payload.into_bytes()),
-            qos: QoS::from_u8(ret.qos).unwrap_or(QoS::AtMostOnce),
+            qos,
             retain: true,
             sender_session_id: 0,
             properties: None,

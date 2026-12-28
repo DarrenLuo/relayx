@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  api, apiProbe, clearAuth, getAuthState, isDevGuest, onAuthRequired, usePoll,
+  api, apiProbe, clearAuth, getAuthState, isAuthStorageKey, isDevGuest, onAuthRequired,
+  resetSessionRequests, setJwtAuth, usePoll,
 } from './lib/api';
 import { I18nProvider, useI18n } from './lib/i18n';
 import type {
@@ -27,10 +28,14 @@ function readHashTab(): TabId {
 }
 
 function isLoginRoute(): boolean {
-  return window.location.hash.replace(/^#/, '') === 'login';
+  return window.location.hash.split('?')[0] === '#login';
 }
 
-function ConsoleApp() {
+function isSsoCallback(): boolean {
+  return window.location.hash.split('?')[0] === '#sso-callback';
+}
+
+function ConsoleApp({ syncAuth }: { syncAuth: () => void }) {
   const { t, toggleLang } = useI18n();
   const notify = useToast();
   const [activeTab, setActiveTab] = useState<TabId>(() => readHashTab());
@@ -40,8 +45,8 @@ function ConsoleApp() {
   );
   const [pollMs, setPollMs] = useState<number>(2000);
   const [refreshSeq, setRefreshSeq] = useState(0);
-  const [authState, setAuthState] = useState(() => getAuthState());
-  const [devGuest, setDevGuestState] = useState(() => isDevGuest());
+  const [authState] = useState(getAuthState);
+  const [devGuest] = useState(isDevGuest);
   const [authOpen, setAuthOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
 
@@ -62,11 +67,6 @@ function ConsoleApp() {
     conns: Array<number>(HISTORY_LEN).fill(0),
   }));
   const prevSampleRef = useRef<{ ts: number; mIn: number; mOut: number } | null>(null);
-
-  const syncAuth = useCallback(() => {
-    setAuthState(getAuthState());
-    setDevGuestState(isDevGuest());
-  }, []);
 
   const showLogin =
     loginHash || (authState.mode === 'none' && (status?.auth_enforced !== false || !devGuest));
@@ -120,7 +120,11 @@ function ConsoleApp() {
 
   const handleSignOut = useCallback(async () => {
     if (getAuthState().mode === 'jwt') {
-      await api('/api/v5/logout', { method: 'POST', silentAuth: true }).catch(() => {});
+      try {
+        await api('/api/v5/logout', { method: 'POST', silentAuth: true });
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+      }
     }
     clearAuth();
     syncAuth();
@@ -141,6 +145,7 @@ function ConsoleApp() {
       api<Paginated<ClusterLinkInfo>>('/api/v5/cluster/links', { signal, silentAuth: true }).catch(() => ({ data: [] })),
       apiProbe<ReadyProbe>('/readyz', signal),
     ]);
+    if (signal.aborted) return;
     setStatus(st); setStats(sta); setMetrics(met); setCluster(clu);
     setMonitor(mon); setRaft(raf); setLinks(lnk.data || []);
     const isReady = rdy.ok || (rdy.status === 0 && st.ready !== false);
@@ -265,10 +270,7 @@ function ConsoleApp() {
       <AuthDialog
         open={authOpen}
         onClose={() => setAuthOpen(false)}
-        onAuthChanged={() => {
-          syncAuth();
-          handleManualRefresh();
-        }}
+        onAuthChanged={syncAuth}
         onSignOut={() => void handleSignOut()}
       />
     </>
@@ -276,12 +278,73 @@ function ConsoleApp() {
 }
 
 export default function App() {
+  // A generation also covers rotating credentials under the same username.
+  const [authSessionKey, setAuthSessionKey] = useState(0);
+  const syncAuth = useCallback(() => setAuthSessionKey((key) => key + 1), []);
+  const [exchanging, setExchanging] = useState(isSsoCallback);
+
+  useEffect(() => {
+    let active = true;
+    let exchange: AbortController | undefined;
+    const onRoute = async () => {
+      if (!active) return;
+      exchange?.abort();
+      if (!isSsoCallback()) {
+        setExchanging(false);
+        return;
+      }
+      const url = new URL(window.location.href);
+      const code = new URLSearchParams(url.hash.split('?')[1]).get('code') || url.searchParams.get('code');
+      url.searchParams.delete('code');
+      url.hash = 'overview';
+      window.history.replaceState(null, '', url);
+      setExchanging(true);
+      resetSessionRequests();
+      const ctrl = new AbortController();
+      exchange = ctrl;
+      try {
+        if (!code) throw new Error('Missing sign-in code');
+        const session = await api<{ token: string; username: string; role: string }>('/api/v5/sso/exchange', {
+          method: 'POST', body: JSON.stringify({ code }), signal: ctrl.signal, silentAuth: true,
+        });
+        if (ctrl.signal.aborted) return;
+        if (!session.token || !session.username || !session.role) throw new Error('Invalid sign-in response');
+        setJwtAuth(session.token, session.username, session.role);
+      } catch {
+        if (ctrl.signal.aborted) return;
+        const message = 'Single sign-on failed or expired. Please sign in again.';
+        window.history.replaceState(null, '', `#login?sso_error=${encodeURIComponent(message)}`);
+      }
+      syncAuth();
+      setExchanging(false);
+    };
+    const onStorage = (event: StorageEvent) => {
+      if (!isAuthStorageKey(event.key)) return;
+      exchange?.abort();
+      resetSessionRequests();
+      setExchanging(false);
+      syncAuth();
+    };
+    // Only the currently mounted effect may consume a one-use code in Strict Mode.
+    queueMicrotask(onRoute);
+    window.addEventListener('hashchange', onRoute);
+    window.addEventListener('storage', onStorage);
+    return () => {
+      active = false;
+      exchange?.abort();
+      window.removeEventListener('hashchange', onRoute);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, [syncAuth]);
+
   return (
     <I18nProvider>
       <ToastProvider>
-        <ConfirmProvider>
-          <ConsoleApp />
-        </ConfirmProvider>
+        {exchanging ? <main role="status" className="p-6">Signing in…</main> : (
+          <ConfirmProvider key={authSessionKey}>
+            <ConsoleApp syncAuth={syncAuth} />
+          </ConfirmProvider>
+        )}
       </ToastProvider>
     </I18nProvider>
   );

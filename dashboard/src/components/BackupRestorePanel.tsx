@@ -19,12 +19,31 @@ interface ParsedSummary {
   error?: string;
 }
 
+interface RestoreResult {
+  status: 'ok' | 'partial' | 'failed';
+  imported: Record<string, number | string>;
+  errors: string[];
+}
+
+function restoreProblem(result: RestoreResult, labels: { partialRestore: string; failedRestore: string }): string {
+  if (result.status === 'ok' && result.errors.length === 0) return '';
+  const total = Object.values(result.imported).reduce<number>((sum, n) => sum + (typeof n === 'number' ? n : 0), 0);
+  return (result.status === 'failed' || total === 0 ? labels.failedRestore : labels.partialRestore)
+    .replace('{count}', fmtNum(total)).replace('{errors}', fmtNum(result.errors.length));
+}
+
 function summarizeBackupJson(raw: string): ParsedSummary | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
   try {
     const data = JSON.parse(trimmed) as Record<string, unknown>;
-    const isCrc = Boolean(data.snapshot && typeof data.snapshot === 'object' && data.crc32 !== undefined);
+    if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('Expected a backup object.');
+    const isCrc = Boolean(data.snapshot && typeof data.snapshot === 'object' && !Array.isArray(data.snapshot) && data.crc32 !== undefined);
+    const sections = ['users', 'acl_rules', 'banned', 'rules', 'auto_subscribe', 'topic_rewrite', 'schemas', 'retained'];
+    const legacy = (typeof data.version === 'string' && typeof data.node === 'string') || sections.some((k) => Array.isArray(data[k]));
+    if (!isCrc && (data.format ? data.format !== 'relayx_backup_v1' : !legacy)) {
+      throw new Error('Unrecognized backup format.');
+    }
     const src = (isCrc ? data.snapshot : data) as Record<string, unknown>;
     const len = (k: string) => (Array.isArray(src[k]) ? src[k].length : 0);
     return {
@@ -55,7 +74,9 @@ export function BackupRestorePanel() {
   const [exportedText, setExportedText] = useState('');
   const [restoreText, setRestoreText] = useState('');
   const [restoreFileName, setRestoreFileName] = useState<string | null>(null);
-  const [restoreResult, setRestoreResult] = useState<string | null>(null);
+  const [restoreResult, setRestoreResult] = useState<RestoreResult | null>(null);
+  const [restoring, setRestoring] = useState(false);
+  const problem = restoreResult && restoreProblem(restoreResult, t.configs);
   const [dragActive, setDragActive] = useState(false);
   const fileRef = useRef<HTMLInputElement | null>(null);
 
@@ -71,6 +92,7 @@ export function BackupRestorePanel() {
       setExportedText(fmtJson(bundle));
       notify(t.configs.backupExported);
     } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
       notify(err instanceof Error ? err.message : t.configs.opFail, 'error');
     }
   };
@@ -85,15 +107,20 @@ export function BackupRestorePanel() {
     a.href = URL.createObjectURL(blob);
     a.download = `relayx-backup-${Date.now()}.json`;
     a.click();
-    URL.revokeObjectURL(a.href);
+    window.setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   };
 
   const loadFile = async (file: File) => {
-    const content = await file.text();
-    setRestoreText(content);
-    setRestoreFileName(file.name);
-    setRestoreResult(null);
-    notify(t.configs.fileLoaded.replace('{file}', file.name));
+    if (restoring) return;
+    try {
+      const content = await file.text();
+      setRestoreText(content);
+      setRestoreFileName(file.name);
+      setRestoreResult(null);
+      notify(t.configs.fileLoaded.replace('{file}', file.name));
+    } catch (err) {
+      notify(err instanceof Error ? err.message : t.configs.opFail, 'error');
+    }
   };
 
   const onDrop = async (e: DragEvent<HTMLDivElement>) => {
@@ -120,14 +147,20 @@ export function BackupRestorePanel() {
       confirmLabel: t.configs.restoreBtn,
       danger: true,
     });
-    if (!ok) return;
+    if (!ok || restoring) return;
+    setRestoring(true);
+    setRestoreResult(null);
     try {
-      const parsed: unknown = JSON.parse(restoreText);
-      const res = await api('/api/v5/data/import', { method: 'POST', body: JSON.stringify(parsed) });
-      setRestoreResult(fmtJson(res));
-      notify(t.configs.backupRestored);
+      const res = await api<RestoreResult>('/api/v5/data/import', { method: 'POST', body: restoreText });
+      const issue = restoreProblem(res, t.configs);
+      setRestoreResult(res);
+      if (issue) notify(issue, 'error');
+      else notify(t.configs.backupRestored);
     } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
       notify(err instanceof Error ? err.message : t.configs.opFail, 'error');
+    } finally {
+      setRestoring(false);
     }
   };
 
@@ -199,7 +232,7 @@ export function BackupRestorePanel() {
               <div className="t-body font-medium text-ink-1 truncate">{dropTitle}</div>
               <div className="t-sm text-ink-2">{t.configs.dropSub}</div>
             </div>
-            <button type="button" className="btn" onClick={() => fileRef.current?.click()}>
+            <button type="button" disabled={restoring} className="btn" onClick={() => fileRef.current?.click()}>
               <Upload className="w-3.5 h-3.5" />
               <span>{t.configs.chooseFile}</span>
             </button>
@@ -228,7 +261,7 @@ export function BackupRestorePanel() {
           <div>
             <button
               type="button"
-              disabled={!restoreSummary?.valid}
+              disabled={restoring || !restoreSummary?.valid}
               className="btn btn-danger"
               onClick={runRestore}
             >
@@ -236,7 +269,15 @@ export function BackupRestorePanel() {
             </button>
           </div>
 
-          {restoreResult ? <pre className="code-box">{restoreResult}</pre> : null}
+          {problem && restoreResult && (
+            <div role="alert" className="text-danger t-sm break-words">
+              <strong>{problem}</strong>
+              <ul className="list-disc pl-5">
+                {restoreResult.errors.map((error, index) => <li key={index}>{error}</li>)}
+              </ul>
+            </div>
+          )}
+          {restoreResult ? <pre className="code-box">{fmtJson(restoreResult.imported)}</pre> : null}
         </div>
       </div>
 
@@ -245,10 +286,18 @@ export function BackupRestorePanel() {
           {t.configs.inspectRaw}
         </summary>
         <div className="mt-3 flex flex-col gap-2">
+          <button type="button" className="btn self-start" disabled={!exportedText || restoring} onClick={() => {
+            setRestoreText(exportedText);
+            setRestoreFileName('__manual__');
+            setRestoreResult(null);
+          }}>{t.configs.useExport}</button>
           <textarea
             rows={8}
-            value={restoreText || exportedText}
+            aria-label={t.configs.inspectRaw}
+            disabled={restoring}
+            value={restoreText}
             onChange={(e) => {
+              setRestoreResult(null);
               setRestoreText(e.target.value);
               setRestoreFileName('__manual__');
             }}

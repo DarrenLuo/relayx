@@ -43,6 +43,7 @@ export function ApiKeysView({ pollMs, refreshSeq }: ApiKeysViewProps) {
   const reload = usePoll(load, pollMs, true, refreshSeq);
 
   const generateKey = async () => {
+    setCreatedSecret(null);
     try {
       const res = await api<ApiKeyInfo>('/api/v5/api_keys', {
         method: 'POST',
@@ -58,6 +59,7 @@ export function ApiKeysView({ pollMs, refreshSeq }: ApiKeysViewProps) {
       notify(t.apiKeys.keyGenerated);
       reload();
     } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
       notify(err instanceof Error ? err.message : t.apiKeys.opFail, 'error');
     }
   };

@@ -18,7 +18,11 @@ import { useToast } from '../../components/Toast';
 import { Field, Panel, StatusTag, ToggleSwitch, type StatusTone } from '../../components/UiPrimitives';
 import { extractList, reorderPipelineRule } from './TransformStepBuilder';
 
-interface CheckDraft { kind: 'schema' | 'sql'; value: string }
+interface CheckDraft {
+  kind: 'schema' | 'sql' | 'inline_json_schema';
+  value: string;
+  messageType?: string | null;
+}
 interface RuleDraft {
   editing: string | null; name: string; description: string; topics: string;
   strategy: ValidationStrategy; failure_action: ValidationFailureAction;
@@ -31,18 +35,21 @@ const EMPTY_DRAFT: RuleDraft = {
 
 function parseCheck(c: ValidationCheckItem): CheckDraft {
   const k = c.kind as Record<string, string> | undefined;
+  if (c.type === 'inline_json_schema') {
+    return { kind: c.type, value: JSON.stringify(c.schema, null, 2) };
+  }
+  const name = typeof c.schema === 'string' ? c.schema : '';
   const isSql = c.type === 'sql' || Boolean(c.expression || c.sql || k?.sql || k?.type === 'sql');
   return isSql
     ? { kind: 'sql', value: c.expression || c.sql || k?.sql || k?.value || '' }
-    : { kind: 'schema', value: c.schema_name || c.schema || k?.schema || k?.value || '' };
+    : { kind: 'schema', value: c.schema_name || name || k?.schema || k?.value || '', messageType: c.message_type };
 }
-const toCheck = (c: CheckDraft): ValidationCheckItem =>
-  c.kind === 'sql' ? { type: 'sql', expression: c.value.trim() } : { type: 'schema', schema_name: c.value.trim() };
-const buildBody = (r: SchemaValidationRule, enableOverride?: boolean) => ({
-  name: r.name, description: r.description || '', enable: enableOverride ?? r.enable,
-  topics: r.topics, strategy: r.strategy, failure_action: r.failure_action,
-  log_failure: r.log_failure ?? true, checks: (r.checks || []).map((c) => toCheck(parseCheck(c))),
-});
+
+function toCheck(c: CheckDraft): ValidationCheckItem {
+  if (c.kind === 'sql') return { type: 'sql', expression: c.value };
+  if (c.kind === 'inline_json_schema') return { type: c.kind, schema: JSON.parse(c.value) };
+  return { type: 'schema', schema_name: c.value.trim(), message_type: c.messageType };
+}
 
 export function SchemaValidationPanel({ pollMs, refreshSeq }: { pollMs: number; refreshSeq: number }) {
   const { t } = useI18n();
@@ -57,13 +64,15 @@ export function SchemaValidationPanel({ pollMs, refreshSeq }: { pollMs: number; 
 
   const load = useCallback(async (signal?: AbortSignal) => {
     const [rRes, sRes] = await Promise.all([
-      api<unknown>('/api/v5/schema_validation', { signal }).catch(() => []),
+      api<unknown>('/api/v5/schema_validation', { signal }),
       api<unknown>('/api/v5/schemas', { signal }).catch(() => []),
     ]);
+    if (signal?.aborted) return;
     const list = extractList<SchemaValidationRule>(rRes);
     setRules(list);
     setSchemas(extractList<SchemaInfo>(sRes));
-    setDry((cur) => (!cur.rule && list[0] ? { ...cur, rule: list[0].name } : cur));
+    setDry((cur) => cur.rule && !list.some((rule) => rule.name === cur.rule)
+      ? { ...cur, rule: '', state: 'idle', body: '' } : cur);
   }, []);
 
   const reload = usePoll(load, pollMs, true, refreshSeq);
@@ -87,12 +96,12 @@ export function SchemaValidationPanel({ pollMs, refreshSeq }: { pollMs: number; 
   const saveRule = async () => {
     const name = draft.name.trim();
     const topics = draft.topics.split(',').map((s) => s.trim()).filter(Boolean);
-    const checks = draft.checks.filter((c) => c.value.trim()).map(toCheck);
     if (!name) return notify(t.pipelines.nameRequired, 'error');
     if (!topics.length) return notify(t.pipelines.topicsRequired, 'error');
-    if (!checks.length) return notify(t.pipelines.checksRequired, 'error');
-    const body = { name, description: draft.description.trim(), enable: draft.enable, topics, strategy: draft.strategy, failure_action: draft.failure_action, log_failure: draft.log_failure, checks };
+    if (!draft.checks.length || draft.checks.some((c) => !c.value.trim())) return notify(t.pipelines.checksRequired, 'error');
     try {
+      const checks = draft.checks.map(toCheck);
+      const body = { name, description: draft.description.trim(), enable: draft.enable, topics, strategy: draft.strategy, failure_action: draft.failure_action, log_failure: draft.log_failure, checks };
       await api(draft.editing ? `/api/v5/schema_validation/${encPath(draft.editing)}` : '/api/v5/schema_validation', {
         method: draft.editing ? 'PUT' : 'POST', body: JSON.stringify(body),
       });
@@ -104,7 +113,7 @@ export function SchemaValidationPanel({ pollMs, refreshSeq }: { pollMs: number; 
 
   const toggleRule = async (r: SchemaValidationRule) => {
     try {
-      await api(`/api/v5/schema_validation/${encPath(r.name)}`, { method: 'PUT', body: JSON.stringify(buildBody(r, !r.enable)) });
+      await api(`/api/v5/schema_validation/${encPath(r.name)}/enable`, { method: 'PUT', body: JSON.stringify({ enable: !r.enable }) });
       notify(t.pipelines.updated);
       reload();
     } catch (err) { notify(err instanceof Error ? err.message : t.pipelines.updateFailed, 'error'); }
@@ -133,13 +142,13 @@ export function SchemaValidationPanel({ pollMs, refreshSeq }: { pollMs: number; 
     if (!selected) return notify(t.pipelines.selectRuleHint, 'error');
     try {
       const res = await api<ValidationTestResult>('/api/v5/schema_validation/test', {
-        method: 'POST', body: JSON.stringify({ rule: buildBody(selected), topic: dry.topic, payload: dry.payload }),
+        method: 'POST', body: JSON.stringify({ rule_name: dry.rule, topic: dry.topic, payload: dry.payload }),
       });
       const passed = res.passed === true || res.outcome === 'passed' || (typeof res.outcome === 'object' && res.outcome !== null && (res.outcome as { outcome?: string }).outcome === 'passed');
-      setDry((cur) => ({ ...cur, state: passed ? 'ok' : 'fail', body: fmtJson(res) }));
+      setDry((cur) => cur === dry ? { ...cur, state: passed ? 'ok' : 'fail', body: fmtJson(res) } : cur);
     } catch (err) {
       const msg = err instanceof Error ? err.message : t.pipelines.dryRunFailed;
-      setDry((cur) => ({ ...cur, state: 'fail', body: msg }));
+      setDry((cur) => cur === dry ? { ...cur, state: 'fail', body: msg } : cur);
       notify(msg, 'error');
     }
   };
@@ -205,15 +214,15 @@ export function SchemaValidationPanel({ pollMs, refreshSeq }: { pollMs: number; 
       >
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-3">
           <Field label={t.pipelines.ruleSelect}>
-            <select value={dry.rule} onChange={(e) => setDry((c) => ({ ...c, rule: e.target.value }))}>
-              {!rules.length ? <option value="">{t.common.none}</option> : null}
+            <select value={dry.rule} onChange={(e) => setDry((c) => ({ ...c, rule: e.target.value, body: '', state: 'idle' }))}>
+              <option value="">{t.pipelines.selectRuleHint}</option>
               {rules.map((r) => <option key={r.name} value={r.name}>{r.name}</option>)}
             </select>
           </Field>
           <Field label={t.pipelines.sampleTopic}><input className="font-mono" value={dry.topic} onChange={(e) => setDry((c) => ({ ...c, topic: e.target.value }))} /></Field>
         </div>
         <Field label={t.pipelines.samplePayload} className="mb-3"><textarea rows={3} value={dry.payload} onChange={(e) => setDry((c) => ({ ...c, payload: e.target.value }))} /></Field>
-        <div className="mb-3"><button type="button" className="btn btn-primary" disabled={!rules.length} onClick={runDryRun}>{t.pipelines.runDryRun}</button></div>
+        <div className="mb-3"><button type="button" className="btn btn-primary" disabled={!dry.rule} onClick={runDryRun}>{t.pipelines.runDryRun}</button></div>
         <pre className="code-box">{dry.body || t.pipelines.dryRunIdle}</pre>
       </Panel>
 
@@ -251,17 +260,24 @@ export function SchemaValidationPanel({ pollMs, refreshSeq }: { pollMs: number; 
             <div className="flex flex-wrap gap-1.5">
               <button type="button" className="btn" onClick={() => setDraft((d) => ({ ...d, checks: [...d.checks, { kind: 'schema', value: schemas[0]?.name || '' }] }))}><Plus className="w-3.5 h-3.5" /><span>{t.pipelines.addSchemaCheck}</span></button>
               <button type="button" className="btn" onClick={() => setDraft((d) => ({ ...d, checks: [...d.checks, { kind: 'sql', value: '' }] }))}><Plus className="w-3.5 h-3.5" /><span>{t.pipelines.addSqlCheck}</span></button>
+              <button type="button" className="btn" onClick={() => setDraft((d) => ({ ...d, checks: [...d.checks, { kind: 'inline_json_schema', value: '{}' }] }))}><Plus className="w-3.5 h-3.5" /><span>{t.pipelines.inlineSchema}</span></button>
             </div>
           </div>
           {draft.checks.map((chk, idx) => (
             <div key={idx} className="p-3 rounded-md bg-subtle border border-line flex flex-col gap-2.5">
               <div className="flex items-center justify-between gap-2">
-                <span className="t-sm font-semibold text-ink-2">#{idx + 1} {chk.kind === 'sql' ? t.pipelines.checkTypeSql : t.pipelines.checkTypeSchema}</span>
+                <span className="t-sm font-semibold text-ink-2">#{idx + 1} {chk.kind === 'sql' ? t.pipelines.checkTypeSql : chk.kind === 'schema' ? t.pipelines.checkTypeSchema : t.pipelines.inlineSchema}</span>
                 <button type="button" className="btn btn-danger px-2" aria-label={t.common.delete} onClick={() => setDraft((d) => ({ ...d, checks: d.checks.filter((_, i) => i !== idx) }))}><Trash2 className="w-3.5 h-3.5" /></button>
               </div>
               {chk.kind === 'schema' ? (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                   <Field label={t.pipelines.schemaName}><input className="font-mono" value={chk.value} onChange={(e) => setCheckVal(idx, e.target.value)} placeholder={t.pipelines.schemaPlaceholder} /></Field>
+                  <Field label={t.pipelines.messageType}>
+                    <input className="font-mono" value={chk.messageType ?? ''} onChange={(e) => {
+                      const messageType = e.target.value || null;
+                      setDraft((d) => ({ ...d, checks: d.checks.map((c, i) => i === idx ? { ...c, messageType } : c) }));
+                    }} />
+                  </Field>
                   {schemas.length > 0 ? (
                     <Field label={t.pipelines.schemaPick}>
                       <select value={schemas.some((s) => s.name === chk.value) ? chk.value : ''} onChange={(e) => { if (e.target.value) setCheckVal(idx, e.target.value); }}>
@@ -271,6 +287,10 @@ export function SchemaValidationPanel({ pollMs, refreshSeq }: { pollMs: number; 
                     </Field>
                   ) : null}
                 </div>
+              ) : chk.kind === 'inline_json_schema' ? (
+                <Field label={t.pipelines.inlineSchema}>
+                  <textarea rows={5} className="font-mono" value={chk.value} onChange={(e) => setCheckVal(idx, e.target.value)} />
+                </Field>
               ) : (
                 <Field label={t.pipelines.sqlExpr}><input className="font-mono" value={chk.value} onChange={(e) => setCheckVal(idx, e.target.value)} placeholder={t.pipelines.sqlPlaceholder} /></Field>
               )}

@@ -29,6 +29,7 @@ relayx-proto = { path = "../relayx-proto" }
 relayx-rule-engine = { path = "../relayx-rule-engine" }
 relayx-security = { path = "../relayx-security" }
 relayx-storage = { path = "../relayx-storage" }
+reqwest.workspace = true
 ring.workspace = true
 rustls.workspace = true
 serde.workspace = true
@@ -44,7 +45,6 @@ x509-parser.workspace = true
 clap.workspace = true
 der.workspace = true
 futures-util.workspace = true
-reqwest.workspace = true
 relayx-ctl = { path = "../relayx-ctl" }
 tonic.workspace = true
 x509-cert.workspace = true

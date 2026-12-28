@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, usePoll } from '../lib/api';
 import { encPath } from '../lib/format';
 import { useI18n } from '../lib/i18n';
@@ -25,6 +25,13 @@ export function ClientsView({ pollMs, refreshSeq }: ClientsViewProps) {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const confirm = useConfirm();
   const notify = useToast();
+  const inspector = useRef<AbortController | null>(null);
+  const kick = useRef<AbortController | null>(null);
+
+  useEffect(() => () => {
+    inspector.current?.abort();
+    kick.current?.abort();
+  }, []);
 
   useEffect(() => {
     const id = window.setTimeout(() => setDebouncedSearch(search), 180);
@@ -46,36 +53,46 @@ export function ClientsView({ pollMs, refreshSeq }: ClientsViewProps) {
   const triggerReload = usePoll(load, pollMs, true, `${refreshSeq}:${debouncedSearch}`);
 
   const openInspector = async (client: ClientInfo) => {
+    inspector.current?.abort();
+    kick.current?.abort();
+    const ctrl = new AbortController();
+    inspector.current = ctrl;
     setInspected(client);
     setInspectedSubs([]);
     setDrawerOpen(true);
     try {
       const [detail, subs] = await Promise.all([
-        api<ClientInfo>(`/api/v5/clients/${encPath(client.clientid)}`),
-        api<Paginated<SubscriptionInfo>>(`/api/v5/clients/${encPath(client.clientid)}/subscriptions`),
+        api<ClientInfo>(`/api/v5/clients/${encPath(client.clientid)}`, { signal: ctrl.signal }),
+        api<Paginated<SubscriptionInfo>>(`/api/v5/clients/${encPath(client.clientid)}/subscriptions`, { signal: ctrl.signal }),
       ]);
+      if (ctrl.signal.aborted) return;
       setInspected(detail);
       setInspectedSubs(subs.data || []);
     } catch (err) {
-      notify(err instanceof Error ? err.message : t.clients.inspectFailed, 'error');
+      if (!ctrl.signal.aborted) notify(err instanceof Error ? err.message : t.clients.inspectFailed, 'error');
     }
   };
 
   const kickClient = async (clientId: string) => {
+    kick.current?.abort();
+    const ctrl = new AbortController();
+    kick.current = ctrl;
     const ok = await confirm({
       title: t.clients.kickTitle,
       message: t.clients.kickMsg.replace('{id}', clientId),
       confirmLabel: t.clients.kickBtn,
       danger: true,
     });
-    if (!ok) return;
+    if (!ok || ctrl.signal.aborted) return;
+    inspector.current?.abort();
     try {
-      await api(`/api/v5/clients/${encPath(clientId)}`, { method: 'DELETE' });
+      await api(`/api/v5/clients/${encPath(clientId)}`, { method: 'DELETE', signal: ctrl.signal });
+      if (ctrl.signal.aborted) return;
       notify(t.clients.kicked.replace('{id}', clientId));
       if (inspected?.clientid === clientId) setDrawerOpen(false);
       triggerReload();
     } catch (err) {
-      notify(err instanceof Error ? err.message : t.clients.kickFailed, 'error');
+      if (!ctrl.signal.aborted) notify(err instanceof Error ? err.message : t.clients.kickFailed, 'error');
     }
   };
 
@@ -162,7 +179,10 @@ export function ClientsView({ pollMs, refreshSeq }: ClientsViewProps) {
         open={drawerOpen}
         title={inspected?.clientid || t.clients.sessionTitle}
         subtitle={inspected ? `${t.clients.node} ${inspected.node || '-'} | MQTT v${inspected.proto_ver ?? 5}` : ''}
-        onClose={() => setDrawerOpen(false)}
+        onClose={() => {
+          inspector.current?.abort();
+          setDrawerOpen(false);
+        }}
       >
         {inspected ? (
           <div className="flex flex-col gap-5">

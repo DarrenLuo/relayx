@@ -14,6 +14,12 @@ const DEFAULT_BULK = JSON.stringify(
   2,
 );
 
+interface BulkResult {
+  published: number;
+  failed: number;
+  results: { status: string; topic: string; reason?: string }[];
+}
+
 export function PublishView() {
   const { t } = useI18n();
   const notify = useToast();
@@ -24,7 +30,9 @@ export function PublishView() {
   const [singleOut, setSingleOut] = useState<string | null>(null);
 
   const [bulkJson, setBulkJson] = useState(DEFAULT_BULK);
-  const [bulkOut, setBulkOut] = useState<string | null>(null);
+  const [bulkOut, setBulkOut] = useState<BulkResult | null>(null);
+  const summarize = (res: BulkResult) => t.publish.bulkPublished
+    .replace('{n}', fmtNum(res.published)).replace('{failed}', fmtNum(res.failed));
 
   const preview = useMemo(() => {
     const size = fmtBytes(new TextEncoder().encode(payload).length);
@@ -68,14 +76,15 @@ export function PublishView() {
   };
 
   const publishBulk = async () => {
+    setBulkOut(null);
     try {
       const parsed: unknown = JSON.parse(bulkJson);
-      const res = await api<{ published?: number }>('/api/v5/publish/bulk', {
+      const res = await api<BulkResult>('/api/v5/publish/bulk', {
         method: 'POST',
         body: JSON.stringify(parsed),
       });
-      setBulkOut(fmtJson(res));
-      notify(t.publish.bulkPublished.replace('{n}', String(res.published ?? 0)));
+      setBulkOut(res);
+      notify(summarize(res), res.failed ? 'error' : 'info');
     } catch (err) {
       notify(err instanceof Error ? err.message : t.publish.bulkFailed, 'error');
     }
@@ -161,8 +170,18 @@ export function PublishView() {
               {t.publish.publishBatch}
             </button>
           </div>
+          {bulkOut && (
+            <div role={bulkOut.failed ? 'alert' : 'status'} className={bulkOut.failed ? 'text-danger mb-3' : 'mb-3'}>
+              <p>{summarize(bulkOut)}</p>
+              {bulkOut.failed > 0 && <ul>
+                {bulkOut.results.map((item, index) => item.status === 'error' && (
+                  <li key={index}>#{index + 1} <code>{item.topic}</code> — {item.reason}</li>
+                ))}
+              </ul>}
+            </div>
+          )}
           <Field label={t.publish.batchResponse}>
-            <pre className="code-box">{bulkOut ?? t.publish.bulkReady}</pre>
+            <pre className="code-box">{bulkOut ? fmtJson(bulkOut) : t.publish.bulkReady}</pre>
           </Field>
         </Panel>
       </div>

@@ -124,6 +124,51 @@ async fn test_emqx_v5_rest_api_and_prometheus() {
     let _ = shutdown_tx.send(true);
 }
 
+#[tokio::test]
+async fn paths_decode_once_and_subscription_filters_match_concrete_topics() {
+    let broker = Broker::new(test_broker_config());
+    let listener = bind_listener(&broker).unwrap();
+    let mqtt = listener.local_addr().unwrap();
+    let (tx, rx) = watch::channel(false);
+    let addr = serve_mgmt(Arc::clone(&broker), "127.0.0.1:0", rx.clone())
+        .await
+        .unwrap();
+    tokio::spawn(serve(broker, listener, rx));
+    let _literal = connect_and_subscribe(mqtt, "a%2Fb", "literal/+").await;
+    let _slash = connect_and_subscribe(mqtt, "a/b", "slash/#").await;
+    let http = Client::new();
+    let base = format!("http://{addr}/api/v5");
+    for (id, path, filter) in [
+        ("a%2Fb", "a%252Fb", "literal/+"),
+        ("a/b", "a%2Fb", "slash/#"),
+    ] {
+        let client = format!("{base}/clients/{path}");
+        assert_eq!(get_json(&http, &client).await["clientid"], id);
+        let subs = get_json(&http, &format!("{client}/subscriptions")).await;
+        assert_eq!(subs["data"][0]["topic"], filter);
+        post_json(
+            &http,
+            &format!("{base}/publish"),
+            json!({
+                "topic": id, "payload": id, "retain": true
+            }),
+        )
+        .await;
+    }
+    let subs = get_json(&http, &format!("{base}/subscriptions?topic=literal/test")).await;
+    assert_eq!(subs["data"][0]["clientid"], "a%2Fb");
+    for (route, field) in [("clients", "clientid"), ("retainer/messages", "topic")] {
+        let literal = format!("{base}/{route}/a%252Fb");
+        assert_eq!(get_json(&http, &literal).await[field], "a%2Fb");
+        assert_eq!(http.delete(&literal).send().await.unwrap().status(), 204);
+        assert_eq!(
+            get_json(&http, &format!("{base}/{route}/a%2Fb")).await[field],
+            "a/b"
+        );
+    }
+    let _ = tx.send(true);
+}
+
 async fn verify_basic_core_endpoints(http: &Client, base: &str) {
     let status = get_json(http, &format!("{}/api/v5/status", base)).await;
     assert_eq!(status["status"], "running");
@@ -744,6 +789,19 @@ async fn verify_topic_and_delay_validation(http: &Client, base: &str) {
     .await;
     assert_eq!(bulk_bad["results"][0]["status"], "error");
     assert_eq!(bulk_bad["results"][1]["status"], "ok");
+    assert_eq!(bulk_bad["published"], 1);
+    assert_eq!(bulk_bad["failed"], 1);
+    let bad_qos = post_json(
+        http,
+        &format!("{base}/api/v5/publish/bulk"),
+        json!({
+            "messages": [{"topic":"a","qos":3,"payload":"invalid"}]
+        }),
+    )
+    .await;
+    assert_eq!(bad_qos["published"], 0);
+    assert_eq!(bad_qos["failed"], 1);
+    assert_eq!(bad_qos["results"][0]["status"], "error");
 
     assert_eq!(
         http.post(format!("{}/api/v5/delayed/messages", base))
@@ -1018,6 +1076,17 @@ async fn verify_scoped_api_keys(http: &Client, base: &str, jwt: &str) {
         ro_key["app_id"].as_str().unwrap(),
         ro_key["secret_key"].as_str().unwrap()
     ));
+    let check = format!("{base}/api/v5/login/api_key");
+    for (header, expected) in [
+        (format!("Basic {ro_basic}"), 204),
+        (format!("Bearer {jwt}"), 401),
+        (format!("Basic {}", STANDARD.encode("未知:密钥")), 401),
+    ] {
+        assert_eq!(
+            req_status(http, reqwest::Method::POST, &check, Some(&header), None).await,
+            expected
+        );
+    }
 
     assert_eq!(
         http.get(format!("{}/api/v5/monitor_current", base))
@@ -1369,6 +1438,65 @@ async fn backup_empty_export_and_legacy_imports() -> Result<(), Box<dyn std::err
     assert_eq!(result["imported"]["format"], "storage_backup_crc32");
     let _ = shutdown_tx.send(true);
     Ok(())
+}
+
+#[tokio::test]
+async fn import_reports_skipped_rows_and_audits_outcome() {
+    let (tx, rx) = watch::channel(false);
+    let addr = serve_mgmt(Broker::new(test_broker_config()), "127.0.0.1:0", rx)
+        .await
+        .unwrap();
+    let http = Client::new();
+    let base = format!("http://{addr}/api/v5");
+    let url = format!("{base}/data/import");
+    let result = post_json(
+        &http,
+        &url,
+        json!({
+            "users":[null,{"username":" ","password_hash":"unused","salt":"","is_superuser":false}],
+            "acl_rules":[{"id":"","topic":"test","action":"all","permission":"allow"}],
+            "banned":[{"who":"","as_type":"username","reason":"test"}],
+            "auto_subscribe":[{"topic":"","qos":0},{"topic":"valid","qos":3}],
+            "retained":[{"topic":"good","payload":"ok"},{"topic":"bad/#","payload":"oops"},
+                        {"topic":"bad-qos","payload":"oops","qos":9}]
+        }),
+    )
+    .await;
+    assert_eq!(result["status"], "partial");
+    assert_eq!(result["imported"]["retained"], 1);
+    let errors = result["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 8);
+    for diagnostic in [
+        "users[0]",
+        "users[1]",
+        "acl_rules[0]",
+        "banned[0]",
+        "auto_subscribe[0]",
+        "auto_subscribe[1]",
+        "bad/#",
+        "QoS 9",
+    ] {
+        assert!(
+            errors
+                .iter()
+                .any(|v| v.as_str().unwrap().contains(diagnostic)),
+            "{diagnostic}: {errors:?}"
+        );
+    }
+    let audit = get_json(&http, &format!("{base}/audit?action=data.import")).await;
+    assert_eq!(audit["data"][0]["result"], "partial");
+    let failed = post_json(
+        &http,
+        &url,
+        json!({"retained":[{"topic":"#","payload":"bad"}]}),
+    )
+    .await;
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(
+        post_json(&http, &url, json!({"users":[]})).await["status"],
+        "ok"
+    );
+    let _ = tx.send(true);
 }
 
 async fn verify_backup_export_and_restore(
