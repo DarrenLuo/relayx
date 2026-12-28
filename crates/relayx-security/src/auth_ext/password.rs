@@ -33,6 +33,8 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && bool::from(a.ct_eq(b))
 }
 
+const MAX_ITERATIONS: u32 = 10_000_000;
+
 /// Password hashing algorithm selected for built-in user accounts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PasswordHashAlgo {
@@ -42,7 +44,7 @@ pub enum PasswordHashAlgo {
     Sha512,
     /// RFC 2898 PBKDF2-HMAC-SHA256 prefixed with `$pbkdf2-sha256$i=<N>$`.
     Pbkdf2Sha256 {
-        /// PBKDF2 iteration count (clamped to `>= 1` on hash, capped at `2_000_000` on verify).
+        /// PBKDF2 iteration count (bounded to 1..=10_000_000).
         iterations: u32,
     },
 }
@@ -92,84 +94,163 @@ pub fn hash_password_with_algo(password: &[u8], salt: &str, algo: PasswordHashAl
             format!("$sha512${}", hex::encode(hasher.finalize()))
         }
         PasswordHashAlgo::Pbkdf2Sha256 { iterations } => {
-            let iters = iterations.max(1);
+            let iters = iterations.clamp(1, MAX_ITERATIONS);
             let dk = pbkdf2_hmac_sha256(password, salt.as_bytes(), iters, 32);
             format!("$pbkdf2-sha256$i={}${}", iters, hex::encode(dk))
         }
     }
 }
 
-/// Constant-time password verification supporting `sha256`, `$sha256$`, `$sha512$`,
-/// `$pbkdf2-sha256$i=<N>$`, and plain (when prefixed with `$plain$`).
-pub fn verify_password(password: &[u8], salt: &str, stored_hash: &str) -> bool {
-    if let Some(rest) = stored_hash.strip_prefix("$pbkdf2-sha256$") {
-        return verify_pbkdf2(password, salt, rest);
+/// Reserve digest prefixes even in columns that also accept cleartext.
+pub(crate) fn has_digest_prefix(raw: &str) -> bool {
+    if raw.starts_with('$') {
+        return true;
     }
-    if let Some(expected_hex) = stored_hash.strip_prefix("$sha512$") {
-        return verify_sha512(password, salt, expected_hex);
-    }
-    if let Some(expected_hex) = stored_hash.strip_prefix("$sha256$") {
-        return verify_sha256_salted(password, salt, expected_hex);
-    }
-    if let Some(plain) = stored_hash.strip_prefix("$plain$") {
-        return ct_eq(password, plain.as_bytes());
-    }
-    verify_sha256_salted(password, salt, stored_hash)
-}
-
-fn verify_pbkdf2(password: &[u8], salt: &str, rest: &str) -> bool {
-    let mut parts = rest.split('$');
-    let (Some(iter_part), Some(expected_hex), None) = (parts.next(), parts.next(), parts.next())
-    else {
+    // Unsupported hash schemes must not silently become literal login passwords.
+    let Some((scheme, _)) = raw.split_once(':') else {
         return false;
     };
-    let iter_str = iter_part.strip_prefix("i=").unwrap_or(iter_part);
-    let Ok(iterations) = iter_str.parse::<u32>() else {
-        return false;
-    };
-    if iterations == 0 || iterations > 2_000_000 {
-        return false;
-    }
-    let Ok(expected_bytes) = hex::decode(expected_hex) else {
-        return false;
-    };
-    if expected_bytes.is_empty() || expected_bytes.len() > 128 {
-        return false;
-    }
-    let computed = pbkdf2_hmac_sha256(password, salt.as_bytes(), iterations, expected_bytes.len());
-    ct_eq(&computed, &expected_bytes)
+    matches!(
+        scheme,
+        "sha256"
+            | "sha512"
+            | "pbkdf2_sha256"
+            | "md5"
+            | "sha1"
+            | "sha384"
+            | "pbkdf2_sha512"
+            | "bcrypt"
+            | "argon2"
+            | "argon2id"
+            | "scrypt"
+    )
 }
 
-fn verify_sha512(password: &[u8], salt: &str, expected_hex: &str) -> bool {
-    let mut hasher = Sha512::new();
-    hasher.update(salt.as_bytes());
-    hasher.update(b":");
-    hasher.update(password);
-    let computed = hasher.finalize();
-    match hex::decode(expected_hex) {
-        Ok(exp) => ct_eq(computed.as_slice(), &exp),
-        Err(_) => false,
-    }
+enum DigestValue<'a> {
+    Hash(PasswordHashAlgo, Vec<u8>),
+    Plain(&'a str),
 }
 
-fn verify_sha256_salted(password: &[u8], salt: &str, expected_hex: &str) -> bool {
-    let mut hasher = Sha256::new();
-    hasher.update(salt.as_bytes());
-    hasher.update(b":");
-    hasher.update(password);
-    let computed = hasher.finalize();
-    if let Ok(exp) = hex::decode(expected_hex) {
-        if ct_eq(computed.as_slice(), &exp) {
-            return true;
-        }
-    }
-    if salt.is_empty() {
-        let c2 = Sha256::digest(password);
-        if let Ok(exp) = hex::decode(expected_hex) {
-            if ct_eq(c2.as_slice(), &exp) {
-                return true;
+pub(crate) struct ParsedDigest<'a> {
+    pub(crate) salt: &'a str,
+    value: DigestValue<'a>,
+}
+
+impl ParsedDigest<'_> {
+    pub(crate) fn canonical(&self) -> String {
+        match &self.value {
+            DigestValue::Plain(text) => format!("$plain${text}"),
+            DigestValue::Hash(algo, bytes) => {
+                let digest = hex::encode(bytes);
+                match algo {
+                    PasswordHashAlgo::Sha256 => format!("$sha256${digest}"),
+                    PasswordHashAlgo::Sha512 => format!("$sha512${digest}"),
+                    PasswordHashAlgo::Pbkdf2Sha256 { iterations } => {
+                        format!("$pbkdf2-sha256$i={iterations}${digest}")
+                    }
+                }
             }
         }
     }
-    false
+}
+
+fn parse_iterations(value: &str) -> Result<PasswordHashAlgo, String> {
+    let iterations = value
+        .parse::<u32>()
+        .ok()
+        .filter(|n| (1..=MAX_ITERATIONS).contains(n) && value.bytes().all(|b| b.is_ascii_digit()))
+        .ok_or("invalid PBKDF2 iteration count (expected 1..=10000000)")?;
+    Ok(PasswordHashAlgo::Pbkdf2Sha256 { iterations })
+}
+
+fn split_salt<'a>(value: &'a str, separate: &'a str) -> Result<(&'a str, &'a str), String> {
+    match value.split_once(':') {
+        Some(("", _)) => Err("empty embedded salt".into()),
+        Some((salt, _)) if !separate.is_empty() && separate != salt => {
+            Err("embedded salt conflicts with salt column".into())
+        }
+        Some(parts) => Ok(parts),
+        None => Ok((separate, value)),
+    }
+}
+
+/// Validate before storing a migrated digest or deriving a password candidate.
+pub(crate) fn parse_digest<'a>(
+    raw: &'a str,
+    separate: &'a str,
+) -> Result<ParsedDigest<'a>, String> {
+    use PasswordHashAlgo::{Sha256, Sha512};
+    let (algo, salt, encoded) = if let Some(text) = raw.strip_prefix("$plain$") {
+        if text.is_empty() {
+            return Err("empty plaintext password".into());
+        }
+        return Ok(ParsedDigest {
+            salt: separate,
+            value: DigestValue::Plain(text),
+        });
+    } else if let Some(hex) = raw.strip_prefix("$sha256$") {
+        (Sha256, separate, hex)
+    } else if let Some(hex) = raw.strip_prefix("$sha512$") {
+        (Sha512, separate, hex)
+    } else if let Some(rest) = raw.strip_prefix("$pbkdf2-sha256$i=") {
+        let (n, hex) = rest.split_once('$').ok_or("missing PBKDF2 digest")?;
+        (parse_iterations(n)?, separate, hex)
+    } else if let Some(rest) = raw.strip_prefix("sha256:") {
+        let (salt, hex) = split_salt(rest, separate)?;
+        (Sha256, salt, hex)
+    } else if let Some(rest) = raw.strip_prefix("sha512:") {
+        let (salt, hex) = split_salt(rest, separate)?;
+        (Sha512, salt, hex)
+    } else if let Some(rest) = raw.strip_prefix("pbkdf2_sha256:") {
+        let (n, value) = rest.split_once(':').ok_or("missing PBKDF2 digest")?;
+        let (salt, hex) = split_salt(value, separate)?;
+        if salt.is_empty() {
+            return Err("missing PBKDF2 salt".into());
+        }
+        (parse_iterations(n)?, salt, hex)
+    } else if raw.len() == 64 {
+        (Sha256, separate, raw) // Legacy built-in accounts use bare hex.
+    } else {
+        return Err("unsupported or malformed password digest".into());
+    };
+    let len = if algo == Sha512 { 128 } else { 64 };
+    if encoded.len() != len {
+        return Err(format!("expected {len} hex characters in password digest"));
+    }
+    let bytes = hex::decode(encoded).map_err(|_| "invalid hex in password digest")?;
+    Ok(ParsedDigest {
+        salt,
+        value: DigestValue::Hash(algo, bytes),
+    })
+}
+
+/// Verify canonical, legacy bare SHA-256 and colon-delimited migration digests.
+pub fn verify_password(password: &[u8], salt: &str, stored_hash: &str) -> bool {
+    let Ok(ParsedDigest { salt, value }) = parse_digest(stored_hash, salt) else {
+        return false;
+    };
+    match value {
+        DigestValue::Plain(plain) => ct_eq(password, plain.as_bytes()),
+        DigestValue::Hash(PasswordHashAlgo::Pbkdf2Sha256 { iterations }, expected) => {
+            let computed = pbkdf2_hmac_sha256(password, salt.as_bytes(), iterations, 32);
+            ct_eq(&computed, &expected)
+        }
+        DigestValue::Hash(PasswordHashAlgo::Sha256, expected) => {
+            verify_sha::<Sha256>(password, salt, &expected)
+        }
+        DigestValue::Hash(PasswordHashAlgo::Sha512, expected) => {
+            verify_sha::<Sha512>(password, salt, &expected)
+        }
+    }
+}
+
+fn verify_sha<D: Digest>(password: &[u8], salt: &str, expected: &[u8]) -> bool {
+    let computed = D::new()
+        .chain_update(salt.as_bytes())
+        .chain_update(b":")
+        .chain_update(password)
+        .finalize();
+    let matches = ct_eq(&computed, expected);
+    // Unsalted imports can omit the legacy ':' separator.
+    matches | (salt.is_empty() && ct_eq(&D::digest(password), expected))
 }

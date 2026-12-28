@@ -102,7 +102,14 @@ pub(super) async fn audit_export(
             Ok((v, out))
         }
         AuditExportCmd::Test => {
-            let v = client.post("/api/v5/audit/export/test", json!({})).await?;
+            let v = client
+                .post_json_strict("/api/v5/audit/export/test", json!({}))
+                .await?;
+            if v["ok"] == false || v["passed"] == false {
+                return Err(CtlError::InvalidArg(format!(
+                    "audit export test failed\n{v:#}"
+                )));
+            }
             let out = format_kv(&v);
             Ok((v, out))
         }

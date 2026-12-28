@@ -1,5 +1,5 @@
 //! Enterprise SIEM Audit Log Exporter supporting RFC 5424 Syslog (UDP & TCP)
-//! and batched JSON HTTP Webhooks through a bounded non-blocking queue.
+//! and batched JSON HTTP Webhooks through independent bounded non-blocking queues.
 
 pub use super::syslog::format_rfc5424;
 
@@ -118,8 +118,12 @@ impl AuditExportConfig {
 /// Secret-redacted SIEM audit export status and telemetry (`GET /api/v5/audit/export`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditExportStatusView {
-    /// Whether asynchronous export is currently active.
+    /// Configured master switch.
     pub enabled: bool,
+    /// Whether at least one worker is currently accepting events.
+    pub active: bool,
+    /// Whether the background export workers are running.
+    pub worker_running: bool,
     /// Configured Syslog UDP `host:port`, if any.
     pub syslog_udp_addr: Option<String>,
     /// Configured Syslog TCP `host:port`, if any.
@@ -144,6 +148,8 @@ pub struct AuditExportStatusView {
     pub export_errors: u64,
     /// Total audit events dropped because the bounded async export queue was full.
     pub dropped_queue_full: u64,
+    /// Delivery attempts lost because a destination worker shut down.
+    pub dropped_queue_closed: u64,
     /// Most recent sanitized transport or HTTP error message, if any.
     pub last_error: Option<String>,
 }
@@ -177,6 +183,7 @@ struct ExportMetrics {
     exported_webhook: AtomicU64,
     export_errors: AtomicU64,
     dropped_queue_full: AtomicU64,
+    dropped_queue_closed: AtomicU64,
     last_error: Mutex<Option<String>>,
 }
 
@@ -187,13 +194,19 @@ impl ExportMetrics {
     }
 }
 
-/// Non-blocking Enterprise SIEM audit exporter backed by a bounded Tokio channel.
+enum Sink {
+    Udp(String),
+    Tcp(String),
+    Webhook(String),
+}
+
+/// Non-blocking SIEM audit exporter with one bounded channel per destination.
 pub struct AuditExporter {
     config: AuditExportConfig,
     hostname: String,
     http: reqwest::Client,
     metrics: Arc<ExportMetrics>,
-    tx: Option<mpsc::Sender<StoredAuditEntry>>,
+    queues: Vec<mpsc::Sender<StoredAuditEntry>>,
 }
 
 impl AuditExporter {
@@ -204,12 +217,12 @@ impl AuditExporter {
             hostname,
             http: build_http_client(),
             metrics: Arc::new(ExportMetrics::default()),
-            tx: None,
+            queues: Vec::new(),
         }
     }
 
-    /// Validate `config`, preserve stored secrets when blank, and start the background
-    /// flush task when `enabled` and a Tokio runtime is active.
+    /// Validate settings and start one worker per sink when a Tokio runtime is available.
+    /// A blank secret can only inherit credentials for the same webhook URL.
     pub fn from_config(
         config: AuditExportConfig,
         previous: Option<&AuditExportConfig>,
@@ -219,35 +232,37 @@ impl AuditExporter {
         let http = build_http_client();
         let metrics = Arc::new(ExportMetrics::default());
 
-        let tx = if normalized.enabled && normalized.has_any_sink() {
-            let (sender, receiver) = mpsc::channel(DEFAULT_EXPORT_QUEUE_CAPACITY);
+        let mut queues = Vec::new();
+        if normalized.enabled {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let worker_cfg = normalized.clone();
-                let worker_host = hostname.clone();
-                let worker_http = http.clone();
-                let worker_metrics = Arc::clone(&metrics);
-                handle.spawn(async move {
-                    run_export_worker(
+                for sink in [
+                    normalized.syslog_udp_addr.clone().map(Sink::Udp),
+                    normalized.syslog_tcp_addr.clone().map(Sink::Tcp),
+                    normalized.webhook_url.clone().map(Sink::Webhook),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    let (sender, receiver) = mpsc::channel(DEFAULT_EXPORT_QUEUE_CAPACITY);
+                    handle.spawn(run_export_worker(
                         receiver,
-                        worker_cfg,
-                        worker_host,
-                        worker_http,
-                        worker_metrics,
-                    )
-                    .await;
-                });
+                        sink,
+                        normalized.clone(),
+                        hostname.clone(),
+                        http.clone(),
+                        Arc::clone(&metrics),
+                    ));
+                    queues.push(sender);
+                }
             }
-            Some(sender)
-        } else {
-            None
-        };
+        }
 
         Ok(Self {
             config: normalized,
             hostname,
             http,
             metrics,
-            tx,
+            queues,
         })
     }
 
@@ -258,23 +273,42 @@ impl AuditExporter {
 
     /// Return `true` when background exporting is actively enabled and accepting records.
     pub fn is_active(&self) -> bool {
-        self.tx.is_some()
+        self.queues.iter().any(|tx| !tx.is_closed())
     }
 
-    /// Enqueue an audit entry without blocking; drops and increments `dropped_queue_full` when saturated.
+    /// A slow or closed destination cannot apply backpressure to the others.
     pub fn try_enqueue(&self, entry: StoredAuditEntry) {
-        if let Some(tx) = &self.tx {
-            if tx.try_send(entry).is_err() {
+        use mpsc::error::TrySendError;
+        let Some((last, rest)) = self.queues.split_last() else {
+            return;
+        };
+        let enqueue = |tx: &mpsc::Sender<_>, value| match tx.try_send(value) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
                 self.metrics
                     .dropped_queue_full
                     .fetch_add(1, Ordering::Relaxed);
             }
+            Err(TrySendError::Closed(_)) => {
+                self.metrics
+                    .dropped_queue_closed
+                    .fetch_add(1, Ordering::Relaxed);
+                self.metrics
+                    .record_error("audit export worker channel closed".into());
+            }
+        };
+        for tx in rest {
+            enqueue(tx, entry.clone());
         }
+        enqueue(last, entry);
     }
 
     /// Return a secret-redacted [`AuditExportStatusView`] snapshot.
     pub fn status_view(&self) -> AuditExportStatusView {
+        let active = self.is_active();
         AuditExportStatusView {
+            active,
+            worker_running: active,
             enabled: self.config.enabled,
             syslog_udp_addr: self.config.syslog_udp_addr.clone(),
             syslog_tcp_addr: self.config.syslog_tcp_addr.clone(),
@@ -291,6 +325,7 @@ impl AuditExporter {
             exported_syslog: self.metrics.exported_syslog.load(Ordering::Relaxed),
             exported_webhook: self.metrics.exported_webhook.load(Ordering::Relaxed),
             export_errors: self.metrics.export_errors.load(Ordering::Relaxed),
+            dropped_queue_closed: self.metrics.dropped_queue_closed.load(Ordering::Relaxed),
             dropped_queue_full: self.metrics.dropped_queue_full.load(Ordering::Relaxed),
             last_error: self.metrics.last_error.lock().clone(),
         }
@@ -330,47 +365,44 @@ impl AuditExporter {
             &self.config.syslog_app_name,
         );
 
-        let mut errors = Vec::new();
-        let syslog_udp_ok = match self.config.syslog_udp_addr.as_deref() {
-            Some(addr) => match send_syslog_udp(addr, &line).await {
-                Ok(()) => Some(true),
-                Err(e) => {
-                    errors.push(format!("syslog_udp: {e}"));
-                    Some(false)
-                }
+        let lines = [line];
+        let batch = [probe];
+        let mut tcp = None;
+        let (udp, tcp, webhook) = tokio::join!(
+            async {
+                let addr = self.config.syslog_udp_addr.as_deref()?;
+                Some(send_syslog_udp(addr, &lines).await)
             },
-            None => None,
-        };
-        let syslog_tcp_ok = match self.config.syslog_tcp_addr.as_deref() {
-            Some(addr) => {
-                let mut stream = None;
-                match send_syslog_tcp(&mut stream, addr, &[line]).await {
-                    Ok(()) => Some(true),
-                    Err(e) => {
-                        errors.push(format!("syslog_tcp: {e}"));
-                        Some(false)
-                    }
-                }
+            async {
+                let addr = self.config.syslog_tcp_addr.as_deref()?;
+                Some(send_syslog_tcp(&mut tcp, addr, &lines).await)
+            },
+            async {
+                let url = self.config.webhook_url.as_deref()?;
+                Some(
+                    send_webhook_batch(
+                        &self.http,
+                        url,
+                        self.config.webhook_auth_header.as_deref(),
+                        &batch,
+                    )
+                    .await,
+                )
             }
-            None => None,
-        };
-        let webhook_ok = match self.config.webhook_url.as_deref() {
-            Some(url) => match send_webhook_batch(
-                &self.http,
-                url,
-                self.config.webhook_auth_header.as_deref(),
-                &[probe],
-            )
-            .await
-            {
-                Ok(()) => Some(true),
-                Err(e) => {
-                    errors.push(format!("webhook: {e}"));
-                    Some(false)
+        );
+        let mut errors = Vec::new();
+        let mut status = |name: &str, result: Option<Result<(), String>>| {
+            result.map(|res| match res {
+                Ok(()) => true,
+                Err(err) => {
+                    errors.push(format!("{name}: {err}"));
+                    false
                 }
-            },
-            None => None,
+            })
         };
+        let syslog_udp_ok = status("syslog_udp", udp);
+        let syslog_tcp_ok = status("syslog_tcp", tcp);
+        let webhook_ok = status("webhook", webhook);
 
         let syslog_ok = match (syslog_udp_ok, syslog_tcp_ok) {
             (None, None) => None,
@@ -394,6 +426,7 @@ impl AuditExporter {
 
 async fn run_export_worker(
     mut rx: mpsc::Receiver<StoredAuditEntry>,
+    sink: Sink,
     cfg: AuditExportConfig,
     hostname: String,
     http: reqwest::Client,
@@ -404,81 +437,46 @@ async fn run_export_worker(
     let mut batch: Vec<StoredAuditEntry> = Vec::with_capacity(batch_cap);
     let mut tcp_conn: Option<TcpStream> = None;
 
-    loop {
-        if batch.is_empty() {
-            match rx.recv().await {
-                Some(entry) => batch.push(entry),
-                None => break,
-            }
-        }
+    while let Some(first) = rx.recv().await {
+        batch.push(first);
         let deadline = tokio::time::Instant::now() + flush_delay;
         while batch.len() < batch_cap {
             match tokio::time::timeout_at(deadline, rx.recv()).await {
                 Ok(Some(entry)) => batch.push(entry),
-                Ok(None) => {
-                    flush_batch(&cfg, &hostname, &http, &metrics, &mut tcp_conn, &batch).await;
-                    return;
-                }
-                Err(_) => break,
+                // Always flush a partial batch on channel close, including shutdown.
+                Ok(None) | Err(_) => break,
             }
         }
-        flush_batch(&cfg, &hostname, &http, &metrics, &mut tcp_conn, &batch).await;
+        let syslog_lines = || {
+            batch
+                .iter()
+                .map(|e| format_rfc5424(e, cfg.syslog_facility, &hostname, &cfg.syslog_app_name))
+                .collect::<Vec<_>>()
+        };
+        let (name, counter, result) = match &sink {
+            Sink::Udp(addr) => (
+                "syslog_udp",
+                &metrics.exported_syslog,
+                send_syslog_udp(addr, &syslog_lines()).await,
+            ),
+            Sink::Tcp(addr) => (
+                "syslog_tcp",
+                &metrics.exported_syslog,
+                send_syslog_tcp(&mut tcp_conn, addr, &syslog_lines()).await,
+            ),
+            Sink::Webhook(url) => (
+                "webhook",
+                &metrics.exported_webhook,
+                send_webhook_batch(&http, url, cfg.webhook_auth_header.as_deref(), &batch).await,
+            ),
+        };
+        match result {
+            Ok(()) => {
+                counter.fetch_add(batch.len() as u64, Ordering::Relaxed);
+            }
+            Err(e) => metrics.record_error(format!("{name}: {e}")),
+        }
         batch.clear();
-    }
-}
-
-async fn flush_batch(
-    cfg: &AuditExportConfig,
-    hostname: &str,
-    http: &reqwest::Client,
-    metrics: &ExportMetrics,
-    tcp_conn: &mut Option<TcpStream>,
-    batch: &[StoredAuditEntry],
-) {
-    if batch.is_empty() {
-        return;
-    }
-    let has_syslog = cfg.syslog_udp_addr.is_some() || cfg.syslog_tcp_addr.is_some();
-    let syslog_lines: Vec<String> = if has_syslog {
-        batch
-            .iter()
-            .map(|e| format_rfc5424(e, cfg.syslog_facility, hostname, &cfg.syslog_app_name))
-            .collect()
-    } else {
-        Vec::new()
-    };
-
-    if let Some(addr) = cfg.syslog_udp_addr.as_deref() {
-        for line in &syslog_lines {
-            match send_syslog_udp(addr, line).await {
-                Ok(()) => {
-                    metrics.exported_syslog.fetch_add(1, Ordering::Relaxed);
-                }
-                Err(e) => metrics.record_error(format!("syslog_udp: {e}")),
-            }
-        }
-    }
-
-    if let Some(addr) = cfg.syslog_tcp_addr.as_deref() {
-        match send_syslog_tcp(tcp_conn, addr, &syslog_lines).await {
-            Ok(()) => {
-                metrics
-                    .exported_syslog
-                    .fetch_add(syslog_lines.len() as u64, Ordering::Relaxed);
-            }
-            Err(e) => metrics.record_error(format!("syslog_tcp: {e}")),
-        }
-    }
-
-    if let Some(url) = cfg.webhook_url.as_deref() {
-        match send_webhook_batch(http, url, cfg.webhook_auth_header.as_deref(), batch).await {
-            Ok(()) => {
-                metrics
-                    .exported_webhook
-                    .fetch_add(batch.len() as u64, Ordering::Relaxed);
-            }
-            Err(e) => metrics.record_error(format!("webhook: {e}")),
-        }
     }
 }
 
@@ -559,6 +557,12 @@ fn normalize_and_validate(
         None => None,
     };
 
+    if cfg.enabled && !cfg.has_any_sink() {
+        return Err(
+            "enabled audit export requires at least one syslog or webhook destination".into(),
+        );
+    }
+    let prev = prev.filter(|p| p.webhook_url.is_some() && p.webhook_url == cfg.webhook_url);
     cfg.webhook_auth_header = match cfg.webhook_auth_header {
         Some(raw) => {
             if raw.bytes().any(|b| b < 0x20 || b == 0x7F) {

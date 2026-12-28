@@ -183,3 +183,35 @@ async fn test_jt808_registration_heartbeat_location_and_downlink() {
 
     let _ = tx_shut.send(true);
 }
+
+#[tokio::test]
+async fn failed_uplink_reports_failure_to_vehicle() {
+    let stats = Arc::new(GatewayStats::default());
+    let (_shutdown, rx) = watch::channel(false);
+    let (addr, _) = start_jt808_gateway(
+        Jt808Config {
+            listen_addr: "127.0.0.1:0".into(),
+            ..Default::default()
+        },
+        BridgeHandle::from_arc(Arc::new(crate::stomp::tests::RejectingBridge::default())),
+        stats.clone(),
+        Arc::default(),
+        rx,
+    )
+    .await
+    .unwrap();
+    let mut sock = TcpStream::connect(addr).await.unwrap();
+    let mut buf = BytesMut::new();
+    for id in [msg_id::LOCATION_REPORT, 0x0704, 0x0900] {
+        let mut frame = sample_location_frame("013800138000", 3);
+        frame.msg_id = id;
+        sock.write_all(&encode_frame(&frame).unwrap())
+            .await
+            .unwrap();
+        let reply = read_next_jt808(&mut sock, &mut buf).await;
+        assert_eq!(reply.msg_id, msg_id::PLATFORM_GENERAL_RESP);
+        assert_eq!(reply.body[4], 0x01);
+    }
+    assert_eq!(stats.errors.load(Ordering::Relaxed), 3);
+    assert_eq!(stats.messages_in.load(Ordering::Relaxed), 0);
+}

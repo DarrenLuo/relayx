@@ -79,5 +79,6 @@ pub enum AuditExportCmd {
     /// Configure RFC 5424 Syslog and HTTP Webhook SIEM export (`PUT /api/v5/audit/export`).
     Configure(Box<AuditExportConfigureArgs>),
     /// Send a live test audit event to all configured SIEM sinks (`POST /api/v5/audit/export/test`).
+    /// Exits with a nonzero status and prints the full result if delivery fails.
     Test,
 }

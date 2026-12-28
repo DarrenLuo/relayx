@@ -312,3 +312,165 @@ async fn test_audit_exporter_live_udp_tcp_and_webhook_delivery() {
     tcp_task.abort();
     wh_task.abort();
 }
+
+#[test]
+fn export_requires_sink_runtime_and_matching_secret_destination() {
+    let audit = AuditLogger::new(vec![], None);
+    assert!(audit
+        .configure_export(AuditExportConfig {
+            enabled: true,
+            ..Default::default()
+        })
+        .is_err());
+    let cfg = AuditExportConfig {
+        enabled: true,
+        webhook_url: Some("https://audit.example.com/old".into()),
+        webhook_auth_header: Some("Bearer secret".into()),
+        ..Default::default()
+    };
+    let status = audit.configure_export(cfg.clone()).unwrap();
+    assert!(status.enabled && status.has_webhook_auth_header);
+    assert!(!status.worker_running && !status.active);
+    let new = audit
+        .configure_export(AuditExportConfig {
+            webhook_url: Some("https://audit.example.com/new".into()),
+            webhook_auth_header: None,
+            ..cfg
+        })
+        .unwrap();
+    assert!(!new.has_webhook_auth_header);
+    audit.record(
+        "user",
+        "event",
+        "object",
+        "ok",
+        None,
+        serde_json::Value::Null,
+    );
+    assert_eq!(audit.export_status().dropped_queue_full, 0);
+}
+
+#[test]
+fn stopped_runtime_is_reported_as_closed_not_full() {
+    let audit = AuditLogger::new(vec![], None);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let st = audit
+            .configure_export(AuditExportConfig {
+                enabled: true,
+                syslog_udp_addr: Some("127.0.0.1:514".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(st.active && st.worker_running);
+    });
+    drop(runtime);
+    audit.record(
+        "user",
+        "event",
+        "object",
+        "ok",
+        None,
+        serde_json::Value::Null,
+    );
+    let status = audit.export_status();
+    assert!(!status.active && !status.worker_running);
+    assert_eq!(status.dropped_queue_closed, 1);
+    assert_eq!(status.export_errors, 1);
+    assert_eq!(status.dropped_queue_full, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_configuration_matches_real_delivery() {
+    let audit = Arc::new(AuditLogger::new(vec![], None));
+    for _ in 0..8 {
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = udp.local_addr().unwrap().to_string();
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let change = |enabled| {
+            let logger = audit.clone();
+            let barrier = barrier.clone();
+            let addr = addr.clone();
+            tokio::spawn(async move {
+                barrier.wait().await;
+                logger
+                    .configure_export(AuditExportConfig {
+                        enabled,
+                        syslog_udp_addr: Some(addr),
+                        batch_size: 1,
+                        ..Default::default()
+                    })
+                    .unwrap();
+            })
+        };
+        let (a, b) = tokio::join!(change(true), change(false));
+        a.unwrap();
+        b.unwrap();
+        let status = audit.export_status();
+        assert_eq!(status.enabled, status.active);
+        assert_eq!(status.active, audit.export_active.load(Ordering::Acquire));
+        audit.record(
+            "admin",
+            "concurrent",
+            "object",
+            "ok",
+            None,
+            serde_json::Value::Null,
+        );
+        let mut buf = [0u8; 2048];
+        let deadline = if status.active { 1500 } else { 50 };
+        let got =
+            tokio::time::timeout(Duration::from_millis(deadline), udp.recv_from(&mut buf)).await;
+        assert_eq!(matches!(got, Ok(Ok(_))), status.active);
+    }
+}
+
+#[tokio::test]
+async fn unhealthy_udp_does_not_delay_webhook_batches() {
+    let captured = Arc::new(AsyncMutex::new(Vec::new()));
+    let (addr, server) = spawn_mock_webhook_server(captured.clone()).await;
+    let audit = AuditLogger::new(vec![], None);
+    audit
+        .configure_export(AuditExportConfig {
+            enabled: true,
+            syslog_udp_addr: Some("unresolvable.invalid:514".into()),
+            webhook_url: Some(format!("http://{addr}/audit")),
+            batch_size: 1,
+            ..Default::default()
+        })
+        .unwrap();
+    for _ in 0..3 {
+        audit.record(
+            "actor",
+            "action",
+            "object",
+            "ok",
+            None,
+            serde_json::Value::Null,
+        );
+    }
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while captured.lock().await.len() < 3 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("webhook stalled behind syslog");
+    server.abort();
+}
+
+#[tokio::test]
+async fn udp_datagrams_share_a_socket_within_a_batch() {
+    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = udp.local_addr().unwrap().to_string();
+    syslog::send_syslog_udp(&addr, &["one".into(), "two".into()])
+        .await
+        .unwrap();
+    let mut buf = [0; 16];
+    let (_, first) = udp.recv_from(&mut buf).await.unwrap();
+    let (_, second) = udp.recv_from(&mut buf).await.unwrap();
+    assert_eq!(first, second);
+}

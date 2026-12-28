@@ -422,6 +422,15 @@ pub(super) async fn backup(
             let out = serde_json::to_string_pretty(&v).map_err(|e| {
                 CtlError::InvalidArg(format!("failed to encode import result: {e}"))
             })?;
+            if matches!(v["status"].as_str(), Some("partial" | "failed"))
+                || v["errors"]
+                    .as_array()
+                    .is_some_and(|errors| !errors.is_empty())
+            {
+                return Err(CtlError::InvalidArg(format!(
+                    "backup import incomplete\n{out}"
+                )));
+            }
             Ok((v, out))
         }
     }

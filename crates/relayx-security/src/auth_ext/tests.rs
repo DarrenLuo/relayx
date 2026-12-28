@@ -239,3 +239,24 @@ async fn test_redis_resp_authn_backend() {
         RedisAuthOutcome::Ignore
     );
 }
+
+#[test]
+fn migration_digests_require_exact_lengths_and_bounded_iterations() {
+    use super::password::parse_digest;
+    let hex = "00".repeat(32);
+    assert!(parse_digest(&format!("$pbkdf2-sha256$i=10000000${hex}"), "s").is_ok());
+    for bad in [
+        format!("$pbkdf2-sha256$i=10000001${hex}"),
+        format!("pbkdf2_sha256:0:s:{hex}"),
+        format!("pbkdf2_sha256:+1:s:{hex}"),
+        format!("pbkdf2_sha256:2:{hex}"),
+        format!("sha512:{hex}"),
+        format!("sha256:{hex}00"),
+        format!("$sha256${}", "z".repeat(64)),
+        "$pbkdf2-sha256$i=2$aa".into(),
+    ] {
+        assert!(parse_digest(&bad, "").is_err());
+        assert!(!verify_password(b"pw", "", &bad));
+    }
+    assert!(parse_digest(&format!("sha256:a:{hex}"), "b").is_err());
+}

@@ -219,6 +219,7 @@ async fn handle_quic_connection(
 
     let (tx, rx) = mpsc::channel::<GatewayMessage>(shared.config.channel_capacity);
     let session = QuicMqttSession {
+        qos2: Default::default(),
         proto_ver: accepted.proto_ver,
         client_id: accepted.client_id.clone(),
         bridge: Arc::clone(&br),

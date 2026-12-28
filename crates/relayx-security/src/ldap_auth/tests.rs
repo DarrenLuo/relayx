@@ -798,3 +798,26 @@ async fn test_ldap_starttls_upgrade_and_rfc2696_paged_search() {
 
     server.abort();
 }
+
+#[test]
+fn ldap_verifies_canonical_and_migration_digests() {
+    use crate::{hash_password_with_algo, PasswordHashAlgo};
+    let sha = hex::encode(Sha256::digest(b"pw"));
+    let sha512 = hex::encode(sha2::Sha512::digest(b"pw"));
+    let pb = hash_password_with_algo(b"pw", "", PasswordHashAlgo::Pbkdf2Sha256 { iterations: 2 });
+    let derived = hex::encode(crate::pbkdf2_hmac_sha256(b"pw", b"salt", 2, 32));
+    for digest in [
+        format!("sha256:{sha}"),
+        format!("$sha256${sha}"),
+        format!("sha512:{sha512}"),
+        format!("$sha512${sha512}"),
+        format!("pbkdf2_sha256:2:salt:{derived}"),
+        pb,
+        "$plain$pw".into(),
+    ] {
+        assert!(verify_ldap_password(b"pw", &digest));
+        assert!(!verify_ldap_password(b"wrong", &digest));
+        assert!(!verify_ldap_password(digest.as_bytes(), &digest));
+    }
+    assert!(!verify_ldap_password(b"$sha256$bad", "$sha256$bad"));
+}

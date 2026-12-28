@@ -536,7 +536,7 @@ struct LdapAuthzCtx<'a> {
 }
 
 /// Verify an LDAP `userPassword` value supporting `{SHA256}`, `{SSHA256}`, `{PLAIN}`,
-/// EMQX `sha256:`/`sha512:`/`pbkdf2_sha256:` hashes, and constant-time raw comparison.
+/// RelayX dollar-delimited digests, EMQX `sha256:`/`sha512:`/`pbkdf2_sha256:` hashes, and constant-time raw comparison.
 pub fn verify_ldap_password(password: &[u8], stored: &str) -> bool {
     if let Some(b64) = stored.strip_prefix("{SHA256}") {
         let Ok(expected) = BASE64_STD.decode(b64.trim()) else {
@@ -563,10 +563,7 @@ pub fn verify_ldap_password(password: &[u8], stored: &str) -> bool {
         let b = plain.as_bytes();
         return b.len() == password.len() && bool::from(b.ct_eq(password));
     }
-    if stored.starts_with("sha256:")
-        || stored.starts_with("sha512:")
-        || stored.starts_with("pbkdf2_sha256:")
-    {
+    if crate::auth_ext::password::has_digest_prefix(stored) {
         return verify_password(password, "", stored);
     }
     let b = stored.as_bytes();

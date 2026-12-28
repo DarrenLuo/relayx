@@ -193,3 +193,76 @@ baduser,,false\r\n\
     engine.authz_cache.invalidate_all();
     assert!(!engine.authorize(&ctx, AclAction::Publish, "sensors/temp"));
 }
+
+#[tokio::test]
+async fn csv_digest_formats_roundtrip_through_builtin_authentication() {
+    use crate::{hash_password_with_algo, PasswordHashAlgo};
+    let engine = SecurityEngine::new(
+        SecurityConfig {
+            allow_anonymous: false,
+            ..Default::default()
+        },
+        None,
+    );
+    let hash = |algo| hash_password_with_algo(b"pw", "s", algo);
+    let sha = hash(PasswordHashAlgo::Sha256);
+    let sha512 = hash(PasswordHashAlgo::Sha512);
+    let pb = hash(PasswordHashAlgo::Pbkdf2Sha256 { iterations: 2 });
+    let derived = pb.rsplit('$').next().unwrap();
+    let rows = [
+        (format!("sha256:s:{sha}"), ""),
+        (format!("sha256:{sha}"), "s"),
+        (format!("$sha256${sha}"), "s"),
+        (format!("sha512:s:{}", &sha512[8..]), ""),
+        (format!("sha512:{}", &sha512[8..]), "s"),
+        (sha512, "s"),
+        (format!("pbkdf2_sha256:2:s:{derived}"), ""),
+        (format!("pbkdf2_sha256:2:{derived}"), "s"),
+        (pb, "s"),
+        ("$plain$pw".into(), ""),
+    ];
+    for (idx, (digest, salt)) in rows.iter().enumerate() {
+        let name = format!("user{idx}");
+        let csv = format!("username,password,salt\n{name},{digest},{salt}");
+        let report = engine.import_users_csv(&csv);
+        assert_eq!(report.imported, 1, "{report:?}");
+        let rec = engine.get_stored_user(&name).unwrap();
+        assert!(rec.password_hash.starts_with('$'));
+        let mut req = AuthRequest {
+            client_id: "csv",
+            username: Some(&name),
+            password: Some(b"pw"),
+            peer_ip: "127.0.0.1",
+        };
+        assert_eq!(
+            engine.authenticate(&req).await,
+            AuthResult::Allow {
+                is_superuser: false
+            }
+        );
+        req.password = Some(b"wrong");
+        assert_eq!(engine.authenticate(&req).await, AuthResult::Deny);
+    }
+}
+
+#[test]
+fn invalid_hashed_rows_are_rejected_before_upsert() {
+    let csv = "username,password_hash,salt\na,sha256:bad,s\n# comment\nb,md5:ab,s\nc,$sha512$abcd,s\nd,pbkdf2_sha256:0:s:ff,\ne,$plain$valid,";
+    let mut users = Vec::new();
+    let report = import_users_csv_with(csv, Default::default(), |user| users.push(user));
+    assert_eq!(users.len(), 1);
+    assert_eq!(users[0].username, "e");
+    assert_eq!(report.failed, 4);
+    assert_eq!(
+        report.errors.iter().map(|e| e.line).collect::<Vec<_>>(),
+        [2, 4, 5, 6]
+    );
+}
+
+#[test]
+fn password_column_never_rehashes_malformed_or_unsupported_digests() {
+    let (rows, report) = parse_users_csv("user,password\nu1,sha256:abcd\nu2,$unsupported$deadbeef\nu3,md5:deadbeef\nu4,ordinary:password");
+    assert_eq!(report.failed, 3);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].username, "u4");
+}

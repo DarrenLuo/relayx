@@ -69,7 +69,7 @@ impl SecurityEngine {
 
     /// Bulk-import built-in MQTT authentication users from RFC 4180 CSV data.
     ///
-    /// Hashes plaintext passwords with `config.default_hash_algo`, preserves pre-hashed digests,
+    /// Hashes plaintext passwords with `config.default_hash_algo`, validates and normalizes pre-hashed digests,
     /// and persists every imported [`StoredUser`] to WAL storage.
     pub fn import_users_csv(&self, csv: &str) -> CsvImportReport {
         import_users_csv_with(csv, self.config.default_hash_algo, |rec| {

@@ -1,8 +1,8 @@
 //! MQTT-SN v1.2 datagram dispatch and session command handlers.
 
 use super::{
-    send_packet, MqttSnFlags, MqttSnGatewayCtx, MqttSnPacket, MqttSnQoS, MqttSnSession, ReturnCode,
-    TopicIdType, TopicSelector, MQTTSN_PROTOCOL_ID,
+    send_packet, MqttSnFlags, MqttSnGatewayCtx, MqttSnPacket, MqttSnQoS, MqttSnSession,
+    OutboundQos2Phase, ReturnCode, TopicIdType, TopicSelector, MQTTSN_PROTOCOL_ID,
 };
 use crate::bridge::{now_epoch_ms, GatewayClientInfo, GatewayError, GatewayMessage};
 use bytes::Bytes;
@@ -45,11 +45,22 @@ impl MqttSnGatewayCtx {
             MqttSnPacket::Register {
                 msg_id, topic_name, ..
             } => self.handle_register(peer, msg_id, &topic_name).await,
-            MqttSnPacket::RegAck { .. }
-            | MqttSnPacket::PubAck { .. }
-            | MqttSnPacket::PubRec { .. }
-            | MqttSnPacket::PubComp { .. } => {
+            MqttSnPacket::RegAck { .. } | MqttSnPacket::PubAck { .. } => {
                 self.touch_session(peer);
+                Ok(())
+            }
+            MqttSnPacket::PubRec { msg_id } => {
+                if self.release_outbound(peer, msg_id) {
+                    self.send_packet(peer, &MqttSnPacket::PubRel { msg_id })
+                        .await?;
+                }
+                Ok(())
+            }
+            MqttSnPacket::PubComp { msg_id } => {
+                if let Some(mut s) = self.sessions.get_mut(&peer) {
+                    s.last_seen = Instant::now();
+                    s.outbound_qos2.remove(&msg_id);
+                }
                 Ok(())
             }
             MqttSnPacket::Publish {
@@ -62,7 +73,10 @@ impl MqttSnGatewayCtx {
                     .await
             }
             MqttSnPacket::PubRel { msg_id } => {
-                self.touch_session(peer);
+                if let Some(mut s) = self.sessions.get_mut(&peer) {
+                    s.last_seen = Instant::now();
+                    s.inbound_qos2.remove(&msg_id);
+                }
                 self.send_packet(peer, &MqttSnPacket::PubComp { msg_id })
                     .await
             }
@@ -88,6 +102,19 @@ impl MqttSnGatewayCtx {
             | MqttSnPacket::UnsubAck { .. }
             | MqttSnPacket::PingResp => Ok(()),
         }
+    }
+
+    fn release_outbound(&self, peer: SocketAddr, msg_id: u16) -> bool {
+        let Some(mut s) = self.sessions.get_mut(&peer) else {
+            return false;
+        };
+        s.last_seen = Instant::now();
+        let Some(phase) = s.outbound_qos2.get_mut(&msg_id) else {
+            return false;
+        };
+        // A duplicate PUBREC retransmits PUBREL.
+        *phase = OutboundQos2Phase::AwaitingPubComp;
+        true
     }
 
     async fn handle_connect(
@@ -162,6 +189,9 @@ impl MqttSnGatewayCtx {
                 id_to_topic: HashMap::new(),
                 topic_to_id: HashMap::new(),
                 next_topic_id: 1,
+                next_msg_id: 1,
+                inbound_qos2: Default::default(),
+                outbound_qos2: HashMap::new(),
                 tx,
                 delivery_task,
             },
@@ -186,7 +216,6 @@ impl MqttSnGatewayCtx {
         let sock_c = Arc::clone(&self.socket);
         let sessions_weak = Arc::downgrade(&self.sessions);
         let stats_c = Arc::clone(&self.stats);
-        let msg_id_gen = Arc::clone(&self.next_msg_id);
         let predefined = self.config.predefined_topics.clone();
 
         tokio::spawn(async move {
@@ -196,45 +225,24 @@ impl MqttSnGatewayCtx {
                 .collect();
 
             while let Some(msg) = rx.recv().await {
-                let (topic_id_type, topic_id, need_register) =
-                    if let Some(&pid) = pre_rev.get(&msg.topic) {
-                        (TopicIdType::Predefined, pid, false)
-                    } else if msg.topic.len() == 2 {
-                        let b = msg.topic.as_bytes();
-                        (TopicIdType::Short, u16::from_be_bytes([b[0], b[1]]), false)
-                    } else {
-                        let reg_info = sessions_weak.upgrade().and_then(|sessions_c| {
-                            sessions_c.get_mut(&peer).map(|mut sess| {
-                                if let Some(&existing) = sess.topic_to_id.get(&msg.topic) {
-                                    (existing, false)
-                                } else {
-                                    let id = sess.register_topic(&msg.topic);
-                                    (id, true)
-                                }
-                            })
-                        });
-                        match reg_info {
-                            Some((id, is_new)) => (TopicIdType::Normal, id, is_new),
-                            None => break,
-                        }
-                    };
-
-                if need_register {
-                    let reg_msg_id = msg_id_gen.fetch_add(1, Ordering::Relaxed).max(1);
+                let Some(sessions) = sessions_weak.upgrade() else {
+                    break;
+                };
+                let prepared = sessions
+                    .get_mut(&peer)
+                    .and_then(|mut s| s.prepare_delivery(&msg, &pre_rev));
+                let Some((topic_id_type, topic_id, register, pub_msg_id)) = prepared else {
+                    stats_c.errors.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                };
+                if let Some(msg_id) = register {
                     let reg = MqttSnPacket::Register {
                         topic_id,
-                        msg_id: reg_msg_id,
+                        msg_id,
                         topic_name: msg.topic.clone(),
                     };
                     let _ = send_packet(&sock_c, peer, &reg, &stats_c).await;
                 }
-
-                let pub_msg_id = if msg.qos == QoS::AtMostOnce {
-                    0
-                } else {
-                    msg_id_gen.fetch_add(1, Ordering::Relaxed).max(1)
-                };
-
                 let pub_pkt = MqttSnPacket::Publish {
                     flags: MqttSnFlags {
                         dup: false,
@@ -250,6 +258,11 @@ impl MqttSnGatewayCtx {
                 };
                 if send_packet(&sock_c, peer, &pub_pkt, &stats_c).await.is_ok() {
                     stats_c.messages_out.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    stats_c.errors.fetch_add(1, Ordering::Relaxed);
+                    if let Some(mut s) = sessions.get_mut(&peer) {
+                        s.outbound_qos2.remove(&pub_msg_id);
+                    }
                 }
             }
         })
@@ -266,8 +279,11 @@ impl MqttSnGatewayCtx {
             s.register_topic(topic_name)
         });
         let (tid, rc) = match assigned {
-            Some(id) => (id, ReturnCode::Accepted),
-            None => (0, ReturnCode::RejectedInvalidTopicId),
+            Some(Some(id)) => (id, ReturnCode::Accepted),
+            Some(None) if relayx_proto::is_valid_topic_name(topic_name) => {
+                (0, ReturnCode::RejectedCongestion)
+            }
+            Some(None) | None => (0, ReturnCode::RejectedInvalidTopicId),
         };
         self.send_packet(
             peer,
@@ -288,6 +304,21 @@ impl MqttSnGatewayCtx {
         msg_id: u16,
         data: Bytes,
     ) -> Result<(), GatewayError> {
+        if flags.qos == MqttSnQoS::QoS2 {
+            if msg_id == 0 {
+                return Err(GatewayError::Protocol("zero QoS 2 message id".into()));
+            }
+            let duplicate = self
+                .sessions
+                .get(&peer)
+                .is_some_and(|s| s.inbound_qos2.contains(&msg_id));
+            if duplicate {
+                self.touch_session(peer);
+                return self
+                    .send_packet(peer, &MqttSnPacket::PubRec { msg_id })
+                    .await;
+            }
+        }
         let resolved: Option<(String, String)> = match flags.topic_id_type {
             TopicIdType::Short => {
                 let bytes = topic_id.to_be_bytes();
@@ -308,7 +339,7 @@ impl MqttSnGatewayCtx {
         };
 
         let rc = match resolved {
-            Some((topic, client_id)) => {
+            Some((topic, client_id)) if relayx_proto::is_valid_topic_name(&topic) => {
                 let br = self.bridge.upgrade()?;
                 match br.publish(
                     &topic,
@@ -324,7 +355,7 @@ impl MqttSnGatewayCtx {
                     Err(_) => ReturnCode::RejectedInvalidTopicId,
                 }
             }
-            None => ReturnCode::RejectedInvalidTopicId,
+            _ => ReturnCode::RejectedInvalidTopicId,
         };
 
         match flags.qos {
@@ -340,6 +371,15 @@ impl MqttSnGatewayCtx {
                 .await
             }
             MqttSnQoS::QoS2 => {
+                // The datagram loop accounts errors, and serializes all inbound publishes.
+                if rc != ReturnCode::Accepted {
+                    return Err(GatewayError::Protocol("QoS 2 publish rejected".into()));
+                }
+                let Some(mut s) = self.sessions.get_mut(&peer) else {
+                    return Err(GatewayError::Protocol("missing QoS 2 session".into()));
+                };
+                s.inbound_qos2.insert(msg_id);
+                drop(s);
                 self.send_packet(peer, &MqttSnPacket::PubRec { msg_id })
                     .await
             }
@@ -373,7 +413,7 @@ impl MqttSnGatewayCtx {
                     if name.contains('#') || name.contains('+') {
                         0
                     } else {
-                        s.register_topic(name)
+                        s.register_topic(name)?
                     },
                 )),
                 TopicSelector::Predefined(id) => self
@@ -445,5 +485,39 @@ impl MqttSnGatewayCtx {
 
         self.send_packet(peer, &MqttSnPacket::UnsubAck { msg_id })
             .await
+    }
+}
+
+impl MqttSnSession {
+    fn prepare_delivery(
+        &mut self,
+        msg: &GatewayMessage,
+        predefined: &HashMap<String, u16>,
+    ) -> Option<(TopicIdType, u16, Option<u16>, u16)> {
+        let (kind, tid, register) = if let Some(&id) = predefined.get(&msg.topic) {
+            (TopicIdType::Predefined, id, None)
+        } else if msg.topic.len() == 2 {
+            let b = msg.topic.as_bytes();
+            (TopicIdType::Short, u16::from_be_bytes([b[0], b[1]]), None)
+        } else if let Some(&id) = self.topic_to_id.get(&msg.topic) {
+            (TopicIdType::Normal, id, None)
+        } else {
+            let reg = self.allocate_id()?;
+            (
+                TopicIdType::Normal,
+                self.register_topic(&msg.topic)?,
+                Some(reg),
+            )
+        };
+        let id = if msg.qos == QoS::AtMostOnce {
+            0
+        } else {
+            self.allocate_id()?
+        };
+        if msg.qos == QoS::ExactlyOnce {
+            self.outbound_qos2
+                .insert(id, OutboundQos2Phase::AwaitingPubRec);
+        }
+        Some((kind, tid, register, id))
     }
 }

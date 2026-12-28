@@ -311,3 +311,114 @@ async fn test_gbt32960_downlink_and_bad_bcc_disconnect_loopback() {
     assert!(clients.is_empty());
     let _ = tx_shut.send(true);
 }
+
+#[tokio::test]
+async fn failed_uplink_reports_failure_to_vehicle() {
+    let stats = Arc::new(GatewayStats::default());
+    let (_shutdown, rx) = watch::channel(false);
+    let (addr, _) = start_gbt32960_gateway(
+        Gbt32960Config {
+            listen_addr: "127.0.0.1:0".into(),
+            ..Default::default()
+        },
+        BridgeHandle::from_arc(Arc::new(crate::stomp::tests::RejectingBridge::default())),
+        stats.clone(),
+        Arc::default(),
+        rx,
+    )
+    .await
+    .unwrap();
+    let mut sock = TcpStream::connect(addr).await.unwrap();
+    let mut buf = BytesMut::new();
+    let report = Gbt32960Frame {
+        command: CommandId::RealtimeData,
+        response_flag: ResponseFlag::Command,
+        vin: VALID_VIN.into(),
+        encryption: EncryptionMode::None,
+        payload: Bytes::from(sample_full_telemetry_payload()),
+    };
+    sock.write_all(&encode_frame(&report).unwrap())
+        .await
+        .unwrap();
+    let reply = read_one_frame(&mut sock, &mut buf).await;
+    assert_eq!(reply.response_flag.as_u8(), 0x02);
+    assert_eq!(stats.errors.load(Ordering::Relaxed), 1);
+    assert_eq!(stats.messages_in.load(Ordering::Relaxed), 0);
+}
+
+async fn connect_heartbeat(addr: SocketAddr) -> TcpStream {
+    let mut sock = TcpStream::connect(addr).await.unwrap();
+    let heartbeat = Gbt32960Frame {
+        command: CommandId::Heartbeat,
+        response_flag: ResponseFlag::Command,
+        vin: VALID_VIN.into(),
+        encryption: EncryptionMode::None,
+        payload: Bytes::new(),
+    };
+    sock.write_all(&encode_frame(&heartbeat).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        read_one_frame(&mut sock, &mut BytesMut::new())
+            .await
+            .response_flag,
+        ResponseFlag::Success
+    );
+    sock
+}
+
+#[tokio::test]
+async fn duplicate_vin_keeps_new_connection_until_uplink_timeout() {
+    let stats = Arc::new(GatewayStats::default());
+    let bridge = InMemoryBridge::new();
+    let (_shutdown, rx) = watch::channel(false);
+    let (addr, _) = start_gbt32960_gateway(
+        Gbt32960Config {
+            listen_addr: "127.0.0.1:0".into(),
+            idle_timeout_secs: 1,
+            ..Default::default()
+        },
+        BridgeHandle::from_arc(bridge.clone()),
+        stats.clone(),
+        Arc::default(),
+        rx,
+    )
+    .await
+    .unwrap();
+    let old = connect_heartbeat(addr).await;
+    let mut live = connect_heartbeat(addr).await;
+    drop(old);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while stats.connections_active.load(Ordering::Relaxed) != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        bridge.clients.get(VALID_VIN).unwrap().peer_addr,
+        live.local_addr().unwrap()
+    );
+    let topic = format!("gbt32960/{VALID_VIN}/dn/control");
+    let sender = tokio::spawn(async move {
+        loop {
+            bridge
+                .publish(
+                    &topic,
+                    Bytes::from_static(br#"{"command_id":130}"#),
+                    QoS::AtMostOnce,
+                    false,
+                    "cloud",
+                )
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    let mut received = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), live.read_to_end(&mut received))
+        .await
+        .expect("downlink must not extend uplink timeout")
+        .unwrap();
+    sender.abort();
+    assert!(!received.is_empty());
+}
