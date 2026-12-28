@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  api, apiProbe, clearAuth, getAuthState, isAuthStorageKey, isDevGuest, onAuthRequired,
+  api, apiProbe, clearAuth, getAuthFingerprint, getAuthState, isAuthStorageKey, isDevGuest, onAuthRequired,
   resetSessionRequests, setJwtAuth, usePoll,
 } from './lib/api';
 import { I18nProvider, useI18n } from './lib/i18n';
@@ -86,12 +86,15 @@ function ConsoleApp({ syncAuth }: { syncAuth: () => void }) {
 
   useEffect(() => {
     return onAuthRequired(() => {
+      // A poll may invalidate the old session while the operator is signing in.
+      // Keep the modal and its own request alive until it succeeds or is dismissed.
+      if (authOpen) return;
       syncAuth();
       setAuthOpen(false);
       setLoginHash(true);
       if (window.location.hash !== '#login') window.history.replaceState(null, '', '#login');
     });
-  }, [syncAuth]);
+  }, [authOpen, syncAuth]);
 
   useEffect(() => {
     const onHash = () => {
@@ -120,11 +123,13 @@ function ConsoleApp({ syncAuth }: { syncAuth: () => void }) {
 
   const handleSignOut = useCallback(async () => {
     if (getAuthState().mode === 'jwt') {
+      const signingOut = getAuthFingerprint();
       try {
         await api('/api/v5/logout', { method: 'POST', silentAuth: true });
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') return;
       }
+      if (getAuthFingerprint() !== signingOut) return;
     }
     clearAuth();
     syncAuth();
@@ -269,7 +274,10 @@ function ConsoleApp({ syncAuth }: { syncAuth: () => void }) {
       <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} commands={commands} />
       <AuthDialog
         open={authOpen}
-        onClose={() => setAuthOpen(false)}
+        onClose={() => {
+          setAuthOpen(false);
+          if (getAuthState().mode === 'none' && !isDevGuest()) syncAuth();
+        }}
         onAuthChanged={syncAuth}
         onSignOut={() => void handleSignOut()}
       />
@@ -297,7 +305,11 @@ function SsoHandoffScreen() {
 export default function App() {
   // A generation also covers rotating credentials under the same username.
   const [authSessionKey, setAuthSessionKey] = useState(0);
-  const syncAuth = useCallback(() => setAuthSessionKey((key) => key + 1), []);
+  const authFingerprint = useRef(getAuthFingerprint());
+  const syncAuth = useCallback(() => {
+    authFingerprint.current = getAuthFingerprint();
+    setAuthSessionKey((key) => key + 1);
+  }, []);
   const [exchanging, setExchanging] = useState(isSsoCallback);
 
   useEffect(() => {
@@ -341,7 +353,7 @@ export default function App() {
       setExchanging(false);
     };
     const onStorage = (event: StorageEvent) => {
-      if (!isAuthStorageKey(event.key)) return;
+      if (!isAuthStorageKey(event.key) || authFingerprint.current === getAuthFingerprint()) return;
       exchange?.abort();
       resetSessionRequests();
       setExchanging(false);

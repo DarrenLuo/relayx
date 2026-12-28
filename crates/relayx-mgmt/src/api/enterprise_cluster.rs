@@ -3,7 +3,7 @@
 //! - Automatic Connection Rebalance (`/api/v5/load_rebalance/{status,start,stop}` + `/api/v5/rebalance/*`)
 //! - Dynamic Raft §6 Voter Membership (`/api/v5/cluster/raft/voters`).
 
-use crate::api::{api_error, paginated_json, percent_decode, PaginationQuery};
+use crate::api::{api_error, paginated_json, percent_decode, run_lifecycle, PaginationQuery};
 use crate::state::MgmtState;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -198,8 +198,8 @@ pub async fn create_cluster_link(
     let cfg = req.into_config(None);
     let name = cfg.name.clone();
     let remote = cfg.remote_addr.clone();
-    match state.broker.add_cluster_link(cfg) {
-        Ok(()) => {
+    match run_lifecycle(&state.broker, move |broker| broker.add_cluster_link(cfg)).await {
+        Ok(Ok(())) => {
             state.record_audit(
                 "cluster_link.create",
                 &name,
@@ -215,7 +215,8 @@ pub async fn create_cluster_link(
                 .unwrap_or_else(|| json!({ "name": name, "remote_addr": remote }));
             (StatusCode::CREATED, Json(view))
         }
-        Err(err) => map_cluster_error(err),
+        Ok(Err(err)) => map_cluster_error(err),
+        Err(response) => response,
     }
 }
 
@@ -227,8 +228,8 @@ pub async fn update_cluster_link(
 ) -> impl IntoResponse {
     let name = percent_decode(&name);
     let cfg = req.into_config(Some(name.clone()));
-    match state.broker.update_cluster_link(cfg) {
-        Ok(()) => {
+    match run_lifecycle(&state.broker, move |broker| broker.update_cluster_link(cfg)).await {
+        Ok(Ok(())) => {
             state.record_audit("cluster_link.update", &name, "ok", json!({}));
             let view = state
                 .broker
@@ -239,7 +240,8 @@ pub async fn update_cluster_link(
                 .unwrap_or_else(|| json!({ "name": name }));
             (StatusCode::OK, Json(view))
         }
-        Err(err) => map_cluster_error(err),
+        Ok(Err(err)) => map_cluster_error(err),
+        Err(response) => response,
     }
 }
 
@@ -249,12 +251,18 @@ pub async fn delete_cluster_link(
     Path(name): Path<String>,
 ) -> impl IntoResponse {
     let name = percent_decode(&name);
-    match state.broker.remove_cluster_link(&name) {
-        Ok(()) => {
+    let target = name.clone();
+    match run_lifecycle(&state.broker, move |broker| {
+        broker.remove_cluster_link(&target)
+    })
+    .await
+    {
+        Ok(Ok(())) => {
             state.record_audit("cluster_link.delete", &name, "ok", json!({}));
             (StatusCode::NO_CONTENT, Json(json!({})))
         }
-        Err(err) => map_cluster_error(err),
+        Ok(Err(err)) => map_cluster_error(err),
+        Err(response) => response,
     }
 }
 

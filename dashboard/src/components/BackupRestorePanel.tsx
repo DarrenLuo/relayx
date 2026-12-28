@@ -45,7 +45,11 @@ function summarizeBackupJson(raw: string): ParsedSummary | null {
       throw new Error('Unrecognized backup format.');
     }
     const src = (isCrc ? data.snapshot : data) as Record<string, unknown>;
-    const len = (k: string) => (Array.isArray(src[k]) ? src[k].length : 0);
+    const len = (k: string) => {
+      const val = src[k];
+      if (Array.isArray(val)) return val.length;
+      return typeof val === 'object' && val !== null ? Object.keys(val).length : 0;
+    };
     return {
       format: isCrc ? 'CRC32 StorageBackup' : 'BrokerBackupBundle',
       node: typeof src.node === 'string' ? src.node : '-',
@@ -151,7 +155,7 @@ export function BackupRestorePanel() {
     setRestoring(true);
     setRestoreResult(null);
     try {
-      const res = await api<RestoreResult>('/api/v5/data/import', { method: 'POST', body: restoreText });
+      const res = await api<RestoreResult>('/api/v5/data/import', { method: 'POST', body: restoreText.replace(/^\uFEFF/, '') });
       const issue = restoreProblem(res, t.configs);
       setRestoreResult(res);
       if (issue) notify(issue, 'error');

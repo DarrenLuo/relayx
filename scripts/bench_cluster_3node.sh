@@ -316,12 +316,6 @@ REP1="${REP1_NAME}:1883"
 REP2="${REP2_NAME}:1883"
 MESH_PUB=("${CORE_NAME}:1883" "$REP1" "$REP2")
 MESH_SUB=("$REP1" "$REP2" "${CORE_NAME}:1883")
-for ((i=0; i<60; i++)); do
-  if [[ "${MESH_PUB[i%3]}" == "${MESH_SUB[i%3]}" ]]; then
-    echo "Mesh pair $i must cross nodes" >&2
-    exit 1
-  fi
-done
 PUB_HOSTS="$(IFS=,; echo "${MESH_PUB[*]}")"
 SUB_HOSTS="$(IFS=,; echo "${MESH_SUB[*]}")"
 

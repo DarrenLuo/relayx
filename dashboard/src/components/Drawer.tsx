@@ -27,6 +27,9 @@ export function Drawer({ open, title, subtitle, onClose, children }: DrawerProps
       {...({ closedby: 'any' } as Record<string, string>)}
       className="native-dialog native-drawer"
       aria-labelledby="drawer-heading"
+      onClose={(e) => {
+        if (open && e.target === e.currentTarget && !e.currentTarget.open) onClose();
+      }}
       onCancel={(e) => {
         e.preventDefault();
         onClose();

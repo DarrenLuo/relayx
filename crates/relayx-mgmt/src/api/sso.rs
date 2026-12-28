@@ -99,7 +99,18 @@ fn handoff(
         .into_response()
 }
 
-// Wildcards alone indicate API clients. For OIDC form_post honor an explicit JSON preference.
+fn is_form_post(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|ct| ct.split(';').next())
+        .is_some_and(|ct| {
+            ct.trim()
+                .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+        })
+}
+
+// Wildcards alone indicate API clients. Honor an explicit JSON preference on form posts.
 fn accepts_html(headers: &HeaderMap, prefer_json: bool) -> bool {
     let (mut html, mut json) = (0.0_f32, 0.0_f32);
     for header in headers.get_all(header::ACCEPT) {
@@ -128,22 +139,47 @@ pub(crate) struct OidcBrowserCallback {
     error: Option<String>,
 }
 
+fn record_oidc_denial(state: &MgmtState, reason: &str) {
+    tracing::warn!(reason, "OIDC callback denied");
+    state.record_audit(
+        "sso.oidc.callback",
+        "oidc",
+        "denied",
+        json!({ "error": reason }),
+    );
+}
+
+// Only keep the provider's short error code, never error_description, codes or tokens.
+fn provider_error(req: &OidcBrowserCallback) -> Option<OidcError> {
+    let code = req.error.as_deref().filter(|e| !e.is_empty())?;
+    let code: String = code
+        .chars()
+        .take(80)
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        .collect();
+    Some(OidcError::ExchangeFailed(format!("IdP error: {code}")))
+}
+
 /// The GET binding accepts authorization codes only, never ID tokens in the URL.
 pub(crate) async fn oidc_redirect(
     State(state): State<Arc<MgmtState>>,
     Extension(store): Extension<Arc<SsoExchangeStore>>,
     query: Result<Query<OidcBrowserCallback>, QueryRejection>,
 ) -> Response {
-    let Ok(Query(req)) = query else {
-        return login_error("Invalid OIDC callback.");
+    let verified = match query {
+        Ok(Query(req)) => {
+            if let Some(err) = provider_error(&req) {
+                Err(err)
+            } else if req.code.is_empty() || req.state.is_empty() || !req.id_token.is_empty() {
+                Err(OidcError::ExchangeFailed(
+                    "missing or invalid OIDC code or state".into(),
+                ))
+            } else {
+                state.sso.verify_code(&req.state, &req.code).await
+            }
+        }
+        Err(_) => Err(OidcError::ExchangeFailed("malformed OIDC query".into())),
     };
-    if req.error.is_some() {
-        return login_error("The identity provider declined OIDC sign-in.");
-    }
-    if req.code.is_empty() || req.state.is_empty() || !req.id_token.is_empty() {
-        return login_error("Missing or invalid OIDC code or state.");
-    }
-    let verified = state.sso.verify_code(&req.state, &req.code).await;
     finish_oidc(&state, Some(&store), verified)
 }
 
@@ -153,19 +189,13 @@ pub(crate) async fn oidc_callback(
     Extension(store): Extension<Arc<SsoExchangeStore>>,
     request: Request,
 ) -> Response {
-    let is_form = request
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|ct| ct.split(';').next())
-        .is_some_and(|ct| {
-            ct.trim()
-                .eq_ignore_ascii_case("application/x-www-form-urlencoded")
-        });
-    if !is_form {
+    if !is_form_post(request.headers()) {
         let Json(req) = match Json::<OidcCallbackReq>::from_request(request, &()).await {
             Ok(req) => req,
-            Err(err) => return err.into_response(),
+            Err(err) => {
+                record_oidc_denial(&state, "invalid OIDC JSON request");
+                return err.into_response();
+            }
         };
         return finish_oidc(&state, None, state.sso.verify_callback(&req).await);
     }
@@ -173,19 +203,26 @@ pub(crate) async fn oidc_callback(
     let browser = accepts_html(request.headers(), true);
     let req = Form::<OidcBrowserCallback>::from_request(request, &()).await;
     let verified = match req {
-        Ok(Form(req)) if req.error.is_none() && !req.id_token.is_empty() => {
-            state
-                .sso
-                .verify_callback(&OidcCallbackReq {
-                    state: req.state,
-                    id_token: req.id_token,
-                })
-                .await
+        Ok(Form(req)) => {
+            if let Some(err) = provider_error(&req) {
+                Err(err)
+            } else if !req.id_token.is_empty() {
+                state
+                    .sso
+                    .verify_callback(&OidcCallbackReq {
+                        state: req.state,
+                        id_token: req.id_token,
+                    })
+                    .await
+            } else if !req.code.is_empty() {
+                state.sso.verify_code(&req.state, &req.code).await
+            } else {
+                Err(OidcError::ExchangeFailed(
+                    "missing OIDC code or id_token".into(),
+                ))
+            }
         }
-        Ok(Form(req)) if req.error.is_none() && !req.code.is_empty() => {
-            state.sso.verify_code(&req.state, &req.code).await
-        }
-        _ => Err(OidcError::ExchangeFailed),
+        Err(_) => Err(OidcError::ExchangeFailed("malformed OIDC form".into())),
     };
     finish_oidc(&state, browser.then_some(store.as_ref()), verified)
 }
@@ -197,26 +234,19 @@ fn finish_oidc(
 ) -> Response {
     let identity = match verified {
         Ok(id) => id,
-        Err(OidcError::Disabled) if browser.is_none() => {
-            return api_error(
-                StatusCode::BAD_REQUEST,
-                "SSO_DISABLED",
-                "OIDC SSO is not enabled",
-            )
-            .into_response();
-        }
         Err(err) => {
-            state.record_audit(
-                "sso.oidc.callback",
-                "oidc",
-                "denied",
-                json!({ "error": err.to_string() }),
-            );
+            let message = err.to_string();
+            match &err {
+                OidcError::ExchangeFailed(reason) => record_oidc_denial(state, reason),
+                _ => record_oidc_denial(state, &message),
+            }
             if browser.is_some() {
                 return login_error("OIDC sign-in failed. Please try again.");
             }
-            return api_error(StatusCode::UNAUTHORIZED, "SSO_AUTH_FAILED", err.to_string())
-                .into_response();
+            if err == OidcError::Disabled {
+                return api_error(StatusCode::BAD_REQUEST, "SSO_DISABLED", message).into_response();
+            }
+            return api_error(StatusCode::UNAUTHORIZED, "SSO_AUTH_FAILED", message).into_response();
         }
     };
 
@@ -336,7 +366,7 @@ pub(crate) async fn saml_acs(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let browser = accepts_html(&headers, false);
+    let browser = is_form_post(&headers) && accepts_html(&headers, true);
     let req = match parse_saml_acs_body(&headers, &body) {
         Ok(r) => r,
         Err(_) if browser => return login_error("Invalid SAML sign-in response."),
@@ -416,12 +446,7 @@ pub(crate) async fn saml_acs(
 }
 
 fn parse_saml_acs_body(headers: &HeaderMap, body: &Bytes) -> Result<SamlAcsReq, String> {
-    let ct = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if ct.starts_with("application/x-www-form-urlencoded") {
+    if is_form_post(headers) {
         let text = std::str::from_utf8(body).map_err(|_| "form body must be UTF-8".to_string())?;
         let mut saml_response = None;
         let mut relay_state = None;

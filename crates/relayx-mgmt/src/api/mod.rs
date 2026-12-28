@@ -32,13 +32,34 @@ pub(crate) async fn check_api_key(
     let principal = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
-        .filter(|value| value.starts_with("Basic ") || value.starts_with("basic "))
-        .and_then(|value| state.auth.authenticate_header(value));
+        .and_then(|value| state.auth.authenticate_basic(value));
     if principal.is_some() {
         StatusCode::NO_CONTENT
     } else {
         StatusCode::UNAUTHORIZED
     }
+}
+
+// Stopping or replacing a bridge or cluster link can synchronously join its workers.
+async fn run_lifecycle<T, R>(
+    handle: &Arc<T>,
+    work: impl FnOnce(&T) -> R + Send + 'static,
+) -> Result<R, (StatusCode, Json<Value>)>
+where
+    T: Send + Sync + 'static,
+    R: Send + 'static,
+{
+    let handle = Arc::clone(handle);
+    tokio::task::spawn_blocking(move || work(&handle))
+        .await
+        .map_err(|err| {
+            tracing::error!(%err, "Lifecycle task failed");
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "INTERNAL_ERROR",
+                "Lifecycle task failed",
+            )
+        })
 }
 
 /// Standard EMQX v5 pagination query parameters (`?page=1&limit=100`).

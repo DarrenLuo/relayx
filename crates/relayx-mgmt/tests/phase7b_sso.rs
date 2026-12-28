@@ -425,6 +425,7 @@ async fn browser_oidc_code_and_form_post() {
         .get(&callback)
         .query(&[
             ("code", "code +&"),
+            ("error", ""),
             ("state", start["state"].as_str().unwrap()),
         ])
         .send()
@@ -468,6 +469,98 @@ async fn browser_oidc_code_and_form_post() {
     let _ = shutdown.send(true);
 }
 
+#[tokio::test]
+async fn oidc_failures_are_audited_without_leaking_details_in_redirects() {
+    let (base, _, admin, shutdown) = start_enforced_mgmt().await;
+    let http = browser_client();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let app = axum::Router::new()
+        .route(
+            "/denied",
+            axum::routing::post(|| async { (axum::http::StatusCode::FORBIDDEN, "private") }),
+        )
+        .route("/malformed", axum::routing::post(|| async { "private" }));
+    let mock = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let callback = format!("{base}/api/v5/sso/oidc/callback");
+    for path in [None, Some("denied"), Some("malformed")] {
+        http.put(format!("{base}/api/v5/sso"))
+            .bearer_auth(&admin)
+            .json(&json!({
+                "enabled":true,"issuer":"https://idp.example","client_id":"relayx",
+                "token_endpoint":path.map(|p| format!("{endpoint}/{p}"))
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let login: Value = http
+            .get(format!("{base}/api/v5/sso/oidc/login"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let response = http
+            .get(&callback)
+            .query(&[
+                ("code", "private"),
+                ("state", login["state"].as_str().unwrap()),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 303);
+        let location = response.headers()["location"].to_str().unwrap();
+        assert!(location.starts_with("/#login?sso_error="));
+        assert!(
+            !location.contains("token_endpoint")
+                && !location.contains("private")
+                && !location.contains("403")
+        );
+    }
+    for request in [
+        http.get(&callback)
+            .query(&[("error", "access_denied"), ("error_description", "private")]),
+        http.post(&callback).form(&[
+            ("error", "login_required"),
+            ("error_description", "private"),
+        ]),
+    ] {
+        let response = request.header("accept", "text/html").send().await.unwrap();
+        assert_eq!(response.status(), 303);
+        let location = response.headers()["location"].to_str().unwrap();
+        assert!(
+            !location.contains("private")
+                && !location.contains("access_denied")
+                && !location.contains("login_required")
+        );
+    }
+    let audit = http
+        .get(format!("{base}/api/v5/audit?action=sso.oidc.callback"))
+        .bearer_auth(&admin)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    for reason in [
+        "missing token_endpoint",
+        "HTTP 403",
+        "invalid token_endpoint JSON",
+        "access_denied",
+        "login_required",
+    ] {
+        assert!(audit.contains(reason), "{reason} missing from {audit}");
+    }
+    assert!(!audit.contains("private"));
+    mock.abort();
+    let _ = shutdown.send(true);
+}
+
 async fn verify_saml_browser(base: &str, kp: &RsaKeyPair, entity_id: &str, acs_url: &str) {
     let http = browser_client();
     let (id, relay) = start_saml_login_pair(base, &http).await;
@@ -497,6 +590,22 @@ async fn verify_saml_browser(base: &str, kp: &RsaKeyPair, entity_id: &str, acs_u
         "alice@corp.io",
     )
     .await;
+    let json = http
+        .post(acs_url)
+        .header("accept", "text/html")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(json.status(), 400);
+    let preferred = http
+        .post(acs_url)
+        .header("accept", "application/json, text/html;q=0.2")
+        .form(&form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(preferred.status(), 401);
     let replay = submit().send().await.unwrap();
     assert_eq!(replay.status(), 303);
     assert!(replay.headers()["location"]
@@ -597,6 +706,7 @@ async fn verify_saml_login_and_acs_cases(
     // 3. Replaying the exact same RelayState MUST fail with 401
     let replay = http
         .post(format!("{base}/api/v5/sso/saml/acs"))
+        .header("accept", "application/json, text/html;q=0.1")
         .json(&json!({ "saml_response": saml_b64, "relay_state": relay_state }))
         .send()
         .await

@@ -1,6 +1,6 @@
 //! Connection rate (CPS) and concurrent idle connection benchmark scenario.
 
-use crate::client::{encode_clean_disconnect, mqtt_connect, parse_host_list};
+use crate::client::{disconnect, mqtt_connect, parse_host_list};
 use bytes::BytesMut;
 use hdrhistogram::Histogram;
 use relayx_proto::ProtocolVersion;
@@ -31,6 +31,8 @@ struct ConnReport {
     clients_target: usize,
     clients_connected: u64,
     clients_failed: u64,
+    clients_disconnected: u64,
+    worker_errors: u64,
     elapsed_secs: f64,
     cps: f64,
     connect_p50_us: u64,
@@ -64,21 +66,30 @@ pub(crate) async fn run_conn_bench(cfg: ConnBenchConfig) -> Result<(), Box<dyn s
     }
 
     let mut conn_ok = 0;
+    let mut worker_errors = 0;
     while let Some(result) = pending.join_next().await {
-        if let Ok((stream, us)) = result? {
-            conn_ok += 1;
-            h.record(us.max(1))?;
-            // Keep early connections alive even during a slow ramp-up.
-            held.spawn(hold_connection(stream, cfg.version, stop.subscribe()));
+        match result {
+            Ok(Ok((stream, us))) => {
+                conn_ok += 1;
+                h.record(us.max(1))?;
+                // Keep early connections alive even during a slow ramp-up.
+                held.spawn(hold_connection(stream, cfg.version, stop.subscribe()));
+            }
+            Ok(Err(_)) => {} // Counted in clients_failed.
+            Err(_) => worker_errors += 1,
         }
     }
     let elapsed = start.elapsed().as_secs_f64();
-    if cfg.hold_secs > 0 {
+    if conn_ok > 0 && cfg.hold_secs > 0 {
         tokio::time::sleep(Duration::from_secs(cfg.hold_secs)).await;
     }
     stop.send_replace(true);
+    let mut clients_disconnected = 0;
     while let Some(result) = held.join_next().await {
-        result??;
+        if !matches!(result, Ok(Ok(()))) {
+            clients_disconnected += 1;
+            worker_errors += 1;
+        }
     }
 
     let report = ConnReport {
@@ -88,6 +99,8 @@ pub(crate) async fn run_conn_bench(cfg: ConnBenchConfig) -> Result<(), Box<dyn s
         clients_target: cfg.clients,
         clients_connected: conn_ok,
         clients_failed: cfg.clients as u64 - conn_ok,
+        clients_disconnected,
+        worker_errors,
         elapsed_secs: elapsed,
         cps: (conn_ok as f64) / elapsed.max(1e-6),
         connect_p50_us: h.value_at_quantile(0.50),
@@ -100,12 +113,14 @@ pub(crate) async fn run_conn_bench(cfg: ConnBenchConfig) -> Result<(), Box<dyn s
         println!("{}", serde_json::to_string(&report)?);
     } else {
         println!(
-            "[conn] host={} proto=v{} connected={}/{} failed={} time={:.2}s CPS={:.0}/s p50={}us p95={}us p99={}us max={}us",
+            "[conn] host={} proto=v{} connected={}/{} failed={} disconnected={} worker_errors={} time={:.2}s CPS={:.0}/s p50={}us p95={}us p99={}us max={}us",
             report.host,
             report.proto,
             report.clients_connected,
             report.clients_target,
             report.clients_failed,
+            report.clients_disconnected,
+            report.worker_errors,
             report.elapsed_secs,
             report.cps,
             report.connect_p50_us,
@@ -113,6 +128,9 @@ pub(crate) async fn run_conn_bench(cfg: ConnBenchConfig) -> Result<(), Box<dyn s
             report.connect_p99_us,
             report.connect_max_us
         );
+    }
+    if conn_ok == 0 {
+        return Err("no clients connected to target broker".into());
     }
     Ok(())
 }
@@ -128,6 +146,7 @@ async fn hold_connection(
     ping.tick().await;
     loop {
         tokio::select! {
+            biased;
             _ = stop.changed() => break,
             _ = ping.tick() => {
                 buf.clear();
@@ -137,7 +156,6 @@ async fn hold_connection(
             read = stream.read(&mut incoming) => crate::client::check_read(read?)?,
         }
     }
-    encode_clean_disconnect(version, &mut buf);
-    let _ = tokio::time::timeout(Duration::from_secs(1), stream.write_all(&buf)).await;
+    disconnect(&mut stream, version, &mut buf).await;
     Ok(())
 }

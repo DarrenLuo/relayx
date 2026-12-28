@@ -1079,6 +1079,7 @@ async fn verify_scoped_api_keys(http: &Client, base: &str, jwt: &str) {
     let check = format!("{base}/api/v5/login/api_key");
     for (header, expected) in [
         (format!("Basic {ro_basic}"), 204),
+        (format!("  bAsIc {ro_basic}"), 204),
         (format!("Bearer {jwt}"), 401),
         (format!("Basic {}", STANDARD.encode("未知:密钥")), 401),
     ] {
@@ -1371,7 +1372,7 @@ async fn backup_import_rejects_unrecognized_payloads() -> Result<(), Box<dyn std
         json!([]),
         json!(null),
         json!({"format": "relayx_backup_v2", "users": []}),
-        json!({"format": "relayx_backup_v1", "unknown": true}),
+        json!({"unrelated": []}),
         json!({"version": "0.2.0"}),
         json!({"node": "n1", "exported_at_ms": 1}),
         json!({"users": {}}),
@@ -1420,6 +1421,8 @@ async fn backup_empty_export_and_legacy_imports() -> Result<(), Box<dyn std::err
     for valid in [
         bundle,
         json!({"format": "relayx_backup_v1"}),
+        json!({"format": "relayx_backup_v1", "unknown": true}),
+        json!({"retained": [], "annotations": ["legacy"]}),
         json!({"version": "0.2.0", "node": "n1"}),
         json!({"retained": []}),
         json!({"format": "", "rules": []}),
@@ -1467,7 +1470,7 @@ async fn import_reports_skipped_rows_and_audits_outcome() {
     let errors = result["errors"].as_array().unwrap();
     assert_eq!(errors.len(), 8);
     for diagnostic in [
-        "users[0]",
+        "users[0]: invalid type: null",
         "users[1]",
         "acl_rules[0]",
         "banned[0]",

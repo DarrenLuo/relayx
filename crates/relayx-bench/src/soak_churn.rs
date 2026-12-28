@@ -1,6 +1,6 @@
 //! Disconnect/reconnect churn wave worker for MQTT 5.0 soak memory-leak testing.
 
-use crate::client::{encode_clean_disconnect, mqtt_connect, mqtt_subscribe};
+use crate::client::{disconnect, mqtt_connect, mqtt_subscribe};
 use crate::soak_worker::{
     encode_qos1_puback, send_pingreq, ConnGuard, SoakSharedState, KEEP_ALIVE_SECS, PING_INTERVAL,
     SUB_RBUF_CAP,
@@ -81,8 +81,7 @@ pub(crate) async fn run_soak_churner(
             &mut stop,
         )
         .await;
-        encode_clean_disconnect(spec.version, &mut wbuf);
-        let _ = stream.write_all(&wbuf).await;
+        disconnect(&mut stream, spec.version, &mut wbuf).await;
         drop(stream);
         drop(_guard);
 
