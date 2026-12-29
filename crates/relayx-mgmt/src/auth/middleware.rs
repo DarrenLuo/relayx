@@ -1,10 +1,11 @@
 //! Axum authentication & RBAC enforcement middleware for `/api/v5/*`.
 
+use super::{cookie, AuthPrincipal, MgmtAuthManager};
 use crate::rbac::RbacRole;
 use crate::state::MgmtState;
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::{header, Method, Request, StatusCode};
+use axum::http::{header, HeaderMap, Method, Request, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -24,6 +25,7 @@ fn is_public_path(path: &str) -> bool {
         || path == "/api/v5/login"
         || path == "/api/v5/login/api_key"
         || path == "/api/v5/logout"
+        || path == "/api/v5/session"
         || path == "/api/v5/sso/exchange"
         || path == "/api/v5/sso/oidc/login"
         || path == "/api/v5/sso/oidc/callback"
@@ -63,6 +65,15 @@ fn unauthorized_response() -> Response {
         .into_response()
 }
 
+impl MgmtAuthManager {
+    pub(crate) fn authenticate_request(&self, headers: &HeaderMap) -> Option<AuthPrincipal> {
+        if let Some(header) = headers.get(header::AUTHORIZATION) {
+            return self.authenticate_header(header.to_str().ok()?);
+        }
+        self.verify_jwt(cookie::token(headers)?)
+    }
+}
+
 /// Axum middleware enforcing JWT / OIDC SSO / scoped API Key auth & fine-grained RBAC on `/api/v5/*`.
 pub async fn auth_middleware(
     State(state): State<Arc<MgmtState>>,
@@ -70,39 +81,32 @@ pub async fn auth_middleware(
     next: Next,
 ) -> Response {
     let path = req.uri().path();
-    if is_public_path(path) {
+    let public = is_public_path(path);
+    let headers = req.headers();
+    // Logout consumes both credentials. Other routes prefer explicit Authorization.
+    if matches!(
+        *req.method(),
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    ) && (path == "/api/v5/logout" || (!public && !headers.contains_key(header::AUTHORIZATION)))
+        && cookie::token(headers).is_some()
+        && !cookie::same_origin(headers)
+    {
+        return crate::api::api_error(
+            StatusCode::FORBIDDEN,
+            "FORBIDDEN",
+            "Cross-origin session request denied",
+        )
+        .into_response();
+    }
+    if public {
         return next.run(req).await;
     }
 
-    let auth_header = req
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-
-    if !state.auth.is_enforced() {
-        // Non-breaking default: unauthenticated callers pass, but if a caller explicitly presents
-        // a valid credential, enforce its fine-grained RBAC scope.
-        if let Some(hdr) = auth_header {
-            if let Some(principal) = state.auth.authenticate_header(&hdr) {
-                if !state.rbac.allows_request(
-                    &principal.rbac_role,
-                    &principal.permissions,
-                    req.method(),
-                    path,
-                ) {
-                    return forbidden_response(&principal.rbac_role, req.method(), path);
-                }
-            }
+    let Some(principal) = state.auth.authenticate_request(headers) else {
+        if state.auth.is_enforced() {
+            return unauthorized_response();
         }
         return next.run(req).await;
-    }
-
-    let Some(principal) = auth_header
-        .as_deref()
-        .and_then(|h| state.auth.authenticate_header(h))
-    else {
-        return unauthorized_response();
     };
 
     if !state.rbac.allows_request(

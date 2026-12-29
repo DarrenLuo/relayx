@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useState } from 'react';
-import { api, usePoll } from '../lib/api';
+import { useEffect, useState } from 'react';
+import { usePagedList } from '../lib/usePagedList';
 import { useI18n } from '../lib/i18n';
-import type { Paginated, RouteInfo, SubscriptionInfo } from '../types/api';
+import type { RouteInfo, SubscriptionInfo } from '../types/api';
 import { CopyButton } from '../components/CopyButton';
 import { EmptyState } from '../components/EmptyState';
+import { PaginationBar } from '../components/PaginationBar';
 import { Panel, SectionHead } from '../components/UiPrimitives';
 
 interface RoutesViewProps {
@@ -15,31 +16,22 @@ export function RoutesView({ pollMs, refreshSeq }: RoutesViewProps) {
   const { t } = useI18n();
   const [topicFilter, setTopicFilter] = useState('');
   const [debouncedFilter, setDebouncedFilter] = useState('');
-  const [subs, setSubs] = useState<SubscriptionInfo[]>([]);
-  const [routes, setRoutes] = useState<RouteInfo[]>([]);
-
-  useEffect(() => {
-    const id = window.setTimeout(() => setDebouncedFilter(topicFilter), 180);
-    return () => window.clearTimeout(id);
-  }, [topicFilter]);
-
-  const load = useCallback(
-    async (signal?: AbortSignal) => {
-      const tf = debouncedFilter.trim();
-      const [subRes, routeRes] = await Promise.all([
-        api<Paginated<SubscriptionInfo>>(
-          `/api/v5/subscriptions${tf ? `?topic=${encodeURIComponent(tf)}` : ''}`,
-          { signal },
-        ),
-        api<Paginated<RouteInfo>>('/api/v5/routes', { signal }),
-      ]);
-      setSubs(subRes.data || []);
-      setRoutes(routeRes.data || []);
-    },
-    [debouncedFilter],
+  const { data: subs, meta: subMeta, setPage: setSubPage, reload: reloadSubs } = usePagedList<SubscriptionInfo>(
+    '/api/v5/subscriptions', pollMs, refreshSeq,
+    debouncedFilter ? `&topic=${encodeURIComponent(debouncedFilter)}` : '',
+  );
+  const { data: routes, meta: routeMeta, setPage: setRoutePage, reload: reloadRoutes } = usePagedList<RouteInfo>(
+    '/api/v5/routes', pollMs, refreshSeq,
   );
 
-  const reload = usePoll(load, pollMs, true, `${refreshSeq}:${debouncedFilter}`);
+  useEffect(() => {
+    if (debouncedFilter === topicFilter.trim()) return;
+    const id = window.setTimeout(() => {
+      setDebouncedFilter(topicFilter.trim());
+      setSubPage(1);
+    }, 180);
+    return () => window.clearTimeout(id);
+  }, [topicFilter, debouncedFilter, setSubPage]);
 
   return (
     <div>
@@ -56,7 +48,7 @@ export function RoutesView({ pollMs, refreshSeq }: RoutesViewProps) {
               aria-label={t.routes.filterPlaceholder}
               className="w-full sm:w-[200px] font-mono"
             />
-            <button type="button" className="btn" onClick={reload}>
+            <button type="button" className="btn" onClick={() => { reloadSubs(); reloadRoutes(); }}>
               {t.common.reload}
             </button>
           </>
@@ -95,6 +87,7 @@ export function RoutesView({ pollMs, refreshSeq }: RoutesViewProps) {
           ) : (
             <EmptyState title={t.clients.noSubs} />
           )}
+          {subMeta && <PaginationBar {...subMeta} label={t.routes.subsTitle} onPageChange={setSubPage} />}
         </Panel>
 
         <Panel title={t.routes.routesTitle} subtitle={t.routes.routesSub}>
@@ -124,6 +117,7 @@ export function RoutesView({ pollMs, refreshSeq }: RoutesViewProps) {
           ) : (
             <EmptyState title={t.routes.noRoutes} />
           )}
+          {routeMeta && <PaginationBar {...routeMeta} label={t.routes.routesTitle} onPageChange={setRoutePage} />}
         </Panel>
       </div>
     </div>

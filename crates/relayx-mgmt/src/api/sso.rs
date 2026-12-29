@@ -1,7 +1,7 @@
 //! Enterprise OIDC, SAML 2.0, and Direct LDAP SSO configuration & login REST API handlers
 //! (`/api/v5/sso/*`).
 
-use crate::api::api_error;
+use crate::api::{api_error, session_response};
 use crate::sso::{
     LdapLoginReq, LdapSsoConfig, LdapSsoError, OidcCallbackReq, OidcError, OidcIdentity,
     OidcSsoConfig, SamlAcsReq, SamlError, SamlSsoConfig, SsoExchangeStore,
@@ -62,10 +62,11 @@ pub(crate) struct ExchangeRequest {
 /// Redeem a browser handoff once, without requiring a prior dashboard session.
 pub(crate) async fn exchange(
     Extension(store): Extension<Arc<SsoExchangeStore>>,
+    headers: HeaderMap,
     Json(request): Json<ExchangeRequest>,
 ) -> Response {
     match store.consume(&request.code) {
-        Some(session) => ([(header::CACHE_CONTROL, "no-store")], Json(session)).into_response(),
+        Some(session) => session_response(&headers, &session.token, &session),
         None => api_error(
             StatusCode::UNAUTHORIZED,
             "INVALID_SSO_CODE",
@@ -505,8 +506,9 @@ pub async fn update_ldap_sso_config(
 /// and mint an RBAC-scoped Dashboard HS256 JWT.
 pub async fn ldap_sso_login(
     State(state): State<Arc<MgmtState>>,
+    headers: HeaderMap,
     Json(req): Json<LdapLoginReq>,
-) -> impl IntoResponse {
+) -> Response {
     let identity = match state
         .ldap_sso
         .authenticate(&req.username, &req.password)
@@ -518,7 +520,8 @@ pub async fn ldap_sso_login(
                 StatusCode::BAD_REQUEST,
                 "LDAP_SSO_DISABLED",
                 "LDAP SSO is not enabled",
-            );
+            )
+            .into_response();
         }
         Err(LdapSsoError::InvalidCredentials) => {
             state.record_audit("sso.ldap.login", &req.username, "denied", json!({}));
@@ -526,14 +529,16 @@ pub async fn ldap_sso_login(
                 StatusCode::UNAUTHORIZED,
                 "INVALID_CREDENTIALS",
                 "Invalid LDAP username or password",
-            );
+            )
+            .into_response();
         }
         Err(LdapSsoError::Timeout) => {
             return api_error(
                 StatusCode::GATEWAY_TIMEOUT,
                 "LDAP_TIMEOUT",
                 "LDAP authentication server timed out",
-            );
+            )
+            .into_response();
         }
         Err(err) => {
             state.record_audit(
@@ -542,7 +547,8 @@ pub async fn ldap_sso_login(
                 "error",
                 json!({ "error": err.to_string() }),
             );
-            return api_error(StatusCode::BAD_GATEWAY, "LDAP_ERROR", err.to_string());
+            return api_error(StatusCode::BAD_GATEWAY, "LDAP_ERROR", err.to_string())
+                .into_response();
         }
     };
 
@@ -550,11 +556,7 @@ pub async fn ldap_sso_login(
         .auth
         .mint_sso_token(&identity.username, identity.role.clone())
     else {
-        return api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "TOKEN_SIGN_FAILED",
-            "Failed to mint dashboard session JWT",
-        );
+        return token_failure(false);
     };
 
     let role_name = identity.role.as_str();
@@ -564,9 +566,10 @@ pub async fn ldap_sso_login(
         "ok",
         json!({ "dn": identity.dn, "role": role_name }),
     );
-    (
-        StatusCode::OK,
-        Json(json!({
+    session_response(
+        &headers,
+        &token,
+        json!({
             "token": token,
             "username": identity.username,
             "dn": identity.dn,
@@ -574,6 +577,6 @@ pub async fn ldap_sso_login(
             "role": role_name,
             "provider": "ldap",
             "version": env!("CARGO_PKG_VERSION"),
-        })),
+        }),
     )
 }

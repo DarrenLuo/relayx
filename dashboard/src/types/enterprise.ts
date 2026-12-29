@@ -205,6 +205,7 @@ export interface TraceInfo {
   type: string;
   filter: string;
   status: string;
+  expires_at_ms: number | null;
   event_count?: number;
 }
 

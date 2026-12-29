@@ -3,9 +3,16 @@ export * from './phase7';
 export * from './phase8';
 export * from './phase9';
 
+export interface PaginationMeta {
+  page: number;
+  limit: number;
+  count: number;
+  hasnext: boolean;
+}
+
 export interface Paginated<T> {
   data: T[];
-  meta?: { page: number; limit: number; count: number; hasnext: boolean };
+  meta?: PaginationMeta;
 }
 
 export interface NodeStatus {

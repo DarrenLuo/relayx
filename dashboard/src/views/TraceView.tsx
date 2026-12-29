@@ -1,6 +1,6 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { api, usePoll } from '../lib/api';
-import { encPath, fmtJson, fmtNum } from '../lib/format';
+import { encPath, fmtDuration, fmtJson, fmtNum } from '../lib/format';
 import { useI18n } from '../lib/i18n';
 import type { Paginated, TraceInfo } from '../types/api';
 import { useConfirm } from '../components/ConfirmDialog';
@@ -24,6 +24,7 @@ interface SelectedTraceLog {
 export function TraceView({ pollMs, refreshSeq }: TraceViewProps) {
   const { t } = useI18n();
   const [traces, setTraces] = useState<TraceInfo[]>([]);
+  const [now, setNow] = useState(Date.now);
   const [name, setName] = useState('');
   const [filterType, setFilterType] = useState('clientid');
   const [filterVal, setFilterVal] = useState('');
@@ -35,10 +36,18 @@ export function TraceView({ pollMs, refreshSeq }: TraceViewProps) {
 
   const load = useCallback(async (signal?: AbortSignal) => {
     const res = await api<Paginated<TraceInfo>>('/api/v5/trace', { signal });
-    setTraces(res.data || []);
+    setTraces(res.data);
+    setNow(Date.now());
   }, []);
 
   const reload = usePoll(load, pollMs, true, refreshSeq);
+
+  const hasCountdown = traces.some((tr) => tr.status === 'running' && tr.expires_at_ms != null && tr.expires_at_ms > now);
+  useEffect(() => {
+    if (!hasCountdown) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [hasCountdown]);
 
   const statusLabel = (s: string) =>
     s === 'running' ? t.common.running : s === 'stopped' ? t.common.stopped : s;
@@ -155,35 +164,52 @@ export function TraceView({ pollMs, refreshSeq }: TraceViewProps) {
                   <th scope="col">{t.common.type}</th>
                   <th scope="col">{t.trace.colFilter}</th>
                   <th scope="col">{t.common.status}</th>
+                  <th scope="col">{t.trace.expires}</th>
                   <th scope="col">{t.trace.colEvents}</th>
                   <th scope="col">{t.common.actions}</th>
                 </tr>
               </thead>
               <tbody>
-                {traces.map((tr) => (
-                  <tr key={tr.name}>
-                    <td className="font-mono font-semibold">{tr.name}</td>
-                    <td>{tr.type}</td>
-                    <td className="font-mono">{tr.filter}</td>
-                    <td>
-                      <StatusTag label={statusLabel(tr.status)} tone={tr.status === 'running' ? 'ok' : 'warn'} />
-                    </td>
-                    <td className="tabular-nums">{fmtNum(tr.event_count)}</td>
-                    <td>
-                      <div className="inline-flex gap-1.5">
-                        <button type="button" className="btn" onClick={() => viewLog(tr.name)}>
-                          {t.trace.logBtn}
-                        </button>
-                        <button type="button" className="btn btn-subtle" onClick={() => stopTrace(tr.name)}>
-                          {t.common.stop}
-                        </button>
-                        <button type="button" className="btn btn-danger" onClick={() => deleteTrace(tr.name)}>
-                          {t.common.delete}
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
+                {traces.map((tr) => {
+                  const expires = tr.expires_at_ms;
+                  const status = expires != null && expires <= now ? 'stopped' : tr.status;
+                  return (
+                    <tr key={tr.name}>
+                      <td className="font-mono font-semibold">{tr.name}</td>
+                      <td>{tr.type}</td>
+                      <td className="font-mono">{tr.filter}</td>
+                      <td>
+                        <StatusTag label={statusLabel(status)} tone={status === 'running' ? 'ok' : 'warn'} />
+                      </td>
+                      <td className="tabular-nums">
+                        {expires == null ? '—' : (
+                          <>
+                            {new Date(expires).toLocaleString()}
+                            {status === 'running' && (
+                              <div className="t-sm text-ink-2">
+                                {t.trace.remaining.replace('{time}', fmtDuration(Math.ceil((expires - now) / 1000)))}
+                              </div>
+                            )}
+                          </>
+                        )}
+                      </td>
+                      <td className="tabular-nums">{fmtNum(tr.event_count)}</td>
+                      <td>
+                        <div className="inline-flex gap-1.5">
+                          <button type="button" className="btn" onClick={() => viewLog(tr.name)}>
+                            {t.trace.logBtn}
+                          </button>
+                          <button type="button" className="btn btn-subtle" disabled={status === 'stopped'} onClick={() => stopTrace(tr.name)}>
+                            {t.common.stop}
+                          </button>
+                          <button type="button" className="btn btn-danger" onClick={() => deleteTrace(tr.name)}>
+                            {t.common.delete}
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

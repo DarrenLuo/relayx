@@ -10,6 +10,7 @@
 //! - Supports `PUT /api/v5/users/{username}/change_pwd`.
 
 mod api_keys;
+pub(crate) mod cookie;
 mod middleware;
 mod users;
 
@@ -100,6 +101,8 @@ pub struct AuthPrincipal {
     pub rbac_role: RbacRole,
     /// Optional inline RBAC rules attached to a custom-scoped API key.
     pub permissions: Vec<RbacRule>,
+    /// Public identifier binding this session to the original API key.
+    pub(crate) api_key_id: Option<String>,
 }
 
 /// Startup configuration for Dashboard JWT and API Key authentication.

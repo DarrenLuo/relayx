@@ -5,7 +5,6 @@ import { zh } from '../locales/zh';
 export type Lang = 'en' | 'zh';
 
 const LANG_KEY = 'relayx_lang';
-const LEGACY_LANG_KEY = 'rust_emqx_lang';
 
 const DICTS: Record<Lang, LocaleDict> = { en, zh };
 
@@ -25,7 +24,7 @@ const I18nContext = createContext<I18nContextValue>({
 
 function readInitialLang(): Lang {
   try {
-    const saved = localStorage.getItem(LANG_KEY) || localStorage.getItem(LEGACY_LANG_KEY);
+    const saved = localStorage.getItem(LANG_KEY);
     if (saved === 'zh' || saved === 'en') return saved;
   } catch {
     // Ignore storage read failures

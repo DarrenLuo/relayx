@@ -56,6 +56,7 @@ pub async fn list_traces(
                 "filter_value": t.filter_value,
                 "status": t.status,
                 "created_at_ms": t.created_at_ms,
+                "expires_at_ms": t.expires_at_ms,
                 "event_count": t.log_count,
                 "log_count": t.log_count,
             })
@@ -91,11 +92,12 @@ pub async fn create_trace(
         }
     };
 
-    match state
-        .broker
-        .trace
-        .start(req.name.clone(), ft, filter.clone())
-    {
+    match state.broker.trace.start_with_duration(
+        req.name.clone(),
+        ft,
+        filter.clone(),
+        req.duration_secs,
+    ) {
         Ok(info) => {
             state.record_audit(
                 "trace.start",
@@ -111,6 +113,7 @@ pub async fn create_trace(
                     "filter": info.filter_value,
                     "status": info.status,
                     "created_at_ms": info.created_at_ms,
+                    "expires_at_ms": info.expires_at_ms,
                     "event_count": info.log_count,
                 })),
             )

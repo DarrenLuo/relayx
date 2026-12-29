@@ -25,6 +25,12 @@ pub(super) struct ApiKeyRecord {
     pub(super) created_at: u64,
 }
 
+impl ApiKeyRecord {
+    pub(super) fn is_active(&self) -> bool {
+        self.enable && self.expired_at.is_none_or(|exp| now_ms() < exp)
+    }
+}
+
 /// Redacted API Key metadata returned by list/get/update endpoints (never exposes secret).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiKeyView {
@@ -242,13 +248,8 @@ impl MgmtAuthManager {
     pub fn verify_api_key(&self, app_id: &str, secret_key: &str) -> Option<AuthPrincipal> {
         let name = self.api_keys_by_key.get(app_id)?.value().clone();
         let rec = self.api_keys_by_name.get(&name)?;
-        if !rec.enable {
+        if !rec.is_active() {
             return None;
-        }
-        if let Some(exp) = rec.expired_at {
-            if now_ms() >= exp {
-                return None;
-            }
         }
         let expected = sha256_salted(secret_key, &rec.salt);
         if bool::from(expected.as_bytes().ct_eq(rec.secret_hash.as_bytes())) {
@@ -257,6 +258,7 @@ impl MgmtAuthManager {
                 role: rec.role,
                 rbac_role: rec.rbac_role.clone(),
                 permissions: rec.permissions.clone(),
+                api_key_id: Some(rec.app_id.clone()),
             })
         } else {
             None
@@ -299,5 +301,42 @@ fn rec_to_view(r: &ApiKeyRecord) -> ApiKeyView {
         expired_at: r.expired_at,
         desc: r.desc.clone(),
         created_at: r.created_at,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::MgmtAuthConfig;
+
+    #[test]
+    fn key_sessions_cannot_outlive_key_access() {
+        let auth = MgmtAuthManager::new(MgmtAuthConfig::default());
+        let create = || {
+            auth.create_api_key(
+                "ops".into(),
+                ApiKeyRole::Operator,
+                true,
+                None,
+                String::new(),
+            )
+            .unwrap()
+        };
+        let key = create();
+        let principal = auth.verify_api_key(&key.app_id, &key.secret_key).unwrap();
+        let first = auth.mint_api_key_session(&principal).unwrap();
+        let second = auth.mint_api_key_session(&principal).unwrap();
+        auth.logout(&first);
+        assert!(auth.verify_jwt(&first).is_none());
+        assert!(auth.verify_jwt(&second).is_some());
+        auth.update_api_key("ops", Some(false), None, None, None)
+            .unwrap();
+        assert!(auth.verify_jwt(&second).is_none());
+        auth.update_api_key("ops", Some(true), Some(ApiKeyRole::ReadOnly), None, None)
+            .unwrap();
+        assert!(auth.verify_jwt(&second).is_none());
+        assert!(auth.delete_api_key("ops"));
+        create();
+        assert!(auth.verify_jwt(&second).is_none());
     }
 }
