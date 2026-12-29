@@ -5,7 +5,7 @@
 pub use super::rocketmq::{
     RocketMqMessage, RocketMqProtocol, RocketMqResource, RocketMqSendEntry, RocketMqSendRequest,
     RocketMqSendResponse, RocketMqSink, RocketMqSinkConfig, RocketMqStatus, RocketMqSystemProps,
-    ROCKETMQ_GRPC_SEND_PATH, ROCKETMQ_STATUS_OK,
+    ROCKETMQ_GRPC_SEND_PATH, ROCKETMQ_STATUS_MULTIPLE_RESULTS, ROCKETMQ_STATUS_OK,
 };
 
 use super::build_http_client;

@@ -23,7 +23,8 @@ pub use gcp_azure::{
 pub use mq_enterprise::{
     PulsarMode, PulsarSink, PulsarSinkConfig, RocketMqMessage, RocketMqProtocol, RocketMqResource,
     RocketMqSendEntry, RocketMqSendRequest, RocketMqSendResponse, RocketMqSink, RocketMqSinkConfig,
-    RocketMqStatus, RocketMqSystemProps, ROCKETMQ_GRPC_SEND_PATH, ROCKETMQ_STATUS_OK,
+    RocketMqStatus, RocketMqSystemProps, ROCKETMQ_GRPC_SEND_PATH, ROCKETMQ_STATUS_MULTIPLE_RESULTS,
+    ROCKETMQ_STATUS_OK,
 };
 pub use olap::{
     DorisSink, DorisSinkConfig, GreptimeDbSink, GreptimeDbSinkConfig, GreptimeMode, IoTdbSink,

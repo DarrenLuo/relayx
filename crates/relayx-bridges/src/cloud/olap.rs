@@ -7,7 +7,9 @@ pub use super::iotdb::{IoTdbSink, IoTdbSinkConfig};
 
 use super::{build_http_client, validate_http_endpoint};
 use crate::template::render_message_template;
-use crate::tsdb::{escape_influx_measurement, escape_influx_string, escape_influx_tag};
+use crate::tsdb::{
+    escape_influx_measurement, escape_influx_string, escape_influx_tag, scale_timestamp_ms,
+};
 use crate::types::{
     now_ms, read_http_error_body, BridgeError, BridgeHealth, BridgeMessage, Connector, Sink,
 };
@@ -322,6 +324,12 @@ impl GreptimeDbSink {
                 "GreptimeDB database cannot be empty".into(),
             ));
         }
+        if !matches!(config.precision.trim(), "s" | "ms" | "us" | "ns") {
+            return Err(BridgeError::Config(format!(
+                "invalid GreptimeDB precision '{}': expected s, ms, us, or ns",
+                config.precision
+            )));
+        }
         if config.mode == GreptimeMode::Sql
             && config
                 .sql_template
@@ -389,7 +397,8 @@ impl GreptimeDbSink {
         line.push(' ');
         line.push_str(&fields.join(","));
         line.push(' ');
-        line.push_str(&msg.timestamp_ms.to_string());
+        let ts = scale_timestamp_ms(msg.timestamp_ms, self.config.precision.trim());
+        line.push_str(&ts.to_string());
         line
     }
 }
@@ -484,5 +493,47 @@ impl Sink for GreptimeDbSink {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn greptime(precision: &str) -> Result<GreptimeDbSink, BridgeError> {
+        let config = serde_json::from_value(json!({
+            "endpoint": "http://localhost:4000",
+            "precision": precision,
+        }))
+        .unwrap();
+        GreptimeDbSink::new("test", config)
+    }
+
+    #[test]
+    fn greptime_scales_line_timestamp_to_configured_precision() {
+        let mut msg = BridgeMessage::new("sensor", b"42".to_vec());
+        msg.timestamp_ms = 12_345;
+        for (precision, expected) in [
+            ("s", 12_u64),
+            ("ms", 12_345),
+            (" us ", 12_345_000),
+            ("ns", 12_345_000_000),
+        ] {
+            let line = greptime(precision).unwrap().encode_line(&msg);
+            assert!(
+                line.ends_with(&format!(" {expected}")),
+                "{precision}: {line}"
+            );
+        }
+        msg.timestamp_ms = u64::MAX;
+        assert!(greptime("ns")
+            .unwrap()
+            .encode_line(&msg)
+            .ends_with(&u64::MAX.to_string()));
+    }
+
+    #[test]
+    fn greptime_rejects_invalid_precision() {
+        assert!(matches!(greptime("minutes"), Err(BridgeError::Config(_))));
     }
 }

@@ -1,6 +1,6 @@
 //! InfluxDB v1 & v2 Line Protocol HTTP Sink.
 
-use super::default_timeout_ms;
+use super::{default_timeout_ms, scale_timestamp_ms};
 use crate::template::render_message_template;
 use crate::types::{
     read_http_error_body, BridgeError, BridgeHealth, BridgeMessage, Connector, Sink,
@@ -119,12 +119,7 @@ impl InfluxDbSink {
         line.push(' ');
         line.push_str(&field_parts.join(","));
 
-        let ts = match self.config.precision.as_str() {
-            "s" => msg.timestamp_ms / 1000,
-            "us" => msg.timestamp_ms.saturating_mul(1_000),
-            "ns" => msg.timestamp_ms.saturating_mul(1_000_000),
-            _ => msg.timestamp_ms,
-        };
+        let ts = scale_timestamp_ms(msg.timestamp_ms, &self.config.precision);
         line.push(' ');
         line.push_str(&ts.to_string());
         Ok(line)

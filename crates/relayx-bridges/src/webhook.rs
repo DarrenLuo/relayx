@@ -3,14 +3,16 @@
 //! Supports templated URLs, headers, single or batched JSON array delivery, configurable HTTP method,
 //! and status-code validation.
 
+use crate::connector::{OAuth2Config, OAuth2TokenProvider};
 use crate::template::render_message_template;
 use crate::types::{
     read_http_error_body, BridgeError, BridgeHealth, BridgeMessage, Connector, Sink,
 };
 use async_trait::async_trait;
-use reqwest::Method;
+use reqwest::{Method, RequestBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Configuration for [`WebhookSink`].
@@ -24,6 +26,9 @@ pub struct WebhookSinkConfig {
     /// Additional HTTP request `(name, value_template)` headers.
     #[serde(default)]
     pub headers: Vec<(String, String)>,
+    /// OAuth 2.0 client credentials used unless an Authorization header is supplied.
+    #[serde(default)]
+    pub oauth2: Option<OAuth2Config>,
     /// Optional body template per message (supports `${topic}`, `${clientid}`, `${payload.foo}`, etc.).
     #[serde(default)]
     pub body_template: Option<String>,
@@ -51,6 +56,7 @@ pub struct WebhookSink {
     config: WebhookSinkConfig,
     client: reqwest::Client,
     method: Method,
+    oauth2: Option<Arc<OAuth2TokenProvider>>,
 }
 
 impl WebhookSink {
@@ -66,12 +72,50 @@ impl WebhookSink {
             .build()
             .map_err(|e| BridgeError::Config(format!("failed to build HTTP client: {}", e)))?;
 
+        let oauth2 = config
+            .oauth2
+            .clone()
+            .map(OAuth2TokenProvider::new)
+            .transpose()?
+            .map(Arc::new);
         Ok(Self {
             name: name.into(),
             config,
             client,
             method,
+            oauth2,
         })
+    }
+
+    async fn authorize(&self, req: RequestBuilder) -> Result<RequestBuilder, BridgeError> {
+        if let Some(provider) = &self.oauth2 {
+            if !self
+                .config
+                .headers
+                .iter()
+                .any(|(key, _)| key.eq_ignore_ascii_case("Authorization"))
+            {
+                return Ok(req.header("Authorization", provider.get_authorization_header().await?));
+            }
+        }
+        Ok(req)
+    }
+
+    async fn deliver(&self, req: RequestBuilder) -> Result<(), BridgeError> {
+        let resp = self
+            .authorize(req)
+            .await?
+            .send()
+            .await
+            .map_err(|e| BridgeError::Connection(e.to_string()))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(BridgeError::Http {
+                status: status.as_u16(),
+                body: read_http_error_body(resp).await,
+            });
+        }
+        Ok(())
     }
 
     /// Render a single [`BridgeMessage`] into `(body_string, content_type)`.
@@ -135,7 +179,24 @@ impl Connector for WebhookSink {
         if self.config.url.contains("${") {
             return BridgeHealth::Connected;
         }
-        match self.client.head(&self.config.url).send().await {
+        let mut req = self.client.head(&self.config.url);
+        for (key, value) in &self.config.headers {
+            if !value.contains("${") {
+                req = req.header(key, value);
+            }
+        }
+        let req = match self.authorize(req).await {
+            Ok(req) => req,
+            Err(e) => {
+                return BridgeHealth::Disconnected {
+                    reason: e.to_string(),
+                }
+            }
+        };
+        match req.send().await {
+            Ok(resp) if matches!(resp.status().as_u16(), 401 | 403) => BridgeHealth::Disconnected {
+                reason: format!("webhook probe returned HTTP {}", resp.status()),
+            },
             Ok(_) => BridgeHealth::Connected,
             Err(e) => BridgeHealth::Disconnected {
                 reason: e.to_string(),
@@ -164,19 +225,7 @@ impl Sink for WebhookSink {
             for (k, v) in &self.config.headers {
                 req = req.header(k.as_str(), v.as_str());
             }
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| BridgeError::Connection(e.to_string()))?;
-            let status = resp.status();
-            if !status.is_success() {
-                let text = read_http_error_body(resp).await;
-                return Err(BridgeError::Http {
-                    status: status.as_u16(),
-                    body: text,
-                });
-            }
-            return Ok(());
+            return self.deliver(req).await;
         }
 
         for msg in batch {
@@ -194,18 +243,7 @@ impl Sink for WebhookSink {
             if !has_ct {
                 req = req.header("content-type", default_ct);
             }
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| BridgeError::Connection(e.to_string()))?;
-            let status = resp.status();
-            if !status.is_success() {
-                let text = read_http_error_body(resp).await;
-                return Err(BridgeError::Http {
-                    status: status.as_u16(),
-                    body: text,
-                });
-            }
+            self.deliver(req).await?;
         }
         Ok(())
     }

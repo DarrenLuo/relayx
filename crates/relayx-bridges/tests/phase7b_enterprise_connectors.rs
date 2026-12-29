@@ -15,7 +15,8 @@ use relayx_bridges::{
     IoTdbSinkConfig, KinesisSink, KinesisSinkConfig, MongoSink, MongoSinkConfig, OAuth2Config,
     PulsarMode, PulsarSink, PulsarSinkConfig, ResourceRegistry, RocketMqProtocol,
     RocketMqSendEntry, RocketMqSendRequest, RocketMqSendResponse, RocketMqSink, RocketMqSinkConfig,
-    RocketMqStatus, Sink, ROCKETMQ_GRPC_SEND_PATH, ROCKETMQ_STATUS_OK,
+    RocketMqStatus, Sink, ROCKETMQ_GRPC_SEND_PATH, ROCKETMQ_STATUS_MULTIPLE_RESULTS,
+    ROCKETMQ_STATUS_OK,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -551,8 +552,8 @@ async fn test_aws_dynamodb_sigv4_and_probe_loopback() {
     assert!(reg.probe_connector("aws_ddb").await.unwrap().ok);
 }
 
-#[tokio::test]
-async fn test_gcp_pubsub_oauth2_and_azure_event_hubs_sas_loopback() {
+#[test]
+fn azure_sas_token_encodes_resource_and_expiry() {
     let sas = azure_sas_token(
         "https://ns.servicebus.windows.net/hub1",
         "RootManageSharedAccessKey",
@@ -563,7 +564,10 @@ async fn test_gcp_pubsub_oauth2_and_azure_event_hubs_sas_loopback() {
         "SharedAccessSignature sr=https%3A%2F%2Fns.servicebus.windows.net%2Fhub1&sig="
     ));
     assert!(sas.contains("&se=1900000000&skn=RootManageSharedAccessKey"));
+}
 
+#[tokio::test]
+async fn test_gcp_pubsub_oauth2_and_azure_event_hubs_sas_loopback() {
     let (addr, log) = spawn_http_mock(|req| match (req.method.as_str(), req.path.as_str()) {
         ("POST", "/oauth/token") => (
             "200 OK",
@@ -639,7 +643,10 @@ async fn test_gcp_pubsub_oauth2_and_azure_event_hubs_sas_loopback() {
     )
     .unwrap();
     azure
-        .send_batch(&[sample_msg("devices/d2", "d2", b"hello-azure")])
+        .send_batch(&[
+            sample_msg("devices/d2", "d2", b"hello-azure"),
+            sample_msg("devices/d2", "d2", &[0x00, 0xff, 0xfe, 0x80]),
+        ])
         .await
         .unwrap();
     assert_eq!(azure.health_check().await, BridgeHealth::Connected);
@@ -654,7 +661,91 @@ async fn test_gcp_pubsub_oauth2_and_azure_event_hubs_sas_loopback() {
     let az_req = reqs.iter().find(|r| r.path == "/hub1/messages").unwrap();
     let az_json: Value = serde_json::from_str(&az_req.body).unwrap();
     assert_eq!(az_json[0]["Body"], "hello-azure");
+    assert!(az_json[0].get("IsBodyBase64").is_none());
+    assert_eq!(az_json[1]["IsBodyBase64"], true);
+    assert_eq!(az_json[1]["Body"], BASE64.encode([0x00, 0xff, 0xfe, 0x80]));
     assert_eq!(az_json[0]["BrokerProperties"]["PartitionKey"], "d2");
+}
+
+fn pubsub_sink(addr: SocketAddr) -> GcpPubSubSink {
+    let config = serde_json::from_value(json!({
+        "endpoint": format!("http://{addr}"),
+        "project_id": "demo",
+        "topic": "events",
+        "ordering_key_template": "${clientid}"
+    }))
+    .unwrap();
+    GcpPubSubSink::new("pubsub", config).unwrap()
+}
+
+async fn pubsub_fails_second_request() -> (GcpPubSubSink, Arc<Mutex<Vec<CapturedReq>>>) {
+    let attempts = std::sync::atomic::AtomicUsize::new(0);
+    let (addr, log) = spawn_http_mock(move |_| {
+        if attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+            ("503 Service Unavailable", "retry".into())
+        } else {
+            ("200 OK", "{}".into())
+        }
+    })
+    .await;
+    (pubsub_sink(addr), log)
+}
+
+#[tokio::test]
+async fn pubsub_partitions_keys_in_order_and_retries_only_unpublished_groups() {
+    let (sink, log) = pubsub_fails_second_request().await;
+    let batch = ["a", "b", "", "b", "a", "  "]
+        .into_iter()
+        .enumerate()
+        .map(|(i, key)| sample_msg(&i.to_string(), key, b"data"))
+        .collect::<Vec<_>>();
+    assert!(matches!(
+        sink.send_batch(&batch).await,
+        Err(BridgeError::Http { status: 503, .. })
+    ));
+    sink.send_batch(&batch).await.unwrap();
+    let requests = log.lock();
+    assert_eq!(requests.len(), 4);
+    for (req, (key, topics)) in requests.iter().zip([
+        (Some("a"), ["0", "4"]),
+        (Some("b"), ["1", "3"]),
+        (Some("b"), ["1", "3"]),
+        (None, ["2", "5"]),
+    ]) {
+        assert_eq!(req.path, "/v1/projects/demo/topics/events:publish");
+        let body: Value = serde_json::from_str(&req.body).unwrap();
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        for (msg, topic) in messages.iter().zip(topics) {
+            assert_eq!(msg.get("orderingKey"), key.map(Value::from).as_ref());
+            assert_eq!(msg["attributes"]["mqtt_topic"], topic);
+        }
+    }
+}
+
+#[tokio::test]
+async fn pubsub_limits_count_and_encoded_request_bytes() {
+    let (sink, log) = pubsub_fails_second_request().await;
+    let batch = vec![sample_msg("t", "a", b"x"); 1001];
+    assert!(matches!(
+        sink.send_batch(&batch).await,
+        Err(BridgeError::Http { status: 503, .. })
+    ));
+    sink.send_batch(&batch).await.unwrap();
+    let large = BridgeMessage::new("t", vec![0u8; 4 * 1024 * 1024]);
+    sink.send_batch(&[large.clone(), large]).await.unwrap();
+    let oversized = BridgeMessage::new("t", vec![0u8; 8 * 1024 * 1024]);
+    assert!(matches!(
+        sink.send_batch(&[oversized]).await,
+        Err(BridgeError::Serialization(_))
+    ));
+    let requests = log.lock();
+    assert_eq!(requests.len(), 5);
+    for (req, count) in requests.iter().zip([1000, 1, 1, 1, 1]) {
+        assert!(req.body.len() <= 10 * 1024 * 1024);
+        let body: Value = serde_json::from_str(&req.body).unwrap();
+        assert_eq!(body["messages"].as_array().unwrap().len(), count);
+    }
 }
 
 struct UnaryFn<F>(F);
@@ -709,11 +800,17 @@ impl Service<tonic_http::Request<BoxBody>> for MockRocketMqGrpc {
                                 .and_then(|v| v.to_str().ok())
                                 .map(str::to_string);
                             let inner = r.into_inner();
+                            let partial = inner.messages.len() == 2;
                             let entries = (0..inner.messages.len())
                                 .map(|i| RocketMqSendEntry {
                                     status: Some(RocketMqStatus {
-                                        code: ROCKETMQ_STATUS_OK,
-                                        message: "OK".into(),
+                                        code: if partial && i == 0 {
+                                            50_000
+                                        } else {
+                                            ROCKETMQ_STATUS_OK
+                                        },
+                                        message: if partial && i == 0 { "busy" } else { "OK" }
+                                            .into(),
                                     }),
                                     message_id: format!("rmq-{i}"),
                                     transaction_id: String::new(),
@@ -723,8 +820,12 @@ impl Service<tonic_http::Request<BoxBody>> for MockRocketMqGrpc {
                             rec.lock().push((cid, inner));
                             Ok(Response::new(RocketMqSendResponse {
                                 status: Some(RocketMqStatus {
-                                    code: ROCKETMQ_STATUS_OK,
-                                    message: "OK".into(),
+                                    code: if partial {
+                                        ROCKETMQ_STATUS_MULTIPLE_RESULTS
+                                    } else {
+                                        ROCKETMQ_STATUS_OK
+                                    },
+                                    message: if partial { "MULTIPLE_RESULTS" } else { "OK" }.into(),
                                 }),
                                 entries,
                             }))
@@ -836,8 +937,7 @@ async fn test_pulsar_websocket_and_http_loopback() {
     assert_eq!(pulsar_http.health_check().await, BridgeHealth::Connected);
 }
 
-#[tokio::test]
-async fn test_rocketmq_grpc_and_http_fallback_loopback() {
+async fn rocketmq_grpc_fixture() -> (RocketMqSink, ReceivedRocketMq) {
     let grpc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let grpc_addr = grpc_listener.local_addr().unwrap();
     let grpc_received = Arc::new(Mutex::new(Vec::new()));
@@ -868,6 +968,30 @@ async fn test_rocketmq_grpc_and_http_fallback_loopback() {
         },
     )
     .unwrap();
+    (rmq_grpc, grpc_received)
+}
+
+#[tokio::test]
+async fn rocketmq_multiple_results_retries_only_failed_entries() {
+    let (sink, received) = rocketmq_grpc_fixture().await;
+    let mut batch = [
+        sample_msg("t", "a", b"retry"),
+        sample_msg("t", "a", b"accepted"),
+    ];
+    batch[1].id = batch[0].id.clone();
+    let err = sink.send_batch(&batch).await.unwrap_err();
+    assert!(matches!(err, BridgeError::Protocol(ref reason) if reason.contains("busy")));
+    sink.send_batch(&batch).await.unwrap();
+    let requests = received.lock();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].1.messages.len(), 2);
+    assert_eq!(requests[1].1.messages.len(), 1);
+    assert_eq!(requests[1].1.messages[0].body, b"retry");
+}
+
+#[tokio::test]
+async fn test_rocketmq_grpc_and_http_fallback_loopback() {
+    let (rmq_grpc, grpc_received) = rocketmq_grpc_fixture().await;
     rmq_grpc
         .send_batch(&[sample_msg("iot/r1", "r-dev", b"rocketmq-grpc-body")])
         .await

@@ -4,14 +4,14 @@
 
 use parking_lot::Mutex;
 use relayx_bridges::{
-    ActionConfig, BridgeConfig, BridgeError, BridgeManager, BridgeMessage, ConnectorConfig,
-    ConnectorKind, ConnectorStatus, OAuth2Config, OAuth2TokenProvider, ResourceRegistry,
-    SourceConfig,
+    ActionConfig, BridgeConfig, BridgeError, BridgeHealth, BridgeManager, BridgeMessage, Connector,
+    ConnectorConfig, ConnectorKind, ConnectorStatus, OAuth2Config, OAuth2TokenProvider,
+    ResourceRegistry, Sink, SourceConfig, WebhookSink,
 };
 use serde_json::json;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Barrier};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -131,7 +131,7 @@ async fn spawn_mock_oauth2_server(
 }
 
 async fn spawn_mock_webhook_server(
-    required_bearer: Option<String>,
+    required_bearer: impl Fn() -> Option<String> + Send + 'static,
 ) -> (SocketAddr, Arc<Mutex<Vec<CapturedHttpRequest>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -141,7 +141,7 @@ async fn spawn_mock_webhook_server(
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
             let log_i = Arc::clone(&log_c);
-            let req_auth = required_bearer.clone();
+            let req_auth = required_bearer();
             tokio::spawn(async move {
                 let Some(req) = read_http_request(&mut stream).await else {
                     return;
@@ -303,7 +303,7 @@ async fn test_resource_registry_crud_referential_integrity_and_cascade() {
         name: "events_kafka".into(),
         kind: ConnectorKind::Kafka,
         enabled: true,
-        config: json!({ "brokers": ["127.0.0.1:9092"] }),
+        config: json!({ "broker": "127.0.0.1:9092" }),
         oauth2: None,
         description: "Kafka cluster".into(),
     })
@@ -338,7 +338,7 @@ async fn test_resource_registry_crud_referential_integrity_and_cascade() {
             name: "consume_cmds".into(),
             connector: "events_kafka".into(),
             enabled: true,
-            parameters: json!({ "topic": "device-cmds", "mqtt_topic": "cmds/in" }),
+            parameters: json!({ "topic": "device-cmds", "topic_template": "cmds/in" }),
             description: "Kafka ingress".into(),
         })
         .unwrap();
@@ -386,7 +386,7 @@ async fn test_resource_registry_crud_referential_integrity_and_cascade() {
 #[tokio::test]
 async fn test_connector_live_probe_http_oauth2_redis_and_failure() {
     let (oauth_addr, _, _) = spawn_mock_oauth2_server(3_600, "bad-secret").await;
-    let (hook_addr, hook_log) = spawn_mock_webhook_server(Some("tok-1".into())).await;
+    let (hook_addr, hook_log) = spawn_mock_webhook_server(|| Some("tok-1".into())).await;
     let redis_addr = spawn_mock_redis_server().await;
 
     let reg = ResourceRegistry::new();
@@ -468,7 +468,7 @@ async fn test_connector_live_probe_http_oauth2_redis_and_failure() {
 #[tokio::test]
 async fn test_resource_registry_bridge_manager_e2e_interop() {
     let (oauth_addr, _, _) = spawn_mock_oauth2_server(3_600, "bad-secret").await;
-    let (hook_addr, hook_log) = spawn_mock_webhook_server(None).await;
+    let (hook_addr, hook_log) = spawn_mock_webhook_server(|| None).await;
 
     let mgr = BridgeManager::new();
     let res = mgr.resources();
@@ -539,4 +539,297 @@ async fn test_resource_registry_bridge_manager_e2e_interop() {
     assert!(res.delete_connector("corp_http", true).unwrap());
     assert!(mgr.get("action:push_temp").is_none());
     assert!(!mgr.has_active_bridges());
+}
+
+fn webhook_connector(url: &str) -> ConnectorConfig {
+    ConnectorConfig {
+        name: "hook".into(),
+        kind: ConnectorKind::Webhook,
+        enabled: true,
+        config: json!({ "url": url }),
+        oauth2: None,
+        description: String::new(),
+    }
+}
+
+fn webhook_action(name: &str) -> ActionConfig {
+    ActionConfig {
+        name: name.into(),
+        connector: "hook".into(),
+        enabled: true,
+        parameters: json!({}),
+        topics: vec![],
+        description: String::new(),
+    }
+}
+
+#[test]
+fn racing_action_and_connector_deletion_never_orphans_a_bridge() {
+    let mgr = BridgeManager::new();
+    let reg = mgr.resources();
+    let start = Barrier::new(2);
+    let names: Vec<_> = (0..100).map(|i| format!("hook{i}")).collect();
+    for name in &names {
+        let mut connector = webhook_connector("http://localhost");
+        connector.name = name.clone();
+        reg.create_connector(connector).unwrap();
+    }
+    let (created, deleted) = std::thread::scope(|scope| {
+        let creator = scope.spawn(|| {
+            names
+                .iter()
+                .map(|name| {
+                    let mut action = webhook_action(name);
+                    action.connector = name.clone();
+                    start.wait();
+                    reg.create_action(action)
+                })
+                .collect::<Vec<_>>()
+        });
+        let deleted = names
+            .iter()
+            .map(|name| {
+                start.wait();
+                reg.delete_connector(name, false)
+            })
+            .collect::<Vec<_>>();
+        (creator.join().unwrap(), deleted)
+    });
+    for ((name, child), deletion) in names.iter().zip(created).zip(deleted) {
+        let exists = reg.get_connector(name).is_some();
+        assert_eq!(deletion.is_err(), exists);
+        assert_eq!(child.is_ok(), exists);
+        assert_eq!(reg.get_action(name).is_some(), exists);
+        assert_eq!(mgr.get(&format!("action:{name}")).is_some(), exists);
+    }
+}
+
+async fn wait_for_delivery(reg: &ResourceRegistry, name: &str, count: u64) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while reg.get_action(name).unwrap().metrics.success < count {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn failed_updates_preserve_action_config_and_restore_prior_bridges() {
+    let (addr, log) = spawn_mock_webhook_server(|| None).await;
+    let mgr = BridgeManager::new();
+    let reg = mgr.resources();
+    let original = webhook_connector(&format!("http://{addr}/original"));
+    reg.create_connector(original.clone()).unwrap();
+    let mut first = webhook_action("first");
+    first.parameters = json!({"method": "POST"});
+    reg.create_action(first.clone()).unwrap();
+    reg.create_action(webhook_action("last")).unwrap();
+
+    for method in [json!(42), json!("invalid method")] {
+        let mut bad = first.clone();
+        bad.parameters["method"] = method.clone();
+        assert!(reg.update_action("first", bad).is_err());
+        assert_eq!(
+            reg.get_action("first").unwrap().parameters,
+            first.parameters
+        );
+        assert!(mgr.get("action:first").unwrap().enable);
+
+        // The first action overrides method, so only the second fails.
+        let mut candidate = webhook_connector(&format!("http://{addr}/replacement"));
+        candidate.config["method"] = method;
+        assert!(reg.update_connector("hook", candidate).is_err());
+        assert_eq!(reg.get_connector("hook").unwrap().config, original.config);
+    }
+    for name in ["first", "last"] {
+        mgr.send_to_bridge(&format!("action:{name}"), BridgeMessage::new("t", vec![]))
+            .unwrap();
+        wait_for_delivery(reg, name, 1).await;
+    }
+    let log = log.lock();
+    assert_eq!(log.len(), 2);
+    assert!(log
+        .iter()
+        .all(|req| req.method_line.starts_with("POST /original ")));
+}
+
+#[test]
+fn standalone_registry_validates_actions_and_sources_before_commit() {
+    let reg = ResourceRegistry::new();
+    let mut connector = webhook_connector("http://localhost");
+    connector.kind = ConnectorKind::Kafka;
+    connector.config = json!({"broker":"localhost:9092"});
+    reg.create_connector(connector).unwrap();
+    assert!(reg.create_action(webhook_action("missing_topic")).is_err());
+    assert!(reg.list_actions().is_empty());
+    let mut source = SourceConfig {
+        name: "input".into(),
+        connector: "hook".into(),
+        enabled: true,
+        parameters: json!({"topic": "events"}),
+        description: String::new(),
+    };
+    reg.create_source(source.clone()).unwrap();
+    source.parameters = json!({"topic": 123});
+    assert!(reg.update_source("input", source).is_err());
+    assert_eq!(
+        reg.get_source("input").unwrap().parameters["topic"],
+        "events"
+    );
+}
+
+#[tokio::test]
+async fn webhook_action_refreshes_oauth2_during_live_delivery() {
+    let (auth, hits, _) = spawn_mock_oauth2_server(1, "bad-secret").await;
+    let issued = Arc::clone(&hits);
+    let (addr, log) =
+        spawn_mock_webhook_server(move || Some(format!("tok-{}", issued.load(Ordering::SeqCst))))
+            .await;
+    let mgr = BridgeManager::new();
+    let reg = mgr.resources();
+    let mut connector = webhook_connector(&format!("http://{addr}/events"));
+    connector.oauth2 = Some(oauth2_cfg(auth, "secret", 0, false));
+    reg.create_connector(connector).unwrap();
+    reg.create_action(webhook_action("live")).unwrap();
+    for count in 1..=2 {
+        if count == 2 {
+            tokio::time::sleep(Duration::from_millis(1050)).await;
+        }
+        mgr.send_to_bridge("action:live", BridgeMessage::new("t", vec![1]))
+            .unwrap();
+        wait_for_delivery(reg, "live", count).await;
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    let log = log.lock();
+    assert_eq!(log.len(), 2);
+    assert_eq!(log[0].authorization.as_deref(), Some("Bearer tok-1"));
+    assert_eq!(log[1].authorization.as_deref(), Some("Bearer tok-2"));
+}
+
+#[test]
+fn failed_kafka_source_build_rolls_back_the_action_and_connector() {
+    let mgr = BridgeManager::new();
+    let reg = mgr.resources();
+    let mut connector = ConnectorConfig {
+        name: "kafka".into(),
+        kind: ConnectorKind::Kafka,
+        enabled: true,
+        config: json!({"broker": "localhost:9092"}),
+        oauth2: None,
+        description: String::new(),
+    };
+    reg.upsert_connector(connector.clone()).unwrap();
+    reg.upsert_action(ActionConfig {
+        name: "out".into(),
+        connector: "kafka".into(),
+        enabled: true,
+        parameters: json!({"broker":"localhost:9093", "topic":"out"}),
+        topics: vec![],
+        description: String::new(),
+    })
+    .unwrap();
+    let mut source = SourceConfig {
+        name: "in".into(),
+        connector: "kafka".into(),
+        enabled: true,
+        parameters: json!({"topic":"in"}),
+        description: String::new(),
+    };
+    reg.upsert_source(source.clone()).unwrap();
+    source.parameters = json!({"topic":""});
+    assert!(reg.upsert_source(source).is_err());
+    assert_eq!(reg.get_source("in").unwrap().parameters["topic"], "in");
+
+    connector.enabled = false;
+    connector.config["broker"] = json!("");
+    assert!(reg.upsert_connector(connector).is_err());
+    assert!(reg.get_connector("kafka").unwrap().enabled);
+    assert!(mgr.get("action:out").unwrap().enable);
+    assert!(mgr.get("source:in").unwrap().enable);
+    for enabled in [false, true] {
+        reg.set_connector_enabled("kafka", enabled).unwrap();
+        assert_eq!(mgr.get("action:out").unwrap().enable, enabled);
+        assert_eq!(mgr.get("source:in").unwrap().enable, enabled);
+    }
+    reg.delete_connector("kafka", true).unwrap();
+    assert!(mgr.list().is_empty());
+}
+
+#[test]
+fn cloud_actions_inherit_oauth2_unless_overridden() {
+    let auth = oauth2_cfg("127.0.0.1:8080".parse().unwrap(), "secret", 10, false);
+    for (kind, config) in [
+        (
+            ConnectorKind::GcpPubSub,
+            json!({"project_id":"p","topic":"t"}),
+        ),
+        (
+            ConnectorKind::AzureEventHubs,
+            json!({"endpoint":"http://localhost","event_hub":"t"}),
+        ),
+    ] {
+        let reg = ResourceRegistry::new();
+        reg.create_connector(ConnectorConfig {
+            name: "cloud".into(),
+            kind,
+            enabled: true,
+            config,
+            oauth2: Some(auth.clone()),
+            description: String::new(),
+        })
+        .unwrap();
+        let mut action = webhook_action("publish");
+        action.connector = "cloud".into();
+        let mut custom = auth.clone();
+        custom.client_id = "custom".into();
+        for (parameters, expected) in [
+            (json!({}), "emqx-client"),
+            (json!({"oauth2":custom}), "custom"),
+        ] {
+            action.parameters = parameters;
+            reg.upsert_action(action.clone()).unwrap();
+            let config = reg.compile_action_bridge_spec("publish").unwrap().config;
+            let provider = match config {
+                BridgeConfig::GcpPubsub(cfg) => cfg.oauth2,
+                BridgeConfig::AzureEventHubs(cfg) => cfg.oauth2,
+                _ => panic!("unexpected cloud connector"),
+            };
+            assert_eq!(provider.unwrap().client_id, expected);
+        }
+    }
+}
+
+#[tokio::test]
+async fn webhook_batch_and_probe_share_token_and_respect_explicit_auth() {
+    let (auth, hits, _) = spawn_mock_oauth2_server(3600, "bad-secret").await;
+    for explicit in [false, true] {
+        let expected = if explicit { "custom" } else { "tok-1" };
+        let (addr, log) = spawn_mock_webhook_server(move || Some(expected.into())).await;
+        let reg = ResourceRegistry::new();
+        let mut connector = webhook_connector(&format!("http://{addr}/events"));
+        connector.oauth2 = Some(oauth2_cfg(auth, "secret", 0, false));
+        reg.create_connector(connector).unwrap();
+        let mut action = webhook_action("batch");
+        if explicit {
+            action.parameters = json!({"headers": [["aUtHoRiZaTiOn", "Bearer custom"]]});
+        }
+        reg.create_action(action).unwrap();
+        let BridgeConfig::Webhook(config) = reg.compile_action_bridge_spec("batch").unwrap().config
+        else {
+            panic!("expected webhook")
+        };
+        let sink = WebhookSink::new("batch", config).unwrap();
+        assert_eq!(sink.health_check().await, BridgeHealth::Connected);
+        let msg = BridgeMessage::new("t", vec![1]);
+        sink.send_batch(&[msg.clone(), msg]).await.unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let log = log.lock();
+        assert_eq!(log.len(), 2);
+        assert!(log[0].method_line.starts_with("HEAD "));
+        assert!(log[1].body.starts_with('['));
+        for req in log.iter() {
+            assert_eq!(req.authorization, Some(format!("Bearer {expected}")));
+        }
+    }
 }
