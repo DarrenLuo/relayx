@@ -13,7 +13,10 @@ use relayx_proto::{
     PublishPacket, QoS, ReasonCode,
 };
 use relayx_security::ClientLimiterConfig;
-use relayx_storage::{StoredAclRule, StoredRule, SyncMode};
+use relayx_storage::{
+    SegmentedDurableStorage, StorageBackend, StorageBackup, StorageSnapshot, StoredAclRule,
+    StoredRetained, StoredRule, SyncMode, WalOp,
+};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -275,6 +278,121 @@ async fn test_stage_b_storage_stats_and_crc32_backup_export_import() {
     drop((broker1, broker2));
     let _ = std::fs::remove_dir_all(&dir1);
     let _ = std::fs::remove_dir_all(&dir2);
+}
+
+#[tokio::test]
+async fn shared_sys_subscription_receives_completed_file_transfer() {
+    let dir = temp_dir("shared_ft");
+    let mut cfg = BrokerConfig::default();
+    cfg.file_transfer.enabled = true;
+    cfg.file_transfer.root_dir = dir.clone();
+    let broker = Broker::try_new(cfg).unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    assert!(broker.subscribe(&"$share/g/$SYS/#".into(), 1, Default::default(), tx));
+    let files = &broker.file_transfer;
+    files.init("upload", Default::default()).unwrap();
+    files.write_chunk("upload", 0, b"data").unwrap();
+    files.finalize("upload", Some(4), None).unwrap();
+    let notification = rx.try_recv().unwrap().msg;
+    assert_eq!(
+        notification.topic.as_str(),
+        format!(
+            "$SYS/brokers/{}/file_transfer/completed",
+            broker.cluster.config.node_id
+        )
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn retained_expiry_survives_wal_restart_and_backup_import() {
+    let dir = temp_dir("expiry");
+    let mut snap = StorageSnapshot::default();
+    let stored_at_ms = relayx_core::cm::now_epoch_ms() - 30_500;
+    for (topic, ttl) in [("expired", 30), ("valid", 90)] {
+        snap.retained.insert(
+            topic.into(),
+            StoredRetained {
+                topic: topic.into(),
+                payload: b"data".to_vec(),
+                qos: 1,
+                message_expiry_interval: Some(ttl),
+                content_type: None,
+                stored_at_ms,
+            },
+        );
+    }
+    let storage = SegmentedDurableStorage::open(&dir).unwrap();
+    for r in snap.retained.values() {
+        storage.append(&WalOp::PutRetained(r.clone())).unwrap();
+    }
+    drop(storage);
+    let broker = Broker::try_new(BrokerConfig {
+        data_dir: Some(dir.to_string_lossy().into_owned()),
+        ..Default::default()
+    })
+    .unwrap();
+    let check_retained = || {
+        assert_eq!(broker.metrics.snapshot().retained_count, 1);
+        assert!(broker.retainer.match_filter("expired").is_empty());
+        let valid = broker.retainer.match_filter("valid");
+        let props = valid[0].properties.as_ref().unwrap();
+        assert!((1..=60).contains(&props.message_expiry_interval.unwrap()));
+        let persisted = broker.storage.as_ref().unwrap().load_snapshot().unwrap();
+        assert_eq!(persisted.retained.len(), 1);
+        assert_eq!(persisted.retained["valid"].stored_at_ms, stored_at_ms);
+    };
+    check_retained();
+    assert!(broker.delete_retained("valid"));
+    let backup = StorageBackup::from_snapshot(snap).to_json().unwrap();
+    let restored = broker.import_backup_json(&backup).unwrap();
+    assert_eq!(restored.retained.len(), 1);
+    check_retained();
+    drop(broker);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn sys_tick_purges_retained_expiry_from_memory_metrics_and_wal() {
+    let dir = temp_dir("expiry_tick");
+    let broker = Broker::try_new(BrokerConfig {
+        data_dir: Some(dir.to_string_lossy().into_owned()),
+        sys_interval_secs: 60,
+        ..Default::default()
+    })
+    .unwrap();
+    for topic in ["lazy", "periodic"] {
+        broker.publish(Arc::new(relayx_core::router::Message {
+            topic: topic.into(),
+            payload: Bytes::from_static(b"expired"),
+            qos: QoS::AtMostOnce,
+            retain: true,
+            sender_session_id: 0,
+            properties: Some(Box::new(relayx_proto::PublishProperties {
+                message_expiry_interval: Some(0),
+                ..Default::default()
+            })),
+            created_at: std::time::Instant::now(),
+        }));
+    }
+    assert!(broker.retainer.match_filter("lazy").is_empty());
+    assert_eq!(broker.retainer.len(), 1);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    assert!(broker.subscribe(&"$SYS/brokers/+/uptime".into(), 1, Default::default(), tx));
+    let (stop, shutdown) = watch::channel(false);
+    broker.spawn_sys_publisher(shutdown);
+    tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(broker.retainer.is_empty());
+    assert_eq!(broker.metrics.snapshot().retained_count, 0);
+    let persisted = broker.storage.as_ref().unwrap().load_snapshot().unwrap();
+    assert!(persisted.retained.is_empty());
+    stop.send(true).unwrap();
+    stop.closed().await;
+    drop(broker);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]

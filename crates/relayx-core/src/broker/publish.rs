@@ -9,13 +9,14 @@ use crate::cm::now_epoch_ms;
 use crate::delayed::DelayedPublishRequest;
 use crate::file_transfer::{handle_file_transfer_publish, FileTransferOutcome};
 use crate::otel::{inject_trace_context, ActivePublishTrace, PublishSpanSummary};
+use crate::retainer::Retainer;
 use crate::router::{DispatchResult, Message};
 use crate::trace::TraceRecord;
 use relayx_bridges::BridgeMessage;
 use relayx_exhook::{HookMessage, HookPoint};
 use relayx_proto::{parse_delayed_topic, MqttStr, QoS, ReasonCode};
 use relayx_rule_engine::RuleEvent;
-use relayx_storage::{StoredRetained, WalOp};
+use relayx_storage::WalOp;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
@@ -581,25 +582,13 @@ impl Broker {
 
     fn persist_retained(&self, msg: &Message) {
         let Some(st) = &self.storage else { return };
-        if msg.payload.is_empty() {
-            let _ = st.append(&WalOp::DelRetained(msg.topic.as_str().to_string()));
+        let op = if msg.payload.is_empty() {
+            WalOp::DelRetained(msg.topic.to_string())
         } else {
-            let now_ms = now_epoch_ms();
-            let _ = st.append(&WalOp::PutRetained(StoredRetained {
-                topic: msg.topic.as_str().to_string(),
-                payload: msg.payload.to_vec(),
-                qos: msg.qos.as_u8(),
-                message_expiry_interval: msg
-                    .properties
-                    .as_deref()
-                    .and_then(|p| p.message_expiry_interval),
-                content_type: msg
-                    .properties
-                    .as_deref()
-                    .and_then(|p| p.content_type.as_ref())
-                    .map(|s| s.as_str().to_string()),
-                stored_at_ms: now_ms,
-            }));
+            WalOp::PutRetained(Retainer::to_stored(msg))
+        };
+        if let Err(error) = st.append(&op) {
+            tracing::error!(topic = %msg.topic, %error, "Failed to persist retained publish");
         }
     }
 }

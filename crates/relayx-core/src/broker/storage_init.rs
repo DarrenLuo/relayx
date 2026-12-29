@@ -3,19 +3,18 @@
 //! ([`DurableSessionStore`]), and pure-Rust `fjall` LSM storage ([`LsmDurableStore`]).
 
 use super::Broker;
+use crate::cm::now_epoch_ms;
 use crate::config::BrokerConfig;
 use crate::delayed::DelayedHydrateRequest;
-use crate::router::Message;
+use crate::retainer::Retainer;
 use bytes::Bytes;
-use relayx_proto::{MqttStr, PublishProperties, QoS};
+use relayx_proto::QoS;
 use relayx_storage::{
     DurableSessionConfig, DurableSessionStore, DurableTimerConfig, DurableTimerStore, LsmConfig,
-    LsmDurableStore, SegmentedDurableStorage, StorageBackend, SyncMode,
+    LsmDurableStore, SegmentedDurableStorage, StorageBackend, SyncMode, WalOp,
 };
 use std::path::Path;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Instant;
 
 pub(super) struct OpenedDurableStores {
     pub(super) durable_storage: Option<Arc<SegmentedDurableStorage>>,
@@ -164,9 +163,14 @@ fn open_lsm_store(
     }
 }
 
-pub(super) fn hydrate_from_all_stores(broker: &Arc<Broker>) {
+pub(super) fn hydrate_from_all_stores(broker: &Arc<Broker>, strict: bool) -> std::io::Result<()> {
     if let Some(st) = &broker.storage {
-        hydrate_legacy_wal(broker, st.as_ref());
+        if let Err(error) = hydrate_legacy_wal(broker, st.as_ref()) {
+            if strict {
+                return Err(error);
+            }
+            tracing::error!(%error, "Failed to hydrate broker WAL");
+        }
     }
     if let Some(ds) = &broker.durable_sessions {
         broker.cm.hydrate_durable_sessions(ds.as_ref(), broker);
@@ -183,35 +187,17 @@ pub(super) fn hydrate_from_all_stores(broker: &Arc<Broker>) {
             }
         }
     }
+    Ok(())
 }
 
-fn hydrate_legacy_wal(broker: &Arc<Broker>, storage: &dyn StorageBackend) {
-    let Ok(snap) = storage.load_snapshot() else {
-        return;
-    };
-    for r in snap.retained.into_values() {
-        let msg = Arc::new(Message {
-            topic: MqttStr::from(r.topic),
-            payload: Bytes::from(r.payload),
-            qos: QoS::from_u8(r.qos).unwrap_or(QoS::AtMostOnce),
-            retain: true,
-            sender_session_id: 0,
-            properties: (r.message_expiry_interval.is_some() || r.content_type.is_some()).then(
-                || {
-                    Box::new(PublishProperties {
-                        message_expiry_interval: r.message_expiry_interval,
-                        content_type: r.content_type.map(MqttStr::from),
-                        ..Default::default()
-                    })
-                },
-            ),
-            created_at: Instant::now(),
-        });
-        let cnt = broker.retainer.store(msg);
-        broker
-            .metrics
-            .retained_count
-            .store(cnt as u64, Ordering::Relaxed);
+fn hydrate_legacy_wal(broker: &Arc<Broker>, storage: &dyn StorageBackend) -> std::io::Result<()> {
+    let snap = storage.load_snapshot()?;
+    for (topic, r) in snap.retained {
+        if let Some(msg) = Retainer::hydrate_stored(r, now_epoch_ms()) {
+            broker.retainer.store(msg);
+        } else {
+            storage.append(&WalOp::DelRetained(topic))?;
+        }
     }
     if broker.durable_sessions.is_none() {
         let stored_sessions: Vec<_> = snap.sessions.into_values().collect();
@@ -242,4 +228,5 @@ fn hydrate_legacy_wal(broker: &Arc<Broker>, storage: &dyn StorageBackend) {
             });
         }
     }
+    Ok(())
 }

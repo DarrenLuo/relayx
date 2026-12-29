@@ -6,7 +6,7 @@ use relayx_cluster::{ClusterEngine, ForwardedMessage, NodeRole, SharedDispatchSt
 use relayx_core::config::ClusterSection;
 use relayx_core::connection::{bind_addr, serve, serve_tls, serve_ws};
 use relayx_core::tls::load_tls_acceptor;
-use relayx_core::{Broker, BrokerConfig};
+use relayx_core::{Broker, BrokerConfig, ListenerError, ListenerKind, ListenerPatch, ListenerSpec};
 use relayx_proto::{
     decode_packet, encode_packet, ConnectPacket, ConnectProperties, DecodeOptions, MqttStr, Packet,
     ProtocolVersion, PublishPacket, QoS, ReasonCode, SubOptions, SubscribePacket,
@@ -361,16 +361,109 @@ async fn verify_cluster_cross_node_takeover(
 }
 
 #[tokio::test]
+async fn occupied_rebind_keeps_original_tcp_listener_accepting_mqtt() {
+    let broker = Broker::new(Default::default());
+    let listeners = &broker.listeners;
+    let original = listeners
+        .create(ListenerSpec::tcp("tcp:live", "127.0.0.1:0"))
+        .await
+        .unwrap();
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let target = occupied.local_addr().unwrap().to_string();
+    let patch = ListenerPatch {
+        bind_addr: Some(target.clone()),
+        ..Default::default()
+    };
+    let err = listeners.update(&original.id, patch).await.unwrap_err();
+    assert!(matches!(err, ListenerError::BindFailed { addr, .. } if addr == target));
+    let current = listeners.get(&original.id).unwrap();
+    assert!(current.running);
+    assert_eq!(current.spec, original.spec);
+    assert_eq!(current.bound_addr, original.bound_addr);
+    let (_, ack) = connect_tcp(
+        original.bind.parse().unwrap(),
+        mk_connect(ProtocolVersion::V5, "after-bind-error", true),
+    )
+    .await;
+    assert!(matches!(ack, Packet::ConnAck(a) if a.reason_code == ReasonCode::Success));
+    listeners.delete(&original.id).await.unwrap();
+}
+
+#[tokio::test]
+async fn missing_cert_keeps_original_tls_listener_accepting_mqtt() {
+    let dir = std::env::temp_dir().join(format!("relayx-live-tls-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (cert_path, key_path) = write_test_certificate(&dir);
+    let broker = Broker::new(Default::default());
+    let listeners = &broker.listeners;
+    let spec = ListenerSpec {
+        kind: ListenerKind::Tls,
+        tls_cert_path: Some(cert_path.to_string_lossy().into_owned()),
+        tls_key_path: Some(key_path.to_string_lossy().into_owned()),
+        ..ListenerSpec::tcp("ssl:live", "127.0.0.1:0")
+    };
+    let original = listeners.create(spec).await.unwrap();
+    let patch = ListenerPatch {
+        tls_cert_path: Some(dir.join("missing.crt").to_string_lossy().into_owned()),
+        ..Default::default()
+    };
+    let err = listeners.update(&original.id, patch).await.unwrap_err();
+    assert!(matches!(err, ListenerError::TlsFailed { .. }));
+    let current = listeners.get(&original.id).unwrap();
+    assert!(current.running);
+    assert_eq!(current.spec, original.spec);
+    assert_eq!(current.bound_addr, original.bound_addr);
+    let stream = connect_tls(original.bind.parse().unwrap(), &cert_path).await;
+    let (_, ack) = MqttClient::handshake(
+        stream,
+        mk_connect(ProtocolVersion::V5, "after-cert-error", true),
+    )
+    .await;
+    assert!(matches!(ack, Packet::ConnAck(a) if a.reason_code == ReasonCode::Success));
+    listeners.delete(&original.id).await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn failed_same_address_quic_restart_rolls_back_to_original_spec() {
+    let broker = Broker::new(Default::default());
+    let listeners = &broker.listeners;
+    let spec = ListenerSpec {
+        kind: ListenerKind::Quic,
+        ..ListenerSpec::tcp("quic:live", "127.0.0.1:0")
+    };
+    let original = listeners.create(spec).await.unwrap();
+    // QUIC loads its certificate when starting the endpoint, after the old one has stopped.
+    let patch = ListenerPatch {
+        tls_cert_path: Some("missing-quic.crt".into()),
+        tls_key_path: Some("missing-quic.key".into()),
+        ..Default::default()
+    };
+    let err = listeners.update(&original.id, patch).await.unwrap_err();
+    assert!(matches!(err, ListenerError::QuicFailed { .. }));
+    let current = listeners.get(&original.id).unwrap();
+    assert!(current.running);
+    assert_eq!(current.spec, original.spec);
+    assert_eq!(current.bound_addr, original.bound_addr);
+    listeners.delete(&original.id).await.unwrap();
+}
+
+fn write_test_certificate(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    let cert_key = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let cert_path = dir.join("server.crt");
+    let key_path = dir.join("server.key");
+    std::fs::write(&cert_path, cert_key.cert.pem()).unwrap();
+    std::fs::write(&key_path, cert_key.key_pair.serialize_pem()).unwrap();
+    (cert_path, key_path)
+}
+
+#[tokio::test]
 async fn test_tls_websocket_security_sql_rules_and_wal_persistence() {
     let data_dir = std::env::temp_dir().join(format!("relayx-p1-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&data_dir);
     std::fs::create_dir_all(&data_dir).unwrap();
 
-    let cert_key = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
-    let cert_path = data_dir.join("server.crt");
-    let key_path = data_dir.join("server.key");
-    std::fs::write(&cert_path, cert_key.cert.pem()).unwrap();
-    std::fs::write(&key_path, cert_key.key_pair.serialize_pem()).unwrap();
+    let (cert_path, key_path) = write_test_certificate(&data_dir);
 
     let tcp_listener = bind_addr("127.0.0.1:0", 64).unwrap();
     let tcp_addr = tcp_listener.local_addr().unwrap();
@@ -562,6 +655,20 @@ async fn verify_acl_and_sql_rule(tcp_addr: std::net::SocketAddr) {
     }
 }
 
+async fn connect_tls(
+    tls_addr: SocketAddr,
+    cert_path: &std::path::Path,
+) -> tokio_rustls::client::TlsStream<TcpStream> {
+    let connector = relayx_common::tls::build_tls_connector(&relayx_common::tls::ClientTlsConfig {
+        ca_cert_path: Some(cert_path.to_string_lossy().into_owned()),
+        ..relayx_common::tls::ClientTlsConfig::default()
+    })
+    .unwrap();
+    let raw_tcp = TcpStream::connect(tls_addr).await.unwrap();
+    let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    connector.connect(server_name, raw_tcp).await.unwrap()
+}
+
 async fn verify_tls_jwt_and_ws_mqtt(
     tls_addr: std::net::SocketAddr,
     ws_addr: std::net::SocketAddr,
@@ -571,14 +678,7 @@ async fn verify_tls_jwt_and_ws_mqtt(
         &serde_json::json!({"clientid": "tls-jwt-dev", "is_superuser": true, "exp": 9999999999u64}),
         "test-jwt-secret",
     );
-    let connector = relayx_common::tls::build_tls_connector(&relayx_common::tls::ClientTlsConfig {
-        ca_cert_path: Some(cert_path.to_string_lossy().into_owned()),
-        ..relayx_common::tls::ClientTlsConfig::default()
-    })
-    .unwrap();
-    let raw_tcp = TcpStream::connect(tls_addr).await.unwrap();
-    let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
-    let tls_stream = connector.connect(server_name, raw_tcp).await.unwrap();
+    let tls_stream = connect_tls(tls_addr, cert_path).await;
     let mut jwt_conn = mk_connect(ProtocolVersion::V5, "tls-jwt-dev", true);
     jwt_conn.password = Some(Bytes::from(jwt.into_bytes()));
     let (mut tls_c, tack) = MqttClient::handshake(tls_stream, jwt_conn).await;
