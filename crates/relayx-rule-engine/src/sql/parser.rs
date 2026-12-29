@@ -493,6 +493,8 @@ fn convert_literal(val: &ast::Value) -> Result<Expr, String> {
         ast::Value::Number(raw, _) => {
             if let Ok(i) = raw.parse::<i64>() {
                 Value::Number(i.into())
+            } else if let Ok(u) = raw.parse::<u64>() {
+                Value::Number(u.into())
             } else if let Ok(f) = raw.parse::<f64>() {
                 Number::from_f64(f)
                     .map(Value::Number)

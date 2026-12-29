@@ -4,6 +4,7 @@ use super::builtins::eval_builtin;
 use super::{BinaryOp, CompiledSql, Expr, SelectItem, SqlKind, UnaryOp};
 use relayx_proto::topic_matches;
 use serde_json::{Map, Number, Value};
+use std::cmp::Ordering;
 
 /// Variable bindings and metadata available while evaluating an EMQX SQL statement.
 #[derive(Debug, Clone)]
@@ -287,20 +288,12 @@ fn eval_unary(op: &UnaryOp, expr: &Expr, ctx: &EvalContext) -> Value {
             _ => Value::Null,
         },
         UnaryOp::Neg => match val {
-            Value::Number(n) => {
-                if let Some(i) = n.as_i64() {
-                    i.checked_neg()
-                        .map(|v| Value::Number(v.into()))
-                        .or_else(|| Number::from_f64(-(i as f64)).map(Value::Number))
-                        .unwrap_or(Value::Null)
-                } else if let Some(f) = n.as_f64() {
-                    Number::from_f64(-f)
-                        .map(Value::Number)
-                        .unwrap_or(Value::Null)
-                } else {
-                    Value::Null
-                }
-            }
+            Value::Number(n) => n
+                .as_i128()
+                .and_then(|i| Number::from_i128(-i))
+                .or_else(|| Number::from_f64(-n.as_f64()?))
+                .map(Value::Number)
+                .unwrap_or(Value::Null),
             _ => Value::Null,
         },
     }
@@ -384,35 +377,68 @@ pub(super) fn is_truthy(v: &Value) -> bool {
 }
 
 pub(super) fn values_equal(a: &Value, b: &Value) -> bool {
-    if let (Some(fa), Some(fb)) = (a.as_f64(), b.as_f64()) {
-        return (fa - fb).abs() < 1e-12;
+    if let (Value::Number(a), Value::Number(b)) = (a, b) {
+        if a.is_f64() && b.is_f64() {
+            return (a.as_f64().unwrap() - b.as_f64().unwrap()).abs() < 1e-12;
+        }
+        return compare_numbers(a, b) == Some(Ordering::Equal);
     }
     a == b
 }
 
+fn compare_numbers(a: &Number, b: &Number) -> Option<Ordering> {
+    // i128 represents both signed and unsigned JSON integers exactly.
+    match (a.as_i128(), b.as_i128()) {
+        (Some(i), Some(j)) => Some(i.cmp(&j)),
+        (Some(i), None) => compare_integer_float(i, b.as_f64()?),
+        (None, Some(j)) => compare_integer_float(j, a.as_f64()?).map(Ordering::reverse),
+        (None, None) => a.as_f64()?.partial_cmp(&b.as_f64()?),
+    }
+}
+
+fn compare_integer_float(i: i128, f: f64) -> Option<Ordering> {
+    if f.is_nan() {
+        return None;
+    }
+    // Both endpoints of the half-open i128 range are exact powers of two.
+    if f < i128::MIN as f64 {
+        return Some(Ordering::Greater);
+    }
+    if f >= -(i128::MIN as f64) {
+        return Some(Ordering::Less);
+    }
+    match i.cmp(&(f.trunc() as i128)) {
+        Ordering::Equal => 0.0_f64.partial_cmp(&f.fract()),
+        order => Some(order),
+    }
+}
+
+#[test]
+fn integer_float_nonfinite_and_range_edges() {
+    assert_eq!(compare_integer_float(0, f64::NAN), None);
+    for f in [f64::MAX, f64::INFINITY] {
+        assert_eq!(compare_integer_float(i128::MAX, f), Some(Ordering::Less));
+        assert_eq!(
+            compare_integer_float(i128::MIN, -f),
+            Some(Ordering::Greater)
+        );
+    }
+    assert_eq!(compare_integer_float(0, -0.0), Some(Ordering::Equal));
+}
+
 fn compare_ordered(lhs: &Value, op: &BinaryOp, rhs: &Value) -> bool {
-    if lhs.is_null() || rhs.is_null() {
-        return false;
+    let order = match (lhs, rhs) {
+        (Value::Number(a), Value::Number(b)) => compare_numbers(a, b),
+        (Value::String(a), Value::String(b)) => Some(a.cmp(b)),
+        _ => return false,
+    };
+    match op {
+        BinaryOp::Lt => order == Some(Ordering::Less),
+        BinaryOp::Le => order.is_some_and(Ordering::is_le),
+        BinaryOp::Gt => order == Some(Ordering::Greater),
+        BinaryOp::Ge => order.is_some_and(Ordering::is_ge),
+        _ => false,
     }
-    if let (Some(a), Some(b)) = (lhs.as_f64(), rhs.as_f64()) {
-        return match op {
-            BinaryOp::Lt => a < b,
-            BinaryOp::Le => a <= b,
-            BinaryOp::Gt => a > b,
-            BinaryOp::Ge => a >= b,
-            _ => false,
-        };
-    }
-    if let (Some(a), Some(b)) = (lhs.as_str(), rhs.as_str()) {
-        return match op {
-            BinaryOp::Lt => a < b,
-            BinaryOp::Le => a <= b,
-            BinaryOp::Gt => a > b,
-            BinaryOp::Ge => a >= b,
-            _ => false,
-        };
-    }
-    false
 }
 
 fn eval_arithmetic(lhs: &Value, op: &BinaryOp, rhs: &Value) -> Value {

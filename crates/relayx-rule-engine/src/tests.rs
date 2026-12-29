@@ -1,8 +1,48 @@
 use super::*;
+use serde_json::json;
 use std::sync::Mutex;
 
 fn eval_single(sql: &str, event: &RuleEvent) -> Vec<Value> {
     RuleEngine::test_sql(sql, event).expect("SQL should parse")
+}
+
+#[test]
+fn sql_exact_number_comparisons() {
+    let ctx = EvalContext::new("numbers".into(), Default::default());
+    for (lo, hi) in [
+        ("9007199254740992", "9007199254740993"),
+        ("9223372036854775806", "9223372036854775807"),
+        ("-9223372036854775808", "-9223372036854775807"),
+        ("-1", "18446744073709551615"),
+        ("18446744073709551614", "18446744073709551615"),
+        ("9007199254740992.0", "9007199254740993"),
+        ("18446744073709551615", "18446744073709551616.0"),
+        ("-1.5", "-1"),
+        ("1", "1.0000000000001"),
+    ] {
+        let sql = format!(
+            r#"SELECT {lo} = {hi} AS eq, {lo} != {hi} AS ne,
+                {lo} < {hi} AS lt, {hi} > {lo} AS gt,
+                {lo} IN ({hi}) AS member,
+                CASE {hi} WHEN {lo} THEN 'lo' ELSE 'hi' END AS branch
+                FROM "numbers""#
+        );
+        let rows = evaluate_sql(&parse_emqx_sql(&sql).unwrap(), &ctx);
+        assert_eq!(
+            rows,
+            [json!({"eq":false,"ne":true,"lt":true,"gt":true,"member":false,"branch":"hi"})],
+            "{sql}"
+        );
+    }
+    let sql = parse_emqx_sql(
+        r#"SELECT 18446744073709551615 AS n, -9223372036854775808 AS m, 2 = 2.0 AS exact,
+            1.0 = 1.0000000000001 AS near FROM "numbers""#,
+    )
+    .unwrap();
+    assert_eq!(
+        evaluate_sql(&sql, &ctx),
+        [json!({"n":u64::MAX,"m":i64::MIN,"exact":true,"near":true})]
+    );
 }
 
 #[test]
@@ -306,6 +346,70 @@ fn test_all_seven_emqx_event_topics() {
     assert_eq!(cmds[6].output["event"], "message.dropped");
 }
 
+fn registry_with_schema(schema_type: SchemaType, source: &str) -> SchemaValidationManager {
+    let schemas = SchemaValidationManager::new();
+    schemas
+        .upsert_schema(SchemaDefinition {
+            name: "test".into(),
+            schema_type,
+            source: source.into(),
+            description: String::new(),
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        })
+        .unwrap();
+    schemas
+}
+
+#[test]
+fn transform_decoders_see_pending_json_edits() {
+    let schemas = registry_with_schema(
+        SchemaType::Json,
+        r#"{"type":"object","required":["added"],"properties":{"added":{"const":true}}}"#,
+    );
+    let msg = TransformMessage {
+        topic: "input".into(),
+        payload: br#"{"original":1}"#.to_vec(),
+        qos: 0,
+        retain: false,
+        client_id: "device".into(),
+        username: None,
+        user_properties: vec![],
+        content_type: None,
+    };
+    for steps in [
+        vec![TransformOperation::DecodeJson],
+        vec![TransformOperation::DecodeSchema {
+            schema_name: "test".into(),
+            message_type: None,
+        }],
+        vec![
+            TransformOperation::Base64EncodePayload,
+            TransformOperation::Base64DecodePayload,
+        ],
+    ] {
+        let mut rule = MessageTransformRule {
+            name: "edit".into(),
+            enable: true,
+            description: String::new(),
+            topics: vec!["input".into()],
+            operations: vec![TransformOperation::SetJsonField {
+                path: "added".into(),
+                value: Value::Bool(true),
+            }],
+            failure_action: TransformFailureAction::Drop,
+            log_failure: false,
+        };
+        rule.operations.extend(steps);
+        let result =
+            MessageTransformManager::dry_run_with_schemas(&rule, &msg, Some(&schemas)).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&result.payload).unwrap(),
+            json!({"original":1, "added":true})
+        );
+    }
+}
+
 #[test]
 fn test_message_transformation_pipeline() {
     let mgr = MessageTransformManager::new();
@@ -393,6 +497,142 @@ fn test_message_transformation_pipeline() {
         mgr.transform(bad_msg),
         TransformOutcome::Dropped { .. }
     ));
+}
+
+#[test]
+fn protobuf_json_validates_descriptor_fields_and_paths() {
+    let schemas = registry_with_schema(
+        SchemaType::Protobuf,
+        r#"syntax = "proto3";
+            package test;
+            message Reading {
+                enum State { UNKNOWN = 0; READY = 1; }
+                message Child { int32 count = 1; }
+                map<string, int32> counts = 1;
+                repeated int32 values = 2;
+                uint32 sensor_id = 3;
+                State state = 4;
+                Child child = 5;
+                map<bool, Child> flags = 6;
+                map<uint32, State> states = 7;
+                bytes data = 8;
+                float ratio = 9;
+                int64 offset = 10;
+                uint64 timestamp = 11;
+                Reading next = 12;
+            }"#,
+    );
+    let validate = |value: &Value| {
+        schemas.validate_with_schema(
+            "test",
+            &serde_json::to_vec(value).unwrap(),
+            Some("test.Reading"),
+        )
+    };
+    validate(&json!({
+        "counts": {"a": -5}, "values": [0, i32::MIN], "sensorId": u32::MAX,
+        "state": "READY", "child": {"count": i32::MAX}, "flags": {"true": {"count": 3}},
+        "states": {"4294967295": 1}, "data": "AQI=", "offset": i64::MIN, "timestamp": u64::MAX
+    }))
+    .unwrap();
+    for (bad, path) in [
+        (json!({"counts":[]}), "/counts"),
+        (json!({"counts":{"a/b":"x"}}), "/counts/a~1b"),
+        (json!({"values":[1, "x"]}), "/values/1"),
+        (json!({"values":[2147483648_i64]}), "/values/0"),
+        (json!({"sensor_id":-1}), "/sensor_id"),
+        (json!({"sensorId":4294967296_u64}), "/sensorId"),
+        (json!({"state":"INVALID"}), "/state"),
+        (json!({"state":2}), "/state"),
+        (json!({"child":false}), "/child"),
+        (json!({"child":{"count":-2147483649_i64}}), "/child/count"),
+        (json!({"flags":{"yes":{}}}), "/flags/yes"),
+        (
+            json!({"flags":{"false":{"count":false}}}),
+            "/flags/false/count",
+        ),
+        (
+            json!({"states":{"4294967296":"READY"}}),
+            "/states/4294967296",
+        ),
+        (json!({"states":{"1":"BAD"}}), "/states/1"),
+        (json!({"data":[256]}), "/data"),
+        (json!({"data":"%%%"}), "/data"),
+        (json!({"ratio":1e50}), "/ratio"),
+        (json!({"offset":u64::MAX}), "/offset"),
+        (json!({"timestamp":-1}), "/timestamp"),
+    ] {
+        assert_eq!(validate(&bad).unwrap_err()[0].path, path, "{bad}");
+    }
+    let mut nested = json!({});
+    for _ in 0..schema::MAX_WIRE_DEPTH {
+        nested = json!({"next":nested});
+    }
+    validate(&nested).unwrap();
+    assert!(validate(&json!({"next":nested})).is_err());
+}
+
+#[test]
+fn avro_json_resolves_named_records_enums_and_fixed() {
+    let schemas = registry_with_schema(
+        SchemaType::Avro,
+        r#"{"type":"record","name":"Order","namespace":"shop","fields":[
+            {"name":"home","type":{"type":"record","name":"Address","fields":[
+                {"name":"zip","type":"int"}
+            ]}},
+            {"name":"billing","type":"Address"},
+            {"name":"shipping","type":"shop.Address"},
+            {"name":"state","type":{"type":"enum","name":"State","symbols":["NEW","SENT"]}},
+            {"name":"history","type":{"type":"array","items":"State"}},
+            {"name":"id","type":{"type":"fixed","name":"Id","size":2}},
+            {"name":"ids","type":{"type":"map","values":"shop.Id"}},
+            {"name":"alternate","type":["null","Address"]},
+            {"name":"count","type":"long","default":0}
+        ]}"#,
+    );
+    let validate = |value: &Value| {
+        schemas.validate_with_schema("test", &serde_json::to_vec(value).unwrap(), None)
+    };
+    let order = json!({
+        "home":{"zip":1}, "billing":{"zip":2}, "shipping":{"zip":3},
+        "state":"NEW", "history":["SENT"], "id":"AQI=", "ids":{"first":"AwQ="}
+    });
+    validate(&order).unwrap();
+    for (key, invalid, path) in [
+        ("billing", json!({"zip":"bad"}), "/billing/zip"),
+        ("shipping", json!({}), "/shipping/zip"),
+        ("home", json!({"zip":2147483648_i64}), "/home/zip"),
+        ("history", json!(["NEW", "BAD"]), "/history/1"),
+        ("ids", json!({"first":"AQ=="}), "/ids/first"),
+        ("id", json!(false), "/id"),
+        ("alternate", json!(false), "/alternate"),
+        ("alternate", json!({"zip":false}), "/alternate/zip"),
+    ] {
+        let mut bad = order.clone();
+        bad[key] = invalid;
+        assert_eq!(validate(&bad).unwrap_err()[0].path, path, "{key}");
+    }
+}
+
+#[test]
+fn avro_json_bounds_recursive_references() {
+    let schemas = registry_with_schema(
+        SchemaType::Avro,
+        r#"{"type":"record","name":"Chain","namespace":"test","fields":[
+            {"name":"next","type":["null","Chain"]}
+        ]}"#,
+    );
+    let validate = |value: &Value| {
+        schemas.validate_with_schema("test", &serde_json::to_vec(value).unwrap(), None)
+    };
+    // Each link enters both a union and a record.
+    let mut chain = json!({});
+    for _ in 0..schema::MAX_WIRE_DEPTH / 2 {
+        chain = json!({"next":chain});
+    }
+    validate(&chain).unwrap();
+    let errors = validate(&json!({"next":chain})).unwrap_err();
+    assert!(errors[0].message.contains("depth"));
 }
 
 #[test]

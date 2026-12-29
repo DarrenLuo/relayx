@@ -7,6 +7,7 @@
 //!   encoding, parsing, and auto-decoding for Avro, Protobuf (including Confluent message-index
 //!   array prefix), and JSON schemas.
 
+use super::protobuf::decode_protobuf_by_indexes;
 use super::{
     decode_avro_to_json, decode_protobuf_to_json, parse_proto_schema, validate_json_schema,
     SchemaType, SchemaValidationError,
@@ -453,14 +454,12 @@ fn decode_with_record(
             let meta =
                 parse_proto_schema(&record.schema).map_err(ConfluentRegistryError::Protocol)?;
             let (indexes, proto_bytes) = strip_confluent_proto_message_indexes(inner)?;
-            let resolved_name: Option<&str> = match message_type {
-                Some(explicit) => Some(explicit),
-                None => indexes
-                    .first()
-                    .and_then(|&idx| meta.messages.get(idx))
-                    .map(|m| m.name.as_str()),
-            };
-            decode_protobuf_to_json(&meta, proto_bytes, resolved_name).map_err(join_validation_errs)
+            if message_type.is_some() {
+                decode_protobuf_to_json(&meta, proto_bytes, message_type)
+            } else {
+                decode_protobuf_by_indexes(&meta, proto_bytes, &indexes)
+            }
+            .map_err(join_validation_errs)
         }
         SchemaType::Json => {
             let schema_doc: Value = serde_json::from_str(&record.schema).map_err(|e| {
@@ -482,4 +481,39 @@ fn join_validation_errs(errs: Vec<SchemaValidationError>) -> ConfluentRegistryEr
         .collect::<Vec<_>>()
         .join("; ");
     ConfluentRegistryError::Decode(joined)
+}
+
+#[test]
+fn protobuf_message_indexes_follow_the_descriptor_tree() {
+    let record = ConfluentSchemaRecord {
+        id: 1,
+        schema_type: SchemaType::Protobuf,
+        schema: r#"syntax = "proto3";
+            package example;
+            message Outer {
+                message NestedA { int32 a = 1; }
+                message NestedB { int32 b = 1; }
+                map<string, int32> counts = 1;
+            }
+            message Second { int32 second = 1; }"#
+            .into(),
+        subject: None,
+        version: None,
+    };
+    // Zigzag-encoded index count and path, followed by field 1 = 42.
+    let meta = parse_proto_schema(&record.schema).unwrap();
+    assert!(decode_protobuf_by_indexes(&meta, &[], &[]).is_err());
+    let nested = [4, 0, 2, 8, 42];
+    assert_eq!(decode_with_record(&record, &nested, None).unwrap()["b"], 42);
+    assert_eq!(
+        decode_with_record(&record, &[2, 2, 8, 42], None).unwrap()["second"],
+        42
+    );
+    assert_eq!(
+        decode_with_record(&record, &nested, Some("Second")).unwrap()["second"],
+        42
+    );
+    for path in [&[2, 18][..], &[4, 0, 18], &[4, 0, 4]] {
+        assert!(decode_with_record(&record, path, None).is_err(), "{path:?}");
+    }
 }
