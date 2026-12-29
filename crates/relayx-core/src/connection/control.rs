@@ -129,11 +129,15 @@ pub(super) async fn finish_loop_exit(broker: &Arc<Broker>, hs: HandshakeSession,
         }
         LoopExit::Takeover { reply } => {
             // The stripe owner decides whether to resume or end the old session.
-            let _ = reply.send(Some(hs.session));
+            if let Err(Some(orphaned)) = reply.send(Some(hs.session)) {
+                broker.cm.cleanup_orphaned_handoff(orphaned, broker).await;
+            }
             emit_handoff_disconnect(broker, &hs.sec_ctx, "takenover");
         }
         LoopExit::Evict { reply } => {
-            let _ = reply.send(Some(hs.session));
+            if let Err(Some(orphaned)) = reply.send(Some(hs.session)) {
+                broker.cm.cleanup_orphaned_handoff(orphaned, broker).await;
+            }
             emit_handoff_disconnect(broker, &hs.sec_ctx, "evicted");
         }
     }

@@ -1,6 +1,6 @@
 //! Inbound MQTT `PUBLISH` rate limiting, topic alias resolution, AuthZ, ExHook, and routing.
 
-use super::{encode_disconnect, encode_publish_ack, hook_client_info, rewrite_and_mount_topic};
+use super::{encode_disconnect, encode_publish_ack, hook_client_info};
 use crate::broker::Broker;
 use crate::cm::now_epoch_ms;
 use crate::connection::handshake::HandshakeSession;
@@ -8,101 +8,79 @@ use crate::router::Message;
 use ahash::AHashMap;
 use bytes::{Bytes, BytesMut};
 use relayx_exhook::{HookAuthzAction, HookMessage, HookPoint};
-use relayx_proto::{
-    encode_packet, is_valid_topic_name, MqttStr, Packet, PubAckPacket, PubRecPacket, PublishPacket,
-    QoS, ReasonCode,
-};
+use relayx_proto::{is_valid_topic_name, MqttStr, PublishPacket, QoS, ReasonCode};
 use relayx_security::AclAction;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
-/// Check per-client, global limiter, and tenant namespace publish rate limits.
-///
-/// Returns `true` when the publish is permitted, or `false` after encoding any required
-/// `QuotaExceeded` acknowledgement and incrementing `messages_dropped`.
+pub(super) enum RateLimitDecision {
+    Allow,
+    Drop,
+    Close,
+}
+
 #[inline]
 pub(super) fn check_publish_rate_limits(
     broker: &Broker,
     hs: &mut HandshakeSession,
     pkt: &PublishPacket,
     write_buf: &mut BytesMut,
-) -> bool {
-    if let Some(lim) = hs.msg_limiter.as_mut() {
-        if !lim.allow() {
-            if pkt.qos == QoS::AtLeastOnce {
-                encode_publish_ack(
-                    pkt.qos,
-                    pkt.packet_id,
-                    ReasonCode::QuotaExceeded,
-                    hs.version,
-                    write_buf,
-                );
-            }
+) -> RateLimitDecision {
+    let limiter = &broker.security.rate_limiter.client;
+    if hs.msg_limiter.as_mut().is_some_and(|lim| !lim.allow())
+        || (limiter.is_enabled()
+            && !limiter
+                .check_publish(&hs.sec_ctx.client_id, 1, pkt.payload.len() as u64)
+                .is_allowed())
+        || hs.session.namespace().is_some_and(|ns| {
             broker
-                .metrics
-                .messages_dropped
-                .fetch_add(1, Ordering::Relaxed);
-            return false;
-        }
-    }
-    if broker.security.rate_limiter.client.is_enabled()
-        && !broker
-            .security
-            .rate_limiter
-            .client
-            .check_publish(&hs.sec_ctx.client_id, 1, pkt.payload.len() as u64)
-            .is_allowed()
+                .security
+                .namespaces
+                .check_publish_rate(ns, pkt.payload.len())
+                .is_err()
+        })
     {
-        encode_publish_ack(
-            pkt.qos,
-            pkt.packet_id,
-            ReasonCode::QuotaExceeded,
-            hs.version,
-            write_buf,
-        );
-        broker
-            .metrics
-            .messages_dropped
-            .fetch_add(1, Ordering::Relaxed);
-        return false;
+        return reject_rate_limited_publish(broker, hs, pkt, write_buf);
     }
-    if let Some(ns) = hs.session.namespace() {
-        if broker
-            .security
-            .namespaces
-            .check_publish_rate(ns, pkt.payload.len())
-            .is_err()
-        {
-            encode_publish_ack(
-                pkt.qos,
-                pkt.packet_id,
-                ReasonCode::QuotaExceeded,
-                hs.version,
-                write_buf,
-            );
-            broker
-                .metrics
-                .messages_dropped
-                .fetch_add(1, Ordering::Relaxed);
-            return false;
-        }
+    RateLimitDecision::Allow
+}
+
+#[cold]
+fn reject_rate_limited_publish(
+    broker: &Broker,
+    hs: &HandshakeSession,
+    pkt: &PublishPacket,
+    write_buf: &mut BytesMut,
+) -> RateLimitDecision {
+    broker
+        .metrics
+        .messages_dropped
+        .fetch_add(1, Ordering::Relaxed);
+    if pkt.qos == QoS::AtMostOnce {
+        return RateLimitDecision::Drop;
     }
-    true
+    if !hs.version.is_v5() {
+        return RateLimitDecision::Close;
+    }
+    encode_publish_ack(
+        pkt.qos,
+        pkt.packet_id,
+        ReasonCode::QuotaExceeded,
+        hs.version,
+        write_buf,
+    );
+    broker.metrics.packets_sent.fetch_add(1, Ordering::Relaxed);
+    RateLimitDecision::Drop
 }
 
 #[inline]
 pub(super) fn handle_publish(
     broker: &Broker,
     hs: &mut HandshakeSession,
-    mut pkt: PublishPacket,
-    inbound_topic_aliases: &mut AHashMap<u16, MqttStr>,
+    pkt: PublishPacket,
     write_buf: &mut BytesMut,
 ) -> Result<(), ReasonCode> {
-    let topic = resolve_publish_topic(broker, &mut pkt, inbound_topic_aliases)?;
-    pkt.topic =
-        rewrite_and_mount_topic(broker, &hs.session, &hs.sec_ctx, AclAction::Publish, topic);
-
     if !broker
         .security
         .authorize(&hs.sec_ctx, AclAction::Publish, pkt.topic.as_str())
@@ -117,33 +95,17 @@ pub(super) fn handle_publish(
         return Ok(());
     }
 
-    dispatch_authorized_publish(broker, hs, pkt, write_buf)
+    dispatch_authorized_publish(broker, hs, (pkt.qos, pkt.packet_id), pkt, write_buf)
 }
 
 pub(in crate::connection) async fn handle_publish_async_to_buf(
     broker: &Broker,
     hs: &mut HandshakeSession,
-    mut pkt: PublishPacket,
-    inbound_topic_aliases: &mut AHashMap<u16, MqttStr>,
+    pkt: PublishPacket,
     write_buf: &mut BytesMut,
 ) -> bool {
-    let resolved_topic = match resolve_publish_topic(broker, &mut pkt, inbound_topic_aliases) {
-        Ok(t) => t,
-        Err(rc) => {
-            if hs.version.is_v5() {
-                encode_disconnect(rc, hs.version, write_buf);
-            }
-            return false;
-        }
-    };
-    pkt.topic = rewrite_and_mount_topic(
-        broker,
-        &hs.session,
-        &hs.sec_ctx,
-        AclAction::Publish,
-        resolved_topic,
-    );
-
+    let wire_qos = pkt.qos;
+    let wire_pid = pkt.packet_id;
     if !authorize_publish_async(broker, hs, pkt.topic.as_str()).await {
         encode_publish_ack(
             pkt.qos,
@@ -155,13 +117,13 @@ pub(in crate::connection) async fn handle_publish_async_to_buf(
         return true;
     }
 
-    if broker.exhook.has_hook(HookPoint::MessagePublish)
-        && !apply_exhook_message_publish(broker, hs, &mut pkt, write_buf).await
-    {
-        return true;
-    }
-
-    if let Err(rc) = dispatch_authorized_publish(broker, hs, pkt, write_buf) {
+    let wire = (wire_qos, wire_pid);
+    let result = if broker.exhook.has_hook(HookPoint::MessagePublish) {
+        apply_exhook_message_publish(broker, hs, wire, pkt, write_buf).await
+    } else {
+        dispatch_authorized_publish(broker, hs, wire, pkt, write_buf)
+    };
+    if let Err(rc) = result {
         if hs.version.is_v5() {
             encode_disconnect(rc, hs.version, write_buf);
         }
@@ -189,10 +151,11 @@ async fn authorize_publish_async(broker: &Broker, hs: &HandshakeSession, topic: 
 
 async fn apply_exhook_message_publish(
     broker: &Broker,
-    hs: &HandshakeSession,
-    pkt: &mut PublishPacket,
+    hs: &mut HandshakeSession,
+    (wire_qos, wire_pid): (QoS, Option<u16>),
+    mut pkt: PublishPacket,
     write_buf: &mut BytesMut,
-) -> bool {
+) -> Result<(), ReasonCode> {
     let hm = HookMessage {
         node: broker.cluster.config.node_id.clone(),
         qos: pkt.qos.as_u8(),
@@ -203,122 +166,77 @@ async fn apply_exhook_message_publish(
         timestamp: now_epoch_ms(),
         ..Default::default()
     };
-    match broker.exhook.on_message_publish(hm).await {
-        None => {
-            encode_publish_ack(
-                pkt.qos,
-                pkt.packet_id,
-                ReasonCode::Success,
-                hs.version,
-                write_buf,
-            );
-            broker
-                .metrics
-                .messages_dropped
-                .fetch_add(1, Ordering::Relaxed);
-            false
-        }
-        Some(modified) => {
+    if let Some(modified) = broker.exhook.on_message_publish(hm).await {
+        if is_valid_topic_name(&modified.topic)
+            && modified
+                .headers
+                .iter()
+                .all(|(k, v)| k.len() <= u16::MAX as usize && v.len() <= u16::MAX as usize)
+        {
             pkt.topic = MqttStr::from(modified.topic);
             pkt.payload = Bytes::from(modified.payload);
             pkt.qos = QoS::from_u8(modified.qos).unwrap_or(pkt.qos);
             pkt.retain = modified.retain;
-            true
+            return dispatch_authorized_publish(broker, hs, (wire_qos, wire_pid), pkt, write_buf);
         }
     }
+    broker
+        .metrics
+        .messages_dropped
+        .fetch_add(1, Ordering::Relaxed);
+    if wire_qos != QoS::AtMostOnce {
+        let reason = if wire_qos == QoS::ExactlyOnce && hs.version.is_v5() {
+            ReasonCode::ImplementationSpecificError
+        } else {
+            if let (QoS::ExactlyOnce, Some(pid)) = (wire_qos, wire_pid) {
+                hs.session.track_inbound_qos2(pid)?;
+            }
+            ReasonCode::Success
+        };
+        encode_publish_ack(wire_qos, wire_pid, reason, hs.version, write_buf);
+        broker.metrics.packets_sent.fetch_add(1, Ordering::Relaxed);
+    }
+    Ok(())
 }
 
 #[inline]
 fn dispatch_authorized_publish(
     broker: &Broker,
     hs: &mut HandshakeSession,
+    (wire_qos, wire_pid): (QoS, Option<u16>),
     pkt: PublishPacket,
     write_buf: &mut BytesMut,
 ) -> Result<(), ReasonCode> {
-    let mk_msg = |p: PublishPacket, sid: u64| {
-        Arc::new(Message {
-            topic: p.topic,
-            payload: p.payload,
-            qos: p.qos,
-            retain: p.retain,
-            sender_session_id: sid,
-            properties: p.properties,
-            created_at: Instant::now(),
-        })
+    let qos2_id = wire_pid.filter(|_| wire_qos == QoS::ExactlyOnce);
+    if let Some(pid) = qos2_id {
+        hs.session.track_inbound_qos2(pid)?;
+    }
+    let msg = Arc::new(Message {
+        topic: pkt.topic,
+        payload: pkt.payload,
+        qos: pkt.qos,
+        retain: pkt.retain,
+        sender_session_id: hs.session.id,
+        properties: pkt.properties,
+        created_at: Instant::now(),
+    });
+    let res = match broker.publish_from_client_checked(
+        msg,
+        &hs.sec_ctx.client_id,
+        hs.sec_ctx.username.as_deref(),
+    ) {
+        Ok(res) => res,
+        Err(rc) => {
+            if let Some(pid) = qos2_id {
+                hs.session.on_inbound_pubrel(pid);
+            }
+            return Err(rc);
+        }
     };
-    match pkt.qos {
-        QoS::AtMostOnce => {
-            let msg = mk_msg(pkt, hs.session.id);
-            broker.publish_from_client_checked(
-                msg,
-                &hs.sec_ctx.client_id,
-                hs.sec_ctx.username.as_deref(),
-            )?;
-        }
-        QoS::AtLeastOnce => {
-            let pid = pkt.packet_id.ok_or(ReasonCode::ProtocolError)?;
-            let msg = mk_msg(pkt, hs.session.id);
-            let res = broker.publish_from_client_checked(
-                msg,
-                &hs.sec_ctx.client_id,
-                hs.sec_ctx.username.as_deref(),
-            )?;
-            let rc = pub_ack_reason(broker, hs.version.is_v5(), res.delivered);
-            encode_packet(
-                &Packet::PubAck(PubAckPacket {
-                    packet_id: pid,
-                    reason_code: rc,
-                    properties: None,
-                }),
-                hs.version,
-                write_buf,
-            );
-            broker.metrics.packets_sent.fetch_add(1, Ordering::Relaxed);
-        }
-        QoS::ExactlyOnce => {
-            let pid = pkt.packet_id.ok_or(ReasonCode::ProtocolError)?;
-            let rc = if hs.session.on_inbound_qos2_publish(pid) {
-                let store = broker
-                    .durable_sessions
-                    .as_ref()
-                    .filter(|_| hs.session.is_durable());
-                if let Some(ds) = store {
-                    if let Err(err) = ds.save_inbound_qos2(hs.session.client_id.as_str(), pid) {
-                        tracing::warn!(%err, pid, "Cannot persist inbound QoS 2 packet");
-                        hs.session.on_inbound_pubrel(pid);
-                        return Err(ReasonCode::ImplementationSpecificError);
-                    }
-                }
-                let msg = mk_msg(pkt, hs.session.id);
-                let res = match broker.publish_from_client_checked(
-                    msg,
-                    &hs.sec_ctx.client_id,
-                    hs.sec_ctx.username.as_deref(),
-                ) {
-                    Ok(res) => res,
-                    Err(rc) => {
-                        if let Some(ds) = store {
-                            let _ = ds.clear_inbound_qos2(hs.session.client_id.as_str(), pid);
-                        }
-                        hs.session.on_inbound_pubrel(pid);
-                        return Err(rc);
-                    }
-                };
-                pub_ack_reason(broker, hs.version.is_v5(), res.delivered)
-            } else {
-                ReasonCode::Success
-            };
-            encode_packet(
-                &Packet::PubRec(PubRecPacket {
-                    packet_id: pid,
-                    reason_code: rc,
-                    properties: None,
-                }),
-                hs.version,
-                write_buf,
-            );
-            broker.metrics.packets_sent.fetch_add(1, Ordering::Relaxed);
-        }
+    if wire_qos != QoS::AtMostOnce {
+        let rc = pub_ack_reason(broker, hs.version.is_v5(), res.delivered);
+        encode_publish_ack(wire_qos, wire_pid, rc, hs.version, write_buf);
+        broker.metrics.packets_sent.fetch_add(1, Ordering::Relaxed);
     }
     Ok(())
 }
@@ -333,7 +251,7 @@ fn pub_ack_reason(broker: &Broker, is_v5: bool, delivered: usize) -> ReasonCode 
 }
 
 #[inline]
-fn resolve_publish_topic(
+pub(super) fn resolve_publish_topic(
     broker: &Broker,
     pkt: &mut PublishPacket,
     inbound_topic_aliases: &mut AHashMap<u16, MqttStr>,

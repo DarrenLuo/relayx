@@ -12,6 +12,8 @@ fn sample_msg(topic: &str, payload: &[u8], expiry_at_ms: Option<u64>) -> Session
         qos: 1,
         retain: false,
         sub_id: None,
+        sub_ids: Vec::new(),
+        properties: None,
         enqueued_at_ms: 1_000,
         expiry_at_ms,
     }
@@ -33,6 +35,9 @@ fn sample_inflight(
         qos,
         retain: false,
         sub_id,
+        sub_ids: Vec::new(),
+        properties: None,
+        expiry_at_ms: None,
         sent_at_ms: 1_500,
     }
 }
@@ -263,4 +268,24 @@ fn automatic_compaction_preserves_appends_and_rotations_across_restart() {
     }
     drop(reopened);
     let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn legacy_spill_and_inflight_json_default_new_fields() {
+    let spill: SessionSpillMessage = serde_json::from_value(serde_json::json!({
+        "seq": 1, "topic": "legacy", "payload": [], "qos": 1,
+        "retain": false, "sub_id": 7, "enqueued_at_ms": 1000
+    }))
+    .unwrap();
+    assert_eq!(spill.sub_id, Some(7));
+    assert!(spill.sub_ids.is_empty() && spill.properties.is_none());
+    let packet: StoredInflightPacket = serde_json::from_value(serde_json::json!({
+        "packet_id": 9, "phase": "pub_ack", "topic": "legacy", "payload": [],
+        "qos": 1, "retain": false, "sub_id": 8, "sent_at_ms": 1000
+    }))
+    .unwrap();
+    assert_eq!(packet.sub_id, Some(8));
+    assert!(
+        packet.sub_ids.is_empty() && packet.properties.is_none() && packet.expiry_at_ms.is_none()
+    );
 }

@@ -2,12 +2,15 @@
 
 use super::{InflightEntry, InflightPhase, Session};
 use crate::metrics::BrokerMetrics;
-use crate::router::{Delivery, Message};
+use crate::router::{Delivery, DeliverySubIds, Message};
 use bytes::{Bytes, BytesMut};
 use relayx_cluster::protocol::types::{InflightTransfer, InflightTransferPhase};
 use relayx_common::time::now_epoch_ms;
 use relayx_proto::PublishProperties;
-use relayx_proto::{encode_publish_frame, MqttStr, ProtocolVersion, PublishFrame, QoS, SubOptions};
+use relayx_proto::{
+    try_encode_publish_frame, MqttStr, ProtocolVersion, PublishFrame, QoS, SubOptions,
+};
+use relayx_storage::session_store::StoredPublishProperties;
 use relayx_storage::DurableSessionStore;
 use relayx_storage::{SessionSpillMessage, StoredInflightPacket, StoredSub};
 use std::sync::atomic::Ordering;
@@ -139,10 +142,6 @@ impl Session {
             .extend(ids.into_iter().map(|id| (id, Instant::now())));
     }
 
-    pub(crate) fn is_durable(&self) -> bool {
-        self.durable.is_some()
-    }
-
     pub(crate) fn attach_store(&mut self, store: &Arc<DurableSessionStore>) {
         let cid = self.client_id.as_str();
         self.has_disk_backlog = !store.drain_since(cid, store.cursor(cid), 1).is_empty();
@@ -223,7 +222,7 @@ impl Session {
                 Delivery {
                     qos: msg.qos,
                     retain: msg.retain,
-                    sub_id: None,
+                    sub_ids: DeliverySubIds::None,
                     msg,
                 }
                 .into(),
@@ -283,18 +282,20 @@ impl Session {
                 InflightPhase::PubAck => QoS::AtLeastOnce,
                 _ => QoS::ExactlyOnce,
             };
-            let item = stored_inflight_to_delivery(&pkt, qos).into();
+            let packet_id = pkt.packet_id;
+            let phase = pkt.phase;
+            let item = stored_inflight_to_delivery(pkt, qos).into();
             self.inflight.insert(
-                pkt.packet_id,
+                packet_id,
                 InflightEntry {
-                    phase: pkt.phase,
+                    phase,
                     item,
                     sent_at: None,
                 },
             );
-            self.pending_replay.push_back(pkt.packet_id);
-            if pkt.packet_id >= self.next_packet_id {
-                self.next_packet_id = pkt.packet_id.wrapping_add(1).max(1);
+            self.pending_replay.push_back(packet_id);
+            if packet_id >= self.next_packet_id {
+                self.next_packet_id = packet_id.wrapping_add(1).max(1);
             }
         }
     }
@@ -386,39 +387,107 @@ impl Session {
     }
 }
 
+fn stored_properties(msg: &Message, now_ms: u64) -> (Option<StoredPublishProperties>, Option<u64>) {
+    let Some(props) = msg.properties.as_deref() else {
+        return (None, None);
+    };
+    let expiry = props.message_expiry_interval.map(|secs| {
+        let elapsed = msg.created_at.elapsed().as_millis() as u64;
+        now_ms.saturating_add((u64::from(secs) * 1000).saturating_sub(elapsed))
+    });
+    let stored = StoredPublishProperties {
+        payload_format_indicator: props.payload_format_indicator,
+        content_type: props.content_type.as_deref().map(str::to_owned),
+        response_topic: props.response_topic.as_deref().map(str::to_owned),
+        correlation_data: props.correlation_data.as_ref().map(|b| b.to_vec()),
+        user_properties: props
+            .user_properties
+            .iter()
+            .map(|(k, v)| (k.as_str().to_owned(), v.as_str().to_owned()))
+            .collect(),
+    };
+    (Some(stored), expiry)
+}
+
+fn restored_properties(
+    stored: Option<StoredPublishProperties>,
+    expiry: Option<u64>,
+) -> (Option<Box<PublishProperties>>, Instant) {
+    let now = Instant::now();
+    if stored.is_none() && expiry.is_none() {
+        return (None, now);
+    }
+    let p = stored.unwrap_or_default();
+    let remaining = expiry.map(|at| at.saturating_sub(now_epoch_ms()));
+    // Backdate the rounded-up interval so repeated spills cannot extend its deadline.
+    let age_ms = remaining.map_or(0, |ms| (1000 - ms % 1000) % 1000);
+    let props = PublishProperties {
+        message_expiry_interval: remaining
+            .map(|ms| ms.div_ceil(1000).min(u64::from(u32::MAX)) as u32),
+        payload_format_indicator: p.payload_format_indicator,
+        content_type: p.content_type.map(MqttStr::from),
+        response_topic: p.response_topic.map(MqttStr::from),
+        correlation_data: p.correlation_data.map(Bytes::from),
+        user_properties: p
+            .user_properties
+            .into_iter()
+            .map(|(k, v)| (MqttStr::from(k), MqttStr::from(v)))
+            .collect(),
+        ..Default::default()
+    };
+    (
+        Some(Box::new(props)),
+        now - std::time::Duration::from_millis(age_ms),
+    )
+}
+
+impl DeliverySubIds {
+    fn stored_ids(&self) -> Vec<u32> {
+        match self {
+            Self::Many(ids) => ids.to_vec(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn from_stored(single: Option<u32>, ids: Vec<u32>) -> Self {
+        match ids.as_slice() {
+            [] => Self::from_option(single),
+            [id] => Self::One(*id),
+            _ => Self::Many(ids.into_boxed_slice()),
+        }
+    }
+}
+
 pub(super) fn stored_packet(
     packet_id: u16,
     phase: InflightPhase,
     d: &Delivery,
     sent: Option<Instant>,
 ) -> StoredInflightPacket {
+    let now = now_epoch_ms();
+    let (properties, expiry_at_ms) = stored_properties(&d.msg, now);
     StoredInflightPacket {
+        properties,
+        expiry_at_ms,
         packet_id,
         phase,
         topic: d.msg.topic.as_str().to_owned(),
         payload: d.msg.payload.to_vec(),
         qos: d.qos.as_u8(),
         retain: d.retain,
-        sub_id: d.sub_id,
-        sent_at_ms: now_epoch_ms()
-            .saturating_sub(sent.map_or(0, |t| t.elapsed().as_millis() as u64)),
+        sub_id: d.sub_ids.first(),
+        sub_ids: d.sub_ids.stored_ids(),
+        sent_at_ms: now.saturating_sub(sent.map_or(0, |t| t.elapsed().as_millis() as u64)),
     }
 }
 
 pub(super) fn spill_delivery(msg: SessionSpillMessage) -> Delivery {
     let qos = QoS::from_u8(msg.qos).unwrap_or(QoS::AtMostOnce);
-    let remaining = msg.expiry_at_ms.map(|at| at.saturating_sub(now_epoch_ms()));
-    let properties = remaining.map(|ms| {
-        Box::new(PublishProperties {
-            message_expiry_interval: Some(ms.div_ceil(1000).min(u64::from(u32::MAX)) as u32),
-            ..Default::default()
-        })
-    });
-    let age_ms = remaining.map_or(0, |ms| (1000 - ms % 1000) % 1000);
+    let (properties, created_at) = restored_properties(msg.properties, msg.expiry_at_ms);
     Delivery {
         qos,
         retain: msg.retain,
-        sub_id: msg.sub_id,
+        sub_ids: DeliverySubIds::from_stored(msg.sub_id, msg.sub_ids),
         msg: Arc::new(Message {
             topic: MqttStr::from(msg.topic),
             payload: Bytes::from(msg.payload),
@@ -426,14 +495,14 @@ pub(super) fn spill_delivery(msg: SessionSpillMessage) -> Delivery {
             retain: msg.retain,
             sender_session_id: 0,
             properties,
-            created_at: Instant::now() - std::time::Duration::from_millis(age_ms),
+            created_at,
         }),
     }
 }
 
 fn delivery_opts(d: &Delivery) -> (Option<u32>, Option<u8>) {
     (
-        d.sub_id,
+        d.sub_ids.first(),
         d.msg
             .properties
             .as_deref()
@@ -464,7 +533,7 @@ fn forwarded_delivery(
     Delivery {
         qos,
         retain: fwd.retain,
-        sub_id,
+        sub_ids: DeliverySubIds::from_option(sub_id),
         msg: Arc::new(Message {
             topic: MqttStr::from(fwd.topic),
             payload: Bytes::from(fwd.payload),
@@ -479,42 +548,37 @@ fn forwarded_delivery(
     }
 }
 
-fn stored_inflight_to_delivery(pkt: &StoredInflightPacket, fallback_qos: QoS) -> Delivery {
+fn stored_inflight_to_delivery(pkt: StoredInflightPacket, fallback_qos: QoS) -> Delivery {
+    let (properties, created_at) = restored_properties(pkt.properties, pkt.expiry_at_ms);
     let qos = QoS::from_u8(pkt.qos).unwrap_or(fallback_qos);
     let msg = Arc::new(Message {
-        topic: MqttStr::from(pkt.topic.clone()),
-        payload: Bytes::from(pkt.payload.clone()),
+        topic: MqttStr::from(pkt.topic),
+        payload: Bytes::from(pkt.payload),
         qos,
         retain: pkt.retain,
         sender_session_id: 0,
-        properties: None,
-        created_at: Instant::now(),
+        properties,
+        created_at,
     });
     Delivery {
         qos,
         retain: pkt.retain,
-        sub_id: pkt.sub_id,
+        sub_ids: DeliverySubIds::from_stored(pkt.sub_id, pkt.sub_ids),
         msg,
     }
 }
 
 fn delivery_to_spill_msg(d: &Delivery, now_ms: u64) -> SessionSpillMessage {
-    let expiry_at_ms = d
-        .msg
-        .properties
-        .as_deref()
-        .and_then(|p| p.message_expiry_interval)
-        .map(|exp_secs| {
-            let elapsed = d.msg.created_at.elapsed().as_millis() as u64;
-            now_ms.saturating_add((u64::from(exp_secs) * 1000).saturating_sub(elapsed))
-        });
+    let (properties, expiry_at_ms) = stored_properties(&d.msg, now_ms);
     SessionSpillMessage {
+        properties,
         seq: 0,
         topic: d.msg.topic.as_str().to_string(),
         payload: d.msg.payload.to_vec(),
         qos: d.qos.as_u8(),
         retain: d.retain,
-        sub_id: d.sub_id,
+        sub_id: d.sub_ids.first(),
+        sub_ids: d.sub_ids.stored_ids(),
         enqueued_at_ms: now_ms,
         expiry_at_ms,
     }
@@ -567,12 +631,12 @@ pub(super) fn write_delivery_publish(
     let start_len = dst.len();
     let is_v5 = version.is_v5();
     let msg = &delivery.msg;
-    if msg
+    let elapsed = msg.created_at.elapsed().as_secs();
+    let expiry = msg
         .properties
         .as_deref()
-        .and_then(|p| p.message_expiry_interval)
-        .is_some_and(|exp| msg.created_at.elapsed().as_secs() >= u64::from(exp))
-    {
+        .and_then(|p| p.message_expiry_interval);
+    if expiry.is_some_and(|exp| elapsed >= u64::from(exp)) {
         return false;
     }
     let wire_topic = match mountpoint {
@@ -580,47 +644,32 @@ pub(super) fn write_delivery_publish(
         None => msg.topic.as_str(),
     };
 
-    if !is_v5 || (msg.properties.is_none() && delivery.sub_id.is_none()) {
-        encode_publish_frame(
-            PublishFrame {
-                dup,
-                qos: delivery.qos,
-                retain: delivery.retain,
-                topic: wire_topic,
-                packet_id,
-                payload: &msg.payload,
-                properties: None,
-            },
-            version,
-            dst,
-        );
-    } else {
+    let props = (is_v5 && (msg.properties.is_some() || !delivery.sub_ids.is_empty())).then(|| {
         let mut props = msg.properties.as_deref().cloned().unwrap_or_default();
         props.topic_alias = None;
-        if let Some(exp) = props.message_expiry_interval {
-            let elapsed = msg.created_at.elapsed().as_secs();
-            if elapsed >= exp as u64 {
-                return false;
-            }
-            props.message_expiry_interval = Some(exp - elapsed as u32);
-        }
+        props.message_expiry_interval = expiry.map(|exp| exp - elapsed as u32);
         props.subscription_identifiers.clear();
-        if let Some(sid) = delivery.sub_id {
-            props.subscription_identifiers.push(sid);
-        }
-        encode_publish_frame(
-            PublishFrame {
-                dup,
-                qos: delivery.qos,
-                retain: delivery.retain,
-                topic: wire_topic,
-                packet_id,
-                payload: &msg.payload,
-                properties: Some(&props),
-            },
-            ProtocolVersion::V5,
-            dst,
-        );
+        props
+            .subscription_identifiers
+            .extend(delivery.sub_ids.iter());
+        props
+    });
+    if try_encode_publish_frame(
+        PublishFrame {
+            dup,
+            qos: delivery.qos,
+            retain: delivery.retain,
+            topic: wire_topic,
+            packet_id,
+            payload: &msg.payload,
+            properties: props.as_ref(),
+        },
+        version,
+        dst,
+    )
+    .is_err()
+    {
+        return false;
     }
 
     if dst.len() - start_len > client_max_packet_size {

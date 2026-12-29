@@ -2,11 +2,27 @@
 
 use super::{CodecError, SliceReader};
 use crate::properties::{
-    varint_len, write_mqtt_bytes, write_mqtt_str, write_varint, AckProperties, AuthProperties,
-    ConnAckProperties, ConnectProperties, DisconnectProperties, PropertyId, PublishProperties,
-    SubscribeProperties, UnsubscribeProperties, WillProperties,
+    mqtt_len, validate_user_properties, varint_len, write_mqtt_bytes, write_mqtt_str, write_varint,
+    AckProperties, AuthProperties, ConnAckProperties, ConnectProperties, DisconnectProperties,
+    PropertyId, PublishProperties, SubscribeProperties, UnsubscribeProperties, WillProperties,
 };
 use bytes::{BufMut, BytesMut};
+
+fn set_singleton<T>(slot: &mut Option<T>, val: T, err: &'static str) -> Result<(), CodecError> {
+    if slot.is_some() {
+        return Err(CodecError::ProtocolError(err));
+    }
+    *slot = Some(val);
+    Ok(())
+}
+
+fn read_bool_prop(r: &mut SliceReader) -> Result<bool, CodecError> {
+    match r.read_u8()? {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(CodecError::ProtocolError("boolean property must be 0 or 1")),
+    }
+}
 
 pub(super) fn decode_connect_properties(
     r: &mut SliceReader,
@@ -19,27 +35,55 @@ pub(super) fn decode_connect_properties(
     let mut props = Box::new(ConnectProperties::default());
     while pr.remaining() > 0 {
         match pr.read_u8()? {
-            0x11 => props.session_expiry_interval = Some(pr.read_u32()?),
+            0x11 => set_singleton(
+                &mut props.session_expiry_interval,
+                pr.read_u32()?,
+                "duplicate session_expiry_interval",
+            )?,
             0x21 => {
                 let v = pr.read_u16()?;
                 if v == 0 {
                     return Err(CodecError::ProtocolError("Receive Maximum cannot be 0"));
                 }
-                props.receive_maximum = Some(v);
+                set_singleton(&mut props.receive_maximum, v, "duplicate receive_maximum")?;
             }
             0x27 => {
                 let v = pr.read_u32()?;
                 if v == 0 {
                     return Err(CodecError::ProtocolError("Maximum Packet Size cannot be 0"));
                 }
-                props.maximum_packet_size = Some(v);
+                set_singleton(
+                    &mut props.maximum_packet_size,
+                    v,
+                    "duplicate maximum_packet_size",
+                )?;
             }
-            0x22 => props.topic_alias_maximum = Some(pr.read_u16()?),
-            0x19 => props.request_response_information = Some(pr.read_u8()? != 0),
-            0x17 => props.request_problem_information = Some(pr.read_u8()? != 0),
+            0x22 => set_singleton(
+                &mut props.topic_alias_maximum,
+                pr.read_u16()?,
+                "duplicate topic_alias_maximum",
+            )?,
+            0x19 => set_singleton(
+                &mut props.request_response_information,
+                read_bool_prop(&mut pr)?,
+                "duplicate request_response_information",
+            )?,
+            0x17 => set_singleton(
+                &mut props.request_problem_information,
+                read_bool_prop(&mut pr)?,
+                "duplicate request_problem_information",
+            )?,
             0x26 => props.user_properties.push((pr.read_str()?, pr.read_str()?)),
-            0x15 => props.authentication_method = Some(pr.read_str()?),
-            0x16 => props.authentication_data = Some(pr.read_bytes()?),
+            0x15 => set_singleton(
+                &mut props.authentication_method,
+                pr.read_str()?,
+                "duplicate authentication_method",
+            )?,
+            0x16 => set_singleton(
+                &mut props.authentication_data,
+                pr.read_bytes()?,
+                "duplicate authentication_data",
+            )?,
             _ => return Err(CodecError::MalformedPacket("invalid CONNECT property")),
         }
     }
@@ -330,9 +374,18 @@ pub(super) fn write_ack_props(p: &AckProperties, dst: &mut BytesMut) {
     put_user_props(dst, &p.user_properties);
 }
 
-pub(super) fn encode_connect_props(props: Option<&ConnectProperties>) -> BytesMut {
+pub(super) fn encode_connect_props(
+    props: Option<&ConnectProperties>,
+) -> Result<BytesMut, CodecError> {
     let mut dst = BytesMut::new();
-    let Some(p) = props else { return dst };
+    let Some(p) = props else { return Ok(dst) };
+    validate_user_properties(&p.user_properties)?;
+    if let Some(value) = &p.authentication_method {
+        mqtt_len(value.len())?;
+    }
+    if let Some(value) = &p.authentication_data {
+        mqtt_len(value.len())?;
+    }
     put_opt_u32(
         &mut dst,
         PropertyId::SessionExpiryInterval,
@@ -370,12 +423,22 @@ pub(super) fn encode_connect_props(props: Option<&ConnectProperties>) -> BytesMu
         PropertyId::AuthenticationData,
         p.authentication_data.as_deref(),
     );
-    dst
+    Ok(dst)
 }
 
-pub(super) fn encode_will_props(props: Option<&WillProperties>) -> BytesMut {
+pub(super) fn encode_will_props(props: Option<&WillProperties>) -> Result<BytesMut, CodecError> {
     let mut dst = BytesMut::new();
-    let Some(wp) = props else { return dst };
+    let Some(wp) = props else { return Ok(dst) };
+    validate_user_properties(&wp.user_properties)?;
+    if let Some(value) = &wp.content_type {
+        mqtt_len(value.len())?;
+    }
+    if let Some(value) = &wp.response_topic {
+        mqtt_len(value.len())?;
+    }
+    if let Some(value) = &wp.correlation_data {
+        mqtt_len(value.len())?;
+    }
     put_opt_u32(
         &mut dst,
         PropertyId::WillDelayInterval,
@@ -407,12 +470,33 @@ pub(super) fn encode_will_props(props: Option<&WillProperties>) -> BytesMut {
         wp.correlation_data.as_deref(),
     );
     put_user_props(&mut dst, &wp.user_properties);
-    dst
+    Ok(dst)
 }
 
-pub(super) fn encode_connack_props(props: Option<&ConnAckProperties>) -> BytesMut {
+pub(super) fn encode_connack_props(
+    props: Option<&ConnAckProperties>,
+) -> Result<BytesMut, CodecError> {
     let mut dst = BytesMut::new();
-    let Some(p) = props else { return dst };
+    let Some(p) = props else { return Ok(dst) };
+    validate_user_properties(&p.user_properties)?;
+    if let Some(value) = &p.assigned_client_identifier {
+        mqtt_len(value.len())?;
+    }
+    if let Some(value) = &p.reason_string {
+        mqtt_len(value.len())?;
+    }
+    if let Some(value) = &p.response_information {
+        mqtt_len(value.len())?;
+    }
+    if let Some(value) = &p.server_reference {
+        mqtt_len(value.len())?;
+    }
+    if let Some(value) = &p.authentication_method {
+        mqtt_len(value.len())?;
+    }
+    if let Some(value) = &p.authentication_data {
+        mqtt_len(value.len())?;
+    }
     put_opt_u32(
         &mut dst,
         PropertyId::SessionExpiryInterval,
@@ -482,11 +566,18 @@ pub(super) fn encode_connack_props(props: Option<&ConnAckProperties>) -> BytesMu
         PropertyId::AuthenticationData,
         p.authentication_data.as_deref(),
     );
-    dst
+    Ok(dst)
 }
 
-pub(super) fn encode_disconnect_props(p: &DisconnectProperties) -> BytesMut {
+pub(super) fn encode_disconnect_props(p: &DisconnectProperties) -> Result<BytesMut, CodecError> {
     let mut dst = BytesMut::new();
+    validate_user_properties(&p.user_properties)?;
+    if let Some(value) = &p.reason_string {
+        mqtt_len(value.len())?;
+    }
+    if let Some(value) = &p.server_reference {
+        mqtt_len(value.len())?;
+    }
     put_opt_u32(
         &mut dst,
         PropertyId::SessionExpiryInterval,
@@ -503,12 +594,22 @@ pub(super) fn encode_disconnect_props(p: &DisconnectProperties) -> BytesMut {
         PropertyId::ServerReference,
         p.server_reference.as_deref(),
     );
-    dst
+    Ok(dst)
 }
 
-pub(super) fn encode_auth_props(props: Option<&AuthProperties>) -> BytesMut {
+pub(super) fn encode_auth_props(props: Option<&AuthProperties>) -> Result<BytesMut, CodecError> {
     let mut dst = BytesMut::new();
-    let Some(p) = props else { return dst };
+    let Some(p) = props else { return Ok(dst) };
+    validate_user_properties(&p.user_properties)?;
+    if let Some(value) = &p.authentication_method {
+        mqtt_len(value.len())?;
+    }
+    if let Some(value) = &p.authentication_data {
+        mqtt_len(value.len())?;
+    }
+    if let Some(value) = &p.reason_string {
+        mqtt_len(value.len())?;
+    }
     put_opt_str(
         &mut dst,
         PropertyId::AuthenticationMethod,
@@ -525,7 +626,7 @@ pub(super) fn encode_auth_props(props: Option<&AuthProperties>) -> BytesMut {
         p.reason_string.as_deref(),
     );
     put_user_props(&mut dst, &p.user_properties);
-    dst
+    Ok(dst)
 }
 
 fn put_opt_u8(dst: &mut BytesMut, id: PropertyId, v: Option<u8>) {

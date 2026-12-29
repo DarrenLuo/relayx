@@ -8,7 +8,7 @@ use super::Broker;
 use crate::router::Message;
 use crate::trace::TraceRecord;
 use bytes::Bytes;
-use relayx_proto::{MqttStr, QoS, ReasonCode};
+use relayx_proto::{is_valid_topic_name, MqttStr, QoS, ReasonCode};
 use relayx_rule_engine::{TransformMessage, TransformOutcome, ValidationOutcome};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
@@ -104,6 +104,10 @@ impl Broker {
                     .into_iter()
                     .map(|(k, v)| (MqttStr::from(k), MqttStr::from(v)))
                     .collect();
+                if !is_valid_topic_name(&out.topic) || props.validate_lengths().is_err() {
+                    self.record_pipeline_drop(msg.topic.as_str());
+                    return Err(PipelineReject::Drop);
+                }
                 let new_props = if props.is_empty() {
                     None
                 } else {

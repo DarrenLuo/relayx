@@ -197,6 +197,7 @@ pub(super) async fn run_connection_loop<T: ConnTransport>(
                 .await;
             }
 
+            // MQTT 5 still needs ticks for delayed queue drains, even without live retransmission.
             _ = tick_interval.tick(), if hs.keep_alive_timeout.is_some() || hs.session.has_inflight() => {
                 if !Box::pin(handle_tick(broker, &mut transport, hs, write_buf, &mut state, retry_interval)).await {
                     break;
@@ -457,14 +458,7 @@ async fn drain_cold_read_loop<T: ConnTransport>(
                 }
             }
             LoopControl::PublishAsync(pub_pkt) => {
-                let ok = handle_publish_async_to_buf(
-                    broker,
-                    hs,
-                    pub_pkt,
-                    &mut state.inbound_topic_aliases,
-                    write_buf,
-                )
-                .await;
+                let ok = handle_publish_async_to_buf(broker, hs, pub_pkt, write_buf).await;
                 if !finish_cold_step(
                     broker,
                     transport,

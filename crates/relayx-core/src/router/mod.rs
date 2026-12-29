@@ -49,6 +49,59 @@ pub struct Message {
     pub created_at: Instant,
 }
 
+/// Unique subscription identifiers for one delivery. Zero or one needs no allocation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum DeliverySubIds {
+    /// No matching identifier.
+    #[default]
+    None,
+    /// Single matching identifier.
+    One(u32),
+    /// Identifiers from overlapping subscriptions, in match order.
+    Many(Box<[u32]>),
+}
+
+impl DeliverySubIds {
+    /// Construct from a single subscription's options.
+    pub fn from_option(id: Option<u32>) -> Self {
+        id.map_or(Self::None, Self::One)
+    }
+
+    /// Add an identifier once even if several matching filters share it.
+    pub fn push(&mut self, id: u32) {
+        match self {
+            Self::None => *self = Self::One(id),
+            Self::One(first) if *first != id => *self = Self::Many(Box::new([*first, id])),
+            Self::Many(ids) if !ids.contains(&id) => {
+                let mut values = std::mem::take(ids).into_vec();
+                values.push(id);
+                *ids = values.into_boxed_slice();
+            }
+            _ => {}
+        }
+    }
+
+    /// First matching identifier for single-ID storage formats.
+    pub fn first(&self) -> Option<u32> {
+        self.iter().next()
+    }
+
+    /// Iterate over all matching identifiers.
+    pub fn iter(&self) -> impl Iterator<Item = u32> + '_ {
+        let ids: &[u32] = match self {
+            Self::None => &[],
+            Self::One(id) => std::slice::from_ref(id),
+            Self::Many(ids) => ids,
+        };
+        ids.iter().copied()
+    }
+
+    /// Whether there are no identifiers to emit.
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Self::None)
+    }
+}
+
 /// Outbound delivery item pushed into a subscriber session's mpsc channel.
 #[derive(Debug, Clone)]
 pub struct Delivery {
@@ -58,8 +111,8 @@ pub struct Delivery {
     pub qos: QoS,
     /// Effective outbound retain flag (per `retain_as_published` / retained replay).
     pub retain: bool,
-    /// Optional MQTT 5.0 subscription identifier matched on delivery.
-    pub sub_id: Option<u32>,
+    /// MQTT 5.0 subscription identifiers matched on delivery.
+    pub sub_ids: DeliverySubIds,
 }
 
 #[derive(Clone)]
@@ -139,7 +192,7 @@ impl SharedGroup {
                 msg: Arc::clone(msg),
                 qos: msg.qos.min_qos(entry.opts.qos),
                 retain: entry.opts.retain_as_published && msg.retain,
-                sub_id: entry.opts.sub_id,
+                sub_ids: DeliverySubIds::from_option(entry.opts.sub_id),
             };
             match entry.tx.try_send(delivery) {
                 Ok(()) => return (1, dropped),
@@ -328,8 +381,7 @@ impl Router {
         if self.wildcard_count.load(Ordering::Acquire) == 0 {
             return self.dispatch_exact_only(msg);
         }
-        let mut dedup: AHashMap<SessionId, (SubOptions, mpsc::Sender<Delivery>)> =
-            AHashMap::with_capacity(16);
+        let mut dedup: RegularMatches = AHashMap::with_capacity(16);
 
         if let Some(set) = self.exact_subs.get(msg.topic.as_str()) {
             for entry in &set.entries {
@@ -426,7 +478,7 @@ impl Router {
                     msg: Arc::clone(msg),
                     qos: msg.qos.min_qos(entry.opts.qos),
                     retain: entry.opts.retain_as_published && msg.retain,
-                    sub_id: entry.opts.sub_id,
+                    sub_ids: DeliverySubIds::from_option(entry.opts.sub_id),
                 };
                 match entry.tx.try_send(delivery) {
                     Ok(()) => delivered += 1,
@@ -441,7 +493,7 @@ impl Router {
         use std::cell::RefCell;
 
         thread_local! {
-            static DEDUP_SCRATCH: RefCell<AHashMap<SessionId, (SubOptions, mpsc::Sender<Delivery>)>> =
+            static DEDUP_SCRATCH: RefCell<RegularMatches> =
                 RefCell::new(AHashMap::with_capacity(64));
         }
 
@@ -481,7 +533,7 @@ impl Router {
     fn dispatch_wildcard_matches(
         &self,
         msg: &Arc<Message>,
-        dedup: &mut AHashMap<SessionId, (SubOptions, mpsc::Sender<Delivery>)>,
+        dedup: &mut RegularMatches,
         delivered: &mut usize,
         dropped: &mut usize,
     ) {
@@ -519,6 +571,15 @@ impl Router {
     }
 }
 
+struct RegularMatch {
+    qos: QoS,
+    retain_as_published: bool,
+    sub_ids: DeliverySubIds,
+    tx: mpsc::Sender<Delivery>,
+}
+
+type RegularMatches = AHashMap<SessionId, RegularMatch>;
+
 struct DispatchFlags {
     has_wildcards: bool,
     has_exact_shared: bool,
@@ -526,18 +587,18 @@ struct DispatchFlags {
 
 fn flush_dedup_deliveries<I>(msg: &Arc<Message>, items: I) -> (usize, usize)
 where
-    I: Iterator<Item = (SessionId, (SubOptions, mpsc::Sender<Delivery>))>,
+    I: Iterator<Item = (SessionId, RegularMatch)>,
 {
     let mut delivered = 0;
     let mut dropped = 0;
-    for (_, (opts, tx)) in items {
+    for (_, matched) in items {
         let delivery = Delivery {
             msg: Arc::clone(msg),
-            qos: msg.qos.min_qos(opts.qos),
-            retain: opts.retain_as_published && msg.retain,
-            sub_id: opts.sub_id,
+            qos: msg.qos.min_qos(matched.qos),
+            retain: matched.retain_as_published && msg.retain,
+            sub_ids: matched.sub_ids,
         };
-        match tx.try_send(delivery) {
+        match matched.tx.try_send(delivery) {
             Ok(()) => delivered += 1,
             Err(_) => dropped += 1,
         }
@@ -556,26 +617,27 @@ fn is_sys_filter(filter: &str) -> bool {
 }
 
 #[inline]
-pub(super) fn merge_regular_match(
-    dedup: &mut AHashMap<SessionId, (SubOptions, mpsc::Sender<Delivery>)>,
-    entry: &SubEntry,
-    sender_session_id: SessionId,
-) {
+fn merge_regular_match(dedup: &mut RegularMatches, entry: &SubEntry, sender_session_id: SessionId) {
     if entry.opts.no_local && entry.session_id == sender_session_id {
         return;
     }
     dedup
         .entry(entry.session_id)
-        .and_modify(|(existing, _)| {
+        .and_modify(|existing| {
             if entry.opts.qos > existing.qos {
                 existing.qos = entry.opts.qos;
             }
             existing.retain_as_published |= entry.opts.retain_as_published;
-            if existing.sub_id.is_none() {
-                existing.sub_id = entry.opts.sub_id;
+            if let Some(id) = entry.opts.sub_id {
+                existing.sub_ids.push(id);
             }
         })
-        .or_insert_with(|| (entry.opts, entry.tx.clone()));
+        .or_insert_with(|| RegularMatch {
+            qos: entry.opts.qos,
+            retain_as_published: entry.opts.retain_as_published,
+            sub_ids: DeliverySubIds::from_option(entry.opts.sub_id),
+            tx: entry.tx.clone(),
+        });
 }
 
 #[cfg(test)]
@@ -592,6 +654,31 @@ mod tests {
             properties: None,
             created_at: Instant::now(),
         })
+    }
+
+    #[test]
+    fn merged_regular_delivery_collects_distinct_matching_ids() {
+        let router = Router::new();
+        let (tx, mut rx) = mpsc::channel(8);
+        for (filter, id) in [("a/b", 13), ("a/+", 17), ("a/#", 17), ("#", 29)] {
+            router.subscribe(
+                &filter.into(),
+                1,
+                SubOptions {
+                    sub_id: Some(id),
+                    ..Default::default()
+                },
+                tx.clone(),
+            );
+        }
+        let msg = mk_msg("a/b", b"p", QoS::AtLeastOnce);
+        for result in [router.dispatch(&msg), router.dispatch_local_regular(&msg)] {
+            assert_eq!(result.delivered, 1);
+            let mut ids: Vec<_> = rx.try_recv().unwrap().sub_ids.iter().collect();
+            ids.sort_unstable();
+            assert_eq!(ids, [13, 17, 29]);
+        }
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

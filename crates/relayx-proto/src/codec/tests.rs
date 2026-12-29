@@ -187,3 +187,163 @@ fn test_auth_packet_v5_roundtrip_and_validation() {
         Err(CodecError::ProtocolError(_))
     ));
 }
+
+#[test]
+fn connect_properties_are_singletons_except_user_properties() {
+    let decode = |bytes: &[u8]| {
+        let mut buf = vec![bytes.len() as u8];
+        buf.extend_from_slice(bytes);
+        props::decode_connect_properties(&mut SliceReader::new(buf.into()))
+    };
+    for prop in [
+        &[0x11, 0, 0, 0, 1][..],
+        &[0x21, 0, 1],
+        &[0x27, 0, 0, 0, 1],
+        &[0x22, 0, 0],
+        &[0x19, 1],
+        &[0x17, 0],
+        &[0x15, 0, 1, b'a'],
+        &[0x16, 0, 1, b'b'],
+    ] {
+        assert!(decode(prop).is_ok());
+        assert!(matches!(
+            decode(&prop.repeat(2)),
+            Err(CodecError::ProtocolError(_))
+        ));
+    }
+    for id in [0x19, 0x17] {
+        for byte in [2, 255] {
+            assert!(matches!(
+                decode(&[id, byte]),
+                Err(CodecError::ProtocolError(_))
+            ));
+        }
+    }
+    let props = decode(&[0x26, 0, 1, b'k', 0, 1, b'v'].repeat(2))
+        .unwrap()
+        .unwrap();
+    assert_eq!(props.user_properties.len(), 2);
+}
+
+#[test]
+fn password_only_connect_requires_mqtt5() {
+    for (version, name) in [
+        (ProtocolVersion::V31, "MQIsdp"),
+        (ProtocolVersion::V311, "MQTT"),
+        (ProtocolVersion::V5, "MQTT"),
+    ] {
+        let mut buf = BytesMut::from(&[0x10, 0, 0, name.len() as u8][..]);
+        buf.extend_from_slice(name.as_bytes());
+        buf.extend_from_slice(&[version as u8, 0x42, 0, 60]);
+        if version.is_v5() {
+            buf.extend_from_slice(&[0]);
+        }
+        buf.extend_from_slice(&[0, 1, b'c', 0, 1, b'p']);
+        buf[1] = (buf.len() - 2) as u8;
+        let packet = Packet::Connect(ConnectPacket {
+            protocol_version: version,
+            clean_start: true,
+            keep_alive: 60,
+            client_id: "c".into(),
+            username: None,
+            password: Some(Bytes::from_static(b"p")),
+            will: None,
+            properties: None,
+        });
+        let mut dst = BytesMut::from(&b"head"[..]);
+        let result = try_encode_packet(&packet, version, &mut dst);
+        if version.is_v5() {
+            result.unwrap();
+            assert_eq!(&dst[4..], buf.as_ref());
+        } else {
+            assert!(matches!(result, Err(CodecError::ProtocolError(_))));
+            assert_eq!(dst.as_ref(), b"head");
+        }
+        let decoded = decode_packet(&mut buf, DecodeOptions::default());
+        if version.is_v5() {
+            assert!(matches!(decoded, Ok(Some(Packet::Connect(_)))));
+        } else {
+            assert!(matches!(decoded, Err(CodecError::MalformedPacket(_))));
+        }
+    }
+}
+
+#[test]
+fn publish_length_errors_preserve_prior_frames() {
+    let oversized = MqttStr::from("a".repeat(65536));
+    let mut dst = BytesMut::from(&b"head"[..]);
+    let frame = PublishFrame {
+        dup: false,
+        qos: QoS::AtMostOnce,
+        retain: false,
+        topic: &oversized,
+        packet_id: None,
+        payload: b"p",
+        properties: None,
+    };
+    assert!(try_encode_publish_frame(frame, ProtocolVersion::V311, &mut dst).is_err());
+    for packet_id in [None, Some(0)] {
+        let invalid = PublishFrame {
+            topic: "t",
+            qos: QoS::AtLeastOnce,
+            packet_id,
+            ..frame
+        };
+        assert!(matches!(
+            try_encode_publish_frame(invalid, ProtocolVersion::V5, &mut dst),
+            Err(CodecError::ProtocolError(_))
+        ));
+    }
+    for props in [
+        PublishProperties {
+            response_topic: Some(oversized.clone()),
+            ..Default::default()
+        },
+        PublishProperties {
+            content_type: Some(oversized.clone()),
+            ..Default::default()
+        },
+        PublishProperties {
+            correlation_data: Some(vec![1; 65536].into()),
+            ..Default::default()
+        },
+        PublishProperties {
+            user_properties: vec![(oversized.clone(), "v".into())],
+            ..Default::default()
+        },
+        PublishProperties {
+            user_properties: vec![("k".into(), oversized.clone())],
+            ..Default::default()
+        },
+        // Cheap shared strings make the aggregate exceed Remaining Length without allocating 256 MiB.
+        PublishProperties {
+            user_properties: vec![("k".into(), MqttStr::from("v".repeat(65535))); 4096],
+            ..Default::default()
+        },
+    ] {
+        let packet = Packet::Publish(PublishPacket {
+            dup: false,
+            qos: QoS::AtMostOnce,
+            retain: false,
+            topic: "t".into(),
+            packet_id: None,
+            payload: Bytes::new(),
+            properties: Some(Box::new(props)),
+        });
+        assert!(matches!(
+            try_encode_packet(&packet, ProtocolVersion::V5, &mut dst),
+            Err(CodecError::PacketTooLarge(_))
+        ));
+        assert_eq!(dst.as_ref(), b"head");
+    }
+    try_encode_publish_frame(
+        PublishFrame {
+            topic: &oversized[..65535],
+            ..frame
+        },
+        ProtocolVersion::V5,
+        &mut dst,
+    )
+    .unwrap();
+    assert_eq!(dst.len(), 4 + 1 + 3 + 2 + 65535 + 1 + 1);
+}

@@ -10,7 +10,8 @@ pub mod topic;
 pub mod types;
 
 pub use codec::{
-    decode_packet, encode_packet, encode_publish_frame, CodecError, DecodeOptions, PublishFrame,
+    decode_packet, encode_packet, encode_publish_frame, try_encode_packet,
+    try_encode_publish_frame, CodecError, DecodeOptions, PublishFrame,
 };
 pub use packet::*;
 pub use properties::*;

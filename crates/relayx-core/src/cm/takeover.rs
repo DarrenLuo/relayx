@@ -163,7 +163,7 @@ impl ConnectionManager {
         if self.has_local_session(client_id) {
             // A reconnect won the race with the socket handoff. Its records now
             // own the client ID, so only tear down routes for the old session ID.
-            destroy_session_routes_raw(&sess, &broker.router, &broker.metrics);
+            destroy_session_id_routes(&sess, broker);
             broker
                 .metrics
                 .sessions_active
@@ -171,6 +171,20 @@ impl ConnectionManager {
             return None;
         }
         self.export_eviction(sess, false, broker)
+    }
+
+    /// The handoff receiver timed out. A reconnect may already own client-wide records.
+    pub(crate) async fn cleanup_orphaned_handoff(&self, session: Session, broker: &Broker) {
+        let _guard = self.lock_client(session.client_id.as_str()).await;
+        if self.has_local_session(session.client_id.as_str()) {
+            destroy_session_id_routes(&session, broker);
+        } else {
+            destroy_session_routes(&session, broker);
+        }
+        broker
+            .metrics
+            .sessions_active
+            .fetch_sub(1, Ordering::Relaxed);
     }
 
     fn has_local_session(&self, client_id: &str) -> bool {
@@ -353,7 +367,7 @@ fn expiry_deadline(expiry: u32) -> Option<u64> {
 /// registrations belonging to `session`.
 pub fn destroy_session_routes(session: &Session, broker: &Broker) {
     let filters: Vec<MqttStr> = session.subscriptions.keys().cloned().collect();
-    destroy_session_routes_raw(session, &broker.router, &broker.metrics);
+    destroy_session_id_routes(session, broker);
     broker.remove_client_subscription_records(&session.client_id, &filters);
     if broker
         .exhook
@@ -376,6 +390,15 @@ pub fn destroy_session_routes(session: &Session, broker: &Broker) {
             let eff =
                 relayx_proto::parse_exclusive_filter(filter.as_str()).unwrap_or(filter.as_str());
             broker.cluster.on_local_unsubscribe(eff);
+        }
+    }
+}
+
+fn destroy_session_id_routes(session: &Session, broker: &Broker) {
+    destroy_session_routes_raw(session, &broker.router, &broker.metrics);
+    for filter in session.subscriptions.keys() {
+        if let Some(queue) = relayx_cluster::parse_queue_topic(filter.as_str()) {
+            broker.remove_session_queue_consumer(queue, session.id);
         }
     }
 }
@@ -468,6 +491,8 @@ mod tests {
                 qos: 1,
                 retain: false,
                 sub_id: None,
+                sub_ids: Vec::new(),
+                properties: None,
                 enqueued_at_ms: now_epoch_ms(),
                 expiry_at_ms: None,
             },
@@ -482,6 +507,9 @@ mod tests {
                 qos: 1,
                 retain: false,
                 sub_id: None,
+                sub_ids: Vec::new(),
+                properties: None,
+                expiry_at_ms: None,
                 sent_at_ms: now_epoch_ms(),
             },
         )?;

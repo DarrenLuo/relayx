@@ -1436,3 +1436,260 @@ async fn anonymous_ids_are_distinct_and_do_not_take_over_named_clients() {
         Some(Packet::PingResp)
     ));
 }
+
+fn test_publish(topic: &str, qos: QoS, pid: u16) -> PublishPacket {
+    PublishPacket {
+        dup: false,
+        qos,
+        retain: false,
+        topic: topic.into(),
+        packet_id: (qos != QoS::AtMostOnce).then_some(pid),
+        payload: Bytes::from_static(b"data"),
+        properties: None,
+    }
+}
+
+#[tokio::test]
+async fn publish_rate_limit_rejects_by_wire_qos_and_version() {
+    let mut config = BrokerConfig {
+        listen_addr: "127.0.0.1:0".into(),
+        stats_addr: None,
+        ..Default::default()
+    };
+    config.security.max_client_msg_rate = 1;
+    let tb = start_broker_with_config(config).await;
+    for version in [ProtocolVersion::V5, ProtocolVersion::V311] {
+        for qos in [QoS::AtMostOnce, QoS::AtLeastOnce, QoS::ExactlyOnce] {
+            let id = format!("rate-{version:?}-{qos:?}");
+            let (mut client, _) =
+                TestClient::connect(tb.addr, simple_connect(version, &id, true)).await;
+            let mut batch = BytesMut::new();
+            for packet in [
+                Packet::Publish(test_publish("limit", QoS::AtMostOnce, 0)),
+                Packet::Publish(test_publish("limit", qos, 7)),
+                Packet::PingReq,
+            ] {
+                encode_packet(&packet, version, &mut batch);
+            }
+            client.stream.write_all(&batch).await.unwrap();
+            let timeout = Duration::from_secs(2);
+            if qos != QoS::AtMostOnce && !version.is_v5() {
+                let n = tokio::time::timeout(timeout, client.stream.read_buf(&mut client.rbuf))
+                    .await
+                    .unwrap();
+                assert!(
+                    matches!(n, Ok(0))
+                        || n.is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionReset)
+                );
+                continue;
+            }
+            match qos {
+                QoS::AtMostOnce => {}
+                QoS::AtLeastOnce => assert!(matches!(client.recv_timeout(timeout).await,
+                    Some(Packet::PubAck(p)) if p.packet_id == 7 && p.reason_code == ReasonCode::QuotaExceeded)),
+                QoS::ExactlyOnce => assert!(matches!(client.recv_timeout(timeout).await,
+                    Some(Packet::PubRec(p)) if p.packet_id == 7 && p.reason_code == ReasonCode::QuotaExceeded)),
+            }
+            assert_eq!(client.recv_timeout(timeout).await, Some(Packet::PingResp));
+        }
+    }
+    assert_eq!(tb.broker.metrics.snapshot().messages_dropped, 6);
+}
+
+#[tokio::test]
+async fn exhook_changes_delivery_qos_without_changing_acks_or_repeating_qos2() {
+    use relayx_exhook::{priority, HookCallback, HookOutcome, HookPoint, HookRequest, HookValue};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Mutate(AtomicUsize);
+    #[async_trait::async_trait]
+    impl HookCallback for Mutate {
+        async fn on_hook(&self, _: HookPoint, req: &HookRequest) -> HookOutcome {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            let mut msg = req.message.clone().unwrap();
+            if msg.topic == "drop" {
+                return HookOutcome::StopAndReturn {
+                    value: HookValue::DropMessage,
+                };
+            }
+            if msg.topic == "invalid" {
+                msg.topic = "x".repeat(65536);
+            }
+            if msg.topic == "headers" {
+                msg.headers.insert("k".into(), "v".repeat(65536));
+            }
+            msg.qos = if msg.qos == 2 { 0 } else { 2 };
+            HookOutcome::StopAndReturn {
+                value: HookValue::Message(msg),
+            }
+        }
+    }
+    let tb = start_broker().await;
+    let hook = Arc::new(Mutate(AtomicUsize::new(0)));
+    tb.broker.exhook.add_local_hook(
+        "mutate",
+        HookPoint::MessagePublish,
+        priority::HIGH,
+        vec![],
+        hook.clone(),
+    );
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    tb.broker.subscribe(
+        &"#".into(),
+        999,
+        SubOptions {
+            qos: QoS::ExactlyOnce,
+            ..Default::default()
+        },
+        tx,
+    );
+    let (mut client, _) =
+        TestClient::connect(tb.addr, simple_connect(ProtocolVersion::V5, "hook", true)).await;
+    let timeout = Duration::from_secs(2);
+    for dup in [false, true] {
+        let mut pkt = test_publish("mutate", QoS::ExactlyOnce, 8);
+        pkt.dup = dup;
+        client.send(Packet::Publish(pkt)).await;
+        assert!(
+            matches!(client.recv_timeout(timeout).await, Some(Packet::PubRec(p)) if p.packet_id == 8 && p.reason_code == ReasonCode::Success)
+        );
+    }
+    assert_eq!(hook.0.load(Ordering::Relaxed), 1);
+    assert_eq!(rx.try_recv().unwrap().qos, QoS::AtMostOnce);
+    assert!(rx.try_recv().is_err());
+    client
+        .send(Packet::PubRel(PubRelPacket {
+            packet_id: 8,
+            reason_code: ReasonCode::Success,
+            properties: None,
+        }))
+        .await;
+    assert!(
+        matches!(client.recv_timeout(timeout).await, Some(Packet::PubComp(p)) if p.packet_id == 8 && p.reason_code == ReasonCode::Success)
+    );
+    client
+        .send(Packet::Publish(test_publish("mutate", QoS::AtLeastOnce, 9)))
+        .await;
+    assert!(
+        matches!(client.recv_timeout(timeout).await, Some(Packet::PubAck(p)) if p.packet_id == 9)
+    );
+    assert_eq!(rx.try_recv().unwrap().qos, QoS::ExactlyOnce);
+    client
+        .send(Packet::Publish(test_publish("mutate", QoS::AtMostOnce, 0)))
+        .await;
+    client.send(Packet::PingReq).await;
+    assert_eq!(client.recv_timeout(timeout).await, Some(Packet::PingResp));
+    assert_eq!(rx.try_recv().unwrap().qos, QoS::ExactlyOnce);
+    for topic in ["drop", "invalid", "headers"] {
+        client
+            .send(Packet::Publish(test_publish(topic, QoS::ExactlyOnce, 10)))
+            .await;
+        assert!(
+            matches!(client.recv_timeout(timeout).await, Some(Packet::PubRec(p)) if p.packet_id == 10 && p.reason_code == ReasonCode::ImplementationSpecificError)
+        );
+    }
+    assert!(rx.try_recv().is_err());
+    let count = hook.0.load(Ordering::Relaxed);
+    check_legacy_hook_drop(tb.addr).await;
+    assert_eq!(hook.0.load(Ordering::Relaxed) - count, 2);
+}
+
+async fn check_legacy_hook_drop(addr: SocketAddr) {
+    let (mut client, _) =
+        TestClient::connect(addr, simple_connect(ProtocolVersion::V311, "legacy", true)).await;
+    let timeout = Duration::from_secs(2);
+    let mut pkt = test_publish("drop", QoS::ExactlyOnce, 11);
+    for dup in [false, true] {
+        pkt.dup = dup;
+        client.send(Packet::Publish(pkt.clone())).await;
+        assert!(
+            matches!(client.recv_timeout(timeout).await, Some(Packet::PubRec(p)) if p.packet_id == 11)
+        );
+    }
+    client
+        .send(Packet::PubRel(PubRelPacket {
+            packet_id: 11,
+            reason_code: ReasonCode::Success,
+            properties: None,
+        }))
+        .await;
+    assert!(
+        matches!(client.recv_timeout(timeout).await, Some(Packet::PubComp(p)) if p.packet_id == 11)
+    );
+    pkt.dup = false;
+    client.send(Packet::Publish(pkt)).await;
+    assert!(
+        matches!(client.recv_timeout(timeout).await, Some(Packet::PubRec(p)) if p.packet_id == 11)
+    );
+}
+
+#[tokio::test]
+async fn invalid_transform_output_never_reaches_subscribers_or_retainer() {
+    use relayx_rule_engine::{MessageTransformRule, TransformFailureAction, TransformOperation};
+    let tb = start_broker().await;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    tb.broker
+        .subscribe(&"#".into(), 1, SubOptions::default(), tx);
+    for op in [
+        TransformOperation::RewriteTopic {
+            template: "a/+".into(),
+        },
+        TransformOperation::RewriteTopic {
+            template: "x".repeat(65536),
+        },
+        TransformOperation::SetContentType {
+            content_type: "v".repeat(65536),
+        },
+        TransformOperation::SetUserProperty {
+            key: "k".into(),
+            value: "v".repeat(65536),
+        },
+    ] {
+        tb.broker
+            .rules
+            .transforms
+            .upsert_rule(MessageTransformRule {
+                name: "invalid".into(),
+                enable: true,
+                description: String::new(),
+                topics: vec!["source".into()],
+                operations: vec![op],
+                failure_action: TransformFailureAction::Ignore,
+                log_failure: false,
+            })
+            .unwrap();
+        let res = tb.broker.publish(Arc::new(relayx_core::router::Message {
+            topic: "source".into(),
+            qos: QoS::AtLeastOnce,
+            payload: Bytes::from_static(b"p"),
+            retain: true,
+            properties: None,
+            sender_session_id: 0,
+            created_at: std::time::Instant::now(),
+        }));
+        assert_eq!((res.delivered, res.dropped), (0, 1));
+        assert!(rx.try_recv().is_err());
+        assert!(tb.broker.retainer.match_filter("#").is_empty());
+    }
+}
+
+#[tokio::test]
+async fn mounted_publish_must_still_fit_the_wire_topic_length() {
+    let mut cfg = BrokerConfig {
+        listen_addr: "127.0.0.1:0".into(),
+        stats_addr: None,
+        ..Default::default()
+    };
+    cfg.security.mountpoint = Some("tenant/".into());
+    let tb = start_broker_with_config(cfg).await;
+    let (mut client, _) = TestClient::connect(
+        tb.addr,
+        simple_connect(ProtocolVersion::V5, "mounted", true),
+    )
+    .await;
+    let mut packet = test_publish(&"a".repeat(65535), QoS::AtLeastOnce, 7);
+    packet.retain = true;
+    client.send(Packet::Publish(packet)).await;
+    assert!(matches!(client.recv_timeout(Duration::from_secs(2)).await,
+        Some(Packet::Disconnect(d)) if d.reason_code == ReasonCode::TopicNameInvalid));
+    assert!(tb.broker.retainer.match_filter("#").is_empty());
+}

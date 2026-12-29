@@ -3,7 +3,7 @@
 use super::{encode_disconnect, hook_client_info, rewrite_and_mount_topic};
 use crate::broker::Broker;
 use crate::connection::handshake::HandshakeSession;
-use crate::router::Delivery;
+use crate::router::{Delivery, DeliverySubIds};
 use crate::session::SessionDelivery;
 use crate::trace::TraceRecord;
 use bytes::BytesMut;
@@ -242,7 +242,7 @@ fn apply_authorized_subscription(
                 Delivery {
                     qos: msg.qos.min_qos(opts.qos),
                     retain: true,
-                    sub_id: opts.sub_id,
+                    sub_ids: DeliverySubIds::from_option(opts.sub_id),
                     msg,
                 }
                 .into(),

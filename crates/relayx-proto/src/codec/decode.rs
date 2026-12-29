@@ -203,6 +203,11 @@ fn decode_connect(flags: u8, r: &mut SliceReader) -> Result<Packet, CodecError> 
         .ok_or(CodecError::UnsupportedProtocolVersion)?;
 
     let cf = parse_connect_flags(r.read_u8()?)?;
+    if !protocol_version.is_v5() && !cf.username_flag && cf.password_flag {
+        return Err(CodecError::MalformedPacket(
+            "password requires username before MQTT 5",
+        ));
+    }
     let keep_alive = r.read_u16()?;
     let is_v5 = protocol_version.is_v5();
     let properties = if is_v5 {
