@@ -30,6 +30,7 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:
+      serviceAccountName: {{ include "relayx.serviceAccountName" . }}
       terminationGracePeriodSeconds: {{ .Values.replicant.terminationGracePeriodSeconds }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
@@ -103,56 +104,7 @@ spec:
               containerPort: {{ .Values.service.ports.wss }}
               protocol: TCP
             {{- end }}
-            {{- if .Values.config.gateways.quic.enabled }}
-            - name: quic
-              containerPort: {{ .Values.config.gateways.quic.port }}
-              protocol: UDP
-            {{- end }}
-            {{- if .Values.config.gateways.mqttsn.enabled }}
-            - name: mqttsn
-              containerPort: {{ .Values.config.gateways.mqttsn.port }}
-              protocol: UDP
-            {{- end }}
-            {{- if .Values.config.gateways.coap.enabled }}
-            - name: coap
-              containerPort: {{ .Values.config.gateways.coap.port }}
-              protocol: UDP
-            {{- end }}
-            {{- if .Values.config.gateways.lwm2m.enabled }}
-            - name: lwm2m
-              containerPort: {{ .Values.config.gateways.lwm2m.port }}
-              protocol: UDP
-            {{- end }}
-            {{- if .Values.config.gateways.stomp.enabled }}
-            - name: stomp
-              containerPort: {{ .Values.config.gateways.stomp.port }}
-              protocol: TCP
-            {{- end }}
-            {{- if .Values.config.gateways.jt808.enabled }}
-            - name: jt808
-              containerPort: {{ .Values.config.gateways.jt808.port }}
-              protocol: TCP
-            {{- end }}
-            {{- if .Values.config.gateways.exproto.enabled }}
-            - name: exproto
-              containerPort: {{ .Values.config.gateways.exproto.port }}
-              protocol: TCP
-            {{- end }}
-            {{- if .Values.config.gateways.gbt32960.enabled }}
-            - name: gbt32960
-              containerPort: {{ .Values.config.gateways.gbt32960.port }}
-              protocol: TCP
-            {{- end }}
-            {{- if .Values.config.gateways.ocpp.enabled }}
-            - name: ocpp
-              containerPort: {{ .Values.config.gateways.ocpp.port }}
-              protocol: TCP
-            {{- end }}
-            {{- if .Values.config.gateways.nats.enabled }}
-            - name: nats
-              containerPort: {{ .Values.config.gateways.nats.port }}
-              protocol: TCP
-            {{- end }}
+            {{- include "relayx.gatewayContainerPorts" . | nindent 12 }}
           lifecycle:
             preStop:
               exec:

@@ -1,6 +1,6 @@
-use crate::cli::Cli;
+use crate::cli::{Cli, Commands};
 use crate::client::{CtlClient, CtlError};
-use crate::execute;
+use crate::{execute, run_operator_with_shutdown};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use clap::Parser;
@@ -9,6 +9,7 @@ use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 
 #[test]
 fn test_cli_subcommands_parse() {
@@ -278,6 +279,60 @@ async fn mock_api(app: Router) -> std::io::Result<(String, tokio::task::JoinHand
         let _ = axum::serve(listener, app).await;
     });
     Ok((format!("http://{addr}"), handle))
+}
+
+#[tokio::test]
+async fn operator_continuous_shutdown_respects_output_format() {
+    let app = Router::new().route(
+        "/apis/apps.relayx.io/v1alpha1/relayxclusters",
+        get(|| async { Json(json!({ "items": [] })) }),
+    );
+    let (url, server) = mock_api(app).await.unwrap();
+    let cli = Cli::parse_from(["relayx-ctl", "operator", "--api-server", &url]);
+    let Commands::Operator(args) = cli.command else {
+        panic!("expected operator command");
+    };
+    let message = "RelayX Kubernetes operator stopped cleanly.";
+    for as_json in [false, true] {
+        let (tx, rx) = watch::channel(false);
+        tx.send(true).unwrap();
+        let output = run_operator_with_shutdown(args.clone(), None, 2, as_json, rx)
+            .await
+            .unwrap();
+        if as_json {
+            assert_eq!(
+                serde_json::from_str::<Value>(&output).unwrap(),
+                json!({ "status": "stopped", "message": message })
+            );
+        } else {
+            assert_eq!(output, message);
+        }
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn operator_once_returns_reconciliation_reports() {
+    let app = Router::new().route(
+        "/apis/apps.relayx.io/v1alpha1/relayxclusters",
+        get(|| async { Json(json!({ "items": [] })) }),
+    );
+    let (url, server) = mock_api(app).await.unwrap();
+    let cli = Cli::parse_from([
+        "relayx-ctl",
+        "--json",
+        "operator",
+        "--api-server",
+        &url,
+        "--once",
+    ]);
+    assert_eq!(execute(cli).await.unwrap(), "[]");
+    let cli = Cli::parse_from(["relayx-ctl", "operator", "--api-server", &url, "--once"]);
+    assert_eq!(
+        execute(cli).await.unwrap(),
+        "Reconciled 0 RelayXCluster resource(s)."
+    );
+    server.abort();
 }
 
 #[tokio::test]

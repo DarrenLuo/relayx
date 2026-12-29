@@ -29,6 +29,53 @@ fn test_escape_toml_str_handles_newlines_tabs_and_control_chars() {
 }
 
 #[test]
+fn migrate_quoted_json_escapes_and_raw_triple_quotes() {
+    for (input, expected) in [
+        (
+            r#"node.name = "caf\u00E9\uD83D\uDE80\/\b\f""#,
+            "café🚀/\x08\x0c",
+        ),
+        (r#"node.name = """\u00E9""""#, r"\u00E9"),
+    ] {
+        let report = migrate_hocon_to_toml(input).unwrap();
+        let parsed: toml::Value = toml::from_str(&report.toml).unwrap();
+        assert_eq!(parsed["cluster"]["node_id"].as_str(), Some(expected));
+    }
+}
+
+#[test]
+fn reject_invalid_unicode_escapes_on_their_source_line() {
+    for escape in [r"\u123G", r"\u12", r"\uD800", r"\uDC00", r"\uD800\u0041"] {
+        let input = format!("# heading\nnode.name = \"{escape}\"");
+        let err = migrate_hocon_to_toml(&input).unwrap_err();
+        assert!(err.contains("line 2:"), "{escape}: {err}");
+    }
+}
+
+#[test]
+fn migrate_wrapped_hocon_and_json_like_unwrapped_hocon() {
+    let expected = migrate_hocon_to_toml(r#"node.name = "core1""#).unwrap();
+    for input in [
+        "# heading\n// comment\n{ node { name = \"core1\" } }\n// end\n# done",
+        r#"{"node":{"name":"core1"}}"#,
+    ] {
+        let report = migrate_hocon_to_toml(input).unwrap();
+        assert_eq!(report.toml, expected.toml);
+        assert_eq!(report.warnings, expected.warnings);
+    }
+}
+
+#[test]
+fn reject_unclosed_or_followed_root_object() {
+    let err = parse_hocon("{\n node.name = core1").unwrap_err();
+    assert!(err.contains("line 2: unexpected EOF"), "{err}");
+    for trailing in ["extra", ",", ";", "{}"] {
+        let err = parse_hocon(&format!("{{ node.name = core1 }} // end\n{trailing}")).unwrap_err();
+        assert!(err.contains("line 2: trailing"), "{err}");
+    }
+}
+
+#[test]
 fn test_migrate_utf8_bom_hocon_file() {
     let bom_sample = "\u{FEFF}node {\n  name = \"emqx@bom-core1\"\n  role = core\n}\n\
         listeners.tcp.default.bind = \"0.0.0.0:1883\"\n\

@@ -195,6 +195,49 @@ baduser,,false\r\n\
 }
 
 #[tokio::test]
+async fn csv_authenticates_exact_multiline_password() {
+    let engine = SecurityEngine::new(SecurityConfig::default(), None);
+    let csv = "user_id,password,is_superuser\r\nalice,\"first\r\n# second\n\"\"last\"\"\",true\r\n";
+    let report = engine.import_users_csv(csv);
+    assert_eq!(report.imported, 1);
+    assert_eq!(report.failed, 0);
+    assert_eq!(report.skipped, 0);
+    let mut req = AuthRequest {
+        client_id: "csv",
+        username: Some("alice"),
+        password: Some(b"first\r\n# second\n\"last\""),
+        peer_ip: "127.0.0.1",
+    };
+    assert_eq!(
+        engine.authenticate(&req).await,
+        AuthResult::Allow { is_superuser: true }
+    );
+    req.password = Some(b"first\n# second\n\"last\"");
+    assert_eq!(engine.authenticate(&req).await, AuthResult::Deny);
+}
+
+#[test]
+fn csv_reports_physical_start_lines_after_multiline_records() {
+    let csv = concat!(
+        "username,password\n",
+        "alice,\"first\r\n# second\nthird\"\n",
+        "  # ignored,even,\"quotes\r\n",
+        " \t\n",
+        "bob,\r\n",
+        "carol,\"unclosed\nstill open",
+    );
+    let (_, report) = parse_users_csv(csv);
+    assert_eq!(report.total_rows, 3);
+    assert_eq!(report.imported, 1);
+    assert_eq!(report.skipped, 2);
+    assert_eq!(report.failed, 2);
+    assert_eq!(report.errors[0].line, 7);
+    assert_eq!(report.errors[0].reason, "empty password");
+    assert_eq!(report.errors[1].line, 8);
+    assert_eq!(report.errors[1].reason, "unclosed quoted CSV field");
+}
+
+#[tokio::test]
 async fn csv_digest_formats_roundtrip_through_builtin_authentication() {
     use crate::{hash_password_with_algo, PasswordHashAlgo};
     let engine = SecurityEngine::new(

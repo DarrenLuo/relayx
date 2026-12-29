@@ -92,7 +92,7 @@ spec:
       port: {{ .Values.service.ports.dashboard }}
       targetPort: dashboard
       protocol: TCP
-{{- if .Values.service.udpService.enabled }}
+{{- if and .Values.service.udpService.enabled (or .Values.config.gateways.quic.enabled .Values.config.gateways.mqttsn.enabled .Values.config.gateways.coap.enabled .Values.config.gateways.lwm2m.enabled) }}
 ---
 apiVersion: v1
 kind: Service

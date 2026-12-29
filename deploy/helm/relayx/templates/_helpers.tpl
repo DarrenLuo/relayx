@@ -22,6 +22,33 @@ Create a default fully qualified app name.
 {{- end -}}
 
 {{/*
+Service account used by Core and Replicant pods.
+*/}}
+{{- define "relayx.serviceAccountName" -}}
+{{- if .Values.serviceAccount.create -}}
+{{- default (include "relayx.fullname" .) .Values.serviceAccount.name -}}
+{{- else -}}
+{{- default "default" .Values.serviceAccount.name -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Gateway ports referenced by the MQTT and UDP Services.
+*/}}
+{{- define "relayx.gatewayContainerPorts" -}}
+{{- $udp := list "quic" "mqttsn" "coap" "lwm2m" -}}
+{{- $tcp := list "stomp" "jt808" "exproto" "gbt32960" "ocpp" "nats" -}}
+{{- range $name := concat $udp $tcp -}}
+{{- $gateway := index $.Values.config.gateways $name -}}
+{{- if $gateway.enabled }}
+- name: {{ $name }}
+  containerPort: {{ $gateway.port }}
+  protocol: {{ ternary "UDP" "TCP" (has $name $udp) }}
+{{- end }}
+{{- end }}
+{{- end -}}
+
+{{/*
 Headless service name for Core Raft & cluster peer DNS discovery.
 */}}
 {{- define "relayx.headlessServiceName" -}}
