@@ -173,28 +173,31 @@ export function TraceView({ pollMs, refreshSeq }: TraceViewProps) {
                 {traces.map((tr) => {
                   const expires = tr.expires_at_ms;
                   const status = expires != null && expires <= now ? 'stopped' : tr.status;
+                  const remainingSecs = expires != null ? Math.max(0, Math.ceil((expires - now) / 1000)) : 0;
                   return (
                     <tr key={tr.name}>
-                      <td className="font-mono font-semibold">{tr.name}</td>
-                      <td>{tr.type}</td>
-                      <td className="font-mono">{tr.filter}</td>
-                      <td>
+                      <td className="font-mono font-semibold whitespace-nowrap">{tr.name}</td>
+                      <td className="whitespace-nowrap">{tr.type}</td>
+                      <td className="font-mono whitespace-nowrap">{tr.filter}</td>
+                      <td className="whitespace-nowrap">
                         <StatusTag label={statusLabel(status)} tone={status === 'running' ? 'ok' : 'warn'} />
                       </td>
-                      <td className="tabular-nums">
-                        {expires == null ? '—' : (
+                      <td className="tabular-nums whitespace-nowrap">
+                        {expires == null ? (
+                          <span className="text-ink-3">{t.trace.noExpiry}</span>
+                        ) : (
                           <>
-                            {new Date(expires).toLocaleString()}
+                            <span>{new Date(expires).toLocaleString()}</span>
                             {status === 'running' && (
-                              <div className="t-sm text-ink-2">
-                                {t.trace.remaining.replace('{time}', fmtDuration(Math.ceil((expires - now) / 1000)))}
+                              <div className={`t-sm font-medium ${remainingSecs <= 15 ? 'text-warn' : 'text-accent'}`}>
+                                {t.trace.remaining.replace('{time}', fmtDuration(remainingSecs))}
                               </div>
                             )}
                           </>
                         )}
                       </td>
-                      <td className="tabular-nums">{fmtNum(tr.event_count)}</td>
-                      <td>
+                      <td className="tabular-nums whitespace-nowrap">{fmtNum(tr.event_count)}</td>
+                      <td className="whitespace-nowrap">
                         <div className="inline-flex gap-1.5">
                           <button type="button" className="btn" onClick={() => viewLog(tr.name)}>
                             {t.trace.logBtn}

@@ -53,7 +53,7 @@ export const zhCore: Shape = {
     label: '{name}分页',
     previous: '上一页',
     next: '下一页',
-    range: '第 {start}–{end} 条，共 {count} 条 · 第 {page} 页',
+    range: '第 {start}-{end} 条，共 {count} 条 · 第 {page} / {pages} 页',
   },
   navGroups: {
     clusterMessaging: '集群与消息',

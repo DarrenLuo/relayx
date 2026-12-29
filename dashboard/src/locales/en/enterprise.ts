@@ -239,6 +239,7 @@ export const enEnterprise = {
     filterPlaceholder: 'dev1 or sensors/#',
     duration: 'Duration (s)',
     expires: 'Expires',
+    noExpiry: 'No limit',
     remaining: '{time} left',
     startTrace: 'Start trace',
     colFilter: 'Filter',

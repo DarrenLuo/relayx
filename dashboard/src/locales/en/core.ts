@@ -49,7 +49,7 @@ export const enCore = {
     label: '{name} pagination',
     previous: 'Previous',
     next: 'Next',
-    range: '{start}–{end} of {count} · Page {page}',
+    range: '{start}-{end} of {count} · Page {page} of {pages}',
   },
   navGroups: {
     clusterMessaging: 'Cluster and messaging',

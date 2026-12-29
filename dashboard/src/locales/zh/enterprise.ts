@@ -243,6 +243,7 @@ export const zhEnterprise: Shape = {
     filterPlaceholder: '例如 dev1 或 sensors/#',
     duration: '持续时间 (秒)',
     expires: '到期时间',
+    noExpiry: '无期限',
     remaining: '剩余 {time}',
     startTrace: '开始追踪',
     colFilter: '过滤条件',
