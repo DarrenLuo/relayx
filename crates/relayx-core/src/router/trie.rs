@@ -1,12 +1,10 @@
 //! Wildcard (`+`, `#`) topic level Trie for regular and shared MQTT subscriptions.
 
 use super::{
-    merge_regular_match, Delivery, Message, SessionId, SharedGroup, SubEntry, SubscriberSet,
+    merge_regular_match, Message, RegularMatches, SessionId, SharedGroup, SubEntry, SubscriberSet,
 };
 use ahash::AHashMap;
-use relayx_proto::SubOptions;
 use std::sync::Arc;
-use tokio::sync::mpsc;
 
 #[derive(Default)]
 pub(super) struct TrieNode {
@@ -37,7 +35,7 @@ pub(super) struct TrieMatchCtx<'a> {
     pub(super) levels: &'a [&'a str],
     pub(super) starts_with_dollar: bool,
     pub(super) msg: &'a Arc<Message>,
-    pub(super) dedup: &'a mut AHashMap<SessionId, (SubOptions, mpsc::Sender<Delivery>)>,
+    pub(super) dedup: &'a mut RegularMatches,
     pub(super) delivered: &'a mut usize,
     pub(super) dropped: &'a mut usize,
 }
@@ -263,7 +261,7 @@ pub(super) fn match_trie_regular_only(
     depth: usize,
     starts_with_dollar: bool,
     msg: &Arc<Message>,
-    dedup: &mut AHashMap<SessionId, (SubOptions, mpsc::Sender<Delivery>)>,
+    dedup: &mut RegularMatches,
 ) {
     visit_matches(node, levels, depth, starts_with_dollar, &mut |subs, _| {
         for entry in &subs.entries {

@@ -12,7 +12,9 @@ mod props;
 mod tests;
 
 pub use decode::decode_packet;
-pub use encode::{encode_packet, encode_publish_frame};
+pub use encode::{
+    encode_packet, encode_publish_frame, try_encode_packet, try_encode_publish_frame,
+};
 
 use crate::properties::PublishProperties;
 use crate::types::{MqttStr, ProtocolVersion, QoS, ReasonCode};

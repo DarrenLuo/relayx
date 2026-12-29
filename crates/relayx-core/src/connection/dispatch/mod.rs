@@ -16,11 +16,14 @@ use crate::session::Session;
 use crate::trace::TraceRecord;
 use ahash::AHashMap;
 use bytes::BytesMut;
-use publish::{check_publish_rate_limits, handle_publish};
+use publish::{
+    check_publish_rate_limits, handle_publish, resolve_publish_topic, RateLimitDecision,
+};
 use relayx_exhook::{HookClientInfo, HookMessage, HookPoint};
 use relayx_proto::{
-    decode_packet, encode_packet, AuthPacket, DisconnectPacket, MqttStr, Packet, ProtocolVersion,
-    PubAckPacket, PubCompPacket, PubRecPacket, PublishPacket, QoS, ReasonCode, SubscribePacket,
+    decode_packet, encode_packet, is_valid_topic_name, AuthPacket, DisconnectPacket, MqttStr,
+    Packet, ProtocolVersion, PubAckPacket, PubCompPacket, PubRecPacket, PublishPacket, QoS,
+    ReasonCode, SubscribePacket,
 };
 use relayx_security::{AclAction, ClientSecurityCtx, MountpointEngine};
 use std::sync::atomic::Ordering;
@@ -203,24 +206,60 @@ fn dispatch_packet(
 fn dispatch_publish_packet(
     broker: &Broker,
     hs: &mut HandshakeSession,
-    pkt: PublishPacket,
+    mut pkt: PublishPacket,
     inbound_topic_aliases: &mut AHashMap<u16, MqttStr>,
     write_buf: &mut BytesMut,
 ) -> LoopControl {
-    if !check_publish_rate_limits(broker, hs, &pkt, write_buf) {
-        return LoopControl::Continue;
+    let version = hs.version;
+    let close = |rc, dst: &mut BytesMut| {
+        if version.is_v5() {
+            encode_disconnect(rc, version, dst);
+        }
+        LoopControl::Close
+    };
+    if pkt.qos != QoS::AtMostOnce {
+        let Some(pid) = pkt.packet_id else {
+            return close(ReasonCode::ProtocolError, write_buf);
+        };
+        if pkt.qos == QoS::ExactlyOnce && hs.session.is_awaiting_pubrel(pid) {
+            encode_publish_ack(
+                pkt.qos,
+                Some(pid),
+                ReasonCode::Success,
+                hs.version,
+                write_buf,
+            );
+            broker.metrics.packets_sent.fetch_add(1, Ordering::Relaxed);
+            return LoopControl::Continue;
+        }
     }
+    match check_publish_rate_limits(broker, hs, &pkt, write_buf) {
+        RateLimitDecision::Allow => {}
+        RateLimitDecision::Drop => return LoopControl::Continue,
+        RateLimitDecision::Close => return LoopControl::Close,
+    }
+    let topic = match resolve_publish_topic(broker, &mut pkt, inbound_topic_aliases) {
+        Ok(topic) => topic,
+        Err(rc) => return close(rc, write_buf),
+    };
+    pkt.topic = if hs.session.mountpoint.is_some() || broker.security.topic_rewrite.has_rules() {
+        let rewritten =
+            rewrite_and_mount_topic(broker, &hs.session, &hs.sec_ctx, AclAction::Publish, topic);
+        if !is_valid_topic_name(&rewritten) {
+            return close(ReasonCode::TopicNameInvalid, write_buf);
+        }
+        rewritten
+    } else {
+        topic
+    };
     if broker.exhook.has_hook(HookPoint::MessagePublish)
         || broker.exhook.has_hook(HookPoint::ClientAuthorize)
         || broker.security.has_async_authz()
     {
         return LoopControl::PublishAsync(pkt);
     }
-    if let Err(rc) = handle_publish(broker, hs, pkt, inbound_topic_aliases, write_buf) {
-        if hs.version.is_v5() {
-            encode_disconnect(rc, hs.version, write_buf);
-        }
-        return LoopControl::Close;
+    if let Err(rc) = handle_publish(broker, hs, pkt, write_buf) {
+        return close(rc, write_buf);
     }
     LoopControl::Continue
 }
@@ -247,16 +286,6 @@ fn handle_pubrel(
     packet_id: u16,
     write_buf: &mut BytesMut,
 ) {
-    if let Some(store) = broker
-        .durable_sessions
-        .as_ref()
-        .filter(|_| hs.session.is_durable())
-    {
-        let cid = hs.session.client_id.as_str();
-        if let Err(err) = store.clear_inbound_qos2(cid, packet_id) {
-            tracing::warn!(%err, cid, packet_id, "Failed to clear durable inbound QoS 2 packet");
-        }
-    }
     let existed = hs.session.on_inbound_pubrel(packet_id);
     let rc = if existed {
         ReasonCode::Success

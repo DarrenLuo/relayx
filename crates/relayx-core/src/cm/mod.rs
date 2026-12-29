@@ -521,24 +521,32 @@ impl ConnectionManager {
         broker: &Arc<Broker>,
     ) {
         let client_id = session.client_id.clone();
-        let lock = self.lock_client(client_id.as_str());
-        tokio::pin!(lock);
-        let _guard = loop {
-            tokio::select! {
-                biased;
-                Some(signal) = control.recv() => match signal {
-                    ControlSignal::Takeover { reply, .. } | ControlSignal::Evict { reply, .. } => {
-                        if !publish_will { session.will = None; }
-                        let _ = reply.send(Some(session));
+        let orphaned = {
+            let lock = self.lock_client(client_id.as_str());
+            tokio::pin!(lock);
+            loop {
+                tokio::select! {
+                    biased;
+                    Some(signal) = control.recv() => match signal {
+                        ControlSignal::Takeover { reply, .. } | ControlSignal::Evict { reply, .. } => {
+                            if !publish_will { session.will = None; }
+                            if let Err(Some(orphaned)) = reply.send(Some(session)) {
+                                break orphaned;
+                            }
+                            return;
+                        }
+                        ControlSignal::Kick { reply } => { let _ = reply.send(true); }
+                        ControlSignal::Shutdown => {}
+                    },
+                    _guard = &mut lock => {
+                        self.close_current(conn_id, session, publish_will, broker);
                         return;
                     }
-                    ControlSignal::Kick { reply } => { let _ = reply.send(true); }
-                    ControlSignal::Shutdown => {}
-                },
-                guard = &mut lock => break guard,
+                }
             }
         };
-        self.close_current(conn_id, session, publish_will, broker);
+        // Cancel the queued stripe waiter before cleanup acquires the same lock.
+        self.cleanup_orphaned_handoff(orphaned, broker).await;
     }
 
     fn close_current(
@@ -792,6 +800,82 @@ mod tests {
         assert_eq!(cm.active.get(id).unwrap().conn_id, named.conn_id);
         assert!(cm.pending_auto_ids.is_empty());
         assert_ne!(cm.reserve_auto_id(&broker, id).id, id);
+    }
+
+    #[tokio::test]
+    async fn late_handoff_cleans_only_orphaned_routes_and_queue_consumers() {
+        for reconnect in [false, true] {
+            let broker = Broker::new(Default::default());
+            let cm = &broker.cm;
+            let cid = "late";
+            broker
+                .cluster
+                .mq
+                .create_queue(relayx_cluster::QueueConfig {
+                    name: "jobs".into(),
+                    topic_filter: "jobs".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+            let subscribe = |session: &mut Session| {
+                for name in ["regular", "$q/jobs"] {
+                    let filter = MqttStr::from(name);
+                    let opts = relayx_proto::SubOptions::default();
+                    broker
+                        .subscribe_client(
+                            &session.client_id,
+                            &filter,
+                            session.id,
+                            opts,
+                            session.tx.clone(),
+                        )
+                        .unwrap();
+                    session.subscriptions.insert(filter, opts);
+                }
+            };
+            let mut old = cm.open_session(request(cid), &broker).await;
+            subscribe(&mut old.session);
+            let (_, conn) = cm.active.remove(cid).unwrap();
+            let mut current = if reconnect {
+                let mut new = cm.open_session(request(cid), &broker).await;
+                subscribe(&mut new.session);
+                Some(new)
+            } else {
+                None
+            };
+            let guard = cm.lock_client(cid).await;
+            let close =
+                cm.close_after_loop(old.conn_id, old.session, false, old.control_rx, &broker);
+            tokio::pin!(close);
+            assert!(futures_util::poll!(&mut close).is_pending());
+            let (reply, receiver) = oneshot::channel();
+            drop(receiver);
+            conn.control_tx
+                .send(ControlSignal::Takeover {
+                    clean_start: true,
+                    reply,
+                })
+                .await
+                .unwrap();
+            assert!(futures_util::poll!(&mut close).is_pending());
+            drop(guard);
+            tokio::time::timeout(Duration::from_secs(1), close)
+                .await
+                .unwrap();
+            let remaining = usize::from(reconnect);
+            assert_eq!(broker.list_client_subscriptions(cid).len(), 2 * remaining);
+            let metrics = broker.metrics.snapshot();
+            assert_eq!(metrics.sessions_active, remaining as u64);
+            assert_eq!(metrics.subscriptions_active, (2 * remaining) as u64);
+            if let Some(new) = current.as_mut() {
+                broker
+                    .cluster
+                    .mq
+                    .enqueue_for_topic("jobs", vec![1], 0, Default::default());
+                broker.dispatch_queue_leases("jobs");
+                assert_eq!(new.session.rx.try_recv().unwrap().msg.topic, "$q/jobs");
+            }
+        }
     }
 
     #[tokio::test]

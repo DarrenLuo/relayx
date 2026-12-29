@@ -195,6 +195,8 @@ fn test_lsm_sessions_spill_inflight_and_purge_across_restart() {
                         qos: 1,
                         retain: false,
                         sub_id: None,
+                        sub_ids: Vec::new(),
+                        properties: None,
                         enqueued_at_ms: 1_000 + i,
                         expiry_at_ms: None,
                     },
@@ -214,6 +216,9 @@ fn test_lsm_sessions_spill_inflight_and_purge_across_restart() {
                     qos: 1,
                     retain: false,
                     sub_id: None,
+                    sub_ids: Vec::new(),
+                    properties: None,
+                    expiry_at_ms: None,
                     sent_at_ms: 2_000,
                 },
             )
@@ -229,6 +234,9 @@ fn test_lsm_sessions_spill_inflight_and_purge_across_restart() {
                     qos: 2,
                     retain: false,
                     sub_id: Some(7),
+                    sub_ids: Vec::new(),
+                    properties: None,
+                    expiry_at_ms: None,
                     sent_at_ms: 2_001,
                 },
             )

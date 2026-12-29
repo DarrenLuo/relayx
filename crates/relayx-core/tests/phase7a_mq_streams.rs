@@ -486,3 +486,45 @@ async fn qos2_replay_group_waits_for_pubcomp() {
     ));
     assert_eq!(streams.get_group_offset("jobs", "g").unwrap(), Some(1));
 }
+
+#[tokio::test]
+async fn qos0_queue_continues_after_burst_and_when_mailbox_capacity_returns() {
+    for capacity in [512, 1] {
+        let broker = Broker::new(Default::default());
+        let mq = &broker.cluster.mq;
+        mq.create_queue(QueueConfig {
+            name: "batch".into(),
+            topic_filter: "work".into(),
+            max_len: 1024,
+            max_retries: 0,
+            ..Default::default()
+        })
+        .unwrap();
+        for n in 0..300u16 {
+            mq.enqueue_for_topic("work", n.to_be_bytes().to_vec(), 0, BTreeMap::new());
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::channel(capacity);
+        broker
+            .subscribe_client(
+                &"worker".into(),
+                &"$q/batch".into(),
+                1,
+                SubOptions::default(),
+                tx,
+            )
+            .unwrap();
+        assert_eq!(rx.len(), capacity.min(256));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            for n in 0..300u16 {
+                let d = rx.recv().await.unwrap();
+                assert_eq!(d.qos, QoS::AtMostOnce);
+                assert_eq!(d.msg.payload.as_ref(), n.to_be_bytes());
+            }
+        })
+        .await
+        .expect("queue stalled without a new publish or ACK");
+        let stats = mq.queue_metrics("batch").unwrap();
+        assert_eq!((stats.pending, stats.inflight, stats.dlq_count), (0, 0, 0));
+        assert_eq!(stats.acked_total, 300);
+    }
+}

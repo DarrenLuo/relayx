@@ -5,11 +5,11 @@
 //! guarded by ~1ns atomic fast-path checks so plain MQTT routing pays zero overhead.
 
 use super::{Broker, PublishOrigin, RuleEvalPolicy};
-use crate::router::{Delivery, DispatchResult, Message, SessionId};
+use crate::router::{Delivery, DeliverySubIds, DispatchResult, Message, SessionId};
 use crate::session::{SessionDelivery, StreamOffset};
 use ahash::RandomState;
 use bytes::Bytes;
-use dashmap::DashMap;
+use dashmap::{DashMap, DashSet};
 use relayx_cluster::{
     parse_queue_topic, parse_stream_topic, QueueLease, QueueMessage, ReplayCursor, StreamRecord,
 };
@@ -46,6 +46,7 @@ struct QueueConsumerEntry {
 /// Active `$q/{name}` MQTT consumer registry owned by [`Broker`].
 pub(super) struct MqStreamBridge {
     queue_consumers: DashMap<String, Vec<QueueConsumerEntry>, RandomState>,
+    dispatch_scheduled: DashSet<String, RandomState>,
 }
 
 impl Default for MqStreamBridge {
@@ -58,6 +59,7 @@ impl MqStreamBridge {
     pub(super) fn new() -> Self {
         Self {
             queue_consumers: DashMap::with_hasher(RandomState::new()),
+            dispatch_scheduled: DashSet::with_hasher(RandomState::new()),
         }
     }
 
@@ -95,7 +97,8 @@ impl MqStreamBridge {
             empty = list.is_empty();
         }
         if empty {
-            self.queue_consumers.remove(queue);
+            self.queue_consumers
+                .remove_if(queue, |_, list| list.is_empty());
         }
         removed
     }
@@ -111,7 +114,8 @@ impl MqStreamBridge {
             }
         }
         for q in empty_queues {
-            self.queue_consumers.remove(&q);
+            self.queue_consumers
+                .remove_if(&q, |_, list| list.is_empty());
         }
     }
 
@@ -285,41 +289,81 @@ impl Broker {
             .map(|c| c.client_id.as_str().to_string())
             .collect();
 
+        let mq = &self.cluster.mq;
         for _ in 0..MAX_DISPATCH_BURST {
-            let Ok(Some(lease)) =
-                self.cluster
-                    .mq
-                    .dispatch_next_lease(queue, &candidates, DEFAULT_QUEUE_LEASE_MS)
-            else {
-                break;
+            let Ok(Some(consumer_id)) = mq.select_consumer(queue, &candidates) else {
+                return;
             };
-            let Some(target) = consumers
+            let target = consumers
                 .iter()
-                .find(|c| c.client_id.as_str() == lease.consumer_id)
-            else {
-                let _ = self.cluster.mq.nack(queue, lease.msg_id);
-                break;
+                .find(|c| c.client_id.as_str() == consumer_id)
+                .expect("selected consumer belongs to the snapshot");
+            // Avoid charging a negative acknowledgement against the message's retry
+            // budget when this consumer is already known to be saturated.
+            if target.tx.capacity() == 0 || target.tx.is_closed() {
+                self.schedule_queue_dispatch(queue, Some(target));
+                return;
+            }
+            let Ok(Some(lease)) = mq.poll_lease(queue, &consumer_id, DEFAULT_QUEUE_LEASE_MS) else {
+                return;
             };
             let delivery = lease_to_delivery(&lease, target.opts);
             let granted_qos = delivery.qos;
             match target.tx.try_send(delivery) {
                 Ok(()) => {
                     if granted_qos == QoS::AtMostOnce {
-                        let _ = self.cluster.mq.ack(queue, lease.msg_id);
+                        let _ = mq.ack(queue, lease.msg_id);
                     }
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => {
-                    self.mq_streams
-                        .remove_queue_consumer(queue, target.session_id);
-                    let _ = self.cluster.mq.nack(queue, lease.msg_id);
-                    break;
+                    self.remove_session_queue_consumer(queue, target.session_id);
+                    let _ = mq.nack(queue, lease.msg_id);
+                    self.schedule_queue_dispatch(queue, None);
+                    return;
                 }
                 Err(mpsc::error::TrySendError::Full(_)) => {
-                    let _ = self.cluster.mq.nack(queue, lease.msg_id);
-                    break;
+                    let _ = mq.nack(queue, lease.msg_id);
+                    self.schedule_queue_dispatch(queue, Some(target));
+                    return;
                 }
             }
         }
+        self.schedule_queue_dispatch(queue, None);
+    }
+
+    pub(crate) fn remove_session_queue_consumer(&self, queue: &str, session_id: SessionId) {
+        if self.mq_streams.remove_queue_consumer(queue, session_id) {
+            self.metrics
+                .subscriptions_active
+                .fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    fn schedule_queue_dispatch(&self, queue: &str, blocked: Option<&QueueConsumerEntry>) {
+        if !self.mq_streams.dispatch_scheduled.insert(queue.to_owned()) {
+            return;
+        }
+        let broker = self.self_weak.get().expect("broker initialized").clone();
+        let queue = queue.to_owned();
+        let wait = blocked.map(|target| (target.session_id, target.tx.clone()));
+        tokio::spawn(async move {
+            let mut closed = None;
+            if let Some((id, tx)) = wait {
+                match tx.reserve().await {
+                    Ok(permit) => drop(permit),
+                    Err(_) => closed = Some(id),
+                }
+            } else {
+                tokio::task::yield_now().await;
+            }
+            if let Some(broker) = broker.upgrade() {
+                if let Some(id) = closed {
+                    broker.remove_session_queue_consumer(&queue, id);
+                }
+                broker.mq_streams.dispatch_scheduled.remove(&queue);
+                broker.dispatch_queue_leases(&queue);
+            }
+        });
     }
 
     /// Acknowledge a leased `$q/{name}` message when its MQTT QoS 1 PUBACK or QoS 2 PUBREC arrives.
@@ -472,7 +516,7 @@ fn lease_to_delivery(lease: &QueueLease, opts: SubOptions) -> Delivery {
     Delivery {
         qos: granted_qos,
         retain: false,
-        sub_id: opts.sub_id,
+        sub_ids: DeliverySubIds::from_option(opts.sub_id),
         msg,
     }
 }
@@ -513,7 +557,7 @@ fn stream_record_to_delivery(stream: &str, rec: StreamRecord, opts: SubOptions) 
     Delivery {
         qos: granted_qos,
         retain: false,
-        sub_id: opts.sub_id,
+        sub_ids: DeliverySubIds::from_option(opts.sub_id),
         msg,
     }
 }

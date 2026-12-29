@@ -169,6 +169,20 @@ pub struct PublishProperties {
 }
 
 impl PublishProperties {
+    /// Check the two-byte length prefixes of all UTF-8 and binary fields.
+    pub fn validate_lengths(&self) -> Result<(), crate::codec::CodecError> {
+        if let Some(topic) = &self.response_topic {
+            mqtt_len(topic.len())?;
+        }
+        if let Some(data) = &self.correlation_data {
+            mqtt_len(data.len())?;
+        }
+        if let Some(content_type) = &self.content_type {
+            mqtt_len(content_type.len())?;
+        }
+        validate_user_properties(&self.user_properties)
+    }
+
     /// Return `true` when no `PUBLISH` property field is populated.
     #[inline]
     pub fn is_empty(&self) -> bool {
@@ -283,17 +297,29 @@ pub const fn varint_len(value: usize) -> usize {
     }
 }
 
+pub(crate) fn mqtt_len(len: usize) -> Result<u16, crate::codec::CodecError> {
+    u16::try_from(len).map_err(|_| crate::codec::CodecError::PacketTooLarge(len))
+}
+
+pub(crate) fn validate_user_properties(
+    props: &UserProperties,
+) -> Result<(), crate::codec::CodecError> {
+    for (key, value) in props {
+        mqtt_len(key.len())?;
+        mqtt_len(value.len())?;
+    }
+    Ok(())
+}
+
 /// Encode a 2-byte big-endian length-prefixed UTF-8 string into `dst`.
 #[inline]
 pub fn write_mqtt_str(s: &str, dst: &mut BytesMut) {
-    let bytes = s.as_bytes();
-    dst.put_u16(bytes.len() as u16);
-    dst.put_slice(bytes);
+    write_mqtt_bytes(s.as_bytes(), dst);
 }
 
 /// Encode a 2-byte big-endian length-prefixed binary slice into `dst`.
 #[inline]
 pub fn write_mqtt_bytes(b: &[u8], dst: &mut BytesMut) {
-    dst.put_u16(b.len() as u16);
+    dst.put_u16(mqtt_len(b.len()).expect("MQTT binary field exceeds 65535 bytes"));
     dst.put_slice(b);
 }

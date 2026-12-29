@@ -24,6 +24,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use wal::{apply_session_op, ClientBucket, SessionWalOp, SESSION_SEG_PREFIX, SESSION_SNAP_FILE};
 
+/// MQTT 5 PUBLISH fields forwarded across a durable session restart.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredPublishProperties {
+    /// UTF-8 payload indicator.
+    pub payload_format_indicator: Option<u8>,
+    /// Payload MIME type.
+    pub content_type: Option<String>,
+    /// Request/response destination.
+    pub response_topic: Option<String>,
+    /// Opaque request correlation bytes.
+    pub correlation_data: Option<Vec<u8>>,
+    /// Ordered user properties, including queue lease metadata.
+    pub user_properties: Vec<(String, String)>,
+}
+
 /// Offline message spilled to disk for a persistent MQTT session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSpillMessage {
@@ -40,6 +55,12 @@ pub struct SessionSpillMessage {
     /// Optional MQTT 5.0 Subscription Identifier.
     #[serde(default)]
     pub sub_id: Option<u32>,
+    /// All identifiers when overlapping subscriptions match.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sub_ids: Vec<u32>,
+    /// Forwarded MQTT 5 properties, excluding connection-local fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub properties: Option<StoredPublishProperties>,
     /// Unix epoch timestamp in milliseconds when the message was enqueued.
     pub enqueued_at_ms: u64,
     /// Optional Unix epoch expiration timestamp in milliseconds.
@@ -77,8 +98,17 @@ pub struct StoredInflightPacket {
     /// Optional MQTT 5.0 Subscription Identifier.
     #[serde(default)]
     pub sub_id: Option<u32>,
+    /// All identifiers when overlapping subscriptions match.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sub_ids: Vec<u32>,
+    /// Forwarded MQTT 5 properties, excluding connection-local fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub properties: Option<StoredPublishProperties>,
     /// Unix epoch timestamp in milliseconds when the packet was sent.
     pub sent_at_ms: u64,
+    /// Absolute PUBLISH expiry, in milliseconds since the Unix epoch.
+    #[serde(default)]
+    pub expiry_at_ms: Option<u64>,
 }
 
 /// Durable metadata and cursor state for a single persistent MQTT client session.

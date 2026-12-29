@@ -673,10 +673,15 @@ impl Session {
         Some(delivery)
     }
 
+    /// Whether the initial PUBLISH has already been processed for this QoS 2 exchange.
+    pub fn is_awaiting_pubrel(&self, pid: u16) -> bool {
+        self.awaiting_rel.contains_key(&pid)
+    }
+
     /// Record inbound QoS 2 PUBLISH packet ID. Returns `true` if fresh (not duplicate).
     #[inline]
     pub fn on_inbound_qos2_publish(&mut self, packet_id: u16) -> bool {
-        if self.awaiting_rel.contains_key(&packet_id) {
+        if self.is_awaiting_pubrel(packet_id) {
             false
         } else {
             self.awaiting_rel.insert(packet_id, Instant::now());
@@ -684,9 +689,27 @@ impl Session {
         }
     }
 
+    /// Checkpoint a fresh QoS 2 exchange before routing or sending a positive PUBREC.
+    pub(crate) fn track_inbound_qos2(&mut self, pid: u16) -> Result<(), ReasonCode> {
+        if let Some(store) = &self.durable {
+            if let Err(err) = store.save_inbound_qos2(self.client_id.as_str(), pid) {
+                tracing::warn!(%err, pid, "Cannot persist inbound QoS 2 packet");
+                return Err(ReasonCode::ImplementationSpecificError);
+            }
+        }
+        self.on_inbound_qos2_publish(pid);
+        Ok(())
+    }
+
     /// Complete inbound QoS 2 flow on PUBREL. Returns `true` if packet ID was awaiting PUBREL.
     #[inline]
     pub fn on_inbound_pubrel(&mut self, packet_id: u16) -> bool {
+        if let Some(store) = &self.durable {
+            let cid = self.client_id.as_str();
+            if let Err(err) = store.clear_inbound_qos2(cid, packet_id) {
+                tracing::warn!(%err, cid, packet_id, "Failed to clear durable inbound QoS 2 packet");
+            }
+        }
         self.awaiting_rel.remove(&packet_id).is_some()
     }
 
@@ -710,7 +733,8 @@ impl Session {
         self.drain_mqueue(version, client_max_packet_size, dst, metrics);
     }
 
-    /// Retransmit only admitted packets, retaining original order across retries.
+    /// MQTT 5 section 4.4 allows retransmission only on resume. Keep draining
+    /// pending deliveries on every version, including after a transient WAL failure.
     pub fn retry_expired(
         &mut self,
         retry_interval: Duration,
@@ -719,19 +743,21 @@ impl Session {
         dst: &mut BytesMut,
         metrics: &BrokerMetrics,
     ) {
-        let now = Instant::now();
-        for _ in 0..self.inflight_order.len() {
-            let Some(id) = self.inflight_order.pop_front() else {
-                break;
-            };
-            if self
-                .inflight
-                .get(&id)
-                .and_then(|e| e.sent_at)
-                .is_some_and(|at| now.duration_since(at) < retry_interval)
-                || self.retransmit(id, version, client_max_packet_size, dst, metrics)
-            {
-                self.inflight_order.push_back(id);
+        if !version.is_v5() {
+            let now = Instant::now();
+            for _ in 0..self.inflight_order.len() {
+                let Some(id) = self.inflight_order.pop_front() else {
+                    break;
+                };
+                if self
+                    .inflight
+                    .get(&id)
+                    .and_then(|e| e.sent_at)
+                    .is_some_and(|at| now.duration_since(at) < retry_interval)
+                    || self.retransmit(id, version, client_max_packet_size, dst, metrics)
+                {
+                    self.inflight_order.push_back(id);
+                }
             }
         }
         self.drain_mqueue(version, client_max_packet_size, dst, metrics);
@@ -805,7 +831,7 @@ fn encode_pubrel(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::router::Message;
+    use crate::router::{DeliverySubIds, Message};
     use bytes::Bytes;
     use relayx_proto::{decode_packet, DecodeOptions, PublishProperties};
 
@@ -827,7 +853,7 @@ mod tests {
             }),
             qos,
             retain: false,
-            sub_id: Some(23),
+            sub_ids: DeliverySubIds::One(23),
         }
     }
 
@@ -897,7 +923,6 @@ mod tests {
         assert!(first.dup && first.packet_id == Some(1) && buf.is_empty());
         assert!(s.on_puback(3, V5, 20, &mut buf, &metrics).is_none());
         s.retry_expired(Duration::ZERO, V5, 20, &mut buf, &metrics);
-        assert_eq!(publish(&mut buf).packet_id, Some(1));
         assert!(buf.is_empty());
         s.on_puback(1, V5, 20, &mut buf, &metrics);
         let next = publish(&mut buf);
@@ -907,6 +932,45 @@ mod tests {
         assert!(!queued.dup && queued.payload.as_ref() == b"c" && buf.is_empty());
         assert_eq!(s.inflight_len(), 1);
         assert_eq!(metrics.snapshot().messages_dropped, 2);
+    }
+
+    #[test]
+    fn only_legacy_connections_retry_live_but_both_versions_replay_and_drain() {
+        for version in [ProtocolVersion::V311, V5] {
+            let mut s = session(3);
+            let metrics = BrokerMetrics::default();
+            let mut buf = BytesMut::new();
+            let opts = DecodeOptions {
+                protocol_version: version,
+                ..Default::default()
+            };
+            for qos in [QoS::AtLeastOnce, QoS::ExactlyOnce] {
+                s.deliver_to_buf(delivery(qos, b"p"), version, 128, &mut buf, &metrics);
+            }
+            s.on_pubrec(2, ReasonCode::Success, version, 128, &mut buf, &metrics);
+            buf.clear();
+            let check_replay = |buf: &mut BytesMut| {
+                assert!(
+                    matches!(decode_packet(buf, opts).unwrap(), Some(Packet::Publish(p)) if p.dup && p.packet_id == Some(1))
+                );
+                assert!(
+                    matches!(decode_packet(buf, opts).unwrap(), Some(Packet::PubRel(p)) if p.packet_id == 2)
+                );
+            };
+            s.enqueue_mqueue(delivery(QoS::AtLeastOnce, b"queued"), &metrics);
+            s.retry_expired(Duration::ZERO, version, 128, &mut buf, &metrics);
+            if !version.is_v5() {
+                check_replay(&mut buf);
+            }
+            assert!(
+                matches!(decode_packet(&mut buf, opts).unwrap(), Some(Packet::Publish(p)) if !p.dup && p.packet_id == Some(3))
+            );
+            assert!(buf.is_empty());
+            s.on_puback(3, version, 128, &mut buf, &metrics);
+            s.replay_on_resume(version, 128, &mut buf, &metrics);
+            check_replay(&mut buf);
+            assert!(buf.is_empty());
+        }
     }
 
     #[test]
@@ -998,6 +1062,93 @@ mod tests {
         assert!(
             matches!(decode_packet(&mut buf, DecodeOptions { protocol_version: V5, max_packet_size: 128 }), Ok(Some(Packet::PubRel(p))) if p.packet_id == 1)
         );
+    }
+
+    #[test]
+    fn unencodable_and_expired_deliveries_leave_buffer_and_quota_intact() {
+        let mut s = session(1);
+        let metrics = BrokerMetrics::default();
+        let mut buf = BytesMut::from(&b"prefix"[..]);
+        let mut bad = delivery(QoS::AtLeastOnce, b"bad");
+        Arc::get_mut(&mut bad.msg).unwrap().topic = "a".repeat(65536).into();
+        s.deliver_to_buf(bad, V5, usize::MAX, &mut buf, &metrics);
+        let mut expired = persist::stored_packet(
+            4,
+            InflightPhase::PubAck,
+            &delivery(QoS::AtLeastOnce, b"stale"),
+            None,
+        );
+        expired.expiry_at_ms = Some(1);
+        s.import_inflight_packets(vec![expired]);
+        s.replay_on_resume(V5, 128, &mut buf, &metrics);
+        assert_eq!(buf.as_ref(), b"prefix");
+        assert_eq!(s.inflight_len(), 0);
+        assert_eq!(metrics.snapshot().messages_dropped, 2);
+    }
+
+    #[test]
+    fn queue_lease_acks_survive_spill_and_inflight_store_reopen() {
+        let broker = crate::Broker::new(Default::default());
+        let metrics = &broker.metrics;
+        let mq = &broker.cluster.mq;
+        mq.create_queue(relayx_cluster::QueueConfig {
+            name: "jobs".into(),
+            topic_filter: "jobs".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        for i in 0..2 {
+            mq.enqueue_for_topic("jobs", vec![i], 1, Default::default());
+        }
+        let mut original = session(1);
+        let mut buf = BytesMut::new();
+        broker
+            .subscribe_client(
+                &original.client_id,
+                &"$q/jobs".into(),
+                original.id,
+                SubOptions {
+                    qos: QoS::AtLeastOnce,
+                    ..Default::default()
+                },
+                original.tx.clone(),
+            )
+            .unwrap();
+        assert_eq!(mq.queue_metrics("jobs").unwrap().inflight, 2);
+        let first = original.rx.try_recv().unwrap();
+        original.deliver_to_buf(first, V5, 1024, &mut buf, metrics);
+        let dir = std::env::temp_dir().join(format!(
+            "relayx-lease-{}-{}",
+            std::process::id(),
+            relayx_common::time::now_epoch_ms()
+        ));
+        {
+            let store = DurableSessionStore::open(&dir).unwrap();
+            store.upsert_session_meta("s", 60, None, vec![]).unwrap();
+            store
+                .replace_inflight("s", original.export_inflight_packets())
+                .unwrap();
+            original.spill_pending(&store, metrics).unwrap();
+        }
+        let store = Arc::new(DurableSessionStore::open(&dir).unwrap());
+        let mut recovered = session(1);
+        recovered.import_inflight_packets(store.load_inflight("s"));
+        recovered.attach_store(&store);
+        buf.clear();
+        recovered.replay_on_resume(V5, 1024, &mut buf, metrics);
+        for dup in [true, false] {
+            let p = publish(&mut buf);
+            assert_eq!(p.dup, dup);
+            let delivery = recovered
+                .on_puback(p.packet_id.unwrap(), V5, 1024, &mut buf, metrics)
+                .unwrap();
+            broker.on_queue_delivery_acked(&delivery, true);
+        }
+        let stats = mq.queue_metrics("jobs").unwrap();
+        assert_eq!((stats.inflight, stats.acked_total), (0, 2));
+        drop(recovered);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -459,6 +459,8 @@ async fn disk_backlog_refills_beyond_ram_and_keeps_unacked_packets_recoverable()
                 qos: 1,
                 retain: false,
                 sub_id: None,
+                sub_ids: Vec::new(),
+                properties: None,
                 enqueued_at_ms: now,
                 expiry_at_ms: (idx == 999).then_some(now),
             },
@@ -646,6 +648,9 @@ async fn restart_smaller_receive_maximum_discards_oversize_and_settles_one_id_at
             qos: 1,
             retain: false,
             sub_id: None,
+            sub_ids: Vec::new(),
+            properties: None,
+            expiry_at_ms: None,
             sent_at_ms: relayx_core::cm::now_epoch_ms(),
         })
         .collect();
@@ -701,4 +706,94 @@ async fn restart_smaller_receive_maximum_discards_oversize_and_settles_one_id_at
     .await
     .unwrap();
     server.stop().await;
+}
+
+#[tokio::test]
+async fn restart_preserves_merged_ids_forwarding_properties_and_absolute_expiry() {
+    let dir = TempDirGuard::new("publish-properties");
+    let cid = "metadata";
+    let first = RunningBroker::start(dir.path_str()).await;
+    let (mut sub, _) = MqttClient::connect(first.addr, cid, true, Some(300)).await;
+    for (pid, filter) in [(1, "orders/1"), (2, "orders/#")] {
+        sub.send(Packet::Subscribe(SubscribePacket {
+            packet_id: pid,
+            filters: vec![(
+                filter.into(),
+                SubOptions {
+                    qos: QoS::AtLeastOnce,
+                    ..Default::default()
+                },
+            )],
+            properties: Some(Box::new(relayx_proto::SubscribeProperties {
+                subscription_identifier: Some(u32::from(pid)),
+                ..Default::default()
+            })),
+        }))
+        .await;
+        assert!(matches!(
+            sub.recv(Duration::from_secs(2)).await,
+            Some(Packet::SubAck(_))
+        ));
+    }
+    sub.disconnect_clean().await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while first.broker.metrics.snapshot().sessions_persistent != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let props = PublishProperties {
+        payload_format_indicator: Some(1),
+        message_expiry_interval: Some(120),
+        content_type: Some("text/plain".into()),
+        response_topic: Some("response".into()),
+        correlation_data: Some(Bytes::from_static(&[0, 255])),
+        user_properties: vec![("k".into(), "a".into()), ("k".into(), "b".into())],
+        ..Default::default()
+    };
+    first.broker.publish(Arc::new(relayx_core::router::Message {
+        topic: "orders/1".into(),
+        qos: QoS::AtLeastOnce,
+        payload: Bytes::from_static(b"original"),
+        retain: false,
+        sender_session_id: 0,
+        properties: Some(Box::new(props.clone())),
+        created_at: std::time::Instant::now() - Duration::from_millis(5500),
+    }));
+    let store = first.broker.durable_sessions.as_ref().unwrap();
+    let spill = store.drain_since(cid, 0, 1).pop().unwrap();
+    let deadline = spill.expiry_at_ms.unwrap();
+    assert_eq!(spill.sub_ids, [1, 2]);
+    first.stop().await;
+    for duplicate in [false, true] {
+        let server = RunningBroker::start(dir.path_str()).await;
+        let (mut client, present) = MqttClient::connect(server.addr, cid, false, Some(300)).await;
+        assert!(present);
+        let Some(Packet::Publish(packet)) = client.recv(Duration::from_secs(2)).await else {
+            panic!("missing recovered PUBLISH");
+        };
+        assert_eq!(packet.dup, duplicate);
+        let mut actual = *packet.properties.unwrap();
+        assert!(matches!(actual.message_expiry_interval, Some(1..=115)));
+        assert_eq!(actual.subscription_identifiers, [1, 2]);
+        actual.subscription_identifiers.clear();
+        actual.message_expiry_interval = props.message_expiry_interval;
+        assert_eq!(actual, props);
+        let store = server.broker.durable_sessions.as_ref().unwrap();
+        let saved = store.load_inflight(cid).pop().unwrap();
+        assert!(saved.expiry_at_ms.unwrap().abs_diff(deadline) <= 5);
+        assert_eq!(saved.sub_ids, [1, 2]);
+        if duplicate {
+            client
+                .send(Packet::PubAck(PubAckPacket {
+                    packet_id: packet.packet_id.unwrap(),
+                    reason_code: ReasonCode::Success,
+                    properties: None,
+                }))
+                .await;
+        }
+        client.disconnect_clean().await;
+        server.stop().await;
+    }
 }
