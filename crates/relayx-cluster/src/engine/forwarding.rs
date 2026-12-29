@@ -12,6 +12,17 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
 
+struct PendingRpcGuard<'a> {
+    engine: &'a ClusterEngine,
+    req_id: u64,
+}
+
+impl Drop for PendingRpcGuard<'_> {
+    fn drop(&mut self) {
+        self.engine.pending_rpcs.remove(&self.req_id);
+    }
+}
+
 impl ClusterEngine {
     /// Notify cluster engine when a local client subscribes to `raw_filter`.
     #[inline]
@@ -312,13 +323,6 @@ impl ClusterEngine {
         false
     }
 
-    pub(super) fn pick_core_link(&self) -> Option<Arc<PeerLink>> {
-        self.links
-            .iter()
-            .find(|e| e.value().info.role == NodeRole::Core)
-            .map(|e| Arc::clone(e.value()))
-    }
-
     pub(super) async fn rpc_call(
         &self,
         link: &Arc<PeerLink>,
@@ -326,19 +330,18 @@ impl ClusterEngine {
         frame: ClusterFrame,
         timeout: Duration,
     ) -> Option<ClusterFrame> {
+        let deadline = tokio::time::Instant::now() + timeout;
         let (tx, rx) = oneshot::channel();
         self.pending_rpcs.insert(req_id, tx);
-        if link.ctrl_tx.send(frame).await.is_err() {
-            self.pending_rpcs.remove(&req_id);
-            return None;
-        }
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(resp)) => Some(resp),
-            _ => {
-                self.pending_rpcs.remove(&req_id);
-                None
-            }
-        }
+        let _guard = PendingRpcGuard {
+            engine: self,
+            req_id,
+        };
+        tokio::time::timeout_at(deadline, link.ctrl_tx.send(frame))
+            .await
+            .ok()?
+            .ok()?;
+        tokio::time::timeout_at(deadline, rx).await.ok()?.ok()
     }
 
     pub(super) async fn run_route_syncer(

@@ -68,7 +68,8 @@ pub(super) struct RecoveredState {
 pub(super) fn recover_storage_dir(dir: &Path) -> io::Result<RecoveredState> {
     let mut corrupted_skipped = 0u64;
     let (mut snapshot, snap_max_wal_seg_id) =
-        load_snapshot(dir, "state.snap.bin", "wal-", &mut corrupted_skipped)?;
+        load_snapshot::<StorageSnapshot>(dir, "state.snap.bin", "wal-", &mut corrupted_skipped)?;
+    snapshot.normalize_stream_cursors();
 
     if snap_max_wal_seg_id == 0 {
         replay_legacy_wal_if_present(dir, &mut snapshot)?;

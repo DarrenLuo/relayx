@@ -50,8 +50,8 @@ pub(super) struct StreamRecordMeta<'a> {
 #[derive(Default)]
 pub(super) struct StreamIndex {
     pub(super) entries: Vec<StreamIndexEntry>,
-    topic_to_id: HashMap<String, u32>,
-    id_to_topic: Vec<String>,
+    pub(super) topic_to_id: HashMap<String, u32>,
+    pub(super) id_to_topic: Vec<String>,
     pub(super) segments: HashMap<u64, StreamSegmentMeta>,
 }
 
@@ -118,8 +118,27 @@ impl StreamIndex {
         if removed_ids.is_empty() {
             return;
         }
-        self.entries
-            .retain(|e| !removed_ids.contains(&e.segment_id));
+        // Compact the dictionary in one pass over entries, moving each live topic once.
+        let mut remap = vec![None; self.id_to_topic.len()];
+        let mut topics = Vec::new();
+        self.entries.retain_mut(|entry| {
+            if removed_ids.contains(&entry.segment_id) {
+                return false;
+            }
+            let old = entry.topic_id as usize;
+            entry.topic_id = *remap[old].get_or_insert_with(|| {
+                let id = topics.len() as u32;
+                topics.push(std::mem::take(&mut self.id_to_topic[old]));
+                id
+            });
+            true
+        });
+        self.topic_to_id = topics
+            .iter()
+            .enumerate()
+            .map(|(id, topic)| (topic.clone(), id as u32))
+            .collect();
+        self.id_to_topic = topics;
         self.segments.retain(|id, _| !removed_ids.contains(id));
     }
 }
@@ -245,69 +264,55 @@ pub(super) fn prune_stream_segments(inner: &Inner) -> u64 {
         0
     };
 
-    let (remove_ids, remove_paths): (HashSet<u64>, Vec<PathBuf>) = {
+    let candidates = {
         let idx = inner.stream_index.read();
-        let mut closed: Vec<&StreamSegmentMeta> = idx
-            .segments
-            .values()
-            .filter(|m| m.segment_id < active_id)
-            .collect();
-        closed.sort_by_key(|m| m.segment_id);
-
-        let mut ids = HashSet::new();
         let mut paths = Vec::new();
-
-        // 1. Stream TTL expiry (`stream_retention_ms`)
-        if max_age_ms > 0 {
-            for m in &closed {
-                if now.saturating_sub(m.max_ts_ms) > max_age_ms && ids.insert(m.segment_id) {
-                    paths.push(m.path.clone());
-                    current_disk = current_disk.saturating_sub(m.size_bytes);
-                }
+        let mut closed = Vec::new();
+        for m in idx.segments.values().filter(|m| m.segment_id < active_id) {
+            if max_age_ms > 0 && now.saturating_sub(m.max_ts_ms) > max_age_ms {
+                paths.push((m.segment_id, m.path.clone()));
+                current_disk = current_disk.saturating_sub(m.size_bytes);
+            } else {
+                closed.push(m);
             }
         }
 
-        // 2. Max sealed segment count (`stream_retention_max_segments`)
-        if max_segs > 0 {
-            let remaining: Vec<&&StreamSegmentMeta> = closed
-                .iter()
-                .filter(|m| !ids.contains(&m.segment_id))
-                .collect();
-            if remaining.len() > max_segs {
-                let excess = remaining.len() - max_segs;
-                for m in remaining.into_iter().take(excess) {
-                    if ids.insert(m.segment_id) {
-                        paths.push(m.path.clone());
-                        current_disk = current_disk.saturating_sub(m.size_bytes);
-                    }
-                }
+        // After TTL expiry, evict oldest sealed segments until both limits are met.
+        closed.sort_by_key(|m| m.segment_id);
+        let excess = if max_segs > 0 {
+            closed.len().saturating_sub(max_segs)
+        } else {
+            0
+        };
+        for (i, m) in closed.into_iter().enumerate() {
+            if i >= excess && (max_disk_bytes == 0 || current_disk <= max_disk_bytes) {
+                break;
             }
+            paths.push((m.segment_id, m.path.clone()));
+            current_disk = current_disk.saturating_sub(m.size_bytes);
         }
-
-        // 3. Disk quota enforcement (`max_disk_bytes`) — evict oldest sealed segments until within quota
-        if max_disk_bytes > 0 && current_disk > max_disk_bytes {
-            for m in &closed {
-                if current_disk <= max_disk_bytes {
-                    break;
-                }
-                if ids.insert(m.segment_id) {
-                    paths.push(m.path.clone());
-                    current_disk = current_disk.saturating_sub(m.size_bytes);
-                }
-            }
-        }
-
-        (ids, paths)
+        paths
     };
 
-    let evicted = remove_ids.len() as u64;
-    if evicted > 0 {
-        inner.stream_index.write().remove_segments(&remove_ids);
-        for p in remove_paths {
-            let _ = fs::remove_file(p);
+    let mut unlinked_ids = HashSet::new();
+    for (seg_id, path) in candidates {
+        if let Err(err) = fs::remove_file(&path) {
+            if err.kind() != io::ErrorKind::NotFound {
+                tracing::warn!(seg_id, path = %path.display(), %err, "Failed to unlink stream segment, will retry");
+                continue;
+            }
         }
-        inner.evicted_segments.fetch_add(evicted, Ordering::Relaxed);
+        unlinked_ids.insert(seg_id);
     }
+    if unlinked_ids.is_empty() {
+        return 0;
+    }
+    let mut idx = inner.stream_index.write();
+    // A concurrent prune may already have accounted for the same sealed segments.
+    unlinked_ids.retain(|id| idx.segments.contains_key(id));
+    idx.remove_segments(&unlinked_ids);
+    let evicted = unlinked_ids.len() as u64;
+    inner.evicted_segments.fetch_add(evicted, Ordering::Relaxed);
     evicted
 }
 

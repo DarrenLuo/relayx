@@ -2,6 +2,7 @@
 
 use super::route_sync::SyncCompressionMetricsView;
 use super::{ClusterEngine, PeerLink};
+use crate::bpapi::CapabilityFlags;
 use crate::error::ClusterError;
 use crate::protocol::{ClusterFrame, NodeInfo, NodeRole};
 use crate::raft::{ApplyOutcome, RaftCommand};
@@ -15,6 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const DS_RPC_TIMEOUT: Duration = Duration::from_secs(5);
+const DS_LEADER_UNSUPPORTED: &str = "Raft leader did not negotiate REPLICATED_DS";
 
 impl ClusterEngine {
     /// Obtain a high-level [`ReplicatedDsStore`] handle backed by this cluster engine.
@@ -100,6 +102,36 @@ impl ClusterEngine {
             .map(|sm| sm.with_state(|s| s.ds.query_by_time_range(stream_id, from_ms, to_ms, limit)))
     }
 
+    fn pick_ds_link(&self, write: bool) -> Result<Arc<PeerLink>, ClusterError> {
+        let required = CapabilityFlags::REPLICATED_DS;
+        if let Some(leader) = self.pick_strict_leader_link(None) {
+            if leader
+                .negotiation
+                .negotiated_capabilities
+                .contains(required)
+            {
+                return Ok(leader);
+            }
+            if write {
+                return Err(ClusterError::Operation(DS_LEADER_UNSUPPORTED.into()));
+            }
+        }
+
+        let core = self.pick_core_link_with_cap(required);
+        if core.is_none() && self.pick_core_link().is_some() {
+            return Err(ClusterError::Operation(
+                "no Core peer negotiated REPLICATED_DS".into(),
+            ));
+        }
+        // Only Replicants can send writes via an arbitrary Core.
+        if write && self.config.role == NodeRole::Core {
+            return Err(ClusterError::NotLeader {
+                leader_hint: self.raft_handle().and_then(|handle| handle.leader_id()),
+            });
+        }
+        core.ok_or_else(|| ClusterError::Operation("no Core peer available for DS RPC".into()))
+    }
+
     pub(crate) async fn rpc_ds_write<F>(
         &self,
         build_frame: F,
@@ -108,16 +140,7 @@ impl ClusterEngine {
     where
         F: FnOnce(u64) -> ClusterFrame,
     {
-        let core_link = if let Some(handle) = self.raft_handle() {
-            self.pick_strict_leader_link(None)
-                .ok_or_else(|| ClusterError::NotLeader {
-                    leader_hint: handle.leader_id(),
-                })?
-        } else {
-            self.pick_core_link().ok_or_else(|| {
-                ClusterError::Operation("no Core peer available for DS write".into())
-            })?
-        };
+        let core_link = self.pick_ds_link(true)?;
         let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
         self.rpc_call(&core_link, req_id, build_frame(req_id), timeout)
             .await
@@ -132,10 +155,7 @@ impl ClusterEngine {
         limit: usize,
         timeout: Duration,
     ) -> Result<(Vec<DsRecord>, u64), ClusterError> {
-        let core_link = self
-            .pick_strict_leader_link(None)
-            .or_else(|| self.pick_core_link())
-            .ok_or_else(|| ClusterError::Operation("no Core peer available for DS read".into()))?;
+        let core_link = self.pick_ds_link(false)?;
         let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
         let frame = ClusterFrame::DsReadReq {
             req_id,
@@ -163,12 +183,7 @@ impl ClusterEngine {
         limit: usize,
         timeout: Duration,
     ) -> Result<Vec<DsRecord>, ClusterError> {
-        let core_link = self
-            .pick_strict_leader_link(None)
-            .or_else(|| self.pick_core_link())
-            .ok_or_else(|| {
-                ClusterError::Operation("no Core peer available for DS time query".into())
-            })?;
+        let core_link = self.pick_ds_link(false)?;
         let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
         let frame = ClusterFrame::DsTimeRangeReq {
             req_id,
@@ -334,6 +349,13 @@ impl ClusterEngine {
         let Some(leader_link) = self.pick_strict_leader_link(Some(sender.node_id.as_str())) else {
             return ds_err_resp(req_id, "no Raft leader elected".into());
         };
+        if !leader_link
+            .negotiation
+            .negotiated_capabilities
+            .contains(CapabilityFlags::REPLICATED_DS)
+        {
+            return ds_err_resp(req_id, DS_LEADER_UNSUPPORTED.into());
+        }
 
         let fwd_req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
         let Some(fwd_frame) = ds_command_to_frame(fwd_req_id, cmd) else {

@@ -304,9 +304,9 @@ pub struct StreamCursor {
 }
 
 impl StreamCursor {
-    /// Construct the composite map key for `(session_id, topic_filter)`.
+    /// Prefix the session's byte length so either component can contain colons.
     pub fn key(session_id: &str, topic_filter: &str) -> String {
-        format!("{session_id}::{topic_filter}")
+        format!("{}:{session_id}:{topic_filter}", session_id.len())
     }
 }
 
@@ -352,6 +352,18 @@ pub struct StorageSnapshot {
     /// Durable stream cursor checkpoints keyed by [`StreamCursor::key`].
     #[serde(default)]
     pub stream_cursors: HashMap<String, StreamCursor>,
+}
+
+impl StorageSnapshot {
+    pub(crate) fn normalize_stream_cursors(&mut self) {
+        self.stream_cursors = std::mem::take(&mut self.stream_cursors)
+            .into_values()
+            .map(|cursor| {
+                let key = StreamCursor::key(&cursor.session_id, &cursor.topic_filter);
+                (key, cursor)
+            })
+            .collect();
+    }
 }
 
 /// Atomic state mutation appended to the write-ahead log (WAL).
@@ -496,7 +508,12 @@ pub fn apply_wal_op(snap: &mut StorageSnapshot, op: WalOp) {
             snap.stream_cursors.insert(key, cursor);
         }
         WalOp::DelStreamCursor(key) => {
-            snap.stream_cursors.remove(&key);
+            if snap.stream_cursors.remove(&key).is_none() && key.contains("::") {
+                // Legacy WAL deletes stored only the ambiguous delimiter-based key.
+                snap.stream_cursors.retain(|_, cursor| {
+                    format!("{}::{}", cursor.session_id, cursor.topic_filter) != key
+                });
+            }
         }
     }
 }

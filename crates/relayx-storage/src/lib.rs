@@ -106,7 +106,8 @@ pub trait StorageBackend: Send + Sync + 'static {
 
     /// Restore durable state atomically from a JSON backup exported by [`Self::export_backup_json`].
     fn import_backup_json(&self, json: &str) -> io::Result<StorageSnapshot> {
-        let snap = StorageBackup::parse_and_verify(json)?;
+        let mut snap = StorageBackup::parse_and_verify(json)?;
+        snap.normalize_stream_cursors();
         self.compact(&snap)?;
         Ok(snap)
     }
@@ -162,6 +163,7 @@ impl StorageBackend for WalStorage {
             StorageSnapshot::default()
         };
 
+        snap.normalize_stream_cursors();
         if self.wal_path.exists() {
             let file = File::open(&self.wal_path)?;
             let reader = BufReader::new(file);
