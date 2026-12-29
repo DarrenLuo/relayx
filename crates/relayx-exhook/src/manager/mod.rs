@@ -60,6 +60,8 @@ struct ParsedRemoteHook {
     metrics: Arc<AtomicMetrics>,
 }
 
+type LocalHookSpec = (HookPoint, i32, Vec<String>, Arc<dyn HookCallback>);
+
 struct LocalHookEntry {
     id: String,
     owner: String,
@@ -182,12 +184,19 @@ impl ExHookManager {
         topics: Vec<String>,
         callback: Arc<dyn HookCallback>,
     ) -> String {
-        let owner_s = owner.into();
+        let entry = self.local_hook_entry(owner.into(), (hook, priority, topics, callback));
+        let id = entry.id.clone();
+        self.local_hooks.write().push(entry);
+        self.recompute_active_mask();
+        id
+    }
+
+    fn local_hook_entry(&self, owner: String, spec: LocalHookSpec) -> Arc<LocalHookEntry> {
+        let (hook, priority, topics, callback) = spec;
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
-        let id = format!("{}:{}:{}", owner_s, hook.as_str(), seq);
-        let entry = Arc::new(LocalHookEntry {
-            id: id.clone(),
-            owner: owner_s,
+        Arc::new(LocalHookEntry {
+            id: format!("{}:{}:{}", owner, hook.as_str(), seq),
+            owner,
             hook,
             priority: AtomicI32::new(priority),
             seq,
@@ -195,13 +204,21 @@ impl ExHookManager {
             topics,
             callback,
             metrics: Arc::new(AtomicMetrics::default()),
-        });
+        })
+    }
+
+    /// Replace all hooks for one owner in a single chain snapshot transition.
+    pub fn replace_local_hooks_by_owner(&self, owner: &str, entries: Vec<LocalHookSpec>) {
+        let replacements: Vec<_> = entries
+            .into_iter()
+            .map(|spec| self.local_hook_entry(owner.to_owned(), spec))
+            .collect();
         {
             let mut locals = self.local_hooks.write();
-            locals.push(entry);
+            locals.retain(|entry| entry.owner != owner);
+            locals.extend(replacements);
         }
         self.recompute_active_mask();
-        id
     }
 
     /// Remove a local hook by its registration ID.
@@ -434,7 +451,7 @@ impl ExHookManager {
     }
 
     /// Enable or disable an external ExHook server by name.
-    pub fn set_server_enabled(
+    pub async fn set_server_enabled(
         &self,
         name: &str,
         enable: bool,
@@ -442,10 +459,39 @@ impl ExHookManager {
         let Some(entry) = self.servers.get(name).map(|e| Arc::clone(e.value())) else {
             return Err(ExHookError::NotFound(name.to_string()));
         };
-        entry.enable.store(enable, Ordering::Release);
+        let transport = entry.transport.read().clone();
+        let cfg = entry.config.read().clone();
+        if enable && entry.hooks.read().is_empty() {
+            let discovered = self
+                .call_provider_loaded(&transport, &cfg)
+                .await
+                .and_then(|loaded| {
+                    let parsed = parse_hook_specs(&loaded.hooks)?;
+                    Ok((loaded.hooks, parsed))
+                });
+            match discovered {
+                Ok((specs, parsed)) => {
+                    *entry.hooks.write() = parsed;
+                    entry.config.write().hooks = specs;
+                }
+                Err(e) => {
+                    entry.enable.store(false, Ordering::Release);
+                    entry.config.write().enable = false;
+                    *entry.status.write() = format!("error: {e}");
+                    self.recompute_active_mask();
+                    return Err(e);
+                }
+            }
+        }
         entry.config.write().enable = enable;
+        entry.enable.store(enable, Ordering::Release);
         *entry.status.write() = if enable { "connected" } else { "stopped" }.to_string();
         self.recompute_active_mask();
+        if !enable && cfg.enable {
+            if let Err(e) = self.call_provider_unloaded(&transport, &cfg).await {
+                tracing::warn!(server = name, error = %e, "ExHook OnProviderUnloaded failed");
+            }
+        }
         Ok(server_to_view(&entry))
     }
 

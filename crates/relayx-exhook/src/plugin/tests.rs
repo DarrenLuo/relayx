@@ -14,6 +14,113 @@ fn sample_manifest(name: &str, hooks: Vec<HookPoint>, max_fuel: u64) -> PluginMa
     }
 }
 
+struct ReloadPlugin {
+    manifest: PluginManifest,
+    fail_start: bool,
+    stops: AtomicUsize,
+}
+
+impl ReloadPlugin {
+    fn new(version: &str, fail_start: bool) -> Arc<Self> {
+        let mut manifest = sample_manifest("replacement", vec![HookPoint::MessagePublish; 2], 5000);
+        manifest.version = version.to_owned();
+        Arc::new(Self {
+            manifest,
+            fail_start,
+            stops: AtomicUsize::new(0),
+        })
+    }
+}
+
+#[async_trait]
+impl EmqxPlugin for ReloadPlugin {
+    fn manifest(&self) -> &PluginManifest {
+        &self.manifest
+    }
+
+    fn on_start(&self) -> Result<(), PluginError> {
+        if self.fail_start {
+            return Err(PluginError::LifecycleFailed("start failed".into()));
+        }
+        Ok(())
+    }
+
+    fn on_stop(&self) -> Result<(), PluginError> {
+        self.stops.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn on_hook(&self, _: HookPoint, request: &HookRequest) -> HookOutcome {
+        let mut message = request.message.clone().unwrap();
+        message
+            .payload
+            .extend_from_slice(self.manifest.version.as_bytes());
+        HookOutcome::Continue {
+            value: crate::types::HookValue::Message(message),
+        }
+    }
+}
+
+#[tokio::test]
+async fn failed_reload_keeps_running_plugin_and_all_hooks() {
+    let hooks = Arc::new(ExHookManager::default());
+    let manager = PluginManager::new(hooks.clone());
+    let old = ReloadPlugin::new("A", false);
+    manager.install(old.clone()).unwrap();
+    manager.start("replacement").unwrap();
+    let error = manager
+        .reload("replacement", ReloadPlugin::new("B", true))
+        .unwrap_err();
+    assert!(matches!(error, PluginError::LifecycleFailed(_)));
+    assert_eq!(old.stops.load(Ordering::SeqCst), 0);
+    assert_eq!(manager.active_plugin_count(), 1);
+    let view = manager.get("replacement").unwrap();
+    assert_eq!(view.version, "A");
+    assert_eq!(view.status, PluginStatus::Running);
+    assert_eq!(
+        hooks
+            .on_message_publish(HookMessage::default())
+            .await
+            .unwrap()
+            .payload,
+        b"AA"
+    );
+    manager
+        .reload("replacement", ReloadPlugin::new("B", false))
+        .unwrap();
+    assert_eq!(old.stops.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn concurrent_execution_sees_only_complete_reload_snapshots() {
+    let hooks = Arc::new(ExHookManager::default());
+    let manager = PluginManager::new(hooks.clone());
+    manager.install(ReloadPlugin::new("A", false)).unwrap();
+    manager.start("replacement").unwrap();
+    let start = Arc::new(std::sync::Barrier::new(2));
+    let ready = start.clone();
+    let writer = std::thread::spawn(move || {
+        ready.wait();
+        for version in ["B", "A"].into_iter().cycle().take(1000) {
+            manager
+                .reload("replacement", ReloadPlugin::new(version, false))
+                .unwrap();
+        }
+    });
+    start.wait();
+    for _ in 0..1000 {
+        let request = HookRequest {
+            message: Some(HookMessage::default()),
+            ..Default::default()
+        };
+        let result = hooks.run_hook(HookPoint::MessagePublish, request).await;
+        assert_eq!(result.executed_count, 2);
+        let payload = result.message.unwrap().payload;
+        assert!(payload == b"AA" || payload == b"BB");
+    }
+    writer.join().unwrap();
+}
+
 #[tokio::test]
 async fn test_plugin_lifecycle_fast_path_and_reload() {
     let exhook = Arc::new(ExHookManager::new("node1"));

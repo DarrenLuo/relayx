@@ -204,32 +204,55 @@ impl LwM2mGatewayCtx {
         let sessions_weak = Arc::downgrade(&self.sessions_by_ep);
         let pending_mid_c = Arc::clone(&self.pending_by_mid);
         let pending_tok_c = Arc::clone(&self.pending_by_tok);
+        let active_observes = Arc::clone(&self.active_observes);
         let mid_gen = Arc::clone(&self.next_mid);
         let tok_gen = Arc::clone(&self.next_tok);
 
         tokio::spawn(async move {
             while let Some(msg) = rx.recv().await {
+                let Some((mut coap_req, mut pending)) =
+                    build_downlink_coap_request(&ep, &msg, &mid_gen, &tok_gen)
+                else {
+                    continue;
+                };
+                let Some(sessions) = sessions_weak.upgrade() else {
+                    break;
+                };
                 let current_peer = {
-                    let Some(smap) = sessions_weak.upgrade() else {
+                    // Keep the session pinned until both indexes are installed, so
+                    // endpoint cleanup cannot race a late insertion.
+                    let Some(session) = sessions.get(&ep) else {
                         break;
                     };
-                    match smap.get(&ep).map(|sess| sess.peer_addr) {
-                        Some(p) => p,
-                        None => break,
+                    let peer = session.peer_addr;
+                    let retired = match pending.msg_type.as_str() {
+                        "observe" => {
+                            active_observes.insert(pending.observe_key(), pending.token.clone())
+                        }
+                        "cancel-observe" | "cancel_observe" => active_observes
+                            .remove(&pending.observe_key())
+                            .map(|(_, token)| token),
+                        _ => None,
+                    };
+                    if let Some(token) = retired {
+                        if let Some((_, old)) = pending_tok_c.remove(&(peer, token.clone())) {
+                            pending_mid_c
+                                .remove_if(&(peer, old.message_id), |_, cmd| cmd.token == token);
+                        }
+                        if !pending.is_observe {
+                            coap_req.token = token.clone();
+                            pending.token = token;
+                        }
                     }
+                    pending_mid_c.insert((peer, coap_req.message_id), pending.clone());
+                    pending_tok_c.insert((peer, pending.token.clone()), pending);
+                    peer
                 };
-
-                if let Some((coap_req, pending)) =
-                    build_downlink_coap_request(&ep, &msg, &mid_gen, &tok_gen)
+                if send_lwm2m(&sock_c, current_peer, &coap_req, &stats_c)
+                    .await
+                    .is_ok()
                 {
-                    pending_mid_c.insert((current_peer, coap_req.message_id), pending.clone());
-                    pending_tok_c.insert((current_peer, pending.token.clone()), pending);
-                    if send_lwm2m(&sock_c, current_peer, &coap_req, &stats_c)
-                        .await
-                        .is_ok()
-                    {
-                        stats_c.messages_out.fetch_add(1, Ordering::Relaxed);
-                    }
+                    stats_c.messages_out.fetch_add(1, Ordering::Relaxed);
                 }
             }
         })
@@ -261,9 +284,7 @@ impl LwM2mGatewayCtx {
         let new_objects = (!pkt.payload.is_empty()).then(|| parse_core_links(&pkt.payload));
 
         let updated_info = self.sessions_by_ep.get_mut(&ep).map(|mut sess| {
-            let old_peer = sess.peer_addr;
-            sess.peer_addr = peer;
-            sess.last_seen = Instant::now();
+            self.refresh_session(&mut sess, &ep, peer);
             if let Some(lt) = new_lt {
                 sess.lifetime_secs = lt;
             }
@@ -271,7 +292,6 @@ impl LwM2mGatewayCtx {
                 sess.objects = objs;
             }
             (
-                old_peer,
                 sess.lifetime_secs,
                 sess.lwm2m_version.clone(),
                 sess.binding.clone(),
@@ -279,15 +299,11 @@ impl LwM2mGatewayCtx {
             )
         });
 
-        let Some((old_peer, lt, ver, binding, objs)) = updated_info else {
+        let Some((lt, ver, binding, objs)) = updated_info else {
             let resp = pkt.reply(reply_type, code::NOT_FOUND, Bytes::new());
             return self.send(peer, &resp).await;
         };
 
-        if old_peer != peer {
-            self.ep_by_peer.remove(&old_peer);
-            self.ep_by_peer.insert(peer, ep.clone());
-        }
         let resp = pkt.reply(reply_type, code::CHANGED, Bytes::new());
         self.send(peer, &resp).await?;
 
@@ -428,13 +444,32 @@ impl LwM2mGatewayCtx {
 
     pub(super) fn refresh_ep_liveness(&self, ep: &str, peer: SocketAddr) {
         if let Some(mut sess) = self.sessions_by_ep.get_mut(ep) {
-            let old = sess.peer_addr;
-            sess.peer_addr = peer;
-            sess.last_seen = Instant::now();
-            if old != peer {
-                self.ep_by_peer.remove(&old);
-                self.ep_by_peer.insert(peer, ep.to_string());
+            self.refresh_session(&mut sess, ep, peer);
+        }
+    }
+
+    fn refresh_session(&self, session: &mut LwM2mSession, ep: &str, peer: SocketAddr) {
+        session.last_seen = Instant::now();
+        let old = session.peer_addr;
+        if old == peer {
+            return;
+        }
+        session.peer_addr = peer;
+        self.ep_by_peer.remove(&old);
+        self.ep_by_peer.insert(peer, ep.to_owned());
+        // A registration update can rebind the UDP address without ending
+        // observations. Move their correlations before the next downlink.
+        for active in self.active_observes.iter().filter(|e| e.key().0 == ep) {
+            let token = active.value();
+            let (_, cmd) = self.pending_by_tok.remove(&(old, token.clone())).unwrap();
+            let mid = cmd.message_id;
+            if let Some((_, pending)) = self
+                .pending_by_mid
+                .remove_if(&(old, mid), |_, p| p.token == token)
+            {
+                self.pending_by_mid.insert((peer, mid), pending);
             }
+            self.pending_by_tok.insert((peer, token.clone()), cmd);
         }
     }
 }
@@ -519,6 +554,7 @@ fn build_downlink_coap_request(
         path,
         token: tok_bytes,
         is_observe,
+        message_id: mid,
         created_at: Instant::now(),
     };
 

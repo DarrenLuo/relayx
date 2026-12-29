@@ -26,12 +26,12 @@ use dashmap::DashMap;
 use relayx_proto::QoS;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
-use tokio::sync::{mpsc, watch};
-use tokio::task::JoinHandle;
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 
 /// CoAP gateway configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -43,6 +43,10 @@ pub struct CoapConfig {
     pub channel_capacity: usize,
     /// Emit `CON` notifications instead of `NON` even for QoS 0 observations.
     pub notify_confirmable: bool,
+    /// Initial timeout for a confirmable notification, doubled after each retry.
+    pub ack_timeout_ms: u64,
+    /// Number of retries after the initial confirmable notification.
+    pub max_retransmit: u8,
     /// Idle publisher eviction timeout in seconds.
     pub idle_timeout_secs: u64,
     /// Per-peer UDP flood / rate-limit protection settings.
@@ -55,6 +59,8 @@ impl Default for CoapConfig {
             listen_addr: "0.0.0.0:5683".to_string(),
             channel_capacity: 256,
             notify_confirmable: false,
+            ack_timeout_ms: 2_000,
+            max_retransmit: 4,
             idle_timeout_secs: 120,
             udp_guard: UdpGuardConfig::default(),
         }
@@ -65,10 +71,25 @@ struct ObserveEntry {
     client_id: String,
     topic: String,
     last_msg_id: Arc<AtomicU16>,
-    task: JoinHandle<()>,
+    task: AbortHandle,
+}
+
+type PendingAcks = DashMap<(SocketAddr, u16), oneshot::Sender<CoapType>>;
+
+struct PendingAck<'a> {
+    pending: &'a PendingAcks,
+    key: (SocketAddr, u16),
+}
+
+impl Drop for PendingAck<'_> {
+    fn drop(&mut self) {
+        self.pending.remove(&self.key);
+    }
 }
 
 struct CoapGatewayCtx {
+    pending_acks: Arc<PendingAcks>,
+    observer_tasks: JoinSet<(SocketAddr, Bytes)>,
     socket: Arc<UdpSocket>,
     config: CoapConfig,
     bridge: BridgeHandle,
@@ -114,7 +135,9 @@ pub async fn start_coap_gateway(
 
     let handle = tokio::spawn(async move {
         let guard = UdpPeerGuard::new(config.udp_guard.clone());
-        let ctx = CoapGatewayCtx {
+        let mut ctx = CoapGatewayCtx {
+            pending_acks: Arc::new(DashMap::new()),
+            observer_tasks: JoinSet::new(),
             socket,
             config,
             bridge,
@@ -159,6 +182,18 @@ pub async fn start_coap_gateway(
                         tracing::debug!("CoAP handler error for {}: {}", peer, e);
                     }
                 }
+                Some(result) = ctx.observer_tasks.join_next_with_id() => {
+                    match result {
+                        Ok((id, key)) => {
+                            // A cancellation or replacement may have raced completion.
+                            if ctx.observers.get(&key).is_some_and(|entry| entry.task.id() == id) {
+                                ctx.remove_observer(&key);
+                            }
+                        }
+                        Err(e) if e.is_cancelled() => {}
+                        Err(e) => std::panic::resume_unwind(e.into_panic()),
+                    }
+                }
                 _ = sweep.tick() => {
                     ctx.reap_idle();
                 }
@@ -178,7 +213,11 @@ pub async fn start_coap_gateway(
 }
 
 impl CoapGatewayCtx {
-    async fn handle_packet(&self, pkt: CoapPacket, peer: SocketAddr) -> Result<(), GatewayError> {
+    async fn handle_packet(
+        &mut self,
+        pkt: CoapPacket,
+        peer: SocketAddr,
+    ) -> Result<(), GatewayError> {
         if pkt.msg_type == CoapType::Confirmable && pkt.code == code::EMPTY {
             let rst = CoapPacket {
                 msg_type: CoapType::Reset,
@@ -191,12 +230,12 @@ impl CoapGatewayCtx {
             return self.send(peer, &rst).await;
         }
 
-        if pkt.msg_type == CoapType::Reset {
-            self.handle_reset(&pkt, peer);
-            return Ok(());
-        }
-
-        if pkt.msg_type == CoapType::Acknowledgement {
+        if matches!(pkt.msg_type, CoapType::Acknowledgement | CoapType::Reset) {
+            if let Some((_, tx)) = self.pending_acks.remove(&(peer, pkt.message_id)) {
+                let _ = tx.send(pkt.msg_type);
+            } else if pkt.msg_type == CoapType::Reset {
+                self.handle_reset(&pkt, peer);
+            }
             return Ok(());
         }
 
@@ -311,7 +350,7 @@ impl CoapGatewayCtx {
     }
 
     async fn handle_get(
-        &self,
+        &mut self,
         pkt: &CoapPacket,
         req: CoapRequestCtx,
         br: &Arc<dyn crate::bridge::GatewayBridge>,
@@ -337,7 +376,7 @@ impl CoapGatewayCtx {
     }
 
     async fn handle_observe_register(
-        &self,
+        &mut self,
         pkt: &CoapPacket,
         req: CoapRequestCtx,
         br: &Arc<dyn crate::bridge::GatewayBridge>,
@@ -368,7 +407,7 @@ impl CoapGatewayCtx {
             self.stats.on_connect();
         }
 
-        let (tx, mut rx) = mpsc::channel::<GatewayMessage>(self.config.channel_capacity);
+        let (tx, rx) = mpsc::channel::<GatewayMessage>(self.config.channel_capacity);
         if br
             .subscribe(&req.topic, req.qos, &req.client_id, tx)
             .is_err()
@@ -396,42 +435,28 @@ impl CoapGatewayCtx {
         });
         self.send(req.peer, &resp).await?;
 
-        let sock_c = Arc::clone(&self.socket);
-        let stats_c = Arc::clone(&self.stats);
-        let mid_gen = Arc::clone(&self.next_mid);
-        let token_c = pkt.token.clone();
         let last_msg_id = Arc::new(AtomicU16::new(pkt.message_id));
-        let last_mid_c = Arc::clone(&last_msg_id);
-        let notify_type = if self.config.notify_confirmable || req.qos != QoS::AtMostOnce {
-            CoapType::Confirmable
-        } else {
-            CoapType::NonConfirmable
+        let observer = Observer {
+            socket: self.socket.clone(),
+            stats: self.stats.clone(),
+            next_mid: self.next_mid.clone(),
+            last_mid: last_msg_id.clone(),
+            pending_acks: self.pending_acks.clone(),
+            ack_timeout: Duration::from_millis(self.config.ack_timeout_ms),
+            max_retransmit: self.config.max_retransmit,
+            notify_type: if self.config.notify_confirmable || req.qos != QoS::AtMostOnce {
+                CoapType::Confirmable
+            } else {
+                CoapType::NonConfirmable
+            },
         };
-        let peer = req.peer;
-
-        let task = tokio::spawn(async move {
-            let obs_seq = AtomicU32::new(1);
-            while let Some(msg) = rx.recv().await {
-                let seq = obs_seq.fetch_add(1, Ordering::Relaxed) & 0x00FF_FFFF;
-                let seq = if seq == 0 { 1 } else { seq };
-                let mid = mid_gen.fetch_add(1, Ordering::Relaxed);
-                last_mid_c.store(mid, Ordering::Relaxed);
-
-                let notif = CoapPacket {
-                    msg_type: notify_type,
-                    code: code::CONTENT,
-                    message_id: mid,
-                    token: token_c.clone(),
-                    options: vec![CoapOption {
-                        number: opt::OBSERVE,
-                        value: encode_uint(seq),
-                    }],
-                    payload: msg.payload,
-                };
-                if send_coap(&sock_c, peer, &notif, &stats_c).await.is_ok() {
-                    stats_c.messages_out.fetch_add(1, Ordering::Relaxed);
-                }
+        let key = obs_key.clone();
+        let task = self.observer_tasks.spawn(async move {
+            if let Err(e) = observer.run(key.0, &key.1, rx).await {
+                observer.stats.errors.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!("CoAP notification to {} failed: {e}", key.0);
             }
+            key
         });
 
         self.observers.insert(
@@ -540,6 +565,86 @@ impl CoapGatewayCtx {
 
     async fn send(&self, peer: SocketAddr, pkt: &CoapPacket) -> Result<(), GatewayError> {
         send_coap(&self.socket, peer, pkt, &self.stats).await
+    }
+}
+
+struct Observer {
+    socket: Arc<UdpSocket>,
+    stats: Arc<GatewayStats>,
+    next_mid: Arc<AtomicU16>,
+    last_mid: Arc<AtomicU16>,
+    pending_acks: Arc<PendingAcks>,
+    ack_timeout: Duration,
+    max_retransmit: u8,
+    notify_type: CoapType,
+}
+
+impl Observer {
+    async fn run(
+        &self,
+        peer: SocketAddr,
+        token: &Bytes,
+        mut rx: mpsc::Receiver<GatewayMessage>,
+    ) -> Result<(), GatewayError> {
+        let mut seq = 0;
+        let mut next = rx.recv().await;
+        'updates: while let Some(msg) = next {
+            seq = (seq + 1) & 0x00ff_ffff;
+            let mid = self.next_mid.fetch_add(1, Ordering::Relaxed);
+            self.last_mid.store(mid, Ordering::Relaxed);
+            let notif = CoapPacket {
+                msg_type: self.notify_type,
+                code: code::CONTENT,
+                message_id: mid,
+                token: token.clone(),
+                options: vec![CoapOption {
+                    number: opt::OBSERVE,
+                    value: encode_uint(seq),
+                }],
+                payload: msg.payload,
+            };
+            if self.notify_type == CoapType::Confirmable {
+                let (tx, mut ack) = oneshot::channel();
+                let key = (peer, mid);
+                self.pending_acks.insert(key, tx);
+                let _registration = PendingAck {
+                    pending: &self.pending_acks,
+                    key,
+                };
+                let mut timeout = self.ack_timeout;
+                for attempt in 0..=self.max_retransmit {
+                    self.send(peer, &notif).await?;
+                    tokio::select! {
+                        biased;
+                        result = &mut ack => match result {
+                            Ok(CoapType::Acknowledgement) => break,
+                            _ => return Ok(()),
+                        },
+                        // RFC 7641 section 4.5.2: a newer representation supersedes retries.
+                        newer = rx.recv() => {
+                            next = newer;
+                            continue 'updates;
+                        }
+                        _ = tokio::time::sleep(timeout) => {
+                            if attempt == self.max_retransmit {
+                                return Ok(());
+                            }
+                            timeout = timeout.saturating_mul(2);
+                        }
+                    }
+                }
+            } else {
+                self.send(peer, &notif).await?;
+            }
+            next = rx.recv().await;
+        }
+        Ok(())
+    }
+
+    async fn send(&self, peer: SocketAddr, pkt: &CoapPacket) -> Result<(), GatewayError> {
+        send_coap(&self.socket, peer, pkt, &self.stats).await?;
+        self.stats.messages_out.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 }
 

@@ -7,11 +7,30 @@ use bytes::Bytes;
 use dashmap::DashMap;
 use relayx_gateway::{GatewayBridge, GatewayClientInfo, GatewayError, GatewayMessage};
 use relayx_proto::{
-    is_valid_topic_filter, is_valid_topic_name, parse_exclusive_filter, MqttStr, QoS, SubOptions,
+    is_valid_topic_filter, is_valid_topic_name, parse_exclusive_filter, MqttStr, PublishProperties,
+    QoS, SubOptions,
 };
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::mpsc;
+
+fn gateway_message(msg: &Message, qos: QoS, retain: bool) -> GatewayMessage {
+    let props = msg.properties.as_deref();
+    GatewayMessage {
+        topic: msg.topic.as_str().to_owned(),
+        payload: msg.payload.clone(),
+        qos,
+        retain,
+        response_topic: props
+            .and_then(|p| p.response_topic.as_ref())
+            .map(ToString::to_string),
+        user_properties: props
+            .into_iter()
+            .flat_map(|p| &p.user_properties)
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect(),
+    }
+}
 
 impl GatewayBridge for Broker {
     fn publish(
@@ -21,6 +40,19 @@ impl GatewayBridge for Broker {
         qos: QoS,
         retain: bool,
         client_id: &str,
+    ) -> Result<(), GatewayError> {
+        self.publish_with_props(topic, payload, qos, retain, client_id, None, Vec::new())
+    }
+
+    fn publish_with_props(
+        &self,
+        topic: &str,
+        payload: Bytes,
+        qos: QoS,
+        retain: bool,
+        client_id: &str,
+        response_topic: Option<String>,
+        user_properties: Vec<(String, String)>,
     ) -> Result<(), GatewayError> {
         if !is_valid_topic_name(topic) {
             return Err(GatewayError::InvalidTopic(topic.to_string()));
@@ -36,7 +68,16 @@ impl GatewayBridge for Broker {
             qos,
             retain,
             sender_session_id,
-            properties: None,
+            properties: (response_topic.is_some() || !user_properties.is_empty()).then(|| {
+                Box::new(PublishProperties {
+                    response_topic: response_topic.map(MqttStr::from),
+                    user_properties: user_properties
+                        .into_iter()
+                        .map(|(k, v)| (MqttStr::from(k), MqttStr::from(v)))
+                        .collect(),
+                    ..Default::default()
+                })
+            }),
             created_at: Instant::now(),
         });
         self.publish_from_client(msg, client_id, None);
@@ -81,12 +122,7 @@ impl GatewayBridge for Broker {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let fwd = handle.spawn(async move {
                 while let Some(del) = del_rx.recv().await {
-                    let gmsg = GatewayMessage {
-                        topic: del.msg.topic.as_str().to_string(),
-                        payload: del.msg.payload.clone(),
-                        qos: del.qos,
-                        retain: del.retain,
-                    };
+                    let gmsg = gateway_message(&del.msg, del.qos, del.retain);
                     if tx.send(gmsg).await.is_err() {
                         break;
                     }
@@ -141,12 +177,48 @@ impl GatewayBridge for Broker {
         self.retainer
             .match_filter(eff)
             .into_iter()
-            .map(|m| GatewayMessage {
-                topic: m.topic.as_str().to_string(),
-                payload: m.payload.clone(),
-                qos: m.qos,
-                retain: true,
-            })
+            .map(|m| gateway_message(&m, m.qos, true))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn mqtt5_properties_survive_gateway_publish_and_downlink() {
+        let broker = Broker::new(Default::default());
+        let (tx, mut rx) = mpsc::channel(1);
+        GatewayBridge::subscribe(
+            &*broker,
+            "$share/workers/svc/+",
+            QoS::AtMostOnce,
+            "worker",
+            tx,
+        )
+        .unwrap();
+        let props = vec![("K".into(), "first".into()), ("K".into(), "second".into())];
+        broker
+            .publish_with_props(
+                "svc/ping",
+                Bytes::from_static(b"ping"),
+                QoS::AtMostOnce,
+                true,
+                "requester",
+                Some("_INBOX/1".into()),
+                props.clone(),
+            )
+            .unwrap();
+        let received = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received.response_topic.as_deref(), Some("_INBOX/1"));
+        assert_eq!(received.user_properties, props);
+        let retained = GatewayBridge::match_retained(&*broker, "svc/ping");
+        assert_eq!(retained[0].response_topic, received.response_topic);
+        assert_eq!(retained[0].user_properties, props);
+        broker.unregister_client("worker");
     }
 }

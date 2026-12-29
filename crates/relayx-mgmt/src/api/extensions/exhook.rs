@@ -95,7 +95,7 @@ pub async fn update_exhook(
         && req.reset_timeout_ms.is_none();
     if toggle_only {
         if let Some(en) = req.enable {
-            return match state.exhook.set_server_enabled(&name, en) {
+            return match state.exhook.set_server_enabled(&name, en).await {
                 Ok(v) => {
                     state.record_audit("exhook.toggle", &name, "ok", json!({ "enable": en }));
                     (StatusCode::OK, Json(json!(v)))

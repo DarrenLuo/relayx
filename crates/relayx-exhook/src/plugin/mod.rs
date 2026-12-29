@@ -415,31 +415,21 @@ impl PluginManager {
         }
 
         let slot = self.get_slot(name)?;
-        let mut st = slot.state.write();
+        let st = slot.state.write();
         if st.uninstalled {
             return Err(PluginError::NotFound(name.to_string()));
         }
         let was_running = st.status == PluginStatus::Running;
-
         if was_running {
-            self.detach_plugin_hooks(name);
-            let old_plugin = Arc::clone(&slot.plugin.read());
-            let _ = old_plugin.on_stop();
-        }
-
-        *slot.plugin.write() = Arc::clone(&new_plugin);
-
-        if was_running {
-            if let Err(e) = new_plugin.on_start() {
-                st.status = PluginStatus::Stopped;
-                drop(st);
-                self.active_count.fetch_sub(1, Ordering::AcqRel);
-                return Err(e);
-            }
+            new_plugin.on_start()?;
             self.attach_plugin_hooks(name, &new_plugin);
         }
+        let old_plugin = std::mem::replace(&mut *slot.plugin.write(), new_plugin);
         drop(st);
 
+        if was_running {
+            let _ = old_plugin.on_stop();
+        }
         Ok(slot.view())
     }
 
@@ -519,15 +509,19 @@ impl PluginManager {
         let adapter: Arc<dyn HookCallback> = Arc::new(PluginHookAdapter {
             plugin: Arc::clone(plugin),
         });
-        for &hook in &manifest.hooks {
-            self.exhook.add_local_hook(
-                owner.clone(),
-                hook,
-                manifest.priority,
-                manifest.topics.clone(),
-                Arc::clone(&adapter),
-            );
-        }
+        let entries = manifest
+            .hooks
+            .iter()
+            .map(|&hook| {
+                (
+                    hook,
+                    manifest.priority,
+                    manifest.topics.clone(),
+                    Arc::clone(&adapter),
+                )
+            })
+            .collect();
+        self.exhook.replace_local_hooks_by_owner(&owner, entries);
     }
 
     fn detach_plugin_hooks(&self, name: &str) {

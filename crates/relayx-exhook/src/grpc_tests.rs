@@ -181,6 +181,71 @@ async fn spawn_tonic_exhook_server(
 }
 
 #[tokio::test]
+async fn enabling_disabled_server_discovers_hooks_and_disable_unloads() {
+    let (url, unloaded, server) = spawn_tonic_exhook_server(":enabled", 0).await;
+    let mgr = ExHookManager::default();
+    let initial = mgr
+        .register_server(ExHookServerConfig {
+            name: "deferred".into(),
+            url,
+            enable: false,
+            protocol: ExHookProtocol::GrpcCompat,
+            request_timeout_ms: 2_000,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(initial.hooks.is_empty());
+    assert!(!mgr.has_any_hooks());
+    let enabled = mgr.set_server_enabled("deferred", true).await.unwrap();
+    assert!(enabled.enable);
+    assert_eq!(enabled.status, "connected");
+    assert_eq!(enabled.hooks.len(), 2);
+    assert!(mgr.has_hook(HookPoint::MessagePublish));
+    let result = mgr
+        .on_message_publish(HookMessage {
+            topic: "iot/temp".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(result.payload, b":enabled");
+    let disabled = mgr.set_server_enabled("deferred", false).await.unwrap();
+    assert!(!disabled.enable);
+    assert_eq!(disabled.status, "stopped");
+    assert!(!mgr.has_any_hooks());
+    assert_eq!(unloaded.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn failed_enable_reports_discovery_error_and_stays_disabled() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let mgr = ExHookManager::default();
+    mgr.register_server(ExHookServerConfig {
+        name: "unreachable".into(),
+        url: format!("http://{addr}"),
+        enable: false,
+        protocol: ExHookProtocol::GrpcCompat,
+        request_timeout_ms: 250,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let error = mgr
+        .set_server_enabled("unreachable", true)
+        .await
+        .unwrap_err();
+    let view = mgr.get_server("unreachable").unwrap();
+    assert_eq!(view.status, format!("error: {error}"));
+    assert!(!view.enable);
+    assert!(!mgr.get_server_config("unreachable").unwrap().enable);
+    assert!(!mgr.has_any_hooks());
+}
+
+#[tokio::test]
 async fn test_tonic_http2_grpc_exhook_discovery_priority_authz_and_unload() {
     let (grpc_url_a, unloaded_a, h_a) = spawn_tonic_exhook_server(":grpc-A", 0).await;
     let (grpc_url_b, unloaded_b, h_b) = spawn_tonic_exhook_server(":grpc-B", 0).await;

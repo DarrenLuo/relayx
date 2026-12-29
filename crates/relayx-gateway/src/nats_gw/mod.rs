@@ -10,9 +10,9 @@ pub mod codec;
 mod tests;
 
 pub use codec::{
-    decode_command, encode_err, encode_info, encode_msg, is_concrete_nats_subject,
-    is_valid_client_name, mqtt_topic_to_nats_subject, nats_subject_to_mqtt_topic, NatsCommand,
-    NatsDecodeStatus,
+    decode_command, encode_err, encode_hmsg, encode_info, encode_msg, is_concrete_nats_subject,
+    is_valid_client_name, is_valid_queue_group, mqtt_topic_to_nats_subject,
+    nats_subject_to_mqtt_topic, parse_headers, NatsCommand, NatsDecodeStatus,
 };
 
 use crate::bridge::{
@@ -22,6 +22,7 @@ use crate::bridge::{
 use crate::manager::GatewayStats;
 use bytes::{Bytes, BytesMut};
 use dashmap::DashMap;
+use futures_util::stream::{self, BoxStream, SelectAll, StreamExt};
 use relayx_proto::{topic_matches, QoS};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -83,9 +84,16 @@ struct NatsShared {
 }
 
 struct NatsSubEntry {
-    mqtt_filter: String,
-    remaining: Option<u64>,
+    queue_group: Option<String>,
+    match_filter: String,
+    broker_filter: String,
+    delivered: u64,
+    max_msgs: Option<u64>,
 }
+
+// A broker can deliver both a plain and a shared copy to the same connection.
+// Keep their sources distinct so only the intended SIDs receive each copy.
+type Downlink = BoxStream<'static, (Option<Arc<str>>, GatewayMessage)>;
 
 struct NatsConnState {
     stream: TcpStream,
@@ -94,7 +102,9 @@ struct NatsConnState {
     br: Arc<dyn GatewayBridge>,
     stats: Arc<GatewayStats>,
     clients_registry: Arc<DashMap<String, GatewayClientInfo>>,
-    tx: mpsc::Sender<GatewayMessage>,
+    downlinks: SelectAll<Downlink>,
+    queue_cursors: HashMap<String, usize>,
+    headers_enabled: bool,
     client_id: String,
     registered: bool,
     verbose: bool,
@@ -172,7 +182,6 @@ async fn handle_connection(
     let Ok(br) = shared.bridge.upgrade() else {
         return;
     };
-    let (tx, mut rx) = mpsc::channel::<GatewayMessage>(shared.config.channel_capacity);
     let default_cid = format!("nats_{}", NATS_CLIENT_SEQ.fetch_add(1, Ordering::Relaxed));
     let idle_timeout = Duration::from_secs(shared.config.idle_timeout_secs.max(1));
     let max_line = shared.config.max_line_bytes.max(128);
@@ -186,7 +195,9 @@ async fn handle_connection(
         br,
         stats: shared.stats,
         clients_registry: shared.clients_registry,
-        tx,
+        downlinks: SelectAll::new(),
+        queue_cursors: HashMap::new(),
+        headers_enabled: false,
         client_id: default_cid,
         registered: false,
         verbose: false,
@@ -233,8 +244,8 @@ async fn handle_connection(
                     }
                 }
             }
-            Some(msg) = rx.recv() => {
-                if !state.deliver_mqtt_message(&msg).await {
+            Some((group, msg)) = state.downlinks.next() => {
+                if !state.deliver_mqtt_message(group.as_deref(), &msg).await {
                     break 'conn;
                 }
             }
@@ -254,12 +265,27 @@ impl NatsConnState {
         match cmd {
             NatsCommand::Connect { options_json } => self.handle_connect(&options_json).await,
             NatsCommand::Pub {
-                subject, payload, ..
-            } => self.handle_publish(&subject, payload).await,
+                subject,
+                reply_to,
+                payload,
+            } => {
+                self.handle_publish(&subject, reply_to.as_deref(), None, payload)
+                    .await
+            }
             NatsCommand::HPub {
-                subject, payload, ..
-            } => self.handle_publish(&subject, payload).await,
-            NatsCommand::Sub { subject, sid, .. } => self.handle_subscribe(&subject, sid).await,
+                subject,
+                reply_to,
+                headers,
+                payload,
+            } => {
+                self.handle_publish(&subject, reply_to.as_deref(), Some(&headers), payload)
+                    .await
+            }
+            NatsCommand::Sub {
+                subject,
+                sid,
+                queue_group,
+            } => self.handle_subscribe(&subject, sid, queue_group).await,
             NatsCommand::Unsub { sid, max_msgs } => self.handle_unsubscribe(&sid, max_msgs).await,
             NatsCommand::Ping => self.write_raw(b"PONG\r\n").await.is_ok(),
             NatsCommand::Pong => true,
@@ -280,6 +306,7 @@ impl NatsConnState {
             return false;
         };
 
+        self.headers_enabled = parsed.get("headers").and_then(Value::as_bool) == Some(true);
         self.verbose = parsed
             .get("verbose")
             .and_then(|v| v.as_bool())
@@ -345,29 +372,56 @@ impl NatsConnState {
         self.register_client(cid, None)
     }
 
-    async fn handle_publish(&mut self, subject: &str, payload: Bytes) -> bool {
+    async fn handle_publish(
+        &mut self,
+        subject: &str,
+        reply_to: Option<&str>,
+        headers: Option<&[u8]>,
+        payload: Bytes,
+    ) -> bool {
         if !self.ensure_implicit_registration().await {
             return false;
         }
-        let Ok(topic) = nats_subject_to_mqtt_topic(subject) else {
-            self.send_err("Invalid Publish Subject").await;
-            return true;
-        };
         if !is_concrete_nats_subject(subject) {
             self.send_err("Invalid Publish Subject").await;
             return true;
         }
+        if reply_to.is_some_and(|reply| !is_concrete_nats_subject(reply)) {
+            self.send_err("Invalid Reply Subject").await;
+            return true;
+        }
+        let topic = subject.replace('.', "/");
+        let response_topic = reply_to.map(|reply| reply.replace('.', "/"));
+        let Ok(properties) = headers.map(parse_headers).transpose() else {
+            self.send_err("Invalid Headers").await;
+            return true;
+        };
         if self
             .br
-            .publish(&topic, payload, QoS::AtMostOnce, false, &self.client_id)
-            .is_ok()
+            .publish_with_props(
+                &topic,
+                payload,
+                QoS::AtMostOnce,
+                false,
+                &self.client_id,
+                response_topic,
+                properties.unwrap_or_default(),
+            )
+            .is_err()
         {
-            self.stats.messages_in.fetch_add(1, Ordering::Relaxed);
+            self.send_err("Publish Failed").await;
+            return true;
         }
+        self.stats.messages_in.fetch_add(1, Ordering::Relaxed);
         self.maybe_send_ok().await
     }
 
-    async fn handle_subscribe(&mut self, subject: &str, sid: String) -> bool {
+    async fn handle_subscribe(
+        &mut self,
+        subject: &str,
+        sid: String,
+        queue_group: Option<String>,
+    ) -> bool {
         if !self.ensure_implicit_registration().await {
             return false;
         }
@@ -376,90 +430,131 @@ impl NatsConnState {
             self.send_err("Maximum Subscriptions Exceeded").await;
             return true;
         }
-        let Ok(mqtt_filter) = nats_subject_to_mqtt_topic(subject) else {
+        let Ok(match_filter) = nats_subject_to_mqtt_topic(subject) else {
             self.send_err("Invalid Subject").await;
             return true;
         };
-        if self
-            .br
-            .subscribe(
-                &mqtt_filter,
-                QoS::AtMostOnce,
-                &self.client_id,
-                self.tx.clone(),
-            )
-            .is_err()
-        {
-            self.send_err("Subscribe Failed").await;
-            return true;
+        let broker_filter = match &queue_group {
+            Some(group) if is_valid_queue_group(group) => format!("$share/{group}/{match_filter}"),
+            Some(_) => {
+                self.send_err("Invalid Queue Group").await;
+                return true;
+            }
+            None => match_filter.clone(),
+        };
+        if !self.subs.values().any(|s| s.broker_filter == broker_filter) {
+            let (tx, rx) = mpsc::channel(self.config.channel_capacity);
+            if self
+                .br
+                .subscribe(&broker_filter, QoS::AtMostOnce, &self.client_id, tx)
+                .is_err()
+            {
+                self.send_err("Subscribe Failed").await;
+                return true;
+            }
+            let group = queue_group.as_deref().map(Arc::from);
+            self.downlinks.push(
+                stream::unfold(rx, move |mut rx| {
+                    let group = group.clone();
+                    async move { rx.recv().await.map(|msg| ((group, msg), rx)) }
+                })
+                .boxed(),
+            );
         }
         let prev = self.subs.insert(
             sid,
             NatsSubEntry {
-                mqtt_filter: mqtt_filter.clone(),
-                remaining: None,
+                queue_group,
+                match_filter,
+                broker_filter,
+                delivered: 0,
+                max_msgs: None,
             },
         );
-        if let Some(old) = prev.filter(|p| p.mqtt_filter != mqtt_filter) {
-            self.unsubscribe_filter_if_unused(&old.mqtt_filter);
+        if let Some(old) = prev {
+            self.unsubscribe_filter_if_unused(old);
         }
         self.maybe_send_ok().await
     }
 
     async fn handle_unsubscribe(&mut self, sid: &str, max_msgs: Option<u64>) -> bool {
-        match max_msgs {
-            Some(n) if n > 0 => {
-                if let Some(sub) = self.subs.get_mut(sid) {
-                    sub.remaining = Some(n);
-                }
-            }
-            _ => {
-                if let Some(removed) = self.subs.remove(sid) {
-                    self.unsubscribe_filter_if_unused(&removed.mqtt_filter);
-                }
+        if let Some(entry) = self.subs.get_mut(sid) {
+            if max_msgs.is_some_and(|max| max > entry.delivered) {
+                entry.max_msgs = max_msgs;
+            } else {
+                let old = self.subs.remove(sid).unwrap();
+                self.unsubscribe_filter_if_unused(old);
             }
         }
         self.maybe_send_ok().await
     }
 
-    async fn deliver_mqtt_message(&mut self, msg: &GatewayMessage) -> bool {
+    async fn deliver_mqtt_message(&mut self, group: Option<&str>, msg: &GatewayMessage) -> bool {
         let subject = mqtt_topic_to_nats_subject(&msg.topic);
-        let matching_sids: Vec<String> = self
+        let reply = msg
+            .response_topic
+            .as_deref()
+            .map(mqtt_topic_to_nats_subject)
+            .filter(|r| is_concrete_nats_subject(r));
+        let mut matching_sids: Vec<String> = self
             .subs
             .iter()
-            .filter(|(_, entry)| topic_matches(&msg.topic, &entry.mqtt_filter))
+            .filter(|(_, entry)| {
+                entry.queue_group.as_deref() == group
+                    && topic_matches(&msg.topic, &entry.match_filter)
+            })
             .map(|(sid, _)| sid.clone())
             .collect();
+        if let Some(group) = group.filter(|_| matching_sids.len() > 1) {
+            let cursor = self.queue_cursors.entry(group.to_owned()).or_default();
+            let index = *cursor % matching_sids.len();
+            *cursor = index + 1;
+            matching_sids.swap(0, index);
+            matching_sids.truncate(1);
+        }
 
-        let mut auto_unsub = Vec::new();
         for sid in matching_sids {
-            let wire = encode_msg(&subject, &sid, None, &msg.payload);
+            let wire = if self.headers_enabled && !msg.user_properties.is_empty() {
+                encode_hmsg(
+                    &subject,
+                    &sid,
+                    reply.as_deref(),
+                    &msg.user_properties,
+                    &msg.payload,
+                )
+            } else {
+                encode_msg(&subject, &sid, reply.as_deref(), &msg.payload)
+            };
             if self.write_raw(&wire).await.is_err() {
                 return false;
             }
             self.stats.messages_out.fetch_add(1, Ordering::Relaxed);
-            if let Some(entry) = self.subs.get_mut(&sid) {
-                if let Some(rem) = entry.remaining.as_mut() {
-                    *rem = rem.saturating_sub(1);
-                    if *rem == 0 {
-                        auto_unsub.push(sid);
-                    }
-                }
-            }
-        }
-
-        for sid in auto_unsub {
-            if let Some(removed) = self.subs.remove(&sid) {
-                self.unsubscribe_filter_if_unused(&removed.mqtt_filter);
+            let entry = self.subs.get_mut(&sid).unwrap();
+            entry.delivered += 1;
+            if entry.max_msgs.is_some_and(|max| entry.delivered >= max) {
+                let old = self.subs.remove(&sid).unwrap();
+                self.unsubscribe_filter_if_unused(old);
             }
         }
         true
     }
 
-    fn unsubscribe_filter_if_unused(&self, filter: &str) {
-        let still_used = self.subs.values().any(|s| s.mqtt_filter == filter);
-        if !still_used {
-            let _ = self.br.unsubscribe(filter, &self.client_id);
+    fn unsubscribe_filter_if_unused(&mut self, old: NatsSubEntry) {
+        if !self
+            .subs
+            .values()
+            .any(|s| s.broker_filter == old.broker_filter)
+        {
+            let _ = self.br.unsubscribe(&old.broker_filter, &self.client_id);
+        }
+        if let Some(group) = old.queue_group {
+            if !self
+                .subs
+                .values()
+                .any(|s| s.queue_group.as_ref() == Some(&group))
+            {
+                self.queue_cursors.remove(&group);
+            }
         }
     }
 
@@ -485,7 +580,11 @@ impl NatsConnState {
     }
 
     fn cleanup(&mut self) {
-        let filters: Vec<String> = self.subs.values().map(|s| s.mqtt_filter.clone()).collect();
+        let filters: Vec<String> = self
+            .subs
+            .values()
+            .map(|s| s.broker_filter.clone())
+            .collect();
         self.subs.clear();
         for filter in filters {
             let _ = self.br.unsubscribe(&filter, &self.client_id);

@@ -84,10 +84,24 @@ pub(super) struct PendingCommand {
     pub(super) path: String,
     pub(super) token: Bytes,
     pub(super) is_observe: bool,
+    pub(super) message_id: u16,
     pub(super) created_at: Instant,
 }
 
+impl PendingCommand {
+    fn observe_key(&self) -> (String, String) {
+        let path = self
+            .path
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("/");
+        (self.ep.clone(), path)
+    }
+}
+
 pub(super) struct LwM2mGatewayCtx {
+    active_observes: Arc<DashMap<(String, String), Bytes>>,
     pub(super) socket: Arc<UdpSocket>,
     pub(super) config: LwM2mConfig,
     pub(super) bridge: BridgeHandle,
@@ -160,6 +174,7 @@ pub async fn start_lwm2m_gateway(
             ep_by_peer: Arc::new(DashMap::new()),
             pending_by_mid: Arc::new(DashMap::new()),
             pending_by_tok: Arc::new(DashMap::new()),
+            active_observes: Arc::new(DashMap::new()),
             clients_registry,
             next_loc_seq: Arc::new(AtomicU64::new(1)),
             next_mid: Arc::new(AtomicU16::new(1)),
@@ -296,11 +311,7 @@ impl LwM2mGatewayCtx {
             });
 
         if let Some(cmd) = cmd {
-            if !cmd.is_observe || pkt.msg_type == CoapType::Reset {
-                self.pending_by_tok.remove(&(peer, cmd.token.clone()));
-            }
-            self.refresh_ep_liveness(&cmd.ep, peer);
-            self.publish_uplink_response(&cmd, pkt)?;
+            self.finish_response(peer, &cmd, pkt)?;
         }
         Ok(())
     }
@@ -331,16 +342,32 @@ impl LwM2mGatewayCtx {
         };
 
         if let Some(cmd) = cmd {
-            if !cmd.is_observe {
-                self.pending_by_tok.remove(&(peer, cmd.token.clone()));
-            }
-            self.refresh_ep_liveness(&cmd.ep, peer);
-            self.publish_uplink_response(&cmd, pkt)?;
+            self.finish_response(peer, &cmd, pkt)?;
         } else if let Some(ep) = self.ep_by_peer.get(&peer).map(|e| e.value().clone()) {
             self.refresh_ep_liveness(&ep, peer);
             self.publish_unsolicited_notify(&ep, pkt)?;
         }
         Ok(())
+    }
+
+    fn finish_response(
+        &self,
+        peer: SocketAddr,
+        cmd: &PendingCommand,
+        pkt: &CoapPacket,
+    ) -> Result<(), GatewayError> {
+        if !cmd.is_observe || pkt.msg_type == CoapType::Reset || pkt.code >> 5 >= 4 {
+            self.pending_by_tok
+                .remove_if(&(peer, cmd.token.clone()), |_, pending| {
+                    pending.message_id == cmd.message_id
+                });
+            if cmd.is_observe {
+                self.active_observes
+                    .remove_if(&cmd.observe_key(), |_, token| token == &cmd.token);
+            }
+        }
+        self.refresh_ep_liveness(&cmd.ep, peer);
+        self.publish_uplink_response(cmd, pkt)
     }
 
     pub(super) fn cleanup_endpoint(&self, ep: &str) {
@@ -350,24 +377,10 @@ impl LwM2mGatewayCtx {
             self.ep_by_peer.remove(&sess.peer_addr);
             self.clients_registry.remove(ep);
 
-            let mid_keys: Vec<(SocketAddr, u16)> = self
-                .pending_by_mid
-                .iter()
-                .filter(|e| e.value().ep == ep)
-                .map(|e| *e.key())
-                .collect();
-            for k in mid_keys {
-                self.pending_by_mid.remove(&k);
-            }
-            let tok_keys: Vec<(SocketAddr, Bytes)> = self
-                .pending_by_tok
-                .iter()
-                .filter(|e| e.value().ep == ep)
-                .map(|e| e.key().clone())
-                .collect();
-            for k in tok_keys {
-                self.pending_by_tok.remove(&k);
-            }
+            self.active_observes
+                .retain(|(endpoint, _), _| endpoint != ep);
+            self.pending_by_mid.retain(|_, cmd| cmd.ep != ep);
+            self.pending_by_tok.retain(|_, cmd| cmd.ep != ep);
 
             if let Ok(br) = self.bridge.upgrade() {
                 let dn_filter = format!("{}{}/dn/#", self.config.mountpoint, ep);

@@ -287,3 +287,161 @@ async fn test_coap_ping_rst_and_retained_get_loopback() {
 
     let _ = tx_shut.send(true);
 }
+
+async fn confirmable_observer() -> (
+    UdpSocket,
+    SocketAddr,
+    Arc<InMemoryBridge>,
+    watch::Sender<bool>,
+) {
+    let bridge = InMemoryBridge::new();
+    let (shutdown, rx) = watch::channel(false);
+    let (addr, _) = start_coap_gateway(
+        CoapConfig {
+            listen_addr: "127.0.0.1:0".into(),
+            notify_confirmable: true,
+            ack_timeout_ms: 60,
+            max_retransmit: 2,
+            ..Default::default()
+        },
+        BridgeHandle::from_arc(bridge.clone()),
+        Arc::new(GatewayStats::default()),
+        Arc::new(DashMap::new()),
+        rx,
+    )
+    .await
+    .unwrap();
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut options = uri_path_opts(&[b"ps", b"sensor"]);
+    options.push(CoapOption {
+        number: opt::OBSERVE,
+        value: encode_uint(0),
+    });
+    let request = CoapPacket {
+        msg_type: CoapType::Confirmable,
+        code: code::GET,
+        message_id: 100,
+        token: Bytes::from_static(b"token"),
+        options,
+        payload: Bytes::new(),
+    };
+    let ack = send_and_recv_coap(&client, addr, &request).await;
+    assert_eq!(ack.observe_value(), Some(0));
+    (client, addr, bridge, shutdown)
+}
+
+async fn receive_notification(client: &UdpSocket) -> CoapPacket {
+    let mut buf = [0; 2048];
+    let (n, _) = tokio::time::timeout(Duration::from_secs(3), client.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let pkt = decode_packet(&buf[..n]).unwrap();
+    assert_eq!(pkt.msg_type, CoapType::Confirmable);
+    pkt
+}
+
+async fn respond(client: &UdpSocket, addr: SocketAddr, mid: u16, msg_type: CoapType) {
+    let response = CoapPacket {
+        msg_type,
+        code: code::EMPTY,
+        message_id: mid,
+        token: Bytes::new(),
+        options: vec![],
+        payload: Bytes::new(),
+    };
+    client
+        .send_to(&encode_packet(&response).unwrap(), addr)
+        .await
+        .unwrap();
+}
+
+async fn wait_for_removal(bridge: &InMemoryBridge) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while bridge.subscription_count() != 0 || bridge.client_count() != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn confirmable_retry_ack_keeps_observer_and_reset_removes_it() {
+    let (client, addr, bridge, _shutdown) = confirmable_observer().await;
+    bridge
+        .publish(
+            "sensor",
+            Bytes::from_static(b"1"),
+            QoS::AtMostOnce,
+            false,
+            "app",
+        )
+        .unwrap();
+    let first = receive_notification(&client).await;
+    let retry = receive_notification(&client).await;
+    assert_eq!(retry, first);
+    respond(&client, addr, retry.message_id, CoapType::Acknowledgement).await;
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    assert_eq!(bridge.subscription_count(), 1);
+    bridge
+        .publish(
+            "sensor",
+            Bytes::from_static(b"2"),
+            QoS::AtMostOnce,
+            false,
+            "app",
+        )
+        .unwrap();
+    let next = receive_notification(&client).await;
+    assert_ne!(next.message_id, first.message_id);
+    assert_eq!(next.observe_value(), Some(2));
+    respond(&client, addr, next.message_id, CoapType::Reset).await;
+    wait_for_removal(&bridge).await;
+}
+
+#[tokio::test]
+async fn newer_notification_supersedes_unacked_confirmable() {
+    let (client, addr, bridge, _shutdown) = confirmable_observer().await;
+    for payload in ["old", "new"] {
+        bridge
+            .publish(
+                "sensor",
+                Bytes::from(payload),
+                QoS::AtMostOnce,
+                false,
+                "app",
+            )
+            .unwrap();
+    }
+    let old = receive_notification(&client).await;
+    let new = receive_notification(&client).await;
+    assert_ne!(old.message_id, new.message_id);
+    assert_eq!(new.payload, "new");
+    respond(&client, addr, old.message_id, CoapType::Acknowledgement).await;
+    assert_eq!(receive_notification(&client).await, new);
+    respond(&client, addr, new.message_id, CoapType::Acknowledgement).await;
+}
+
+#[tokio::test]
+async fn unacked_confirmable_exhausts_retries_and_unsubscribes() {
+    let (client, _, bridge, _shutdown) = confirmable_observer().await;
+    bridge
+        .publish(
+            "sensor",
+            Bytes::from_static(b"1"),
+            QoS::AtMostOnce,
+            false,
+            "app",
+        )
+        .unwrap();
+    let first = receive_notification(&client).await;
+    for _ in 0..2 {
+        assert_eq!(receive_notification(&client).await, first);
+    }
+    wait_for_removal(&bridge).await;
+    assert_eq!(
+        client.try_recv(&mut [0; 2048]).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
