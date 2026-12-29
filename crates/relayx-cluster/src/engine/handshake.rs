@@ -11,6 +11,7 @@ use crate::bpapi::{
 use crate::protocol::{ClusterFrame, ClusterSnapshot, NodeInfo, NodeRole};
 use crate::tls::ClusterStream;
 use std::io;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpStream;
@@ -99,6 +100,12 @@ impl ClusterEngine {
             negotiated_caps,
         );
 
+        if self.left_cluster.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "local node left cluster",
+            ));
+        }
         self.ingest_discovered_peers(&remote_info, &peers);
         let snap = self.decode_snapshot(snapshot, compressed_snapshot)?;
         self.attach_primary(&remote_info, negotiation, stream, true, snap, None);
@@ -150,6 +157,12 @@ impl ClusterEngine {
     ) -> io::Result<()> {
         if remote_info.node_id == self.config.node_id {
             return Ok(());
+        }
+        if self.left_cluster.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "local node left cluster",
+            ));
         }
         let local_bp = &self.options.bpapi;
         let (negotiated_ver, negotiated_caps) =
@@ -222,6 +235,9 @@ impl ClusterEngine {
         joining: Option<JoiningFeed>,
     ) {
         let mut state = self.replication.lock();
+        if self.left_cluster.load(Ordering::Acquire) {
+            return;
+        }
         let existing = self.links.get(&remote.node_id).map(|l| l.link_id);
         let link = self.attach_peer_stream(remote.clone(), negotiation, stream, outbound);
         if existing == Some(link.link_id) {

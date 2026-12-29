@@ -161,13 +161,14 @@ impl ClusterEngine {
         if let Some(h) = self.raft_handle() {
             h.resume_activity();
         }
+        let peer = self.dial_peer(addr).await.map_err(ClusterError::from)?;
         {
             let mut dyn_seeds = self.dynamic_seeds.write();
             if !dyn_seeds.iter().any(|s| s == addr) {
                 dyn_seeds.push(addr.to_string());
             }
         }
-        self.dial_peer(addr).await.map_err(ClusterError::from)
+        Ok(peer)
     }
 
     /// Manually join a cluster by dialing peer `addr` (`host:port`), exchanging snapshots & routes.
@@ -177,7 +178,10 @@ impl ClusterEngine {
 
     /// Gracefully leave the cluster: notify peers (`ClusterLeave`), close links, clear remote routes.
     pub async fn leave(self: &Arc<Self>) -> Result<(), String> {
-        self.left_cluster.store(true, Ordering::Release);
+        {
+            let _state = self.replication.lock();
+            self.left_cluster.store(true, Ordering::Release);
+        }
         self.dynamic_seeds.write().clear();
         if let Some(h) = self.raft_handle() {
             h.pause_activity();

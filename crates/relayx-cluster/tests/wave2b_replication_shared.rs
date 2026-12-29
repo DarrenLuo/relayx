@@ -48,19 +48,19 @@ async fn node(name: &str, role: NodeRole) -> Node {
     let (stop, rx) = watch::channel(false);
     engine.start(rx).await.unwrap();
     if role == NodeRole::Core {
-        wait_for(|| engine.is_raft_leader()).await;
+        wait_for("core leader election", || engine.is_raft_leader()).await;
     }
     Node { engine, addr, stop }
 }
 
-async fn wait_for(condition: impl Fn() -> bool) {
+async fn wait_for(what: &str, condition: impl Fn() -> bool) {
     tokio::time::timeout(Duration::from_secs(8), async {
         while !condition() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("cluster did not converge");
+    .unwrap_or_else(|e| panic!("cluster did not converge ({what}): {e}"))
 }
 
 fn user(name: &str) -> ReplicatedUser {
@@ -166,7 +166,10 @@ async fn leaderless_core_neither_applies_nor_forwards_writes() {
 async fn both_dial_directions_receive_snapshot_and_concurrent_commits() {
     let core = node("core", NodeRole::Core).await;
     core.engine.replicate_user_put(user("before"));
-    wait_for(|| core.engine.list_replicated_users().len() == 1).await;
+    wait_for("core initial user", || {
+        core.engine.list_replicated_users().len() == 1
+    })
+    .await;
     for (round, core_dials) in [true, false].into_iter().enumerate() {
         let rep = node(&format!("rep-{round}"), NodeRole::Replicant).await;
         rep.engine.on_local_subscribe("reverse/#");
@@ -185,8 +188,11 @@ async fn both_dial_directions_receive_snapshot_and_concurrent_commits() {
         };
         let (joined, ()) = tokio::join!(dialer.engine.try_join(&addr), writes);
         joined.unwrap();
-        wait_for(|| rep.engine.list_replicated_users().len() == 1 + 160 * (round + 1)).await;
-        wait_for(|| {
+        wait_for("rep users after join", || {
+            rep.engine.list_replicated_users().len() == 1 + 160 * (round + 1)
+        })
+        .await;
+        wait_for("core reverse route", || {
             core.engine
                 .routes
                 .match_remote("reverse/test")
@@ -258,14 +264,23 @@ async fn resnapshot_deletes_absent_records_and_preserves_local_membership() {
         })
         .unwrap();
     seed_metadata(&core.engine);
-    wait_for(|| !core.engine.list_replicated_rules().is_empty()).await;
+    wait_for("core seeded rule", || {
+        !core.engine.list_replicated_rules().is_empty()
+    })
+    .await;
     rep.engine.on_local_subscribe("$share/local/jobs");
     rep.engine.try_join(&core.addr.to_string()).await.unwrap();
-    wait_for(|| rep.engine.routes.match_remote("remote/x").is_some()).await;
+    wait_for("rep initial remote/# route", || {
+        rep.engine.routes.match_remote("remote/x").is_some()
+    })
+    .await;
     assert!(rep.engine.mq.has_queues() && rep.engine.streams.has_streams());
     assert_eq!(rep.engine.list_replicated_acl_rules().len(), 1);
     rep.engine.leave().await.unwrap();
-    wait_for(|| core.engine.connected_peer_count() == 0).await;
+    wait_for("core disconnect rep", || {
+        core.engine.connected_peer_count() == 0
+    })
+    .await;
     core.engine.on_local_unsubscribe("remote/#");
     core.engine.replicate_retained_del("retained".into());
     core.engine.replicate_user_del("alice".into());
@@ -274,11 +289,17 @@ async fn resnapshot_deletes_absent_records_and_preserves_local_membership() {
     assert!(core.engine.mq.delete_queue("q").unwrap());
     assert!(core.engine.streams.delete_stream("s").unwrap());
     core.engine.replicate_rule_del("rule".into());
-    wait_for(|| core.engine.list_replicated_rules().is_empty()).await;
+    wait_for("core rules cleared", || {
+        core.engine.list_replicated_rules().is_empty()
+    })
+    .await;
     // Serialize the unsubscribe behind the route syncer's own commit.
     core.engine.on_local_subscribe("barrier");
     rep.engine.try_join(&core.addr.to_string()).await.unwrap();
-    wait_for(|| rep.engine.routes.match_remote("barrier").is_some()).await;
+    wait_for("rep barrier route", || {
+        rep.engine.routes.match_remote("barrier").is_some()
+    })
+    .await;
     assert!(rep.engine.routes.match_remote("remote/x").is_none());
     assert!(rep.engine.routes.has_local_shared_member("local", "jobs"));
     assert!(rep.engine.list_replicated_acl_rules().is_empty());
