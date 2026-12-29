@@ -1,6 +1,6 @@
 //! Pure-Rust NATS server protocol wire codec and bidirectional MQTT topic translator.
 //!
-//! Supports `INFO`, `CONNECT`, `PUB`, `HPUB`, `SUB`, `UNSUB`, `PING`, `PONG`, `MSG`, `+OK`, `-ERR`
+//! Supports `INFO`, `CONNECT`, `PUB`, `HPUB`, `SUB`, `UNSUB`, `PING`, `PONG`, `MSG`, `HMSG`, `+OK`, `-ERR`
 //! with strict bounded line and payload limits to prevent OOM DoS.
 
 use crate::bridge::GatewayError;
@@ -315,9 +315,11 @@ fn decode_sub(args: &[&str]) -> Result<NatsDecodeStatus, GatewayError> {
             queue_group: None,
             sid: (*sid).to_string(),
         })),
-        [subj, queue, sid] => Ok(NatsDecodeStatus::Complete(NatsCommand::Sub {
+        // Preserve extra tokens as an invalid queue name so the connection
+        // returns the same queue-group error for embedded whitespace.
+        [subj, queue @ .., sid] => Ok(NatsDecodeStatus::Complete(NatsCommand::Sub {
             subject: (*subj).to_string(),
-            queue_group: Some((*queue).to_string()),
+            queue_group: Some(queue.join(" ")),
             sid: (*sid).to_string(),
         })),
         _ => Err(GatewayError::Protocol(
@@ -379,13 +381,80 @@ pub fn encode_msg(subject: &str, sid: &str, reply_to: Option<&str>, payload: &[u
     out.freeze()
 }
 
-/// Validate an optional NATS `CONNECT` client `name` string (printable ASCII, <= 128 bytes).
-pub fn is_valid_client_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 128
-        && name
+/// A queue group becomes one literal MQTT shared subscription level.
+pub fn is_valid_queue_group(group: &str) -> bool {
+    !group.is_empty()
+        && group
             .bytes()
-            .all(|b| b.is_ascii_graphic() && b != b'+' && b != b'#' && b != b'/')
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'+' | b'#' | b'/'))
+}
+
+/// Validate an optional NATS client name (printable ASCII, at most 128 bytes).
+pub fn is_valid_client_name(name: &str) -> bool {
+    name.len() <= 128 && is_valid_queue_group(name)
+}
+
+fn valid_header(key: &str, value: &str) -> bool {
+    !key.is_empty()
+        && key.bytes().all(|b| b.is_ascii_graphic() && b != b':')
+        && !value.bytes().any(|b| b.is_ascii_control() && b != b'\t')
+        && u16::try_from(key.len()).is_ok()
+        && u16::try_from(value.len()).is_ok()
+}
+
+/// Parse a complete NATS header block into ordered MQTT user properties.
+pub fn parse_headers(raw: &[u8]) -> Result<Vec<(String, String)>, GatewayError> {
+    let invalid = || GatewayError::Protocol("Invalid Headers".into());
+    let block = std::str::from_utf8(raw)
+        .map_err(|_| invalid())?
+        .strip_suffix("\r\n\r\n")
+        .ok_or_else(invalid)?;
+    let mut lines = block.split("\r\n");
+    if lines.next() != Some("NATS/1.0") {
+        return Err(invalid());
+    }
+    lines
+        .map(|line| {
+            let (key, value) = line.split_once(':').ok_or_else(invalid)?;
+            if !valid_header(key, value) {
+                return Err(invalid());
+            }
+            Ok((key.to_owned(), value.trim_matches([' ', '\t']).to_owned()))
+        })
+        .collect()
+}
+
+/// Encode a NATS HMSG with byte counts covering the entire header block.
+pub fn encode_hmsg(
+    subject: &str,
+    sid: &str,
+    reply_to: Option<&str>,
+    headers: &[(String, String)],
+    payload: &[u8],
+) -> Bytes {
+    let mut block = String::from("NATS/1.0\r\n");
+    for (key, value) in headers {
+        // MQTT can carry properties that cannot be represented as NATS header lines.
+        if valid_header(key, value) {
+            block.push_str(key);
+            block.push_str(": ");
+            block.push_str(value);
+            block.push_str("\r\n");
+        }
+    }
+    block.push_str("\r\n");
+    let reply = reply_to.map(|r| format!(" {r}")).unwrap_or_default();
+    let line = format!(
+        "HMSG {subject} {sid}{reply} {} {}\r\n",
+        block.len(),
+        block.len() + payload.len()
+    );
+    let mut out = BytesMut::with_capacity(line.len() + block.len() + payload.len() + 2);
+    out.put_slice(line.as_bytes());
+    out.put_slice(block.as_bytes());
+    out.put_slice(payload);
+    out.put_slice(b"\r\n");
+    out.freeze()
 }
 
 /// Encode a NATS `-ERR '<message>'\r\n` protocol error response.

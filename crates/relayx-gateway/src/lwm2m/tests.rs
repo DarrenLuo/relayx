@@ -343,3 +343,110 @@ async fn test_lwm2m_observe_update_and_deregister_loopback() {
     assert!(clients.is_empty());
     let _ = tx_shut.send(true);
 }
+
+async fn rebind_device(addr: SocketAddr, location: String) -> UdpSocket {
+    let device = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let update = CoapPacket {
+        msg_type: CoapType::Confirmable,
+        code: code::POST,
+        message_id: 11,
+        token: Bytes::from_static(b"update"),
+        options: vec![
+            CoapOption {
+                number: opt::URI_PATH,
+                value: Bytes::from_static(b"rd"),
+            },
+            CoapOption {
+                number: opt::URI_PATH,
+                value: location.into(),
+            },
+        ],
+        payload: Bytes::new(),
+    };
+    device
+        .send_to(&encode_packet(&update).unwrap(), addr)
+        .await
+        .unwrap();
+    assert_eq!(recv_coap(&device).await.code, code::CHANGED);
+    device
+}
+
+#[tokio::test]
+async fn cancel_observe_reuses_latest_token_and_retires_notification_correlation() {
+    let (addr, bridge, _, _shutdown) = spawn_test_lwm2m().await;
+    let (device, location) = register_test_device(addr, "sensor").await;
+    let (tx, mut rx) = mpsc::channel(8);
+    bridge
+        .subscribe("lwm2m/sensor/up/+", QoS::AtMostOnce, "app", tx)
+        .unwrap();
+    let send = |op, id, path| {
+        publish_dn_json(
+            &bridge,
+            "lwm2m/sensor/dn/cmd",
+            json!({"msgType": op, "reqID": id, "path": path}),
+        )
+    };
+    send("observe", 1, "/3303/0/5700");
+    let old = recv_coap(&device).await;
+    send("observe", 2, "3303/0/5700/");
+    let current = recv_coap(&device).await;
+    assert_eq!(current.observe_value(), Some(0));
+    assert_ne!(current.token, old.token);
+    let device = rebind_device(addr, location).await;
+    assert_eq!(rx.recv().await.unwrap().topic, "lwm2m/sensor/up/update");
+    let mut notification = current.reply(CoapType::NonConfirmable, code::CONTENT, Bytes::new());
+    notification.options.push(CoapOption {
+        number: opt::OBSERVE,
+        value: encode_uint(1),
+    });
+    device
+        .send_to(&encode_packet(&notification).unwrap(), addr)
+        .await
+        .unwrap();
+    let data: Value = serde_json::from_slice(&rx.recv().await.unwrap().payload).unwrap();
+    assert_eq!(data["reqID"], 2);
+
+    send("cancel-observe", 3, "/3303/0/5700");
+    let cancel = recv_coap(&device).await;
+    assert_eq!(cancel.code, code::GET);
+    assert_eq!(cancel.observe_value(), Some(1));
+    assert_eq!(cancel.token, current.token);
+    let ack = cancel.reply(CoapType::Acknowledgement, code::CONTENT, Bytes::new());
+    device
+        .send_to(&encode_packet(&ack).unwrap(), addr)
+        .await
+        .unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let data: Value = serde_json::from_slice(&response.payload).unwrap();
+    assert_eq!(data["reqID"], 3);
+    assert_eq!(data["msgType"], "cancel-observe");
+
+    // No retired token should resolve to an old observe command.
+    for token in [old.token, current.token] {
+        let late = CoapPacket {
+            msg_type: CoapType::NonConfirmable,
+            code: code::CONTENT,
+            message_id: 990,
+            token,
+            options: vec![CoapOption {
+                number: opt::OBSERVE,
+                value: encode_uint(1),
+            }],
+            payload: Bytes::from_static(b"24.7"),
+        };
+        device
+            .send_to(&encode_packet(&late).unwrap(), addr)
+            .await
+            .unwrap();
+        let notify = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let data: Value = serde_json::from_slice(&notify.payload).unwrap();
+        assert_eq!(data["msgType"], "notify");
+        assert!(data.get("reqID").is_none());
+    }
+}

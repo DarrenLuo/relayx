@@ -19,7 +19,7 @@ use self::types::validate_spec;
 use crate::bridge::{now_epoch_ms, BridgeHandle, GatewayBridge, GatewayError};
 use bytes::Bytes;
 use dashmap::DashMap;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock};
 use relayx_proto::QoS;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
@@ -27,7 +27,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use tokio::sync::watch;
 
+type PublishWaiter = Arc<(Mutex<Option<bool>>, Condvar)>;
+
 struct DedupWindow {
+    in_flight: HashMap<[u8; 32], PublishWaiter>,
     order: VecDeque<([u8; 32], u64)>,
     seen: HashMap<[u8; 32], u64>,
     capacity: usize,
@@ -37,6 +40,7 @@ struct DedupWindow {
 impl DedupWindow {
     fn new(capacity: usize, window_ms: u64) -> Self {
         Self {
+            in_flight: HashMap::new(),
             order: VecDeque::new(),
             seen: HashMap::new(),
             capacity: capacity.max(16),
@@ -81,6 +85,54 @@ impl DedupWindow {
         self.seen.insert(fingerprint, exp_ms);
         self.order.push_back((fingerprint, exp_ms));
         self.evict(now_ms);
+    }
+}
+
+/// Dropping an uncommitted reservation (including on unwind) wakes waiters
+/// to retry. The window lock is never held during bridge I/O or a wait.
+struct DedupReservation<'a> {
+    window: &'a Mutex<DedupWindow>,
+    fingerprint: [u8; 32],
+    committed_at: Option<u64>,
+}
+
+impl<'a> DedupReservation<'a> {
+    fn acquire(window: &'a Mutex<DedupWindow>, fingerprint: [u8; 32], now_ms: u64) -> Option<Self> {
+        loop {
+            let mut dedup = window.lock();
+            if dedup.is_duplicate(fingerprint, now_ms) {
+                return None;
+            }
+            let Some(waiter) = dedup.in_flight.get(&fingerprint).cloned() else {
+                dedup.in_flight.insert(fingerprint, Arc::default());
+                return Some(Self {
+                    window,
+                    fingerprint,
+                    committed_at: None,
+                });
+            };
+            drop(dedup);
+
+            let (result, ready) = &*waiter;
+            let mut result = result.lock();
+            ready.wait_while(&mut result, |done| done.is_none());
+            if *result == Some(true) {
+                return None;
+            }
+        }
+    }
+}
+
+impl Drop for DedupReservation<'_> {
+    fn drop(&mut self) {
+        let mut window = self.window.lock();
+        if let Some(now_ms) = self.committed_at {
+            window.record(self.fingerprint, now_ms);
+        }
+        let waiter = window.in_flight.remove(&self.fingerprint).unwrap();
+        drop(window);
+        *waiter.0.lock() = Some(self.committed_at.is_some());
+        waiter.1.notify_all();
     }
 }
 
@@ -351,11 +403,16 @@ impl ExtSubManager {
         let spec = entry.spec.read().clone();
         let local_topic =
             map_local_topic(spec.source_type, &spec.local_topic_prefix, remote_topic)?;
-        let fp = compute_dedup_fingerprint(remote_topic, &payload, dedup_key);
-        if entry.dedup.lock().is_duplicate(fp, now_ms) {
-            entry.messages_deduplicated.fetch_add(1, Ordering::Relaxed);
-            return Ok(ExtSubIngestResult::Deduplicated);
-        }
+        let reservation = if spec.dedup_window_ms() > 0 {
+            let fp = compute_dedup_fingerprint(remote_topic, &payload, dedup_key);
+            let Some(reservation) = DedupReservation::acquire(&entry.dedup, fp, now_ms) else {
+                entry.messages_deduplicated.fetch_add(1, Ordering::Relaxed);
+                return Ok(ExtSubIngestResult::Deduplicated);
+            };
+            Some(reservation)
+        } else {
+            None
+        };
 
         let qos = match spec.qos {
             0 => QoS::AtMostOnce,
@@ -364,7 +421,8 @@ impl ExtSubManager {
         };
         let payload_len = payload.len() as u64;
 
-        if let Some(handle) = self.bridge.read().clone() {
+        let bridge = self.bridge.read().clone();
+        if let Some(handle) = bridge {
             let br = handle.upgrade()?;
             let client_id = format!("extsub:{}", spec.name);
             if let Err(e) = br.publish(&local_topic, payload, qos, false, &client_id) {
@@ -374,7 +432,9 @@ impl ExtSubManager {
             }
         }
 
-        entry.dedup.lock().record(fp, now_ms);
+        if let Some(mut reservation) = reservation {
+            reservation.committed_at = Some(now_ms);
+        }
         entry.messages_forwarded.fetch_add(1, Ordering::Relaxed);
         entry
             .bytes_forwarded

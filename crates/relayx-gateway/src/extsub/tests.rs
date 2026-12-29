@@ -196,3 +196,102 @@ fn test_extsub_message_dedup_topic_mapping_and_bridge_forwarding() {
         )
         .is_err());
 }
+
+struct RacingBridge {
+    attempts: AtomicU64,
+    fail_first: bool,
+}
+
+impl GatewayBridge for RacingBridge {
+    fn publish(&self, _: &str, _: Bytes, _: QoS, _: bool, _: &str) -> Result<(), GatewayError> {
+        let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
+        if attempt == 0 {
+            // Keep the first call in flight while the other barrier participants arrive.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            if self.fail_first {
+                return Err(GatewayError::BridgeUnavailable);
+            }
+        }
+        Ok(())
+    }
+
+    fn subscribe(
+        &self,
+        _: &str,
+        _: QoS,
+        _: &str,
+        _: mpsc::Sender<crate::GatewayMessage>,
+    ) -> Result<(), GatewayError> {
+        unreachable!()
+    }
+    fn unsubscribe(&self, _: &str, _: &str) -> Result<(), GatewayError> {
+        unreachable!()
+    }
+    fn register_client(&self, _: crate::GatewayClientInfo) -> Result<(), GatewayError> {
+        unreachable!()
+    }
+    fn unregister_client(&self, _: &str) {
+        unreachable!()
+    }
+}
+
+#[test]
+fn concurrent_ingest_reserves_one_publish_and_retries_after_failure() {
+    for fail_first in [false, true] {
+        let bridge = Arc::new(RacingBridge {
+            attempts: AtomicU64::new(0),
+            fail_first,
+        });
+        let mgr = ExtSubManager::with_bridge(bridge.clone());
+        mgr.create(sample_spec(
+            "events",
+            ExtSubSourceType::Kafka,
+            "events",
+            "local",
+        ))
+        .unwrap();
+        let barrier = std::sync::Barrier::new(8);
+        let results = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        mgr.ingest_message_at("events", "events", Bytes::new(), Some("id"), 100)
+                    })
+                })
+                .collect();
+            threads
+                .into_iter()
+                .map(|t| t.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let failures = usize::from(fail_first);
+        assert_eq!(
+            bridge.attempts.load(Ordering::SeqCst),
+            1 + u64::from(fail_first)
+        );
+        assert_eq!(results.iter().filter(|r| r.is_err()).count(), failures);
+        assert_eq!(
+            results
+                .iter()
+                .filter(|r| matches!(r, Ok(ExtSubIngestResult::Forwarded { .. })))
+                .count(),
+            1
+        );
+        assert_eq!(
+            results
+                .iter()
+                .filter(|r| matches!(r, Ok(ExtSubIngestResult::Deduplicated)))
+                .count(),
+            7 - failures
+        );
+        assert!(mgr
+            .subs
+            .get("events")
+            .unwrap()
+            .dedup
+            .lock()
+            .in_flight
+            .is_empty());
+    }
+}

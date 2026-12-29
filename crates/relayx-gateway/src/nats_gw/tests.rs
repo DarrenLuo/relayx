@@ -261,3 +261,204 @@ async fn test_nats_sub_limit_duplicate_sid_cleanup_and_reject_re_connect() {
 
     let _ = tx_shut.send(true);
 }
+
+async fn loopback() -> (SocketAddr, Arc<InMemoryBridge>, watch::Sender<bool>) {
+    let bridge = InMemoryBridge::new();
+    let (shutdown, rx) = watch::channel(false);
+    let (addr, _) = start_nats_gateway(
+        NatsGatewayConfig {
+            listen_addr: "127.0.0.1:0".into(),
+            ..Default::default()
+        },
+        BridgeHandle::from_arc(bridge.clone()),
+        Arc::new(GatewayStats::default()),
+        Arc::new(DashMap::new()),
+        rx,
+    )
+    .await
+    .unwrap();
+    (addr, bridge, shutdown)
+}
+
+struct Client {
+    sock: TcpStream,
+    buf: BytesMut,
+}
+
+impl Client {
+    async fn connect(addr: SocketAddr, setup: &str) -> Self {
+        let mut client = Self {
+            sock: TcpStream::connect(addr).await.unwrap(),
+            buf: BytesMut::new(),
+        };
+        assert!(client.line().await.starts_with("INFO "));
+        client.send(&format!("{setup}PING\r\n")).await;
+        assert_eq!(client.line().await, "PONG");
+        client
+    }
+
+    async fn line(&mut self) -> String {
+        read_line(&mut self.sock, &mut self.buf).await
+    }
+
+    async fn send(&mut self, data: &str) {
+        self.sock.write_all(data.as_bytes()).await.unwrap();
+    }
+
+    async fn expect_no_more(&mut self) {
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), self.line())
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn queue_workers_split_jobs_while_plain_subscriber_gets_all() {
+    let (addr, _, _shutdown) = loopback().await;
+    let mut first = Client::connect(addr, "SUB jobs.* workers 1\r\n").await;
+    let mut second = Client::connect(addr, "SUB jobs.* workers 1\r\n").await;
+    let mut plain = Client::connect(addr, "SUB jobs.* 1\r\n").await;
+    for n in 0..10 {
+        plain.send(&format!("PUB jobs.run 1\r\n{n}\r\n")).await;
+    }
+    for n in 0..10 {
+        assert_eq!(plain.line().await, "MSG jobs.run 1 1");
+        assert_eq!(plain.line().await, n.to_string());
+    }
+    let mut jobs = Vec::new();
+    for worker in [&mut first, &mut second] {
+        for _ in 0..5 {
+            assert_eq!(worker.line().await, "MSG jobs.run 1 1");
+            jobs.push(worker.line().await);
+        }
+        worker.expect_no_more().await;
+    }
+    jobs.sort();
+    assert_eq!(jobs, (0..10).map(|n| n.to_string()).collect::<Vec<_>>());
+    plain.expect_no_more().await;
+}
+
+#[tokio::test]
+async fn queued_and_plain_sids_on_one_connection_are_routed_independently() {
+    let (addr, _, _shutdown) = loopback().await;
+    let mut client = Client::connect(
+        addr,
+        "SUB jobs.* q a\r\nSUB jobs.* q b\r\nSUB jobs.* c\r\nSUB jobs.run d\r\n",
+    )
+    .await;
+    let mut sids = Vec::new();
+    for _ in 0..4 {
+        client.send("PUB jobs.run 1\r\nx\r\n").await;
+        for _ in 0..3 {
+            sids.push(client.line().await);
+            assert_eq!(client.line().await, "x");
+        }
+    }
+    for (sid, expected) in [('a', 2), ('b', 2), ('c', 4), ('d', 4)] {
+        let frame = format!("MSG jobs.run {sid} 1");
+        assert_eq!(sids.iter().filter(|s| **s == frame).count(), expected);
+    }
+    client.expect_no_more().await;
+}
+
+#[tokio::test]
+async fn request_reply_and_headers_survive_mqtt_routing() {
+    let (addr, bridge, _shutdown) = loopback().await;
+    let mut responder =
+        Client::connect(addr, "CONNECT {\"headers\":true}\r\nSUB svc.ping 2\r\n").await;
+    let mut requester = Client::connect(addr, "SUB _INBOX.1 1\r\n").await;
+    let (tx, mut rx) = mpsc::channel(2);
+    bridge
+        .subscribe("svc/ping", QoS::AtMostOnce, "app", tx)
+        .unwrap();
+    requester.send("PUB svc.ping _INBOX.1 4\r\nping\r\n").await;
+    assert_eq!(responder.line().await, "MSG svc.ping 2 _INBOX.1 4");
+    assert_eq!(responder.line().await, "ping");
+    assert_eq!(
+        rx.recv().await.unwrap().response_topic.as_deref(),
+        Some("_INBOX/1")
+    );
+    responder.send("PUB _INBOX.1 4\r\npong\r\n").await;
+    assert_eq!(requester.line().await, "MSG _INBOX.1 1 4");
+    assert_eq!(requester.line().await, "pong");
+
+    let headers = "NATS/1.0\r\nK: A\r\nK: B\r\n\r\n";
+    let h = headers.len();
+    let total = h + 4;
+    requester
+        .send(&format!(
+            "HPUB svc.ping _INBOX.1 {h} {total}\r\n{headers}ping\r\n"
+        ))
+        .await;
+    assert_eq!(
+        responder.line().await,
+        format!("HMSG svc.ping 2 _INBOX.1 {h} {total}")
+    );
+    assert_eq!(
+        read_exact_bytes(&mut responder.sock, &mut responder.buf, total + 2).await,
+        format!("{headers}ping\r\n").as_bytes()
+    );
+    assert_eq!(
+        rx.recv().await.unwrap().user_properties,
+        [("K".into(), "A".into()), ("K".into(), "B".into())]
+    );
+    responder
+        .send("HPUB _INBOX.1 18 22\r\nNATS/1.0\r\nK: V\r\n\r\npong\r\n")
+        .await;
+    assert_eq!(requester.line().await, "MSG _INBOX.1 1 4");
+    assert_eq!(requester.line().await, "pong");
+}
+
+#[tokio::test]
+async fn rejects_bad_queue_reply_and_header_blocks() {
+    let (addr, bridge, _shutdown) = loopback().await;
+    let mut client = Client::connect(addr, "").await;
+    for group in ["", "two words", "a/b", "q+", "#", "\u{e9}"] {
+        assert!(!is_valid_queue_group(group));
+    }
+    client.send("SUB jobs.* two words 1\r\n").await;
+    assert_eq!(client.line().await, "-ERR 'Invalid Queue Group'");
+    client
+        .send("SUB jobs.* bad/group 1\r\nPUB jobs.run bad.* 1\r\nx\r\n")
+        .await;
+    assert_eq!(client.line().await, "-ERR 'Invalid Queue Group'");
+    assert_eq!(client.line().await, "-ERR 'Invalid Reply Subject'");
+    for block in [
+        "NATS/1.1\r\n\r\n",
+        "NATS/1.0\r\nK\r\n\r\n",
+        "NATS/1.0\r\n",
+        "NATS/1.0\r\nA: b\nC: d\r\n\r\n",
+    ] {
+        let len = block.len();
+        client
+            .send(&format!("HPUB jobs.run {len} {len}\r\n{block}\r\n"))
+            .await;
+        assert_eq!(client.line().await, "-ERR 'Invalid Headers'");
+    }
+    assert_eq!(bridge.subscription_count(), 0);
+}
+
+#[tokio::test]
+async fn unsub_limit_counts_messages_already_delivered() {
+    let (addr, bridge, _shutdown) = loopback().await;
+    for (limit, extra) in [(5, 2), (2, 0)] {
+        let mut client = Client::connect(addr, "SUB jobs.run 1\r\n").await;
+        let publish = "PUB jobs.run 1\r\nx\r\n";
+        client.send(&publish.repeat(3)).await;
+        for _ in 0..3 {
+            assert_eq!(client.line().await, "MSG jobs.run 1 1");
+            assert_eq!(client.line().await, "x");
+        }
+        client.send(&format!("UNSUB 1 {limit}\r\nPING\r\n")).await;
+        assert_eq!(client.line().await, "PONG");
+        client.send(&publish.repeat(5)).await;
+        for _ in 0..extra {
+            assert_eq!(client.line().await, "MSG jobs.run 1 1");
+            assert_eq!(client.line().await, "x");
+        }
+        client.expect_no_more().await;
+        assert_eq!(bridge.subscription_count(), 0);
+    }
+}

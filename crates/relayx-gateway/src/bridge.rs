@@ -3,9 +3,9 @@
 
 use bytes::Bytes;
 use dashmap::DashMap;
-use relayx_proto::{topic_matches, QoS};
+use relayx_proto::{parse_shared_filter, topic_matches, ParsedFilter, QoS};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
@@ -95,7 +95,7 @@ pub enum GatewayError {
 }
 
 /// Inbound or outbound message transferred between a gateway and the broker.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GatewayMessage {
     /// MQTT topic name.
     pub topic: String,
@@ -105,6 +105,10 @@ pub struct GatewayMessage {
     pub qos: QoS,
     /// MQTT retain flag.
     pub retain: bool,
+    /// MQTT 5 response topic for request/reply.
+    pub response_topic: Option<String>,
+    /// MQTT 5 user properties, preserving order and repeated keys.
+    pub user_properties: Vec<(String, String)>,
 }
 
 /// Metadata for a connected gateway client, exposed via `/api/v5/gateways`.
@@ -139,6 +143,20 @@ pub trait GatewayBridge: Send + Sync + 'static {
         retain: bool,
         client_id: &str,
     ) -> Result<(), GatewayError>;
+
+    /// Publish with MQTT 5 properties when supported by the bridge.
+    fn publish_with_props(
+        &self,
+        topic: &str,
+        payload: Bytes,
+        qos: QoS,
+        retain: bool,
+        client_id: &str,
+        _response_topic: Option<String>,
+        _user_properties: Vec<(String, String)>,
+    ) -> Result<(), GatewayError> {
+        self.publish(topic, payload, qos, retain, client_id)
+    }
 
     /// Subscribe a gateway client to an MQTT topic filter, delivering matching
     /// broker publications onto `tx`.
@@ -216,6 +234,7 @@ pub struct InMemoryBridge {
     pub clients: DashMap<String, GatewayClientInfo>,
     /// (client_id, filter) -> (qos, sender)
     subscriptions: DashMap<(String, String), (QoS, mpsc::Sender<GatewayMessage>)>,
+    shared_cursors: DashMap<String, AtomicUsize>,
     /// topic -> retained message
     retained: DashMap<String, GatewayMessage>,
     /// Optional auth validator callback
@@ -254,45 +273,75 @@ impl GatewayBridge for InMemoryBridge {
         payload: Bytes,
         qos: QoS,
         retain: bool,
+        client_id: &str,
+    ) -> Result<(), GatewayError> {
+        self.publish_with_props(topic, payload, qos, retain, client_id, None, Vec::new())
+    }
+
+    fn publish_with_props(
+        &self,
+        topic: &str,
+        payload: Bytes,
+        qos: QoS,
+        retain: bool,
         _client_id: &str,
+        response_topic: Option<String>,
+        user_properties: Vec<(String, String)>,
     ) -> Result<(), GatewayError> {
         if topic.is_empty() || topic.contains('#') || topic.contains('+') {
             return Err(GatewayError::InvalidTopic(topic.to_string()));
         }
 
+        let mut msg = GatewayMessage {
+            topic: topic.to_owned(),
+            payload,
+            qos,
+            retain,
+            response_topic,
+            user_properties,
+        };
         if retain {
-            if payload.is_empty() {
+            if msg.payload.is_empty() {
                 self.retained.remove(topic);
             } else {
-                self.retained.insert(
-                    topic.to_string(),
-                    GatewayMessage {
-                        topic: topic.to_string(),
-                        payload: payload.clone(),
-                        qos,
-                        retain: true,
-                    },
-                );
+                self.retained.insert(topic.to_owned(), msg.clone());
             }
+            msg.retain = false;
         }
 
-        // Snapshot matching targets without holding DashMap shard locks while sending.
-        let mut targets: Vec<(QoS, mpsc::Sender<GatewayMessage>)> = Vec::new();
+        // Merge overlapping regular subscriptions per client, independently
+        // selecting one member of each shared group.
+        let mut regular = HashMap::new();
+        let mut shared = HashMap::<String, Vec<_>>::new();
         for entry in self.subscriptions.iter() {
-            let ((_, filter), (sub_qos, tx)) = entry.pair();
-            if topic_matches(topic, filter) {
-                targets.push((*sub_qos, tx.clone()));
+            let ((client, filter), target) = entry.pair();
+            match parse_shared_filter(filter).unwrap() {
+                ParsedFilter::Regular(filter) if topic_matches(topic, filter) => {
+                    let current = regular
+                        .entry(client.clone())
+                        .or_insert_with(|| target.clone());
+                    if current.0 < target.0 {
+                        *current = target.clone();
+                    }
+                }
+                ParsedFilter::Shared { group, filter } if topic_matches(topic, filter) => {
+                    shared
+                        .entry(group.to_owned())
+                        .or_default()
+                        .push(target.clone());
+                }
+                _ => {}
             }
         }
 
-        for (sub_qos, tx) in targets {
-            let msg = GatewayMessage {
-                topic: topic.to_string(),
-                payload: payload.clone(),
-                qos: qos.min_qos(sub_qos),
-                retain: false,
-            };
-            let _ = tx.try_send(msg);
+        let selected = shared.into_iter().map(|(group, mut targets)| {
+            let cursor = self.shared_cursors.entry(group).or_default();
+            let index = cursor.fetch_add(1, Ordering::Relaxed) % targets.len();
+            targets.swap_remove(index)
+        });
+        for (sub_qos, tx) in regular.into_values().chain(selected) {
+            msg.qos = qos.min_qos(sub_qos);
+            let _ = tx.try_send(msg.clone());
         }
 
         Ok(())
@@ -305,7 +354,7 @@ impl GatewayBridge for InMemoryBridge {
         client_id: &str,
         tx: mpsc::Sender<GatewayMessage>,
     ) -> Result<(), GatewayError> {
-        if filter.is_empty() {
+        if filter.is_empty() || parse_shared_filter(filter).is_none() {
             return Err(GatewayError::InvalidTopic(filter.to_string()));
         }
         self.subscriptions
@@ -316,6 +365,13 @@ impl GatewayBridge for InMemoryBridge {
     fn unsubscribe(&self, filter: &str, client_id: &str) -> Result<(), GatewayError> {
         self.subscriptions
             .remove(&(client_id.to_string(), filter.to_string()));
+        if let Some(ParsedFilter::Shared { group, .. }) = parse_shared_filter(filter) {
+            self.shared_cursors.remove_if(group, |_, _| {
+                !self.subscriptions.iter().any(|sub| {
+                    matches!(parse_shared_filter(&sub.key().1), Some(ParsedFilter::Shared { group: g, .. }) if g == group)
+                })
+            });
+        }
         Ok(())
     }
 
@@ -332,8 +388,8 @@ impl GatewayBridge for InMemoryBridge {
             .filter(|e| e.key().0 == client_id)
             .map(|e| e.key().clone())
             .collect();
-        for key in keys {
-            self.subscriptions.remove(&key);
+        for (client_id, filter) in keys {
+            let _ = self.unsubscribe(&filter, &client_id);
         }
     }
 
