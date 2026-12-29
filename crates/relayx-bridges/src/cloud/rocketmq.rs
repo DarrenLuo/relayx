@@ -12,7 +12,7 @@ use http::uri::PathAndQuery;
 use prost::Message as ProstMessage;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::time::Duration;
 use tonic::codec::ProstCodec;
@@ -32,6 +32,9 @@ pub const ROCKETMQ_GRPC_SEND_PATH: &str = "/apache.rocketmq.v2.MessagingService/
 
 /// RocketMQ 5.x `apache.rocketmq.v2.Code.OK` numeric status code (`20000`).
 pub const ROCKETMQ_STATUS_OK: i32 = 20_000;
+
+/// RocketMQ 5.x `Code.MULTIPLE_RESULTS` requires inspecting each send result.
+pub const ROCKETMQ_STATUS_MULTIPLE_RESULTS: i32 = 30_000;
 
 /// RocketMQ 5.x `apache.rocketmq.v2.Resource` protobuf wire message.
 #[derive(Clone, PartialEq, ProstMessage)]
@@ -191,6 +194,7 @@ pub struct RocketMqSink {
     config: RocketMqSinkConfig,
     http: reqwest::Client,
     grpc_channel: tokio::sync::RwLock<Option<Channel>>,
+    accepted: tokio::sync::Mutex<HashSet<(usize, String)>>,
 }
 
 impl RocketMqSink {
@@ -208,6 +212,7 @@ impl RocketMqSink {
             config,
             http,
             grpc_channel: tokio::sync::RwLock::new(None),
+            accepted: tokio::sync::Mutex::default(),
         })
     }
 
@@ -229,45 +234,69 @@ impl RocketMqSink {
     }
 
     async fn send_via_grpc(&self, batch: &[BridgeMessage]) -> Result<(), BridgeError> {
-        let channel = self.get_or_connect_grpc().await?;
-        let messages: Vec<RocketMqMessage> = batch
+        let mut accepted = self.accepted.lock().await;
+        accepted.retain(|(i, id)| batch.get(*i).is_some_and(|msg| msg.id == *id));
+        let pending: Vec<_> = batch
             .iter()
-            .map(|msg| {
-                let mut user_properties = HashMap::new();
-                user_properties.insert("mqtt_topic".into(), msg.topic.clone());
-                if !msg.client_id.is_empty() {
-                    user_properties.insert("mqtt_client_id".into(), msg.client_id.clone());
-                }
-                let tag = self
-                    .config
-                    .tag_template
-                    .as_deref()
-                    .map(|t| render_message_template(t, msg))
-                    .filter(|s| !s.trim().is_empty());
-                let keys = self
-                    .config
-                    .key_template
-                    .as_deref()
-                    .map(|t| render_message_template(t, msg))
-                    .filter(|s| !s.trim().is_empty())
-                    .into_iter()
-                    .collect();
-                RocketMqMessage {
-                    topic: Some(RocketMqResource {
-                        resource_namespace: self.config.namespace.clone(),
-                        name: self.config.topic.trim().to_string(),
-                    }),
-                    user_properties,
-                    system_properties: Some(RocketMqSystemProps {
-                        tag,
-                        keys,
-                        message_id: msg.id.clone(),
-                    }),
-                    body: msg.payload.clone(),
-                }
-            })
+            .enumerate()
+            .map(|(i, msg)| (i, msg.id.clone()))
+            .filter(|key| !accepted.contains(key))
             .collect();
+        if pending.is_empty() {
+            accepted.clear();
+            return Ok(());
+        }
+        let channel = self.get_or_connect_grpc().await?;
+        let messages = pending
+            .iter()
+            .map(|(i, _)| self.grpc_message(&batch[*i]))
+            .collect();
+        let resp = self.send_messages(channel, messages).await?;
+        record_send_results(resp, pending, &mut accepted)?;
+        accepted.clear();
+        Ok(())
+    }
 
+    fn grpc_message(&self, msg: &BridgeMessage) -> RocketMqMessage {
+        let mut user_properties = HashMap::new();
+        user_properties.insert("mqtt_topic".into(), msg.topic.clone());
+        if !msg.client_id.is_empty() {
+            user_properties.insert("mqtt_client_id".into(), msg.client_id.clone());
+        }
+        let tag = self
+            .config
+            .tag_template
+            .as_deref()
+            .map(|t| render_message_template(t, msg))
+            .filter(|s| !s.trim().is_empty());
+        let keys = self
+            .config
+            .key_template
+            .as_deref()
+            .map(|t| render_message_template(t, msg))
+            .filter(|s| !s.trim().is_empty())
+            .into_iter()
+            .collect();
+        RocketMqMessage {
+            topic: Some(RocketMqResource {
+                resource_namespace: self.config.namespace.clone(),
+                name: self.config.topic.trim().to_string(),
+            }),
+            user_properties,
+            system_properties: Some(RocketMqSystemProps {
+                tag,
+                keys,
+                message_id: msg.id.clone(),
+            }),
+            body: msg.payload.clone(),
+        }
+    }
+
+    async fn send_messages(
+        &self,
+        channel: Channel,
+        messages: Vec<RocketMqMessage>,
+    ) -> Result<RocketMqSendResponse, BridgeError> {
         let mut req = tonic::Request::new(RocketMqSendRequest { messages });
         if let Ok(v) = MetadataValue::try_from(self.config.client_id.as_str()) {
             req.metadata_mut().insert("x-mq-client-id", v);
@@ -292,15 +321,7 @@ impl RocketMqSink {
             .await
             .map_err(|s| BridgeError::Protocol(format!("RocketMQ gRPC SendMessage failed: {s}")))?
             .into_inner();
-        if let Some(st) = resp.status {
-            if st.code != ROCKETMQ_STATUS_OK && st.code != 0 {
-                return Err(BridgeError::Protocol(format!(
-                    "RocketMQ SendMessage status {}: {}",
-                    st.code, st.message
-                )));
-            }
-        }
-        Ok(())
+        Ok(resp)
     }
 
     async fn send_via_http(&self, batch: &[BridgeMessage]) -> Result<(), BridgeError> {
@@ -394,5 +415,142 @@ impl Sink for RocketMqSink {
             RocketMqProtocol::Grpc => self.send_via_grpc(batch).await,
             RocketMqProtocol::Http => self.send_via_http(batch).await,
         }
+    }
+}
+
+fn record_send_results(
+    response: RocketMqSendResponse,
+    pending: Vec<(usize, String)>,
+    accepted: &mut HashSet<(usize, String)>,
+) -> Result<(), BridgeError> {
+    let status = response
+        .status
+        .ok_or_else(|| BridgeError::Protocol("RocketMQ SendMessage missing status".into()))?;
+    if !matches!(
+        status.code,
+        ROCKETMQ_STATUS_OK | ROCKETMQ_STATUS_MULTIPLE_RESULTS
+    ) {
+        return Err(BridgeError::Protocol(format!(
+            "RocketMQ SendMessage status {}: {}",
+            status.code, status.message
+        )));
+    }
+    if response.entries.len() != pending.len() {
+        return Err(BridgeError::Protocol(format!(
+            "RocketMQ SendMessage returned {} entries for {} messages",
+            response.entries.len(),
+            pending.len()
+        )));
+    }
+
+    // Record every success, including entries following a failed record.
+    let mut failures = Vec::new();
+    for (key, entry) in pending.into_iter().zip(response.entries) {
+        match entry.status {
+            Some(st) if st.code == ROCKETMQ_STATUS_OK => {
+                accepted.insert(key);
+            }
+            None if status.code == ROCKETMQ_STATUS_OK && !entry.message_id.is_empty() => {
+                accepted.insert(key);
+            }
+            Some(st) => failures.push(format!(
+                "entry {} status {}: {}",
+                key.0, st.code, st.message
+            )),
+            None => failures.push(format!("entry {} missing status", key.0)),
+        }
+    }
+    if !failures.is_empty() {
+        return Err(BridgeError::Protocol(format!(
+            "RocketMQ SendMessage failed: {}",
+            failures.join(", ")
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status(code: i32) -> RocketMqStatus {
+        RocketMqStatus {
+            code,
+            message: code.to_string(),
+        }
+    }
+
+    #[test]
+    fn invalid_top_level_or_entry_count_acknowledges_nothing() {
+        let ok = RocketMqSendEntry {
+            status: Some(status(ROCKETMQ_STATUS_OK)),
+            ..Default::default()
+        };
+        for (code, entries) in [
+            (None, vec![ok.clone()]),
+            (Some(0), vec![ok.clone()]),
+            (Some(50_000), vec![ok.clone()]),
+            (Some(ROCKETMQ_STATUS_OK), vec![]),
+            (Some(ROCKETMQ_STATUS_MULTIPLE_RESULTS), vec![ok.clone(), ok]),
+        ] {
+            let response = RocketMqSendResponse {
+                status: code.map(status),
+                entries,
+            };
+            let mut accepted = HashSet::new();
+            let result = record_send_results(response, vec![(0, "a".into())], &mut accepted);
+            assert!(matches!(result, Err(BridgeError::Protocol(_))));
+            assert!(accepted.is_empty());
+        }
+    }
+
+    #[test]
+    fn full_ok_accepts_explicit_success_or_an_id_with_no_status() {
+        let response = RocketMqSendResponse {
+            status: Some(status(ROCKETMQ_STATUS_OK)),
+            entries: vec![
+                RocketMqSendEntry {
+                    status: Some(status(ROCKETMQ_STATUS_OK)),
+                    ..Default::default()
+                },
+                RocketMqSendEntry {
+                    message_id: "assigned".into(),
+                    ..Default::default()
+                },
+            ],
+        };
+        let mut accepted = HashSet::new();
+        let pending = vec![(0, "a".into()), (1, "b".into())];
+        record_send_results(response, pending.clone(), &mut accepted).unwrap();
+        assert_eq!(accepted, pending.into_iter().collect());
+    }
+
+    #[test]
+    fn multiple_results_requires_explicit_success_even_with_an_id() {
+        let response = RocketMqSendResponse {
+            status: Some(status(ROCKETMQ_STATUS_MULTIPLE_RESULTS)),
+            entries: vec![
+                RocketMqSendEntry {
+                    status: Some(status(0)),
+                    message_id: "a".into(),
+                    ..Default::default()
+                },
+                RocketMqSendEntry {
+                    message_id: "b".into(),
+                    ..Default::default()
+                },
+                RocketMqSendEntry {
+                    status: Some(status(ROCKETMQ_STATUS_OK)),
+                    ..Default::default()
+                },
+            ],
+        };
+        let mut accepted = HashSet::new();
+        let pending = vec![(0, "a".into()), (1, "b".into()), (2, "c".into())];
+        assert!(matches!(
+            record_send_results(response, pending, &mut accepted),
+            Err(BridgeError::Protocol(_))
+        ));
+        assert_eq!(accepted, HashSet::from([(2, "c".into())]));
     }
 }

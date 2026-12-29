@@ -61,7 +61,14 @@ pub fn compile_action_bridge_config(
     params: &Value,
     bearer_token: Option<&str>,
 ) -> Result<BridgeConfig, BridgeError> {
-    let mut merged = merge_json_objects(conn_cfg, params);
+    compile_merged_action_config(kind, merge_json_objects(conn_cfg, params), bearer_token)
+}
+
+pub(super) fn compile_merged_action_config(
+    kind: ConnectorKind,
+    mut merged: Value,
+    bearer_token: Option<&str>,
+) -> Result<BridgeConfig, BridgeError> {
     if let Some(tok) = bearer_token {
         inject_bearer_token(kind, &mut merged, tok);
     }

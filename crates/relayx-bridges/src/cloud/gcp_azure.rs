@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -30,6 +31,11 @@ fn default_sas_ttl_secs() -> u64 {
 // ============================================================================
 // 1. GCP Pub/Sub Sink
 // ============================================================================
+
+const PUBSUB_MAX_MESSAGES: usize = 1_000;
+const PUBSUB_MAX_BYTES: usize = 10 * 1024 * 1024;
+const PUBLISH_PREFIX: &[u8] = br#"{"messages":["#;
+const PUBLISH_SUFFIX: &[u8] = b"]}";
 
 /// Configuration for [`GcpPubSubSink`].
 #[derive(Clone, Serialize, Deserialize)]
@@ -82,6 +88,7 @@ pub struct GcpPubSubSink {
     config: GcpPubSubSinkConfig,
     client: reqwest::Client,
     oauth2: Option<Arc<OAuth2TokenProvider>>,
+    accepted: tokio::sync::Mutex<HashSet<(usize, String)>>,
 }
 
 impl GcpPubSubSink {
@@ -104,6 +111,7 @@ impl GcpPubSubSink {
             config,
             client,
             oauth2,
+            accepted: tokio::sync::Mutex::default(),
         })
     }
 
@@ -118,6 +126,63 @@ impl GcpPubSubSink {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|t| format!("Bearer {t}")))
+    }
+
+    fn encode_message(
+        &self,
+        msg: &BridgeMessage,
+        key: Option<&str>,
+    ) -> Result<Vec<u8>, BridgeError> {
+        let mut attrs = Map::new();
+        attrs.insert("mqtt_topic".into(), Value::String(msg.topic.clone()));
+        if !msg.client_id.is_empty() {
+            attrs.insert(
+                "mqtt_client_id".into(),
+                Value::String(msg.client_id.clone()),
+            );
+        }
+        for (k, v) in &self.config.attributes {
+            attrs.insert(k.clone(), Value::String(render_message_template(v, msg)));
+        }
+        let mut entry = Map::new();
+        entry.insert("data".into(), Value::String(BASE64.encode(&msg.payload)));
+        entry.insert("attributes".into(), Value::Object(attrs));
+        if let Some(key) = key {
+            entry.insert("orderingKey".into(), Value::String(key.to_owned()));
+        }
+        let encoded =
+            serde_json::to_vec(&entry).map_err(|e| BridgeError::Serialization(e.to_string()))?;
+        if PUBLISH_PREFIX.len() + encoded.len() + PUBLISH_SUFFIX.len() > PUBSUB_MAX_BYTES {
+            return Err(BridgeError::Serialization(format!(
+                "GCP Pub/Sub message {} exceeds the 10 MiB publish request limit",
+                msg.id
+            )));
+        }
+        Ok(encoded)
+    }
+
+    async fn publish(&self, mut body: Vec<u8>) -> Result<(), BridgeError> {
+        body.extend_from_slice(PUBLISH_SUFFIX);
+        let url = format!("{}:publish", self.topic_resource_url());
+        let mut req = self
+            .client
+            .post(url)
+            .header("content-type", "application/json")
+            .body(body);
+        if let Some(hdr) = self.resolve_auth_header().await? {
+            req = req.header("Authorization", hdr);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| BridgeError::Connection(e.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(BridgeError::Http {
+                status: resp.status().as_u16(),
+                body: read_http_error_body(resp).await,
+            });
+        }
+        Ok(())
     }
 
     fn topic_resource_url(&self) -> String {
@@ -179,51 +244,51 @@ impl Sink for GcpPubSubSink {
         if batch.is_empty() {
             return Ok(());
         }
-        let auth = self.resolve_auth_header().await?;
-        let messages: Vec<Value> = batch
-            .iter()
-            .map(|msg| {
-                let mut attrs = Map::new();
-                attrs.insert("mqtt_topic".into(), Value::String(msg.topic.clone()));
-                if !msg.client_id.is_empty() {
-                    attrs.insert(
-                        "mqtt_client_id".into(),
-                        Value::String(msg.client_id.clone()),
-                    );
-                }
-                for (k, v) in &self.config.attributes {
-                    attrs.insert(k.clone(), Value::String(render_message_template(v, msg)));
-                }
-                let mut entry = Map::new();
-                entry.insert("data".into(), Value::String(BASE64.encode(&msg.payload)));
-                entry.insert("attributes".into(), Value::Object(attrs));
-                if let Some(ref ok_tpl) = self.config.ordering_key_template {
-                    let key = render_message_template(ok_tpl, msg);
-                    if !key.trim().is_empty() {
-                        entry.insert("orderingKey".into(), Value::String(key));
-                    }
-                }
-                Value::Object(entry)
-            })
-            .collect();
+        let mut accepted = self.accepted.lock().await;
+        accepted.retain(|(i, id)| batch.get(*i).is_some_and(|msg| msg.id == *id));
+        let mut groups: HashMap<Option<String>, Vec<(usize, String)>> = HashMap::new();
+        for (index, msg) in batch.iter().enumerate() {
+            let position = (index, msg.id.clone());
+            if accepted.contains(&position) {
+                continue;
+            }
+            let key = self
+                .config
+                .ordering_key_template
+                .as_deref()
+                .map(|tpl| render_message_template(tpl, msg))
+                .filter(|key| !key.trim().is_empty());
+            groups.entry(key).or_default().push(position);
+        }
 
-        let url = format!("{}:publish", self.topic_resource_url());
-        let mut req = self
-            .client
-            .post(&url)
-            .json(&json!({ "messages": messages }));
-        if let Some(hdr) = auth {
-            req = req.header("Authorization", hdr);
+        // Keep groups in first-seen order, and messages within each group in FIFO order.
+        let mut groups: Vec<_> = groups.into_iter().collect();
+        groups.sort_unstable_by_key(|(_, group)| group[0].0);
+        for (key, group) in groups {
+            let mut body = PUBLISH_PREFIX.to_vec();
+            let mut chunk = Vec::new();
+            for position in group {
+                let encoded = self.encode_message(&batch[position.0], key.as_deref())?;
+                // Include the next comma and closing delimiters in the wire size.
+                let next_len = body.len()
+                    + usize::from(!chunk.is_empty())
+                    + encoded.len()
+                    + PUBLISH_SUFFIX.len();
+                if chunk.len() == PUBSUB_MAX_MESSAGES || next_len > PUBSUB_MAX_BYTES {
+                    self.publish(body).await?;
+                    accepted.extend(chunk.drain(..));
+                    body = PUBLISH_PREFIX.to_vec();
+                }
+                if !chunk.is_empty() {
+                    body.push(b',');
+                }
+                body.extend_from_slice(&encoded);
+                chunk.push(position);
+            }
+            self.publish(body).await?;
+            accepted.extend(chunk);
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| BridgeError::Connection(e.to_string()))?;
-        if !resp.status().is_success() {
-            let status = resp.status().as_u16();
-            let err = read_http_error_body(resp).await;
-            return Err(BridgeError::Http { status, body: err });
-        }
+        accepted.clear();
         Ok(())
     }
 }
@@ -410,17 +475,21 @@ impl Sink for AzureEventHubsSink {
                     }
                 }
                 let mut entry = json!({
-                    "Body": msg.payload_utf8_lossy(),
                     "UserProperties": {
                         "mqtt_topic": msg.topic,
                         "mqtt_client_id": msg.client_id,
                         "mqtt_qos": msg.qos,
                     }
                 });
-                if !broker_props.is_empty() {
-                    if let Some(obj) = entry.as_object_mut() {
-                        obj.insert("BrokerProperties".into(), Value::Object(broker_props));
+                match std::str::from_utf8(&msg.payload) {
+                    Ok(text) => entry["Body"] = Value::String(text.to_owned()),
+                    Err(_) => {
+                        entry["Body"] = Value::String(BASE64.encode(&msg.payload));
+                        entry["IsBodyBase64"] = Value::Bool(true);
                     }
+                }
+                if !broker_props.is_empty() {
+                    entry["BrokerProperties"] = Value::Object(broker_props);
                 }
                 entry
             })

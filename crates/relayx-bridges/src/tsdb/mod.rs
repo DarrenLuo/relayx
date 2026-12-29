@@ -20,6 +20,15 @@ pub(super) fn default_timeout_ms() -> u64 {
     5_000
 }
 
+pub(crate) fn scale_timestamp_ms(timestamp_ms: u64, precision: &str) -> u64 {
+    match precision {
+        "s" => timestamp_ms / 1_000,
+        "us" => timestamp_ms.saturating_mul(1_000),
+        "ns" => timestamp_ms.saturating_mul(1_000_000),
+        _ => timestamp_ms,
+    }
+}
+
 pub(super) fn validate_sql_ident(ident: &str) -> Result<(), BridgeError> {
     if ident.is_empty()
         || !ident
