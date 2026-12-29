@@ -27,13 +27,17 @@ pub(super) fn apply_operations(
         apply_single_op(&mut st, compiled, idx, op, schemas)?;
     }
 
-    if st.json_dirty {
-        if let Some(v) = &st.working_json {
-            st.msg.payload =
-                serde_json::to_vec(v).map_err(|e| format!("json encode failed: {}", e))?;
-        }
-    }
+    flush_dirty_json(&mut st)?;
     Ok(st.msg)
+}
+
+fn flush_dirty_json(st: &mut TransformState) -> Result<(), String> {
+    if st.json_dirty {
+        let doc = st.working_json.as_ref().expect("dirty JSON has a document");
+        st.msg.payload = serde_json::to_vec(doc).map_err(|e| format!("json encode failed: {e}"))?;
+        st.json_dirty = false;
+    }
+    Ok(())
 }
 
 fn apply_single_op(
@@ -73,6 +77,7 @@ fn apply_json_op(
 ) -> Result<(), String> {
     match op {
         TransformOperation::DecodeJson => {
+            flush_dirty_json(st)?;
             let parsed: Value = serde_json::from_slice(&st.msg.payload)
                 .map_err(|e| format!("json decode failed: {}", e))?;
             st.working_json = Some(parsed);
@@ -153,25 +158,20 @@ fn apply_payload_op(
             st.json_dirty = false;
         }
         TransformOperation::Base64EncodePayload => {
-            if st.json_dirty {
-                if let Some(v) = &st.working_json {
-                    st.msg.payload = serde_json::to_vec(v).unwrap_or_default();
-                    st.json_dirty = false;
-                }
-            }
+            flush_dirty_json(st)?;
             st.msg.payload = base64::engine::general_purpose::STANDARD
                 .encode(&st.msg.payload)
                 .into_bytes();
             st.working_json = None;
         }
         TransformOperation::Base64DecodePayload => {
+            flush_dirty_json(st)?;
             let s = std::str::from_utf8(&st.msg.payload)
                 .map_err(|_| "payload is not valid UTF-8 for base64 decode".to_string())?;
             st.msg.payload = base64::engine::general_purpose::STANDARD
                 .decode(s.trim())
                 .map_err(|e| format!("base64 decode failed: {}", e))?;
             st.working_json = None;
-            st.json_dirty = false;
         }
         TransformOperation::SqlSelect { .. } => {
             let Some(sql) = compiled.compiled_sqls.get(idx).and_then(|s| s.as_ref()) else {
@@ -278,6 +278,7 @@ fn decode_with_registry(
     let Some(mgr) = schemas else {
         return Err("schema decode requires SchemaValidationManager to be configured".into());
     };
+    flush_dirty_json(st)?;
     let result = match expected_type {
         Some(ty) => mgr.decode_payload_as_type(schema_name, ty, &st.msg.payload, message_type),
         None => mgr.decode_payload(schema_name, &st.msg.payload, message_type),

@@ -287,8 +287,21 @@ impl RuleEngine {
             rule.actions_failed.fetch_add(1, Ordering::Relaxed);
             return;
         };
-        let repub_cb = self.republish_cb.read().clone();
-        let target_topic = output_topic.map(|tpl| render_template(tpl, output));
+        let republish = if let Some(tpl) = output_topic {
+            let topic = render_template(tpl, output);
+            let Some(cb) = self
+                .republish_cb
+                .read()
+                .clone()
+                .filter(|_| !topic.is_empty())
+            else {
+                rule.actions_failed.fetch_add(1, Ordering::Relaxed);
+                return;
+            };
+            Some((cb, topic))
+        } else {
+            None
+        };
         let ctx_val = output.clone();
         let rule_c = Arc::clone(rule);
         let qos_v = out_qos.min(2);
@@ -296,9 +309,9 @@ impl RuleEngine {
             handle.spawn(async move {
                 match ai_prov.complete(&ctx_val).await {
                     Ok(res) => {
-                        if let (Some(cb), Some(t)) = (repub_cb, target_topic) {
+                        if let Some((cb, topic)) = republish {
                             cb(RepublishCommand {
-                                topic: t,
+                                topic,
                                 payload: res.content.into_bytes(),
                                 qos: qos_v,
                                 retain: out_retain,

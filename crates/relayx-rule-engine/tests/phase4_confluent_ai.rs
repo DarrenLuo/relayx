@@ -167,9 +167,9 @@ async fn test_confluent_schema_registry_wire_decode_and_cache() {
     srv.await.unwrap();
 }
 
-async fn spawn_mock_openai_server(listener: TcpListener) -> Vec<Value> {
+async fn spawn_mock_openai_server(listener: TcpListener, requests: usize) -> Vec<Value> {
     let mut prompts = Vec::new();
-    for idx in 0..4 {
+    for idx in 0..requests {
         let (mut sock, _) = listener.accept().await.unwrap();
         let (_, headers, body) = read_http_req(&mut sock).await;
         assert!(headers.contains("Bearer test-api-key"));
@@ -223,10 +223,80 @@ fn sample_ai_config(addr: std::net::SocketAddr) -> AiCompletionConfig {
 }
 
 #[tokio::test]
+async fn test_ai_output_requires_callback_and_nonempty_topic() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let engine = RuleEngine::new(None);
+    let provider = engine
+        .register_ai_provider(sample_ai_config(listener.local_addr().unwrap()))
+        .unwrap();
+    let assert_rejected = |topic: &str| {
+        evaluate_ai_action(&engine, Some(topic));
+        let metrics = engine.get_rule("ai").unwrap().metrics;
+        assert_eq!(metrics.actions_failed, 1);
+        assert_eq!(metrics.actions_success, 0);
+    };
+    assert_rejected("ai/out");
+    engine.set_republish_callback(Arc::new(|_| panic!("unexpected republish")));
+    assert_rejected("${payload.destination}");
+    tokio::task::yield_now().await;
+    assert_eq!(provider.metrics().requests, 0);
+}
+
+#[tokio::test]
+async fn test_ai_provider_only_succeeds_without_callback() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let engine = RuleEngine::new(None);
+    let provider = engine
+        .register_ai_provider(sample_ai_config(listener.local_addr().unwrap()))
+        .unwrap();
+    let server = tokio::spawn(spawn_mock_openai_server(listener, 1));
+    evaluate_ai_action(&engine, None);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let metrics = engine.get_rule("ai").unwrap().metrics;
+            assert_eq!(metrics.actions_failed, 0);
+            if metrics.actions_success == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(provider.metrics().requests, 1);
+    assert_eq!(server.await.unwrap().len(), 1);
+}
+
+fn evaluate_ai_action(engine: &RuleEngine, output_topic: Option<&str>) {
+    engine
+        .create_or_update_rule(StoredRule {
+            id: "ai".into(),
+            name: "ai".into(),
+            sql: r#"SELECT topic, payload FROM "sensors/#""#.into(),
+            actions: vec![json!({
+                "type": "aicompletion",
+                "provider": "anomaly-llm",
+                "output_topic": output_topic
+            })],
+            enable: true,
+            description: String::new(),
+        })
+        .unwrap();
+    engine.evaluate(&RuleEvent {
+        topic: "sensors/pump".into(),
+        payload: br#"{"temp":41,"destination":""}"#.to_vec(),
+        qos: 1,
+        retain: false,
+        client_id: "p1".into(),
+        username: None,
+    });
+}
+
+#[tokio::test]
 async fn test_ai_completion_provider_rule_action_and_circuit_breaker() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let srv = tokio::spawn(spawn_mock_openai_server(listener));
+    let srv = tokio::spawn(spawn_mock_openai_server(listener, 4));
     let cfg = sample_ai_config(addr);
 
     // 1. Direct provider + transform helper

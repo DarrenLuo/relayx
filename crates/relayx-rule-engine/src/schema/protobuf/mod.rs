@@ -1,14 +1,14 @@
 //! Protobuf (`.proto`) compiler, binary wire validator, and JSON decoder
 //! powered by `protox` (pure-Rust `.proto` compiler, zero `protoc`) and `prost-reflect`.
 
-use super::json_schema::matches_json_type;
 use super::{
-    ProtoEnumDesc, ProtoFieldDesc, ProtoMessageDesc, ProtoSchemaMeta, SchemaValidationError,
-    MAX_WIRE_BYTES, MAX_WIRE_DEPTH,
+    child_path, ProtoEnumDesc, ProtoFieldDesc, ProtoMessageDesc, ProtoSchemaMeta,
+    SchemaValidationError, MAX_WIRE_BYTES, MAX_WIRE_DEPTH,
 };
+use base64::Engine as _;
 use prost_reflect::{
-    Cardinality, DescriptorPool, DynamicMessage, Kind, MessageDescriptor, SerializeOptions,
-    Value as ReflectValue,
+    Cardinality, DescriptorPool, DynamicMessage, FieldDescriptor, Kind, MessageDescriptor,
+    SerializeOptions, Value as ReflectValue,
 };
 use protox::file::{ChainFileResolver, File, FileResolver, GoogleFileResolver};
 use serde_json::Value;
@@ -152,19 +152,75 @@ pub fn decode_protobuf_to_json(
     payload: &[u8],
     message_type: Option<&str>,
 ) -> Result<Value, Vec<SchemaValidationError>> {
+    let msg_desc = resolve_descriptor(descriptor_pool(meta)?, message_type)?;
+    decode_protobuf_with_descriptor(msg_desc, payload)
+}
+
+fn descriptor_pool(meta: &ProtoSchemaMeta) -> Result<&DescriptorPool, Vec<SchemaValidationError>> {
+    meta.pool.as_deref().ok_or_else(|| {
+        vec![SchemaValidationError::new(
+            "",
+            "Protobuf descriptor pool unavailable (re-parse .proto source)",
+        )]
+    })
+}
+
+pub(in crate::schema) fn decode_protobuf_by_indexes(
+    meta: &ProtoSchemaMeta,
+    payload: &[u8],
+    indexes: &[usize],
+) -> Result<Value, Vec<SchemaValidationError>> {
+    let Some((&first, rest)) = indexes.split_first() else {
+        return Err(vec![SchemaValidationError::new(
+            "",
+            "empty Protobuf message index path",
+        )]);
+    };
+    let file = descriptor_pool(meta)?
+        .get_file_by_name(VIRTUAL_PROTO_FILE)
+        .ok_or_else(|| {
+            vec![SchemaValidationError::new(
+                "",
+                "Protobuf file descriptor missing",
+            )]
+        })?;
+    let mut cur = file.messages().nth(first).ok_or_else(|| {
+        vec![SchemaValidationError::new(
+            "",
+            format!("Protobuf message index {first} out of range"),
+        )]
+    })?;
+    for &idx in rest {
+        let child = cur.child_messages().nth(idx).ok_or_else(|| {
+            vec![SchemaValidationError::new(
+                "",
+                format!(
+                    "Protobuf message index {idx} out of range in '{}'",
+                    cur.full_name()
+                ),
+            )]
+        })?;
+        cur = child;
+    }
+    if cur.is_map_entry() {
+        return Err(vec![SchemaValidationError::new(
+            "",
+            format!("Protobuf message index path {indexes:?} selects a map entry"),
+        )]);
+    }
+    decode_protobuf_with_descriptor(cur, payload)
+}
+
+fn decode_protobuf_with_descriptor(
+    msg_desc: MessageDescriptor,
+    payload: &[u8],
+) -> Result<Value, Vec<SchemaValidationError>> {
     if payload.len() > MAX_WIRE_BYTES {
         return Err(vec![SchemaValidationError {
             path: String::new(),
             message: format!("Protobuf payload exceeds {} byte limit", MAX_WIRE_BYTES),
         }]);
     }
-    let pool = meta.pool.as_ref().ok_or_else(|| {
-        vec![SchemaValidationError {
-            path: String::new(),
-            message: "Protobuf descriptor pool unavailable (re-parse .proto source)".into(),
-        }]
-    })?;
-    let msg_desc = resolve_descriptor(pool, message_type)?;
     let dyn_msg = DynamicMessage::decode(msg_desc, payload).map_err(|e| {
         vec![SchemaValidationError {
             path: String::new(),
@@ -272,54 +328,9 @@ pub(in crate::schema) fn validate_protobuf_json_object(
     instance: &Value,
     message_type: Option<&str>,
 ) -> Result<(), Vec<SchemaValidationError>> {
-    let target = match message_type {
-        Some(name) => {
-            let short = name.rsplit('.').next().unwrap_or(name);
-            meta.messages
-                .iter()
-                .find(|m| m.name == name || m.name == short)
-        }
-        None => meta.messages.first(),
-    };
-    let msg_desc = target.ok_or_else(|| {
-        vec![SchemaValidationError {
-            path: String::new(),
-            message: format!(
-                "protobuf message type '{}' not found in schema",
-                message_type.unwrap_or("<default>")
-            ),
-        }]
-    })?;
-    let Some(obj) = instance.as_object() else {
-        return Err(vec![SchemaValidationError {
-            path: String::new(),
-            message: "expected JSON object for Protobuf JSON validation".into(),
-        }]);
-    };
+    let desc = resolve_descriptor(descriptor_pool(meta)?, message_type)?;
     let mut errors = Vec::new();
-    for field in &msg_desc.fields {
-        if let Some(val) = obj.get(&field.name) {
-            if field.repeated {
-                if !val.is_array() {
-                    errors.push(SchemaValidationError {
-                        path: format!("/{}", field.name),
-                        message: format!(
-                            "repeated protobuf field '{}' must be an array",
-                            field.name
-                        ),
-                    });
-                }
-            } else if !proto_type_matches(&field.field_type, val) {
-                errors.push(SchemaValidationError {
-                    path: format!("/{}", field.name),
-                    message: format!(
-                        "field '{}' expects protobuf type '{}'",
-                        field.name, field.field_type
-                    ),
-                });
-            }
-        }
-    }
+    validate_message(&desc, instance, "", 0, &mut errors);
     if errors.is_empty() {
         Ok(())
     } else {
@@ -327,14 +338,151 @@ pub(in crate::schema) fn validate_protobuf_json_object(
     }
 }
 
-fn proto_type_matches(proto_type: &str, val: &Value) -> bool {
-    match proto_type {
-        "string" => val.is_string(),
-        "bool" => val.is_boolean(),
-        "bytes" => val.is_string() || val.is_array(),
-        "float" | "double" => val.is_number(),
-        "int32" | "int64" | "uint32" | "uint64" | "sint32" | "sint64" | "fixed32" | "fixed64"
-        | "sfixed32" | "sfixed64" => matches_json_type(val, "integer"),
-        _ => val.is_object() || val.is_string() || val.is_number(),
+fn validate_message(
+    desc: &MessageDescriptor,
+    value: &Value,
+    path: &str,
+    depth: usize,
+    errors: &mut Vec<SchemaValidationError>,
+) {
+    if depth > MAX_WIRE_DEPTH {
+        errors.push(SchemaValidationError::new(
+            path,
+            "Protobuf message nesting exceeds depth limit",
+        ));
+        return;
+    }
+    let Some(obj) = value.as_object() else {
+        errors.push(SchemaValidationError::new(
+            path,
+            format!("expected Protobuf object '{}'", desc.full_name()),
+        ));
+        return;
+    };
+    for (name, val) in obj {
+        if let Some(field) = desc
+            .get_field_by_name(name)
+            .or_else(|| desc.get_field_by_json_name(name))
+        {
+            validate_field(&field, val, &child_path(path, name), depth, errors);
+        }
+    }
+}
+
+fn validate_field(
+    field: &FieldDescriptor,
+    value: &Value,
+    path: &str,
+    depth: usize,
+    errors: &mut Vec<SchemaValidationError>,
+) {
+    let kind = field.kind();
+    if field.is_map() {
+        let Some(map) = value.as_object() else {
+            errors.push(SchemaValidationError::new(
+                path,
+                "expected object for Protobuf map",
+            ));
+            return;
+        };
+        let entry = kind
+            .as_message()
+            .expect("map fields have entry descriptors");
+        let key_kind = entry.map_entry_key_field().kind();
+        let value_kind = entry.map_entry_value_field().kind();
+        for (key, val) in map {
+            let item_path = child_path(path, key);
+            if !valid_map_key(&key_kind, key) {
+                errors.push(SchemaValidationError::new(
+                    &item_path,
+                    format!("expected {} Protobuf map key", kind_to_type_name(&key_kind)),
+                ));
+            }
+            validate_kind(&value_kind, val, &item_path, depth, errors);
+        }
+    } else if field.is_list() {
+        let Some(items) = value.as_array() else {
+            errors.push(SchemaValidationError::new(
+                path,
+                "expected array for repeated Protobuf field",
+            ));
+            return;
+        };
+        for (i, item) in items.iter().enumerate() {
+            validate_kind(&kind, item, &format!("{path}/{i}"), depth, errors);
+        }
+    } else {
+        validate_kind(&kind, value, path, depth, errors);
+    }
+}
+
+fn valid_map_key(kind: &Kind, key: &str) -> bool {
+    match kind {
+        Kind::String => true,
+        Kind::Bool => matches!(key, "true" | "false"),
+        Kind::Int32 | Kind::Sint32 | Kind::Sfixed32 => key.parse::<i32>().is_ok(),
+        Kind::Uint32 | Kind::Fixed32 => key.parse::<u32>().is_ok(),
+        Kind::Int64 | Kind::Sint64 | Kind::Sfixed64 => key.parse::<i64>().is_ok(),
+        Kind::Uint64 | Kind::Fixed64 => key.parse::<u64>().is_ok(),
+        _ => false,
+    }
+}
+
+fn validate_kind(
+    kind: &Kind,
+    value: &Value,
+    path: &str,
+    depth: usize,
+    errors: &mut Vec<SchemaValidationError>,
+) {
+    let valid = match kind {
+        Kind::Message(desc) => return validate_message(desc, value, path, depth + 1, errors),
+        Kind::Enum(desc) => match value {
+            Value::String(name) => desc.get_value_by_name(name).is_some(),
+            _ => value
+                .as_i64()
+                .and_then(|n| i32::try_from(n).ok())
+                .and_then(|n| desc.get_value(n))
+                .is_some(),
+        },
+        Kind::Int32 | Kind::Sint32 | Kind::Sfixed32 => {
+            value.as_i64().is_some_and(|n| i32::try_from(n).is_ok())
+        }
+        Kind::Uint32 | Kind::Fixed32 => value.as_u64().is_some_and(|n| u32::try_from(n).is_ok()),
+        Kind::Int64 | Kind::Sint64 | Kind::Sfixed64 => value.is_i64(),
+        Kind::Uint64 | Kind::Fixed64 => value.is_u64(),
+        Kind::Float => value
+            .as_f64()
+            .is_some_and(|n| n.abs() <= f64::from(f32::MAX)),
+        Kind::Double => value.is_number(),
+        Kind::String => value.is_string(),
+        Kind::Bool => value.is_boolean(),
+        Kind::Bytes => valid_bytes(value),
+    };
+    if !valid {
+        errors.push(SchemaValidationError::new(
+            path,
+            format!("expected Protobuf type '{}'", kind_to_type_name(kind)),
+        ));
+    }
+}
+
+fn valid_bytes(value: &Value) -> bool {
+    use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+    match value {
+        Value::String(s) => {
+            // ProtoJSON permits both alphabets with or without padding.
+            const CONFIG: GeneralPurposeConfig = GeneralPurposeConfig::new()
+                .with_decode_padding_mode(DecodePaddingMode::Indifferent);
+            const STANDARD: GeneralPurpose =
+                GeneralPurpose::new(&base64::alphabet::STANDARD, CONFIG);
+            const URL_SAFE: GeneralPurpose =
+                GeneralPurpose::new(&base64::alphabet::URL_SAFE, CONFIG);
+            STANDARD.decode(s).is_ok() || URL_SAFE.decode(s).is_ok()
+        }
+        Value::Array(items) => items
+            .iter()
+            .all(|v| v.as_u64().is_some_and(|n| u8::try_from(n).is_ok())),
+        _ => false,
     }
 }

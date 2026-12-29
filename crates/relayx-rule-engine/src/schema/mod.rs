@@ -27,7 +27,8 @@ pub use validation::{
 };
 
 use crate::sql::{eval_expr, parse_emqx_sql, EvalContext};
-use avro::validate_avro_record;
+use apache_avro::Schema as AvroSchema;
+use avro::{compile_avro_schema, decode_avro_with_schema, validate_avro_json};
 use dashmap::DashMap;
 use protobuf::validate_protobuf_json_object;
 use relayx_proto::topic_matches;
@@ -38,10 +39,32 @@ use std::sync::Arc;
 pub(super) const MAX_WIRE_DEPTH: usize = 32;
 pub(super) const MAX_WIRE_BYTES: usize = 16 * 1024 * 1024;
 
+impl SchemaValidationError {
+    fn new(path: &str, message: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            message: message.into(),
+        }
+    }
+}
+
+fn child_path(path: &str, key: &str) -> String {
+    format!("{path}/{}", key.replace('~', "~0").replace('/', "~1"))
+}
+
 enum CompiledSchema {
-    Json { root: Value, meta: ParsedSchemaMeta },
-    Protobuf { meta: ProtoSchemaMeta },
-    Avro { root: Value, meta: AvroSchemaMeta },
+    Json {
+        root: Value,
+        meta: ParsedSchemaMeta,
+    },
+    Protobuf {
+        meta: ProtoSchemaMeta,
+    },
+    Avro {
+        root: Value,
+        parsed: Box<AvroSchema>,
+        meta: AvroSchemaMeta,
+    },
 }
 
 struct StoredSchemaEntry {
@@ -155,16 +178,16 @@ impl SchemaValidationManager {
                 validate_json_schema(root, &instance)?;
                 Ok(instance)
             }
-            CompiledSchema::Avro { root, meta } => {
+            CompiledSchema::Avro { parsed, .. } => {
                 if payload.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{') {
                     if let Ok(instance @ Value::Object(_)) =
                         serde_json::from_slice::<Value>(payload)
                     {
-                        validate_avro_record(meta, &instance)?;
+                        validate_avro_json(parsed, &instance)?;
                         return Ok(instance);
                     }
                 }
-                decode_avro_to_json(root, payload)
+                decode_avro_with_schema(parsed, payload)
             }
             CompiledSchema::Protobuf { meta } => {
                 if payload.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{') {
@@ -493,10 +516,12 @@ fn compile_schema(def: &SchemaDefinition) -> Result<CompiledSchema, String> {
             Ok(CompiledSchema::Protobuf { meta })
         }
         SchemaType::Avro => {
-            let root: Value = serde_json::from_str(&def.source)
-                .map_err(|e| format!("invalid Avro JSON schema: {}", e))?;
-            let meta = parse_avro_schema(&def.source)?;
-            Ok(CompiledSchema::Avro { root, meta })
+            let (root, parsed, meta) = compile_avro_schema(&def.source)?;
+            Ok(CompiledSchema::Avro {
+                root,
+                parsed: Box::new(parsed),
+                meta,
+            })
         }
     }
 }
@@ -505,7 +530,9 @@ fn schema_to_view(entry: &StoredSchemaEntry) -> SchemaView {
     let metadata = match &entry.compiled {
         CompiledSchema::Json { meta, .. } => meta.clone(),
         CompiledSchema::Protobuf { meta } => ParsedSchemaMeta::Protobuf(meta.clone()),
-        CompiledSchema::Avro { meta, .. } => ParsedSchemaMeta::Avro(meta.clone()),
+        CompiledSchema::Avro {
+            root: _root, meta, ..
+        } => ParsedSchemaMeta::Avro(meta.clone()),
     };
     SchemaView {
         name: entry.def.name.clone(),
