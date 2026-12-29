@@ -1,34 +1,38 @@
 import { useCallback, useEffect, useRef } from 'react';
 
-const TOKEN_KEY = 'relayx_token';
-const BASIC_KEY = 'relayx_basic';
-const USER_KEY = 'relayx_user';
-const ROLE_KEY = 'relayx_role';
 const DEV_GUEST_KEY = 'relayx_dev_guest';
+export const AUTH_SYNC_KEY = 'relayx_auth_sync';
 
-const LEGACY_TOKEN_KEY = 'rust_emqx_token';
-const LEGACY_BASIC_KEY = 'rust_emqx_basic';
-const LEGACY_USER_KEY = 'rust_emqx_user';
-const LEGACY_ROLE_KEY = 'rust_emqx_role';
-const LEGACY_DEV_GUEST_KEY = 'rust_emqx_dev_guest';
-
-const AUTH_KEYS = [
-  TOKEN_KEY, BASIC_KEY, USER_KEY, ROLE_KEY,
-  LEGACY_TOKEN_KEY, LEGACY_BASIC_KEY, LEGACY_USER_KEY, LEGACY_ROLE_KEY,
-];
-
-function readLocal(key: string, legacy: string): string {
-  return localStorage.getItem(key) || localStorage.getItem(legacy) || '';
+function purgeLegacyCredentials(): void {
+  for (const key of ['relayx_token', 'relayx_basic', 'relayx_user', 'relayx_role']) {
+    localStorage.removeItem(key);
+  }
+  for (const key of Object.keys(localStorage)) {
+    if (key.startsWith('rust_emqx_')) localStorage.removeItem(key);
+  }
 }
 
+purgeLegacyCredentials();
+
+interface SessionUser {
+  username: string;
+  role: string;
+}
+
+type SessionInfo = { auth_enforced: boolean } & (
+  | { authenticated: false }
+  | ({ authenticated: true; mode: 'jwt' | 'api_key' } & SessionUser)
+);
+
 export interface AuthState {
-  mode: 'none' | 'jwt' | 'basic';
+  mode: 'none' | 'jwt' | 'api_key';
   label: string;
   role?: string;
 }
 
+const signedOut: AuthState = { mode: 'none', label: 'Sign in' };
+let authState = signedOut;
 const authListeners = new Set<() => void>();
-let authPrompted = false;
 let session = new AbortController();
 
 // Old Safari and Firefox need explicit cleanup when a poll finishes before either signal aborts.
@@ -63,11 +67,6 @@ function checkAborted(signal?: AbortSignal | null): void {
 export function resetSessionRequests(): void {
   session.abort();
   session = new AbortController();
-  authPrompted = false;
-}
-
-export function isAuthStorageKey(key: string | null): boolean {
-  return key === null || AUTH_KEYS.includes(key);
 }
 
 export function onAuthRequired(fn: () => void): () => void {
@@ -78,89 +77,72 @@ export function onAuthRequired(fn: () => void): () => void {
 }
 
 export function isDevGuest(): boolean {
-  try {
-    return (
-      sessionStorage.getItem(DEV_GUEST_KEY) === '1' ||
-      sessionStorage.getItem(LEGACY_DEV_GUEST_KEY) === '1'
-    );
-  } catch {
-    return false;
-  }
+  return sessionStorage.getItem(DEV_GUEST_KEY) === '1';
 }
 
 export function setDevGuest(enabled: boolean): void {
-  try {
-    if (enabled) {
-      sessionStorage.setItem(DEV_GUEST_KEY, '1');
-      authPrompted = false;
-    } else {
-      sessionStorage.removeItem(DEV_GUEST_KEY);
-      sessionStorage.removeItem(LEGACY_DEV_GUEST_KEY);
-    }
-  } catch {
-    // Ignore storage restriction errors
-  }
+  if (enabled) sessionStorage.setItem(DEV_GUEST_KEY, '1');
+  else sessionStorage.removeItem(DEV_GUEST_KEY);
 }
 
 export function getAuthState(): AuthState {
-  const token = readLocal(TOKEN_KEY, LEGACY_TOKEN_KEY);
-  const basic = readLocal(BASIC_KEY, LEGACY_BASIC_KEY);
-  const user = readLocal(USER_KEY, LEGACY_USER_KEY);
-  const role = readLocal(ROLE_KEY, LEGACY_ROLE_KEY) || undefined;
-  if (token) return { mode: 'jwt', label: user || 'admin', role };
-  if (basic) return { mode: 'basic', label: user || 'API key', role };
-  return { mode: 'none', label: 'Sign in' };
+  return authState;
 }
 
-export function getAuthFingerprint(): string {
-  const { mode, label, role } = getAuthState();
-  const credential = readLocal(TOKEN_KEY, LEGACY_TOKEN_KEY) || readLocal(BASIC_KEY, LEGACY_BASIC_KEY);
-  return JSON.stringify([mode, credential, label, role]);
-}
-
-export function setJwtAuth(token: string, username: string, role?: string): void {
-  resetSessionRequests();
-  localStorage.setItem(TOKEN_KEY, token);
-  localStorage.setItem(USER_KEY, username);
-  if (role) localStorage.setItem(ROLE_KEY, role);
-  else localStorage.removeItem(ROLE_KEY);
-  localStorage.removeItem(BASIC_KEY);
-  localStorage.removeItem(LEGACY_BASIC_KEY);
-  localStorage.removeItem(LEGACY_ROLE_KEY);
+function displaySession({ username, role }: SessionUser, mode: 'jwt' | 'api_key'): void {
+  if (!username || !role || (mode !== 'jwt' && mode !== 'api_key')) throw new Error('Invalid session response.');
   setDevGuest(false);
-  authPrompted = false;
+  authState = { mode, label: username, role };
+}
+
+export async function hydrateAuthSession(signal?: AbortSignal): Promise<void> {
+  const info = await api<SessionInfo>('/api/v5/session', { cache: 'no-store', signal, silentAuth: true });
+  if (typeof info.authenticated !== 'boolean' || typeof info.auth_enforced !== 'boolean') {
+    throw new Error('Invalid session response.');
+  }
+  if (info.authenticated) {
+    displaySession(info, info.mode);
+  } else {
+    authState = signedOut;
+    if (info.auth_enforced) setDevGuest(false);
+  }
+}
+
+async function signIn(path: string, options: RequestInit, mode: 'jwt' | 'api_key'): Promise<void> {
+  const user = await api<SessionUser>(path, { ...options, method: 'POST', cache: 'no-store', silentAuth: true });
+  displaySession(user, mode);
+  resetSessionRequests();
+  localStorage.setItem(AUTH_SYNC_KEY, String(Date.now()));
+}
+
+export function login(username: string, password: string, ldap = false, signal?: AbortSignal): Promise<void> {
+  return signIn(ldap ? '/api/v5/sso/ldap/login' : '/api/v5/login', {
+    body: JSON.stringify({ username, password }), signal,
+  }, 'jwt');
+}
+
+export function exchangeSsoCode(code: string, signal: AbortSignal): Promise<void> {
+  return signIn('/api/v5/sso/exchange', { body: JSON.stringify({ code }), signal }, 'jwt');
 }
 
 export async function signInWithApiKey(appId: string, secretKey: string, signal?: AbortSignal): Promise<void> {
   if (!appId || appId.includes(':') || !secretKey.trim()) throw new Error('Enter a valid App ID and secret key.');
   const bytes = new TextEncoder().encode(`${appId}:${secretKey}`);
   const basic = btoa(Array.from(bytes, (byte) => String.fromCharCode(byte)).join(''));
-  const response = await fetch('/api/v5/login/api_key', {
-    method: 'POST',
-    headers: { authorization: `Basic ${basic}` },
-    signal,
-    cache: 'no-store',
-  });
-  checkAborted(signal);
-  if (response.status === 401) throw new Error('Invalid App ID or secret key.');
-  if (response.status !== 204) throw new Error(`API key check failed (HTTP ${response.status}).`);
-  resetSessionRequests();
-  localStorage.setItem(BASIC_KEY, basic);
-  localStorage.setItem(USER_KEY, appId);
-  localStorage.removeItem(ROLE_KEY);
-  localStorage.removeItem(TOKEN_KEY);
-  localStorage.removeItem(LEGACY_TOKEN_KEY);
-  localStorage.removeItem(LEGACY_ROLE_KEY);
-  setDevGuest(false);
-  authPrompted = false;
+  return signIn('/api/v5/login/api_key', { headers: { authorization: `Basic ${basic}` }, signal }, 'api_key');
 }
 
 export function clearAuth(): void {
   resetSessionRequests();
-  for (const k of AUTH_KEYS) {
-    localStorage.removeItem(k);
-  }
+  authState = signedOut;
+  purgeLegacyCredentials();
   setDevGuest(false);
+}
+
+export async function logout(): Promise<void> {
+  await api('/api/v5/logout', { method: 'POST' });
+  clearAuth();
+  localStorage.setItem(AUTH_SYNC_KEY, String(Date.now()));
 }
 
 export interface ApiOptions extends RequestInit {
@@ -173,23 +155,14 @@ export async function api<T = unknown>(path: string, opts: ApiOptions = {}): Pro
   if (!headers.has('content-type') && rest.body !== undefined) {
     headers.set('content-type', 'application/json');
   }
-  const token = readLocal(TOKEN_KEY, LEGACY_TOKEN_KEY);
-  const basic = readLocal(BASIC_KEY, LEGACY_BASIC_KEY);
-  if (token) headers.set('authorization', `Bearer ${token}`);
-  else if (basic) headers.set('authorization', `Basic ${basic}`);
-
   const signal = silentAuth ? rest.signal : combineSignals(rest.signal ?? undefined, session.signal);
   try {
-    const resp = await fetch(path, { ...rest, headers, signal });
+    const resp = await fetch(path, { ...rest, headers, signal, credentials: 'same-origin' });
     checkAborted(signal);
-    if (resp.status === 401) {
-      if (!silentAuth) {
-        clearAuth();
-        if (!authPrompted) {
-          authPrompted = true;
-          for (const fn of authListeners) fn();
-        }
-      }
+    if (resp.status === 401 && !silentAuth) {
+      // Aborting the session prevents other in-flight requests from prompting again.
+      clearAuth();
+      for (const fn of authListeners) fn();
       throw new Error('Authentication required. Please sign in.');
     }
     if (resp.status === 204) return {} as T;
@@ -217,7 +190,7 @@ export async function apiProbe<T = unknown>(
   signal?: AbortSignal,
 ): Promise<{ ok: boolean; status: number; data: T | null }> {
   try {
-    const resp = await fetch(path, { signal });
+    const resp = await fetch(path, { signal, credentials: 'same-origin' });
     const data = (await resp.json().catch(() => null)) as T | null;
     return { ok: resp.ok, status: resp.status, data };
   } catch {

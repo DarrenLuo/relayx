@@ -43,7 +43,8 @@ fn ui_and_probe_routes() -> Router<Arc<MgmtState>> {
 fn auth_routes() -> Router<Arc<MgmtState>> {
     Router::new()
         .route("/api/v5/login", post(api::security::login))
-        .route("/api/v5/login/api_key", post(api::check_api_key))
+        .route("/api/v5/login/api_key", post(api::login_api_key))
+        .route("/api/v5/session", get(api::session))
         .route("/api/v5/logout", post(api::security::logout))
         .route("/api/v5/users", get(api::security::list_dashboard_users))
         .route(

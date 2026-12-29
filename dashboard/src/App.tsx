@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  api, apiProbe, clearAuth, getAuthFingerprint, getAuthState, isAuthStorageKey, isDevGuest, onAuthRequired,
-  resetSessionRequests, setJwtAuth, usePoll,
+  api, apiProbe, AUTH_SYNC_KEY, clearAuth, exchangeSsoCode, getAuthState, hydrateAuthSession, isDevGuest,
+  logout, onAuthRequired, resetSessionRequests, usePoll,
 } from './lib/api';
 import { I18nProvider, useI18n } from './lib/i18n';
 import type {
@@ -18,7 +18,6 @@ import { LoginView } from './views/LoginView';
 import type { TelemetryHistory } from './views/OverviewView';
 
 const THEME_KEY = 'relayx_theme';
-const LEGACY_THEME_KEY = 'rust_emqx_theme';
 const HISTORY_LEN = 40;
 const VALID_TABS = new Set<TabId>(NAV_ITEMS.map((i) => i.id));
 
@@ -41,7 +40,7 @@ function ConsoleApp({ syncAuth }: { syncAuth: () => void }) {
   const [activeTab, setActiveTab] = useState<TabId>(() => readHashTab());
   const [loginHash, setLoginHash] = useState<boolean>(() => isLoginRoute());
   const [theme, setTheme] = useState<'light' | 'dark'>(() =>
-    (localStorage.getItem(THEME_KEY) || localStorage.getItem(LEGACY_THEME_KEY)) === 'dark' ? 'dark' : 'light',
+    localStorage.getItem(THEME_KEY) === 'dark' ? 'dark' : 'light',
   );
   const [pollMs, setPollMs] = useState<number>(2000);
   const [refreshSeq, setRefreshSeq] = useState(0);
@@ -122,16 +121,13 @@ function ConsoleApp({ syncAuth }: { syncAuth: () => void }) {
   }, []);
 
   const handleSignOut = useCallback(async () => {
-    if (getAuthState().mode === 'jwt') {
-      const signingOut = getAuthFingerprint();
-      try {
-        await api('/api/v5/logout', { method: 'POST', silentAuth: true });
-      } catch (err) {
-        if (err instanceof DOMException && err.name === 'AbortError') return;
-      }
-      if (getAuthFingerprint() !== signingOut) return;
+    try {
+      await logout();
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      notify(err instanceof Error ? err.message : 'Sign-out failed.', 'error');
+      return;
     }
-    clearAuth();
     syncAuth();
     setAuthOpen(false);
     setLoginHash(true);
@@ -285,7 +281,7 @@ function ConsoleApp({ syncAuth }: { syncAuth: () => void }) {
   );
 }
 
-function SsoHandoffScreen() {
+function SessionScreen() {
   const { t } = useI18n();
   return (
     <main role="status" className="min-h-screen flex items-center justify-center bg-canvas text-ink-1 p-6">
@@ -295,7 +291,7 @@ function SsoHandoffScreen() {
         </div>
         <div className="min-w-0">
           <div className="t-heading font-semibold text-ink-1">RelayX</div>
-          <p className="t-sm text-ink-2 mt-0.5">{t.login.signingIn}</p>
+          <p className="t-sm text-ink-2 mt-0.5">{t.login.connecting}</p>
         </div>
       </div>
     </main>
@@ -305,67 +301,64 @@ function SsoHandoffScreen() {
 export default function App() {
   // A generation also covers rotating credentials under the same username.
   const [authSessionKey, setAuthSessionKey] = useState(0);
-  const authFingerprint = useRef(getAuthFingerprint());
-  const syncAuth = useCallback(() => {
-    authFingerprint.current = getAuthFingerprint();
-    setAuthSessionKey((key) => key + 1);
-  }, []);
-  const [exchanging, setExchanging] = useState(isSsoCallback);
+  const syncAuth = useCallback(() => setAuthSessionKey((key) => key + 1), []);
+  const [loadingSession, setLoadingSession] = useState(true);
 
   useEffect(() => {
-    const saved = localStorage.getItem(THEME_KEY) || localStorage.getItem(LEGACY_THEME_KEY);
+    const saved = localStorage.getItem(THEME_KEY);
     document.documentElement.setAttribute('data-theme', saved === 'dark' ? 'dark' : 'light');
   }, []);
 
   useEffect(() => {
     let active = true;
-    let exchange: AbortController | undefined;
-    const onRoute = async () => {
+    let pending: AbortController | undefined;
+    const refreshSession = async () => {
       if (!active) return;
-      exchange?.abort();
-      if (!isSsoCallback()) {
-        setExchanging(false);
-        return;
-      }
-      const url = new URL(window.location.href);
-      const code = new URLSearchParams(url.hash.split('?')[1]).get('code') || url.searchParams.get('code');
-      url.searchParams.delete('code');
-      url.hash = 'overview';
-      window.history.replaceState(null, '', url);
-      setExchanging(true);
-      resetSessionRequests();
+      pending?.abort();
       const ctrl = new AbortController();
-      exchange = ctrl;
+      pending = ctrl;
+      setLoadingSession(true);
+      resetSessionRequests();
+      const exchanging = isSsoCallback();
       try {
-        if (!code) throw new Error('Missing sign-in code');
-        const session = await api<{ token: string; username: string; role: string }>('/api/v5/sso/exchange', {
-          method: 'POST', body: JSON.stringify({ code }), signal: ctrl.signal, silentAuth: true,
-        });
+        if (exchanging) {
+          const url = new URL(window.location.href);
+          const code = new URLSearchParams(url.hash.split('?')[1]).get('code') || url.searchParams.get('code');
+          url.searchParams.delete('code');
+          url.hash = 'overview';
+          window.history.replaceState(null, '', url);
+          if (!code) throw new Error('Missing sign-in code');
+          await exchangeSsoCode(code, ctrl.signal);
+        } else {
+          await hydrateAuthSession(ctrl.signal);
+          if (getAuthState().mode !== 'none' && window.location.hash === '#login') {
+            window.history.replaceState(null, '', '#overview');
+          }
+        }
+      } catch (err) {
         if (ctrl.signal.aborted) return;
-        if (!session.token || !session.username || !session.role) throw new Error('Invalid sign-in response');
-        setJwtAuth(session.token, session.username, session.role);
-      } catch {
-        if (ctrl.signal.aborted) return;
-        const message = 'Single sign-on failed or expired. Please sign in again.';
+        clearAuth();
+        const message = exchanging ? 'Single sign-on failed or expired. Please sign in again.'
+          : err instanceof Error ? err.message : 'Unable to check the session.';
         window.history.replaceState(null, '', `#login?sso_error=${encodeURIComponent(message)}`);
       }
+      if (ctrl.signal.aborted) return;
       syncAuth();
-      setExchanging(false);
+      setLoadingSession(false);
+    };
+    const onRoute = () => {
+      if (isSsoCallback()) void refreshSession();
     };
     const onStorage = (event: StorageEvent) => {
-      if (!isAuthStorageKey(event.key) || authFingerprint.current === getAuthFingerprint()) return;
-      exchange?.abort();
-      resetSessionRequests();
-      setExchanging(false);
-      syncAuth();
+      if (event.key === AUTH_SYNC_KEY) void refreshSession();
     };
     // Only the currently mounted effect may consume a one-use code in Strict Mode.
-    queueMicrotask(onRoute);
+    queueMicrotask(refreshSession);
     window.addEventListener('hashchange', onRoute);
     window.addEventListener('storage', onStorage);
     return () => {
       active = false;
-      exchange?.abort();
+      pending?.abort();
       window.removeEventListener('hashchange', onRoute);
       window.removeEventListener('storage', onStorage);
     };
@@ -374,7 +367,7 @@ export default function App() {
   return (
     <I18nProvider>
       <ToastProvider>
-        {exchanging ? <SsoHandoffScreen /> : (
+        {loadingSession ? <SessionScreen /> : (
           <ConfirmProvider key={authSessionKey}>
             <ConsoleApp syncAuth={syncAuth} />
           </ConfirmProvider>

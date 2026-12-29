@@ -1,6 +1,8 @@
 //! Integration tests for EMQX v5 compatible REST API (`/api/v5/*`), Embedded Web Dashboard (`GET /` + `/assets/*`),
 //! JWT & API Key auth middleware, Prometheus `/metrics`, and `relayx-ctl` CLI against a live Broker.
 
+mod common;
+
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use bytes::BytesMut;
@@ -411,16 +413,7 @@ async fn verify_alarms_routing_and_trace(http: &Client, base: &str) {
         201
     );
 
-    assert_eq!(
-        http.post(format!("{}/api/v5/trace", base))
-            .json(&json!({ "name": "tr-sensors", "type": "topic", "topic": "sensors/#" }))
-            .send()
-            .await
-            .unwrap()
-            .status()
-            .as_u16(),
-        201
-    );
+    verify_trace_duration(http, base).await;
     http.post(format!("{}/api/v5/publish", base))
         .json(&json!({ "topic": "sensors/room9", "payload": "21.5", "qos": 0 }))
         .send()
@@ -433,6 +426,30 @@ async fn verify_alarms_routing_and_trace(http: &Client, base: &str) {
         .send()
         .await
         .unwrap();
+}
+
+async fn verify_trace_duration(http: &Client, base: &str) {
+    let url = format!("{base}/api/v5/trace");
+    let create = |secs| {
+        http.post(&url).json(&json!({
+            "name": "tr-sensors", "type": "topic", "topic": "sensors/#", "duration_secs": secs
+        }))
+    };
+    let invalid = create(0).send().await.unwrap();
+    assert_eq!(invalid.status(), 400);
+    assert_eq!(
+        invalid.json::<Value>().await.unwrap()["message"],
+        "duration_secs must be >= 1"
+    );
+    let response = create(300).send().await.unwrap();
+    assert_eq!(response.status(), 201);
+    let info: Value = response.json().await.unwrap();
+    let deadline = info["created_at_ms"].as_u64().unwrap() + 300_000;
+    assert_eq!(info["expires_at_ms"], deadline);
+    assert_eq!(
+        get_json(http, &url).await["data"][0]["expires_at_ms"],
+        deadline
+    );
 }
 
 async fn verify_extensions_and_hot_configs(http: &Client, broker: &Broker, base: &str) {
@@ -549,6 +566,180 @@ async fn req_status(
         builder = builder.json(&b);
     }
     builder.send().await.unwrap().status().as_u16()
+}
+
+#[tokio::test]
+async fn browser_sessions_preserve_rbac_and_revoke_both_tokens() {
+    let broker = Broker::new(test_broker_config());
+    let config = MgmtAuthConfig {
+        enforce_auth: true,
+        admin_username: "admin".into(),
+        admin_password: "test-password".into(),
+        ..MgmtAuthConfig::default()
+    };
+    let (shutdown, rx) = watch::channel(false);
+    let addr = serve_mgmt_with_config(broker, config, "127.0.0.1:0", rx)
+        .await
+        .unwrap();
+    let base = format!("http://{addr}");
+    let http = Client::new();
+    let session = || http.get(format!("{base}/api/v5/session"));
+    let anonymous = json!({"authenticated":false,"auth_enforced":true});
+    assert_eq!(session_json(session()).await, anonymous);
+    let login = http
+        .post(format!("{base}/api/v5/login"))
+        .header("x-forwarded-proto", "https")
+        .json(&json!({"username":"admin","password":"test-password"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login.status(), 200);
+    let cookie = common::session_cookie(&login, true);
+    let login: Value = login.json().await.unwrap();
+    let jwt = login["token"].as_str().unwrap();
+    assert_eq!(cookie, format!("relayx_session={jwt}"));
+    let expected = json!({
+        "authenticated":true, "username":"admin", "role":"administrator",
+        "mode":"jwt", "auth_enforced":true
+    });
+    assert_eq!(session_json(session().bearer_auth(jwt)).await, expected);
+    assert_eq!(
+        session_json(session().header("cookie", &cookie)).await,
+        expected
+    );
+    assert_eq!(
+        session_json(session().header("cookie", &cookie).bearer_auth("invalid")).await,
+        anonymous
+    );
+    let clients = || {
+        http.get(format!("{base}/api/v5/clients"))
+            .header("cookie", &cookie)
+    };
+    assert_eq!(clients().send().await.unwrap().status(), 200);
+    assert_eq!(
+        clients()
+            .bearer_auth("invalid")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    verify_cookie_origin(&http, &base, &cookie).await;
+    let scoped = verify_api_key_cookie(&http, &base, jwt).await;
+
+    let logout = http
+        .post(format!("{base}/api/v5/logout"))
+        .header("cookie", &scoped)
+        .header("forwarded", "for=127.0.0.1;proto=https")
+        .bearer_auth(jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logout.status(), 204);
+    assert_eq!(
+        logout.headers()["set-cookie"],
+        "relayx_session=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/api/v5; Secure"
+    );
+    for revoked in [&cookie, &scoped] {
+        assert_eq!(
+            session_json(session().header("cookie", revoked)).await,
+            anonymous
+        );
+    }
+    assert_eq!(clients().send().await.unwrap().status(), 401);
+    shutdown.send(true).unwrap();
+}
+
+async fn session_json(request: reqwest::RequestBuilder) -> Value {
+    let response = request.send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    response.json().await.unwrap()
+}
+
+async fn verify_cookie_origin(http: &Client, base: &str, cookie: &str) {
+    let publish = || {
+        http.post(format!("{base}/api/v5/publish"))
+            .header("cookie", format!("theme=light; {cookie}; other=1"))
+            .json(&json!({"topic":"browser/test","payload":"test"}))
+    };
+    for (request, status) in [
+        (publish().header("origin", base), 200),
+        (
+            publish().header("referer", format!("{base}/dashboard")),
+            200,
+        ),
+        (
+            publish()
+                .header("origin", "https://console.test:8443")
+                .header("x-forwarded-host", "console.test:8443"),
+            200,
+        ),
+        (
+            publish()
+                .header("origin", "https://other.test")
+                .header("referer", base),
+            403,
+        ),
+        (publish().header("origin", "null"), 403),
+        (publish().header("referer", "http://127.0.0.1:1/"), 403),
+        (
+            http.post(format!("{base}/api/v5/logout"))
+                .header("cookie", cookie)
+                .header("origin", "https://other.test"),
+            403,
+        ),
+    ] {
+        assert_eq!(request.send().await.unwrap().status(), status);
+    }
+}
+
+async fn verify_api_key_cookie(http: &Client, base: &str, jwt: &str) -> String {
+    let basic = create_basic_key(
+        http,
+        base,
+        jwt,
+        json!({
+            "name":"client-reader", "role":"custom:scoped",
+            "permissions":[{"domain":"clients","level":"read"}]
+        }),
+    )
+    .await;
+    let login = http
+        .post(format!("{base}/api/v5/login/api_key"))
+        .header("authorization", format!("Basic {basic}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login.status(), 200);
+    let cookie = common::session_cookie(&login, false);
+    assert_eq!(
+        login.json::<Value>().await.unwrap(),
+        json!({
+            "username":"apikey:client-reader", "role":"custom:scoped", "mode":"api_key"
+        })
+    );
+    let session = http
+        .get(format!("{base}/api/v5/session"))
+        .header("cookie", &cookie);
+    assert_eq!(
+        session_json(session).await,
+        json!({
+            "authenticated":true, "auth_enforced":true, "username":"apikey:client-reader",
+            "role":"custom:scoped", "mode":"api_key"
+        })
+    );
+    for (path, expected) in [("clients", 200), ("rules", 403), ("users", 403)] {
+        let response = http
+            .get(format!("{base}/api/v5/{path}"))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+    }
+    cookie
 }
 
 #[tokio::test]
@@ -1078,8 +1269,8 @@ async fn verify_scoped_api_keys(http: &Client, base: &str, jwt: &str) {
     ));
     let check = format!("{base}/api/v5/login/api_key");
     for (header, expected) in [
-        (format!("Basic {ro_basic}"), 204),
-        (format!("  bAsIc {ro_basic}"), 204),
+        (format!("Basic {ro_basic}"), 200),
+        (format!("  bAsIc {ro_basic}"), 200),
         (format!("Bearer {jwt}"), 401),
         (format!("Basic {}", STANDARD.encode("未知:密钥")), 401),
     ] {

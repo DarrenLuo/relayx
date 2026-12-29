@@ -1,10 +1,12 @@
-import { useCallback, useState } from 'react';
-import { api, usePoll } from '../lib/api';
+import { useEffect, useState } from 'react';
+import { api } from '../lib/api';
+import { usePagedList } from '../lib/usePagedList';
 import { encPath, fmtJson, fmtNum } from '../lib/format';
 import { useI18n } from '../lib/i18n';
-import type { Paginated, RuleInfo, RuleTestResult } from '../types/api';
+import type { RuleInfo, RuleTestResult } from '../types/api';
 import { useConfirm } from '../components/ConfirmDialog';
 import { EmptyState } from '../components/EmptyState';
+import { PaginationBar } from '../components/PaginationBar';
 import { SegmentedControl } from '../components/SegmentedControl';
 import { useToast } from '../components/Toast';
 import { Field, Panel, SectionHead, StatusTag } from '../components/UiPrimitives';
@@ -24,7 +26,7 @@ interface RulesViewProps {
 
 export function RulesView({ pollMs, refreshSeq, onCountChange }: RulesViewProps) {
   const { t } = useI18n();
-  const [rules, setRules] = useState<RuleInfo[]>([]);
+  const { data: rules, meta, setPage, reload } = usePagedList<RuleInfo>('/api/v5/rules', pollMs, refreshSeq);
   const [preset, setPreset] = useState<RulePresetKey>('temp');
   const [drySql, setDrySql] = useState(RULE_PRESETS.temp.sql);
   const [dryCtx, setDryCtx] = useState(DEFAULT_CTX);
@@ -38,17 +40,8 @@ export function RulesView({ pollMs, refreshSeq, onCountChange }: RulesViewProps)
   const confirm = useConfirm();
   const notify = useToast();
 
-  const load = useCallback(
-    async (signal?: AbortSignal) => {
-      const res = await api<Paginated<RuleInfo>>('/api/v5/rules', { signal });
-      const list = res.data || [];
-      setRules(list);
-      onCountChange(list.length);
-    },
-    [onCountChange],
-  );
-
-  const reload = usePoll(load, pollMs, true, refreshSeq);
+  const count = meta?.count ?? rules.length;
+  useEffect(() => onCountChange(count), [count, onCountChange]);
 
   const runDryTest = async () => {
     try {
@@ -221,6 +214,7 @@ export function RulesView({ pollMs, refreshSeq, onCountChange }: RulesViewProps)
         ) : (
           <EmptyState title={t.rules.emptyTitle} description={t.rules.emptyDesc} />
         )}
+        {meta && <PaginationBar {...meta} label={t.rules.deployedTitle} onPageChange={setPage} />}
       </Panel>
 
       <RuleDrawer

@@ -7,6 +7,8 @@
 //!    against a real async TCP mock LDAP v3 server using `ldap3 0.12` (service bind -> subtree
 //!    search -> user simple bind -> group-to-RBAC role mapping -> HS256 Dashboard JWT minting).
 
+mod common;
+
 use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use bytes::BytesMut;
@@ -345,12 +347,23 @@ async fn verify_browser_exchange(
     };
     let result = exchange().send().await.unwrap();
     assert_eq!(result.status(), 200);
+    let cookie = common::session_cookie(&result, false);
     let session: Value = result.json().await.unwrap();
     assert_eq!(session["provider"], provider);
     assert_eq!(session["subject"], subject);
     assert_eq!(session["role"], "operator");
     assert!(session["version"].is_string());
     let jwt = session["token"].as_str().unwrap();
+    assert_eq!(cookie, format!("relayx_session={jwt}"));
+    assert_eq!(
+        http.get(format!("{base}/api/v5/clients"))
+            .header("cookie", cookie)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
     assert!(!location.contains(jwt));
     assert_eq!(
         http.get(format!("{base}/api/v5/clients"))
@@ -1021,12 +1034,14 @@ async fn test_phase7b_direct_ldap_sso_login_and_rbac() {
         .await
         .unwrap();
     assert_eq!(login_ok.status().as_u16(), 200);
+    let cookie = common::session_cookie(&login_ok, false);
     let ok_json: Value = login_ok.json().await.unwrap();
     assert_eq!(ok_json["provider"], "ldap");
     assert_eq!(ok_json["username"], "alice");
     assert_eq!(ok_json["role"], "administrator");
     assert_eq!(ok_json["dn"], "uid=alice,ou=users,dc=corp,dc=io");
     let ldap_jwt = ok_json["token"].as_str().unwrap();
+    assert_eq!(cookie, format!("relayx_session={ldap_jwt}"));
 
     // Minted Administrator JWT can read protected configs
     assert_eq!(

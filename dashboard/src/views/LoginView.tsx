@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { AlertTriangle, Building2, Eye, EyeOff, KeyRound, Lock, ShieldCheck } from 'lucide-react';
-import { api, clearAuth, signInWithApiKey, setDevGuest, setJwtAuth } from '../lib/api';
+import { api, getAuthState, login, logout, signInWithApiKey, setDevGuest } from '../lib/api';
 import { useI18n } from '../lib/i18n';
 import type { NodeStatus } from '../types/api';
 import { SegmentedControl, type SegmentOption } from '../components/SegmentedControl';
@@ -66,14 +66,8 @@ export function LoginView({ status, theme, onChangeTheme, onAuthenticated }: Log
     }
     setBusy(true);
     try {
-      const endpoint = isLdap ? '/api/v5/sso/ldap/login' : '/api/v5/login';
-      const res = await api<{ token: string; username?: string; role?: string }>(endpoint, {
-        method: 'POST',
-        silentAuth: true,
-        body: JSON.stringify({ username: userVal, password: pwdVal }),
-      });
-      setJwtAuth(res.token, res.username || userVal, res.role);
-      notify(`Signed in as ${res.username || userVal}`);
+      await login(userVal, pwdVal, isLdap);
+      notify(`Signed in as ${getAuthState().label}`);
       onAuthenticated();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Invalid username or password.');
@@ -91,8 +85,9 @@ export function LoginView({ status, theme, onChangeTheme, onAuthenticated }: Log
     }
     setBusy(true);
     try {
+      setSecretKey('');
       await signInWithApiKey(appId.trim(), secretKey.trim());
-      notify(`Using API key ${appId.trim()}`);
+      notify(`Signed in as ${getAuthState().label}`);
       onAuthenticated();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'API key sign-in failed.');
@@ -135,8 +130,15 @@ export function LoginView({ status, theme, onChangeTheme, onAuthenticated }: Log
     }
   };
 
-  const enterDevMode = () => {
-    clearAuth();
+  const enterDevMode = async () => {
+    if (getAuthState().mode !== 'none') {
+      try {
+        await logout();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Sign-out failed.');
+        return;
+      }
+    }
     setDevGuest(true);
     notify('Continuing in unauthenticated dev mode');
     onAuthenticated();

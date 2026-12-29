@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { Eye, EyeOff, X } from 'lucide-react';
-import { api, getAuthState, signInWithApiKey, setJwtAuth } from '../lib/api';
+import { getAuthState, login, signInWithApiKey } from '../lib/api';
 import { useI18n } from '../lib/i18n';
 import { SegmentedControl } from './SegmentedControl';
 import { Field } from './UiPrimitives';
@@ -31,7 +31,7 @@ export function AuthDialog({ open, onClose, onAuthChanged, onSignOut }: AuthDial
     const dlg = ref.current;
     if (!dlg) return;
     if (open) {
-      setMode(getAuthState().mode === 'basic' ? 'basic' : 'jwt');
+      setMode(getAuthState().mode === 'api_key' ? 'basic' : 'jwt');
       if (!dlg.open) dlg.showModal();
     } else {
       setPassword('');
@@ -52,20 +52,13 @@ export function AuthDialog({ open, onClose, onAuthChanged, onSignOut }: AuthDial
     request.current = ctrl;
     try {
       if (mode === 'jwt') {
-        const res = await api<{ token: string; username?: string; role?: string }>('/api/v5/login', {
-          method: 'POST',
-          signal: ctrl.signal,
-          silentAuth: true,
-          body: JSON.stringify({ username: username.trim(), password }),
-        });
-        setJwtAuth(res.token, res.username || username.trim(), res.role);
-        notify(`Authenticated as ${res.username || username.trim()}`);
+        await login(username.trim(), password, false, ctrl.signal);
       } else {
+        setSecretKey('');
         await signInWithApiKey(appId.trim(), secretKey.trim(), ctrl.signal);
-        notify(`Using API key ${appId.trim()}`);
       }
+      notify(`Authenticated as ${getAuthState().label}`);
       setPassword('');
-      setSecretKey('');
       onAuthChanged();
       onClose();
     } catch (err) {

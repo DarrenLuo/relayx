@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { api, usePoll } from '../lib/api';
+import { useEffect, useRef, useState } from 'react';
+import { api } from '../lib/api';
+import { usePagedList } from '../lib/usePagedList';
 import { encPath } from '../lib/format';
 import { useI18n } from '../lib/i18n';
 import type { ClientInfo, Paginated, SubscriptionInfo } from '../types/api';
@@ -7,6 +8,7 @@ import { useConfirm } from '../components/ConfirmDialog';
 import { CopyButton } from '../components/CopyButton';
 import { Drawer } from '../components/Drawer';
 import { EmptyState } from '../components/EmptyState';
+import { PaginationBar } from '../components/PaginationBar';
 import { useToast } from '../components/Toast';
 import { KvGrid, Panel, SectionHead } from '../components/UiPrimitives';
 
@@ -19,7 +21,10 @@ export function ClientsView({ pollMs, refreshSeq }: ClientsViewProps) {
   const { t } = useI18n();
   const [search, setSearch] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
-  const [clients, setClients] = useState<ClientInfo[]>([]);
+  const { data: clients, meta, setPage, reload: triggerReload } = usePagedList<ClientInfo>(
+    '/api/v5/clients', pollMs, refreshSeq,
+    debouncedSearch ? `&like_clientid=${encodeURIComponent(debouncedSearch)}` : '',
+  );
   const [inspected, setInspected] = useState<ClientInfo | null>(null);
   const [inspectedSubs, setInspectedSubs] = useState<SubscriptionInfo[]>([]);
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -34,23 +39,13 @@ export function ClientsView({ pollMs, refreshSeq }: ClientsViewProps) {
   }, []);
 
   useEffect(() => {
-    const id = window.setTimeout(() => setDebouncedSearch(search), 180);
+    if (debouncedSearch === search.trim()) return;
+    const id = window.setTimeout(() => {
+      setDebouncedSearch(search.trim());
+      setPage(1);
+    }, 180);
     return () => window.clearTimeout(id);
-  }, [search]);
-
-  const load = useCallback(
-    async (signal?: AbortSignal) => {
-      const q = debouncedSearch.trim();
-      const res = await api<Paginated<ClientInfo>>(
-        `/api/v5/clients${q ? `?like_clientid=${encodeURIComponent(q)}` : ''}`,
-        { signal },
-      );
-      setClients(res.data || []);
-    },
-    [debouncedSearch],
-  );
-
-  const triggerReload = usePoll(load, pollMs, true, `${refreshSeq}:${debouncedSearch}`);
+  }, [search, debouncedSearch, setPage]);
 
   const openInspector = async (client: ClientInfo) => {
     inspector.current?.abort();
@@ -173,6 +168,7 @@ export function ClientsView({ pollMs, refreshSeq }: ClientsViewProps) {
             description={search ? t.clients.emptyFiltered : t.clients.emptyDesc}
           />
         )}
+        {meta && <PaginationBar {...meta} label={t.clients.title} onPageChange={setPage} />}
       </Panel>
 
       <Drawer

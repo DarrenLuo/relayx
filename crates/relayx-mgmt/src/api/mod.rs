@@ -16,28 +16,78 @@ pub mod platform;
 pub mod security;
 pub mod sso;
 
+use crate::auth::cookie;
+use crate::state::MgmtState;
 use axum::extract::State;
 use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-/// Verify Basic credentials before the dashboard switches sessions. This also
-/// works when anonymous reads are enabled or the key lacks telemetry access.
-pub(crate) async fn check_api_key(
-    State(state): State<Arc<crate::state::MgmtState>>,
+fn session_response(headers: &HeaderMap, token: &str, body: impl Serialize) -> Response {
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        [(header::SET_COOKIE, cookie::session(headers, Some(token)))],
+        Json(body),
+    )
+        .into_response()
+}
+
+/// Exchange one Basic API key credential for a scoped dashboard session.
+pub(crate) async fn login_api_key(
+    State(state): State<Arc<MgmtState>>,
     headers: HeaderMap,
-) -> StatusCode {
-    let principal = headers
+) -> Response {
+    let Some(principal) = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| state.auth.authenticate_basic(value));
-    if principal.is_some() {
-        StatusCode::NO_CONTENT
-    } else {
-        StatusCode::UNAUTHORIZED
-    }
+        .and_then(|value| state.auth.authenticate_basic(value))
+    else {
+        return api_error(
+            StatusCode::UNAUTHORIZED,
+            "INVALID_API_KEY",
+            "Invalid App ID or secret key.",
+        )
+        .into_response();
+    };
+    let Some(token) = state.auth.mint_api_key_session(&principal) else {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "TOKEN_SIGN_FAILED",
+            "Failed to mint dashboard session JWT",
+        )
+        .into_response();
+    };
+    session_response(
+        &headers,
+        &token,
+        json!({
+            "username": principal.identity,
+            "role": principal.rbac_role.as_str(),
+            "mode": "api_key",
+        }),
+    )
+}
+
+/// Public, uncached session discovery for browser startup and cross-tab changes.
+pub(crate) async fn session(
+    State(state): State<Arc<MgmtState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let enforced = state.auth.is_enforced();
+    let body = match state.auth.authenticate_request(&headers) {
+        Some(principal) => json!({
+            "authenticated": true,
+            "auth_enforced": enforced,
+            "username": principal.identity,
+            "role": principal.rbac_role.as_str(),
+            "mode": if principal.api_key_id.is_some() { "api_key" } else { "jwt" },
+        }),
+        None => json!({ "authenticated": false, "auth_enforced": enforced }),
+    };
+    ([(header::CACHE_CONTROL, "no-store")], Json(body))
 }
 
 // Stopping or replacing a bridge or cluster link can synchronously join its workers.

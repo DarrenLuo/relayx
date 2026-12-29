@@ -86,6 +86,9 @@ pub struct TraceSessionInfo {
     pub status: String,
     /// Creation timestamp (Unix epoch ms).
     pub created_at_ms: u64,
+    /// Scheduled stop time (Unix epoch ms), omitted for unlimited captures.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
     /// Number of currently buffered log events.
     pub log_count: usize,
 }
@@ -96,6 +99,7 @@ struct TraceSession {
     filter_value: String,
     running: AtomicBool,
     created_at_ms: u64,
+    expires_at_ms: Option<u64>,
     max_entries: usize,
     logs: Mutex<VecDeque<TraceEvent>>,
 }
@@ -133,6 +137,7 @@ impl TraceSession {
                 "stopped".to_string()
             },
             created_at_ms: self.created_at_ms,
+            expires_at_ms: self.expires_at_ms,
             log_count,
         }
     }
@@ -172,6 +177,20 @@ impl TraceManager {
         filter_type: TraceFilterType,
         filter_value: String,
     ) -> Result<TraceSessionInfo, String> {
+        self.start_with_duration(name, filter_type, filter_value, None)
+    }
+
+    /// Start a trace that stops on the first event or inspection at or after its deadline.
+    pub fn start_with_duration(
+        &self,
+        name: String,
+        filter_type: TraceFilterType,
+        filter_value: String,
+        duration_secs: Option<u64>,
+    ) -> Result<TraceSessionInfo, String> {
+        if duration_secs == Some(0) {
+            return Err("duration_secs must be >= 1".into());
+        }
         if name.trim().is_empty() {
             return Err("trace name cannot be empty".to_string());
         }
@@ -183,12 +202,15 @@ impl TraceManager {
         if sessions.iter().any(|s| s.name == name) {
             return Err(format!("trace '{}' already exists", name));
         }
+        let created_at_ms = now_epoch_ms();
         let session = Arc::new(TraceSession {
             name,
             filter_type,
             filter_value,
             running: AtomicBool::new(true),
-            created_at_ms: now_epoch_ms(),
+            created_at_ms,
+            expires_at_ms: duration_secs
+                .map(|s| created_at_ms.saturating_add(s.saturating_mul(1000))),
             max_entries: DEFAULT_MAX_TRACE_ENTRIES,
             logs: Mutex::new(VecDeque::with_capacity(64)),
         });
@@ -225,19 +247,36 @@ impl TraceManager {
         }
     }
 
+    fn expire_if_due(&self, sess: &TraceSession, now_ms: u64) -> bool {
+        if sess.expires_at_ms.is_some_and(|exp| now_ms >= exp)
+            && sess.running.swap(false, Ordering::AcqRel)
+        {
+            self.active_count.fetch_sub(1, Ordering::Release);
+            return true;
+        }
+        false
+    }
+
     /// List metadata for all trace sessions (running and stopped).
     pub fn list(&self) -> Vec<TraceSessionInfo> {
         let sessions = self.sessions.read();
-        sessions.iter().map(|s| s.info()).collect()
+        let now = now_epoch_ms();
+        sessions
+            .iter()
+            .map(|s| {
+                self.expire_if_due(s, now);
+                s.info()
+            })
+            .collect()
     }
 
     /// Fetch captured events for a named trace session.
     pub fn get_log(&self, name: &str) -> Option<Vec<TraceEvent>> {
         let sessions = self.sessions.read();
-        sessions
-            .iter()
-            .find(|s| s.name == name)
-            .map(|s| s.logs.lock().iter().cloned().collect())
+        let sess = sessions.iter().find(|s| s.name == name)?;
+        self.expire_if_due(sess, now_epoch_ms());
+        let logs = sess.logs.lock();
+        Some(logs.iter().cloned().collect())
     }
 
     /// Record a broker/packet event into any matching active trace sessions.
@@ -253,11 +292,15 @@ impl TraceManager {
     fn record_slow(&self, rec: TraceRecord<'_>) {
         let sessions = self.sessions.read();
         let mut evt: Option<TraceEvent> = None;
+        let now = now_epoch_ms();
 
         for sess in sessions.iter() {
+            if self.expire_if_due(sess, now) {
+                continue;
+            }
             if sess.matches(rec.clientid, rec.peer_ip, rec.topic) {
                 let e = evt.get_or_insert_with(|| TraceEvent {
-                    timestamp_ms: now_epoch_ms(),
+                    timestamp_ms: now,
                     level: "info".to_string(),
                     event: rec.event.to_string(),
                     clientid: rec.clientid.to_string(),
@@ -289,6 +332,58 @@ fn format_payload_preview(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duration_stops_capture_and_retains_prior_events() {
+        let tm = TraceManager::new();
+        let start = |duration| {
+            tm.start_with_duration(
+                "timed".into(),
+                TraceFilterType::Clientid,
+                "dev".into(),
+                Some(duration),
+            )
+        };
+        assert_eq!(start(0).unwrap_err(), "duration_secs must be >= 1");
+        let info = start(60).unwrap();
+        assert_eq!(info.expires_at_ms, Some(info.created_at_ms + 60_000));
+        let event = TraceRecord {
+            clientid: "dev",
+            peer_ip: None,
+            topic: None,
+            event: "client.connected",
+            qos: None,
+            payload: None,
+            detail: None,
+        };
+        tm.record(event);
+        // Move the deadline into the past without sleeping or relying on wall-clock timing.
+        Arc::get_mut(&mut tm.sessions.write()[0])
+            .unwrap()
+            .expires_at_ms = Some(0);
+        tm.record(event);
+        assert!(!tm.is_active());
+        assert_eq!(tm.list()[0].status, "stopped");
+        assert_eq!(tm.get_log("timed").unwrap().len(), 1);
+        assert!(tm.stop("timed"));
+        assert!(!tm.is_active());
+    }
+
+    #[test]
+    fn inspecting_idle_traces_expires_each_session_once() {
+        let tm = TraceManager::new();
+        for name in ["by-log", "by-list"] {
+            tm.start_with_duration(name.into(), TraceFilterType::Topic, "#".into(), Some(60))
+                .unwrap();
+        }
+        for session in tm.sessions.write().iter_mut() {
+            Arc::get_mut(session).unwrap().expires_at_ms = Some(0);
+        }
+        assert!(tm.get_log("by-log").unwrap().is_empty());
+        assert_eq!(tm.active_count.load(Ordering::Relaxed), 1);
+        assert!(tm.list().iter().all(|info| info.status == "stopped"));
+        assert!(!tm.is_active());
+    }
 
     #[test]
     fn test_trace_client_topic_and_ip() {

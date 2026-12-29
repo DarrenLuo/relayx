@@ -1,11 +1,11 @@
 //! Dashboard user records, salted password verification, and HS256 JWT issuance/validation.
 
 use super::{now_ms, now_secs, sha256_salted, ApiKeyRole, AuthPrincipal, MgmtAuthManager};
-use crate::rbac::RbacRole;
+use crate::rbac::{RbacRole, RbacRule};
 use axum::http::StatusCode;
 use relayx_common::jwt::{parse_jwt_numeric_date, sign_hs256, verify_hs_jwt, JwtAlg};
-use serde::Serialize;
-use serde_json::json;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 use subtle::ConstantTimeEq;
 
@@ -113,18 +113,11 @@ impl MgmtAuthManager {
         if !bool::from(candidate.as_bytes().ct_eq(user.password_hash.as_bytes())) {
             return None;
         }
-        let now = now_secs();
-        let exp = now + self.token_ttl_secs.load(Ordering::Relaxed);
-        let claims = json!({
+        let token = self.sign_session(json!({
             "sub": user.username,
             "role": user.role,
             "pver": user.password_version,
-            "iat": now,
-            "exp": exp,
-            "iss": "relayx-mgmt",
-        });
-        let secret = self.jwt_secret.read().clone();
-        let token = sign_hs256(&claims, secret.as_bytes()).ok()?;
+        }))?;
         Some((token, user.role.clone()))
     }
 
@@ -148,18 +141,31 @@ impl MgmtAuthManager {
 
     /// Mint a signed Dashboard HS256 JWT for an externally authenticated OIDC SSO principal.
     pub fn mint_sso_token(&self, username: &str, role: RbacRole) -> Option<String> {
-        let now = now_secs();
-        let exp = now + self.token_ttl_secs.load(Ordering::Relaxed);
-        let claims = json!({
+        self.sign_session(json!({
             "sub": username,
             "role": role.as_str(),
             "sso": true,
-            "iat": now,
-            "exp": exp,
-            "iss": "relayx-mgmt",
-        });
-        let secret = self.jwt_secret.read().clone();
-        sign_hs256(&claims, secret.as_bytes()).ok()
+        }))
+    }
+
+    /// Exchange an authenticated API key for a scoped session without retaining its secret.
+    pub(crate) fn mint_api_key_session(&self, principal: &AuthPrincipal) -> Option<String> {
+        self.sign_session(json!({
+            "sub": principal.identity,
+            "role": principal.rbac_role.as_str(),
+            "permissions": principal.permissions,
+            "api_key_id": principal.api_key_id,
+        }))
+    }
+
+    fn sign_session(&self, mut claims: Value) -> Option<String> {
+        let now = now_secs();
+        claims["iat"] = json!(now);
+        claims["exp"] = json!(now + self.token_ttl_secs.load(Ordering::Relaxed));
+        claims["iss"] = json!("relayx-mgmt");
+        // Sessions issued in the same second must be independently revocable.
+        claims["jti"] = json!(self.seq.fetch_add(1, Ordering::Relaxed).to_string());
+        sign_hs256(&claims, self.jwt_secret.read().as_bytes()).ok()
     }
 
     /// Verify an HS256 Dashboard JWT against revocation, signature, expiry, and `pver`.
@@ -167,40 +173,52 @@ impl MgmtAuthManager {
         if self.revoked_tokens.contains_key(token) {
             return None;
         }
-        let secret = self.jwt_secret.read().clone();
-        let (principal, pver, is_sso) = verify_dashboard_jwt(token, &secret)?;
-        if is_sso {
-            return Some(principal);
+        let claims = verify_hs_jwt(
+            token,
+            self.jwt_secret.read().as_bytes(),
+            JwtAlg::Hs256,
+            now_secs(),
+        )
+        .ok()?;
+        // verify_hs_jwt checks the deadline when present. Dashboard sessions require one.
+        parse_jwt_numeric_date(&claims["exp"])?;
+        let claims: SessionClaims = serde_json::from_value(claims).ok()?;
+        let rbac_role = RbacRole::parse(&claims.role).ok()?;
+        if let Some(id) = &claims.api_key_id {
+            let key = self
+                .api_keys_by_name
+                .get(claims.sub.strip_prefix("apikey:")?)?;
+            if !key.is_active()
+                || key.app_id != *id
+                || key.rbac_role != rbac_role
+                || key.permissions != claims.permissions
+            {
+                return None;
+            }
+        } else if !claims.sso {
+            let user = self.dashboard_users.get(&claims.sub)?;
+            if claims.pver? != user.password_version {
+                return None;
+            }
         }
-        let pver = pver?;
-        let user = self.dashboard_users.get(&principal.identity)?;
-        if pver != user.password_version {
-            return None;
-        }
-        Some(principal)
+        Some(AuthPrincipal {
+            identity: claims.sub,
+            role: ApiKeyRole::from_rbac_role(&rbac_role),
+            rbac_role,
+            permissions: claims.permissions,
+            api_key_id: claims.api_key_id,
+        })
     }
 }
 
-fn verify_dashboard_jwt(token: &str, secret: &str) -> Option<(AuthPrincipal, Option<u64>, bool)> {
-    let claims = verify_hs_jwt(token, secret.as_bytes(), JwtAlg::Hs256, now_secs()).ok()?;
-    // Dashboard JWTs strictly require an `exp` claim (already checked against `now` by `verify_hs_jwt`).
-    claims.get("exp").and_then(parse_jwt_numeric_date)?;
-    let is_sso = claims.get("sso").and_then(|v| v.as_bool()).unwrap_or(false);
-    let pver = claims.get("pver").and_then(|v| v.as_u64());
-    let identity = claims.get("sub").and_then(|v| v.as_str())?.to_string();
-    let rbac_role = claims
-        .get("role")
-        .and_then(|v| v.as_str())
-        .and_then(|r| RbacRole::parse(r).ok())?;
-    let role = ApiKeyRole::from_rbac_role(&rbac_role);
-    Some((
-        AuthPrincipal {
-            identity,
-            role,
-            rbac_role,
-            permissions: Vec::new(),
-        },
-        pver,
-        is_sso,
-    ))
+#[derive(Deserialize)]
+struct SessionClaims {
+    sub: String,
+    role: String,
+    pver: Option<u64>,
+    #[serde(default)]
+    sso: bool,
+    api_key_id: Option<String>,
+    #[serde(default)]
+    permissions: Vec<RbacRule>,
 }

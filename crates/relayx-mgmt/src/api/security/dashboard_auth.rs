@@ -1,6 +1,7 @@
 //! Dashboard JWT Login/Logout, Admin Password Change, and Scoped API Key REST handlers.
 
-use crate::api::{api_error, paginated_json, percent_decode, PaginationQuery};
+use crate::api::{api_error, paginated_json, percent_decode, session_response, PaginationQuery};
+use crate::auth::cookie;
 use crate::rbac::{RbacRole, RbacRule};
 use crate::state::MgmtState;
 use axum::extract::{Path, Query, State};
@@ -23,6 +24,7 @@ pub struct LoginReq {
 /// Authenticate a dashboard user and issue a signed HS256 JWT (`POST /api/v5/login`).
 pub async fn login(
     State(state): State<Arc<MgmtState>>,
+    headers: HeaderMap,
     Json(req): Json<LoginReq>,
 ) -> impl IntoResponse {
     match state.auth.login(&req.username, &req.password) {
@@ -33,15 +35,16 @@ pub async fn login(
                 "ok",
                 json!({ "role": role }),
             );
-            (
-                StatusCode::OK,
-                Json(json!({
+            session_response(
+                &headers,
+                &token,
+                json!({
                     "token": token,
                     "username": req.username,
                     "role": role,
                     "version": env!("CARGO_PKG_VERSION"),
                     "license": { "edition": "open_source" }
-                })),
+                }),
             )
         }
         None => {
@@ -51,25 +54,29 @@ pub async fn login(
                 "BAD_USERNAME_OR_PWD",
                 "Invalid username or password",
             )
+            .into_response()
         }
     }
 }
 
-/// Revoke the caller's Bearer JWT token (`POST /api/v5/logout`).
-pub async fn logout(State(state): State<Arc<MgmtState>>, headers: HeaderMap) -> StatusCode {
-    if let Some(auth) = headers
+/// Revoke both presented sessions and expire the browser cookie.
+pub async fn logout(State(state): State<Arc<MgmtState>>, headers: HeaderMap) -> impl IntoResponse {
+    if let Some((scheme, token)) = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
+        .and_then(|value| value.trim().split_once(' '))
     {
-        if let Some(tok) = auth
-            .trim()
-            .strip_prefix("Bearer ")
-            .or_else(|| auth.trim().strip_prefix("bearer "))
-        {
-            state.auth.logout(tok.trim());
+        if scheme.eq_ignore_ascii_case("bearer") {
+            state.auth.logout(token.trim());
         }
     }
-    StatusCode::NO_CONTENT
+    if let Some(token) = cookie::token(&headers) {
+        state.auth.logout(token);
+    }
+    (
+        StatusCode::NO_CONTENT,
+        [(header::SET_COOKIE, cookie::session(&headers, None))],
+    )
 }
 
 /// List configured dashboard administrator accounts (`GET /api/v5/users`).
