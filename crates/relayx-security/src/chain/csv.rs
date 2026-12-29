@@ -1,7 +1,7 @@
 //! RFC 4180 bulk CSV credential importer for built-in MQTT authentication users.
 //!
 //! Supports optional EMQX header rows (`user_id,password,is_superuser[,salt]` or
-//! `username,password_hash,salt,is_superuser`), quoted fields with embedded commas and
+//! `username,password_hash,salt,is_superuser`), quoted fields with embedded commas, newlines and
 //! escaped `""` quotes, UTF-8 BOM stripping, plaintext hashing via [`hash_password_with_algo`],
 //! and validation of pre-hashed credentials.
 
@@ -80,20 +80,17 @@ pub fn parse_users_csv(csv: &str) -> (Vec<ParsedCsvUser>, CsvImportReport) {
     let mut col_map = ColumnMap::default();
     let mut seen_first_row = false;
 
-    for (idx, raw_line) in content.lines().enumerate() {
-        let line_no = idx + 1;
-        let line = raw_line.trim_end_matches('\r');
-        if line.trim().is_empty() || line.trim_start().starts_with('#') {
-            report.skipped += 1;
-            continue;
-        }
-
-        let fields = match parse_rfc4180_line(line) {
-            Ok(f) => f,
-            Err(reason) => {
-                report.total_rows += 1;
-                push_error(&mut report, line_no, reason);
+    for record in csv_records(content) {
+        let (line_no, fields) = match record {
+            Ok((_, fields)) if fields.is_empty() => {
+                report.skipped += 1;
                 continue;
+            }
+            Ok(row) => row,
+            Err((line, reason)) => {
+                report.total_rows += 1;
+                push_error(&mut report, line, reason.to_string());
+                break;
             }
         };
 
@@ -247,40 +244,57 @@ fn parse_csv_bool(raw: &str) -> Result<bool, String> {
     }
 }
 
-fn parse_rfc4180_line(line: &str) -> Result<Vec<String>, String> {
-    let mut fields = Vec::new();
-    let mut cur = String::new();
-    let mut chars = line.chars().peekable();
-    let mut in_quotes = false;
-    let mut field_start = true;
+/// Empty field lists represent blank or comment lines, distinct from a quoted empty field.
+fn csv_records(
+    content: &str,
+) -> impl Iterator<Item = Result<(usize, Vec<String>), (usize, &'static str)>> + '_ {
+    let mut chars = content.chars().peekable();
+    let mut line_no = 1;
+    std::iter::from_fn(move || {
+        chars.peek()?;
+        let record_start_line = line_no;
+        let mut fields = Vec::new();
+        let mut field = String::new();
+        let mut in_quotes = false;
+        let mut field_start = true;
+        let mut record_start = true;
 
-    while let Some(ch) = chars.next() {
-        if in_quotes {
-            if ch == '"' {
-                if chars.peek() == Some(&'"') {
-                    chars.next();
-                    cur.push('"');
-                } else {
-                    in_quotes = false;
-                }
-            } else {
-                cur.push(ch);
+        while let Some(ch) = chars.next() {
+            if ch == '\n' {
+                line_no += 1;
             }
-        } else if ch == '"' && field_start {
-            in_quotes = true;
-            field_start = false;
-        } else if ch == ',' {
-            fields.push(std::mem::take(&mut cur));
-            field_start = true;
-        } else {
-            cur.push(ch);
-            field_start = false;
-        }
-    }
+            if in_quotes {
+                match ch {
+                    '"' if chars.next_if_eq(&'"').is_some() => field.push('"'),
+                    '"' => in_quotes = false,
+                    _ => field.push(ch),
+                }
+                continue;
+            }
 
-    if in_quotes {
-        return Err("unclosed quoted CSV field".to_string());
-    }
-    fields.push(cur);
-    Ok(fields)
+            match ch {
+                '\n' => break,
+                '\r' if chars.peek() == Some(&'\n') => continue,
+                '#' if record_start => {
+                    if chars.by_ref().any(|c| c == '\n') {
+                        line_no += 1;
+                    }
+                    break;
+                }
+                '"' if field_start => in_quotes = true,
+                ',' => fields.push(std::mem::take(&mut field)),
+                _ => field.push(ch),
+            }
+            field_start = ch == ',';
+            record_start &= ch.is_whitespace();
+        }
+
+        if in_quotes {
+            return Some(Err((record_start_line, "unclosed quoted CSV field")));
+        }
+        if !record_start {
+            fields.push(field);
+        }
+        Some(Ok((record_start_line, fields)))
+    })
 }

@@ -78,6 +78,27 @@ async fn run_operator_command(
     timeout_secs: u64,
     as_json: bool,
 ) -> Result<String, CtlError> {
+    let once = args.once;
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let operator = run_operator_with_shutdown(args, cli_token, timeout_secs, as_json, shutdown_rx);
+    tokio::pin!(operator);
+    tokio::select! {
+        result = &mut operator => result,
+        signal = tokio::signal::ctrl_c(), if !once => {
+            signal.map_err(|e| CtlError::InvalidArg(format!("operator signal error: {e}")))?;
+            shutdown_tx.send_replace(true);
+            operator.await
+        }
+    }
+}
+
+async fn run_operator_with_shutdown(
+    args: OperatorArgs,
+    cli_token: Option<String>,
+    timeout_secs: u64,
+    as_json: bool,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Result<String, CtlError> {
     let mgmt_token = cli_token.or_else(|| env_with_fallback("RELAYX_TOKEN", "RUST_EMQX_TOKEN"));
     let kube_token = args.kube_token;
     let cfg = if let Some(api_url) = args.api_server {
@@ -122,11 +143,6 @@ async fn run_operator_command(
         };
     }
 
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    tokio::spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
-        let _ = shutdown_tx.send(true);
-    });
     run_operator_loop(
         cfg,
         args.namespace,
@@ -135,5 +151,14 @@ async fn run_operator_command(
     )
     .await
     .map_err(|e| CtlError::InvalidArg(format!("operator loop exited with error: {e}")))?;
-    Ok("RelayX Kubernetes operator stopped cleanly.".to_string())
+    let message = "RelayX Kubernetes operator stopped cleanly.";
+    if as_json {
+        Ok(serde_json::to_string_pretty(&serde_json::json!({
+            "status": "stopped",
+            "message": message,
+        }))
+        .unwrap_or_default())
+    } else {
+        Ok(message.to_string())
+    }
 }

@@ -189,7 +189,7 @@ pdb:
     minAvailable: 1
 
 serviceMonitor:
-  enabled: true
+  enabled: false
   namespace: ""
   interval: 15s
   scrapeTimeout: 10s

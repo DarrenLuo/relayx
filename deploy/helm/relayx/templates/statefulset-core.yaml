@@ -26,6 +26,7 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:
+      serviceAccountName: {{ include "relayx.serviceAccountName" . }}
       terminationGracePeriodSeconds: {{ .Values.core.terminationGracePeriodSeconds }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
@@ -124,11 +125,7 @@ spec:
               containerPort: {{ .Values.service.ports.wss }}
               protocol: TCP
             {{- end }}
-            {{- if .Values.config.gateways.quic.enabled }}
-            - name: quic
-              containerPort: {{ .Values.config.gateways.quic.port }}
-              protocol: UDP
-            {{- end }}
+            {{- include "relayx.gatewayContainerPorts" . | nindent 12 }}
           lifecycle:
             preStop:
               exec:

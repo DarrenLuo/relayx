@@ -10,7 +10,20 @@ const MAX_PARSE_DEPTH: usize = 32;
 pub fn parse_hocon(input: &str) -> Result<BTreeMap<String, HoconValue>, String> {
     let stripped = input.strip_prefix('\u{FEFF}').unwrap_or(input);
     let mut parser = HoconParser::new(stripped);
-    parser.parse_object_body(false, 0)
+    parser.skip_root_ws_and_comments();
+    if parser.peek() != Some(b'{') {
+        return parser.parse_object_body(false, 0);
+    }
+    parser.advance();
+    let root = parser.parse_object_body(true, 0)?;
+    parser.skip_root_ws_and_comments();
+    if parser.peek().is_some() {
+        return Err(format!(
+            "line {}: trailing content after root object",
+            parser.line
+        ));
+    }
+    Ok(root)
 }
 
 pub(super) fn normalize_bind_addr(raw: &str) -> String {
@@ -87,14 +100,10 @@ impl<'a> HoconParser<'a> {
         Some(b)
     }
 
-    fn skip_ws_and_comments(&mut self) {
+    fn skip_root_ws_and_comments(&mut self) {
         loop {
-            while let Some(b) = self.peek() {
-                if matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b',' | b';') {
-                    self.advance();
-                } else {
-                    break;
-                }
+            while self.peek().is_some_and(|b| b.is_ascii_whitespace()) {
+                self.advance();
             }
             if self.peek() == Some(b'#')
                 || (self.peek() == Some(b'/') && self.peek2() == Some(b'/'))
@@ -107,6 +116,14 @@ impl<'a> HoconParser<'a> {
                 continue;
             }
             break;
+        }
+    }
+
+    fn skip_ws_and_comments(&mut self) {
+        self.skip_root_ws_and_comments();
+        while matches!(self.peek(), Some(b',' | b';')) {
+            self.advance();
+            self.skip_root_ws_and_comments();
         }
     }
 
@@ -277,11 +294,16 @@ impl<'a> HoconParser<'a> {
                         .advance()
                         .ok_or_else(|| format!("line {}: unterminated escape", self.line))?;
                     match esc {
-                        b'"' => out.push(b'"'),
-                        b'\\' => out.push(b'\\'),
+                        b'"' | b'\\' | b'/' => out.push(esc),
+                        b'b' => out.push(0x08),
+                        b'f' => out.push(0x0c),
                         b'n' => out.push(b'\n'),
                         b'r' => out.push(b'\r'),
                         b't' => out.push(b'\t'),
+                        b'u' => {
+                            let ch = self.parse_unicode_escape()?;
+                            out.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+                        }
                         other => {
                             out.push(b'\\');
                             out.push(other);
@@ -292,6 +314,35 @@ impl<'a> HoconParser<'a> {
             }
         }
         Err(format!("line {}: unterminated quoted string", self.line))
+    }
+
+    fn parse_hex_u16(&mut self) -> Result<u16, String> {
+        let mut value = 0;
+        for _ in 0..4 {
+            let digit = self
+                .peek()
+                .and_then(|b| char::from(b).to_digit(16))
+                .ok_or_else(|| format!("line {}: expected four hex digits after \\u", self.line))?;
+            self.advance();
+            value = (value << 4) | digit as u16;
+        }
+        Ok(value)
+    }
+
+    fn parse_unicode_escape(&mut self) -> Result<char, String> {
+        let first = self.parse_hex_u16()?;
+        if let Some(ch) = char::from_u32(u32::from(first)) {
+            return Ok(ch);
+        }
+        if !(0xD800..=0xDBFF).contains(&first) || !self.src[self.pos..].starts_with(br"\u") {
+            return Err(format!("line {}: unpaired UTF-16 surrogate", self.line));
+        }
+        self.pos += 2;
+        let second = self.parse_hex_u16()?;
+        char::decode_utf16([first, second])
+            .next()
+            .unwrap()
+            .map_err(|_| format!("line {}: expected low UTF-16 surrogate", self.line))
     }
 
     fn parse_unquoted_scalar(&mut self) -> Result<HoconValue, String> {

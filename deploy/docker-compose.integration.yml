@@ -119,6 +119,9 @@ services:
     command:
       - "--listen=0.0.0.0:1883"
       - "--ws-listen=0.0.0.0:8083"
+      - "--gbt32960-listen=0.0.0.0:7329"
+      - "--ocpp-listen=0.0.0.0:33033"
+      - "--nats-listen=0.0.0.0:4222"
       - "--stats-addr=0.0.0.0:18083"
       - "--data-dir=/var/lib/relayx/data"
       - "--sys-interval=10"
