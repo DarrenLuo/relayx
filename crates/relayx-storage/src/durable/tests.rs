@@ -226,6 +226,86 @@ fn test_durable_streams_replay_cursors_and_restart() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+fn cursor(session_id: &str, topic_filter: &str, last_seq: u64) -> StreamCursor {
+    StreamCursor {
+        session_id: session_id.into(),
+        topic_filter: topic_filter.into(),
+        last_seq,
+        last_ts_ms: 1,
+        updated_at_ms: 2,
+    }
+}
+
+#[test]
+fn stream_cursor_keys_separate_delimiter_collisions() {
+    let dir = temp_dir("cursor-keys");
+    let store = SegmentedDurableStorage::open(&dir).unwrap();
+    let first = cursor("a::b", "c", 1);
+    let second = cursor("a", "b::c", 2);
+    store.checkpoint_stream_cursor(first.clone()).unwrap();
+    store.checkpoint_stream_cursor(second.clone()).unwrap();
+    assert_eq!(store.get_stream_cursor("a::b", "c").unwrap(), Some(first));
+    assert_eq!(
+        store.get_stream_cursor("a", "b::c").unwrap(),
+        Some(second.clone())
+    );
+    store.compact_now().unwrap();
+    store.delete_stream_cursor("a::b", "c").unwrap();
+    drop(store);
+
+    let store = SegmentedDurableStorage::open(&dir).unwrap();
+    assert_eq!(store.get_stream_cursor("a::b", "c").unwrap(), None);
+    assert_eq!(store.get_stream_cursor("a", "b::c").unwrap(), Some(second));
+    store.delete_stream_cursor("a", "b::c").unwrap();
+    assert!(store.load_snapshot().unwrap().stream_cursors.is_empty());
+    drop(store);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn stream_cursor_legacy_snapshots_and_deletes_migrate_before_wal_replay() {
+    let dir = temp_dir("cursor-legacy");
+    let old_key = "a::b::c";
+    let original = cursor("a::b", "c", 7);
+    let mut legacy = StorageSnapshot::default();
+    legacy
+        .stream_cursors
+        .insert(old_key.into(), original.clone());
+    let delete = WalOp::DelStreamCursor(old_key.into());
+    let verify = |store: &dyn StorageBackend| {
+        let snap = store.load_snapshot().unwrap();
+        assert_eq!(snap.stream_cursors.len(), 1);
+        assert_eq!(snap.stream_cursors["4:a::b:c"], original);
+        assert_eq!(store.get_stream_cursor("a", "b::c").unwrap(), None);
+    };
+
+    let simple = crate::WalStorage::open(dir.join("simple")).unwrap();
+    simple.compact(&legacy).unwrap();
+    verify(&simple);
+    simple.append(&delete).unwrap();
+    assert!(simple.load_snapshot().unwrap().stream_cursors.is_empty());
+    drop(simple);
+
+    wal::write_snapshot(
+        File::create(dir.join("state.snap.bin")).unwrap(),
+        &legacy,
+        1,
+        SyncMode::OsBuffered,
+    )
+    .unwrap();
+    let store = SegmentedDurableStorage::open(&dir).unwrap();
+    verify(&store);
+    store.append(&delete).unwrap();
+    drop(store);
+    let store = SegmentedDurableStorage::open(&dir).unwrap();
+    assert!(store.load_snapshot().unwrap().stream_cursors.is_empty());
+    let backup = StorageBackup::from_snapshot(legacy).to_json().unwrap();
+    store.import_backup_json(&backup).unwrap();
+    verify(&store);
+    drop(store);
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn test_crc32_torn_tail_crash_recovery() {
     let dir = temp_dir("crc-recovery");
@@ -421,6 +501,101 @@ fn test_stream_batch_retention_pruning_and_legacy_migration() {
     );
     drop(store);
     let _ = fs::remove_dir_all(&dir);
+}
+
+fn rotating_store(dir: &Path) -> SegmentedDurableStorage {
+    SegmentedDurableStorage::open_with_config(
+        dir,
+        DurableStorageConfig {
+            segment_max_bytes: 1,
+            stream_retention_max_segments: 1,
+            max_disk_bytes: 0,
+            group_commit_interval_ms: 0,
+            sync_mode: SyncMode::OsBuffered,
+            enable_background_compaction: false,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+}
+
+fn stream_msg(topic: &str) -> StreamMessage {
+    StreamMessage {
+        seq: 0,
+        timestamp_ms: 1,
+        topic: topic.into(),
+        payload: vec![],
+        qos: 0,
+        retain: false,
+        client_id: None,
+        properties: None,
+    }
+}
+
+#[test]
+fn stream_pruning_reclaims_topics_and_remaps_live_entries() {
+    let dir = temp_dir("topic-retention");
+    let store = rotating_store(&dir);
+    for i in 0..8 {
+        store
+            .append_stream_batch(vec![
+                stream_msg(&format!("events/{i}")),
+                stream_msg("events/common"),
+            ])
+            .unwrap();
+    }
+    assert_eq!(store.stats().evicted_segments, 6);
+    {
+        let index = store.inner.stream_index.read();
+        assert_eq!(index.id_to_topic.len(), 3);
+        assert_eq!(index.topic_to_id.len(), 3);
+        for topic in ["events/6", "events/7", "events/common"] {
+            assert_eq!(index.id_to_topic[index.topic_to_id[topic] as usize], topic);
+        }
+    }
+    let replay = store.replay_stream("events/+", 0, 20).unwrap();
+    let topics: Vec<_> = replay.iter().map(|m| m.topic.as_str()).collect();
+    assert_eq!(
+        topics,
+        ["events/6", "events/common", "events/7", "events/common"]
+    );
+    let common = store
+        .replay_stream_from_seq("events/common", 0, 20)
+        .unwrap();
+    assert_eq!(common.iter().map(|m| m.seq).collect::<Vec<_>>(), [14, 16]);
+    drop(store);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn stream_pruning_retries_failed_unlinks_and_accepts_missing_files() {
+    let dir = temp_dir("unlink-retry");
+    let store = rotating_store(&dir);
+    store.append_stream_msg(stream_msg("old")).unwrap();
+    store.append_stream_msg(stream_msg("next")).unwrap();
+    // A directory at the sealed file path makes remove_file fail on Windows and Unix.
+    let path = wal::segment_path(&dir, "stream-", 1);
+    let saved = path.with_extension("saved");
+    fs::rename(&path, &saved).unwrap();
+    fs::create_dir(&path).unwrap();
+    store.append_stream_msg(stream_msg("new")).unwrap();
+    assert_eq!(store.stats().evicted_segments, 0);
+    assert_eq!(store.stats().stream_message_count, 3);
+    assert!(store.inner.stream_index.read().segments.contains_key(&1));
+    fs::remove_dir(&path).unwrap();
+    fs::rename(saved, &path).unwrap();
+    assert_eq!(store.replay_stream("old", 0, 1).unwrap().len(), 1);
+    assert_eq!(store.enforce_retention_and_quota(), 1);
+    assert!(!path.exists());
+    assert_eq!(store.stats().evicted_segments, 1);
+    assert!(!store.inner.stream_index.read().segments.contains_key(&1));
+
+    fs::remove_file(wal::segment_path(&dir, "stream-", 2)).unwrap();
+    store.append_stream_msg(stream_msg("last")).unwrap();
+    assert_eq!(store.stats().evicted_segments, 2);
+    assert_eq!(store.stats().stream_message_count, 2);
+    drop(store);
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

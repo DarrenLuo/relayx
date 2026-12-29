@@ -5,6 +5,7 @@
 //! - Linearizable OpenRaft command proposal and strict leader link lookup.
 
 use super::{ClusterCallbacks, ClusterEngine, PeerLink};
+use crate::bpapi::CapabilityFlags;
 use crate::error::ClusterError;
 use crate::protocol::{ClusterFrame, NodeInfo, NodeRole, SessionTransfer};
 use crate::raft::{ApplyOutcome, RaftCommand};
@@ -203,6 +204,23 @@ impl ClusterEngine {
                 .await;
             let _ = link_c.ctrl_tx.try_send(resp);
         });
+    }
+
+    pub(super) fn pick_core_link(&self) -> Option<Arc<PeerLink>> {
+        self.pick_core_link_with_cap(CapabilityFlags::empty())
+    }
+
+    pub(super) fn pick_core_link_with_cap(
+        &self,
+        required: CapabilityFlags,
+    ) -> Option<Arc<PeerLink>> {
+        self.links
+            .iter()
+            .find(|link| {
+                link.info.role == NodeRole::Core
+                    && link.negotiation.negotiated_capabilities.contains(required)
+            })
+            .map(|link| Arc::clone(link.value()))
     }
 
     pub(super) fn pick_strict_leader_link(

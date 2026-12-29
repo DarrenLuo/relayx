@@ -75,6 +75,7 @@ struct Inner {
     state: CircuitState,
     consecutive_failures: u32,
     opened_at: Option<Instant>,
+    half_open_gen: u64,
     half_open_in_flight: u32,
     half_open_successes: u32,
     trip_count: u64,
@@ -89,7 +90,7 @@ struct Inner {
 #[must_use = "call record_success() or record_failure() on the probe guard"]
 pub struct HalfOpenProbeGuard<'a> {
     breaker: &'a CircuitBreaker,
-    is_half_open_probe: bool,
+    half_open_gen: Option<u64>,
     settled: bool,
 }
 
@@ -97,27 +98,33 @@ impl HalfOpenProbeGuard<'_> {
     /// Returns `true` when this permit represents a gated half-open recovery probe.
     #[inline]
     pub fn is_half_open_probe(&self) -> bool {
-        self.is_half_open_probe
+        self.half_open_gen.is_some()
+    }
+
+    fn is_current(&self, inner: &Inner) -> bool {
+        self.half_open_gen == (inner.state == CircuitState::HalfOpen).then_some(inner.half_open_gen)
     }
 
     /// Record a successful downstream operation and consume this guard.
     pub fn record_success(mut self) {
         self.settled = true;
-        self.breaker.complete_success(self.is_half_open_probe);
+        self.breaker.complete_success(Some(&self));
     }
 
     /// Record a failed downstream operation and consume this guard.
     pub fn record_failure(mut self) {
         self.settled = true;
-        self.breaker.complete_failure(self.is_half_open_probe);
+        self.breaker.complete_failure(Some(&self));
     }
 }
 
 impl Drop for HalfOpenProbeGuard<'_> {
     fn drop(&mut self) {
-        if self.is_half_open_probe && !self.settled {
+        if self.is_half_open_probe() && !self.settled {
             let mut guard = self.breaker.inner.lock();
-            guard.half_open_in_flight = guard.half_open_in_flight.saturating_sub(1);
+            if self.is_current(&guard) {
+                guard.half_open_in_flight = guard.half_open_in_flight.saturating_sub(1);
+            }
         }
     }
 }
@@ -137,6 +144,7 @@ impl CircuitBreaker {
                 state: CircuitState::Closed,
                 consecutive_failures: 0,
                 opened_at: None,
+                half_open_gen: 0,
                 half_open_in_flight: 0,
                 half_open_successes: 0,
                 trip_count: 0,
@@ -157,7 +165,7 @@ impl CircuitBreaker {
         if !self.config.enabled {
             return Some(HalfOpenProbeGuard {
                 breaker: self,
-                is_half_open_probe: false,
+                half_open_gen: None,
                 settled: false,
             });
         }
@@ -168,7 +176,7 @@ impl CircuitBreaker {
         match guard.state {
             CircuitState::Closed => Some(HalfOpenProbeGuard {
                 breaker: self,
-                is_half_open_probe: false,
+                half_open_gen: None,
                 settled: false,
             }),
             CircuitState::Open => None,
@@ -178,7 +186,7 @@ impl CircuitBreaker {
                     guard.half_open_in_flight += 1;
                     Some(HalfOpenProbeGuard {
                         breaker: self,
-                        is_half_open_probe: true,
+                        half_open_gen: Some(guard.half_open_gen),
                         settled: false,
                     })
                 } else {
@@ -202,27 +210,27 @@ impl CircuitBreaker {
 
     /// Record a successful operation (pairs with [`Self::allow_request`]).
     pub fn record_success(&self) {
-        self.complete_success(true);
+        self.complete_success(None);
     }
 
     /// Record a failed operation (pairs with [`Self::allow_request`]).
     pub fn record_failure(&self) {
-        self.complete_failure(true);
+        self.complete_failure(None);
     }
 
-    fn complete_success(&self, release_probe: bool) {
+    fn complete_success(&self, permit: Option<&HalfOpenProbeGuard<'_>>) {
         if !self.config.enabled {
             return;
         }
         let mut guard = self.inner.lock();
+        if permit.is_some_and(|p| !p.is_current(&guard)) {
+            return;
+        }
         match guard.state {
             CircuitState::Closed => {
                 guard.consecutive_failures = 0;
             }
             CircuitState::HalfOpen => {
-                if !release_probe {
-                    return;
-                }
                 guard.half_open_in_flight = guard.half_open_in_flight.saturating_sub(1);
                 guard.half_open_successes += 1;
                 if guard.half_open_successes >= self.config.half_open_max_probes.max(1) {
@@ -233,11 +241,14 @@ impl CircuitBreaker {
         }
     }
 
-    fn complete_failure(&self, release_probe: bool) {
+    fn complete_failure(&self, permit: Option<&HalfOpenProbeGuard<'_>>) {
         if !self.config.enabled {
             return;
         }
         let mut guard = self.inner.lock();
+        if permit.is_some_and(|p| !p.is_current(&guard)) {
+            return;
+        }
         match guard.state {
             CircuitState::Closed => {
                 guard.consecutive_failures += 1;
@@ -245,13 +256,7 @@ impl CircuitBreaker {
                     trip_inner_open(&mut guard);
                 }
             }
-            CircuitState::HalfOpen => {
-                if !release_probe {
-                    return;
-                }
-                guard.half_open_in_flight = guard.half_open_in_flight.saturating_sub(1);
-                trip_inner_open(&mut guard);
-            }
+            CircuitState::HalfOpen => trip_inner_open(&mut guard),
             CircuitState::Open => {
                 guard.opened_at = Some(Instant::now());
             }
@@ -294,6 +299,7 @@ impl CircuitBreaker {
             let cooldown = Duration::from_millis(self.config.reset_timeout_ms);
             if guard.opened_at.is_some_and(|t| t.elapsed() >= cooldown) {
                 guard.state = CircuitState::HalfOpen;
+                guard.half_open_gen += 1;
                 guard.half_open_in_flight = 0;
                 guard.half_open_successes = 0;
             }
@@ -320,6 +326,76 @@ fn trip_inner_open(guard: &mut Inner) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn two_probe_breaker() -> CircuitBreaker {
+        CircuitBreaker::new(CircuitBreakerConfig {
+            failure_threshold: 1,
+            reset_timeout_ms: 0,
+            half_open_max_probes: 2,
+            ..Default::default()
+        })
+    }
+
+    fn check_stale_probe(settle: impl FnOnce(HalfOpenProbeGuard<'_>)) {
+        let cb = two_probe_breaker();
+        cb.record_failure();
+        let stale = cb.try_acquire().unwrap();
+        cb.try_acquire().unwrap().record_failure();
+
+        let active = cb.try_acquire().unwrap();
+        cb.try_acquire().unwrap().record_success();
+        let before = cb.metrics();
+        assert_eq!(before.state, CircuitState::HalfOpen);
+        assert_eq!(before.half_open_in_flight, 1);
+        assert_eq!(before.half_open_successes, 1);
+        settle(stale);
+        assert_eq!(cb.metrics(), before);
+        active.record_success();
+        assert_eq!(cb.state(), CircuitState::Closed);
+    }
+
+    #[test]
+    fn stale_probe_drop_preserves_current_slot() {
+        check_stale_probe(|probe| drop(probe));
+    }
+
+    #[test]
+    fn stale_probe_success_cannot_close_new_cycle() {
+        check_stale_probe(|probe| probe.record_success());
+    }
+
+    #[test]
+    fn stale_probe_failure_cannot_trip_new_cycle() {
+        check_stale_probe(|probe| probe.record_failure());
+    }
+
+    #[test]
+    fn stale_probe_failure_does_not_restart_cooldown() {
+        let cb = two_probe_breaker();
+        cb.record_failure();
+        let stale = cb.try_acquire().unwrap();
+        cb.try_acquire().unwrap().record_failure();
+        let opened = Instant::now() - Duration::from_secs(1);
+        cb.inner.lock().opened_at = Some(opened);
+        stale.record_failure();
+        assert_eq!(cb.inner.lock().opened_at, Some(opened));
+    }
+
+    #[test]
+    fn direct_callers_can_trip_and_recover() {
+        let cb = two_probe_breaker();
+        assert!(cb.allow_request());
+        cb.record_failure();
+        assert!(cb.allow_request());
+        cb.record_failure();
+        assert_eq!(cb.trip_count(), 2);
+        assert!(cb.allow_request());
+        assert!(cb.allow_request());
+        assert!(!cb.allow_request());
+        cb.record_success();
+        cb.record_success();
+        assert_eq!(cb.state(), CircuitState::Closed);
+    }
 
     #[test]
     fn test_trip_half_open_single_probe_and_cancellation_release() {

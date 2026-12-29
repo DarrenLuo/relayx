@@ -313,9 +313,7 @@ impl SegmentedDurableStorage {
 
     /// Atomically import & persist a JSON backup produced by [`Self::export_backup_json`].
     pub fn import_backup_json(&self, json: &str) -> io::Result<StorageSnapshot> {
-        let snap = StorageBackup::parse_and_verify(json)?;
-        compact_inner(&self.inner, Some(&snap))?;
-        Ok(snap)
+        StorageBackend::import_backup_json(self, json)
     }
 
     /// Atomically write a CRC32-verified backup snapshot file to `dest`, returning bytes written.

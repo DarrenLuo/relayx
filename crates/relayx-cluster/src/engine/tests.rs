@@ -1,4 +1,5 @@
 use super::*;
+use crate::bpapi::CapabilityFlags;
 use crate::discovery::EvictionPhase;
 use crate::raft::{
     raft_node_id, ClusterRaftNetworkFactory, CoreRaftHandle, EmqxLogStore, EmqxStateMachine,
@@ -111,6 +112,167 @@ impl ClusterCallbacks for MockNodeCallbacks {
 fn reserve_port() -> SocketAddr {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     l.local_addr().unwrap()
+}
+
+fn add_core_link(
+    engine: &ClusterEngine,
+    id: &str,
+    caps: CapabilityFlags,
+) -> (Arc<PeerLink>, mpsc::Receiver<ClusterFrame>) {
+    let (ctrl_tx, rx) = mpsc::channel(1);
+    let link = Arc::new(PeerLink {
+        link_id: engine.next_req_id.fetch_add(1, Ordering::Relaxed),
+        info: NodeInfo {
+            node_id: id.into(),
+            role: NodeRole::Core,
+            ..engine.self_info.clone()
+        },
+        negotiation: PeerNegotiation::new(id.into(), 2, 1, 2, caps, caps),
+        ctrl_tx,
+        pool: Arc::new(ShardedPeerPool::new(
+            &engine.options.transport,
+            Arc::clone(&engine.transport_metrics),
+        )),
+        last_seen: Mutex::new(Instant::now()),
+        stats: Mutex::default(),
+        closed: AtomicBool::new(false),
+        close_tx: watch::channel(false).0,
+    });
+    engine.links.insert(id.into(), Arc::clone(&link));
+    (link, rx)
+}
+
+fn ds_ack(req_id: u64) -> ClusterFrame {
+    ClusterFrame::DsAckReq {
+        req_id,
+        stream_id: "events".into(),
+        consumer_id: "client".into(),
+        ack_seq: 1,
+        prune_acked: false,
+    }
+}
+
+#[tokio::test]
+async fn rpc_call_times_out_while_control_channel_is_full() {
+    let engine = ClusterEngine::new(ClusterConfig::default());
+    let (link, mut rx) = add_core_link(&engine, "core", CapabilityFlags::ALL_CURRENT);
+    link.ctrl_tx.try_send(ds_ack(1)).unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(1),
+        engine.rpc_call(&link, 2, ds_ack(2), Duration::from_millis(20)),
+    )
+    .await
+    .expect("queue wait must respect the RPC deadline");
+    assert!(result.is_none());
+    assert!(engine.pending_rpcs.is_empty());
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(ClusterFrame::DsAckReq { req_id: 1, .. })
+    ));
+    assert!(rx.is_empty());
+}
+
+#[tokio::test]
+async fn rpc_call_cancellation_removes_waiter_during_send_and_reply() {
+    let engine = ClusterEngine::new(ClusterConfig::default());
+    let (link, mut rx) = add_core_link(&engine, "core", CapabilityFlags::ALL_CURRENT);
+    link.ctrl_tx.try_send(ds_ack(1)).unwrap();
+    for id in [2, 3] {
+        tokio::select! {
+            biased;
+            _ = engine.rpc_call(&link, id, ds_ack(id), Duration::from_secs(5)) => panic!("RPC completed"),
+            () = async { assert!(engine.pending_rpcs.contains_key(&id)); } => {}
+        }
+        assert!(engine.pending_rpcs.is_empty());
+        // Draining the full queue lets the second call advance to waiting for a reply.
+        let ClusterFrame::DsAckReq { req_id, .. } = rx.try_recv().unwrap() else {
+            panic!("expected DS ack");
+        };
+        assert_eq!(req_id, if id == 2 { 1 } else { 3 });
+    }
+}
+
+#[tokio::test]
+async fn ds_write_requires_a_leader_even_before_core_raft_startup() {
+    let engine = ClusterEngine::new(ClusterConfig {
+        enabled: true,
+        role: NodeRole::Core,
+        ..Default::default()
+    });
+    let (_, rx) = add_core_link(&engine, "other", CapabilityFlags::ALL_CURRENT);
+    assert!(matches!(
+        engine.rpc_ds_write(ds_ack, Duration::ZERO).await,
+        Err(ClusterError::NotLeader { leader_hint: None })
+    ));
+    assert!(rx.is_empty());
+}
+
+#[tokio::test]
+async fn ds_rpcs_only_use_cores_with_negotiated_replicated_ds() {
+    let engine = ClusterEngine::new(ClusterConfig {
+        role: NodeRole::Replicant,
+        ..Default::default()
+    });
+    let (_, legacy) = add_core_link(&engine, "legacy", CapabilityFlags::OPENRAFT_V2);
+    let (link, mut rx) = add_core_link(&engine, "capable", CapabilityFlags::ALL_CURRENT);
+    let client = Arc::clone(&engine);
+    let responder = tokio::spawn(async move {
+        for _ in 0..3 {
+            let response = match rx.recv().await.unwrap() {
+                ClusterFrame::DsAckReq { req_id, .. } => ClusterFrame::DsWriteResp {
+                    req_id,
+                    ok: true,
+                    first_seq: 1,
+                    last_seq: 1,
+                    error: None,
+                },
+                ClusterFrame::DsReadReq { req_id, .. }
+                | ClusterFrame::DsTimeRangeReq { req_id, .. } => ClusterFrame::DsReadResp {
+                    req_id,
+                    records: Vec::new(),
+                    cursor: 1,
+                },
+                _ => panic!("unexpected DS request"),
+            };
+            client.handle_ds_rpc_frame(&link, response);
+        }
+    });
+    let timeout = Duration::from_secs(1);
+    engine.rpc_ds_write(ds_ack, timeout).await.unwrap();
+    engine
+        .rpc_ds_read("events", None, 0, 1, timeout)
+        .await
+        .unwrap();
+    engine
+        .rpc_ds_time_range("events", 0, 10, 1, timeout)
+        .await
+        .unwrap();
+    responder.await.unwrap();
+    assert!(legacy.is_empty());
+
+    engine.links.remove("capable");
+    let assert_unsupported = |error| {
+        assert!(matches!(error, ClusterError::Operation(msg) if msg.contains("REPLICATED_DS")));
+    };
+    assert_unsupported(
+        engine
+            .rpc_ds_write(ds_ack, Duration::ZERO)
+            .await
+            .unwrap_err(),
+    );
+    assert_unsupported(
+        engine
+            .rpc_ds_read("events", None, 0, 1, Duration::ZERO)
+            .await
+            .unwrap_err(),
+    );
+    assert_unsupported(
+        engine
+            .rpc_ds_time_range("events", 0, 10, 1, Duration::ZERO)
+            .await
+            .unwrap_err(),
+    );
+    assert!(legacy.is_empty());
 }
 
 async fn spawn_engine(
