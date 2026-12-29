@@ -8,6 +8,7 @@ use bytes::Bytes;
 use relayx_exhook::{HookClientInfo, HookPoint};
 use relayx_proto::{MqttStr, QoS};
 use relayx_rule_engine::EmqxEvent;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -238,7 +239,7 @@ impl Broker {
             properties: None,
             created_at: Instant::now(),
         });
-        self.router.dispatch_local_regular(&msg);
+        self.router.dispatch(&msg);
     }
 
     /// Periodically publish `$SYS/brokers/{node}/...` system topics (mirrors `emqx_sys`).
@@ -254,6 +255,9 @@ impl Broker {
             loop {
                 tokio::select! {
                     _ = interval.tick() => {
+                        broker.retainer.purge_expired();
+                        broker.metrics.retained_count
+                            .store(broker.retainer.len() as u64, Ordering::Relaxed);
                         let snap = broker.metrics.snapshot();
                         let entries = [
                             (format!("$SYS/brokers/{}/uptime", node), format!("{} seconds", broker.uptime_secs())),
@@ -305,5 +309,51 @@ impl Broker {
                 });
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use relayx_proto::SubOptions;
+    use tokio::sync::mpsc;
+
+    #[test]
+    fn shared_sys_subscribers_alternate_connected_events() {
+        for filter in [
+            "$share/g/$SYS/brokers/+/clients/+/connected",
+            "$share/g/$SYS/#",
+        ] {
+            let broker = Broker::new(Default::default());
+            let subscribe = |id, filter: &str| {
+                let (tx, rx) = mpsc::channel(4);
+                assert!(broker.subscribe(&filter.into(), id, SubOptions::default(), tx));
+                rx
+            };
+            let mut members = [subscribe(1, filter), subscribe(2, filter)];
+            let mut wildcard = subscribe(3, "$share/g/#");
+            for i in 0..4 {
+                let client = ClientInfoView {
+                    clientid: format!("client-{i}"),
+                    username: None,
+                    node: broker.cluster.config.node_id.clone(),
+                    ip_address: "127.0.0.1".into(),
+                    proto_ver: 5,
+                    clean_start: true,
+                    keepalive: 60,
+                    transport: "tcp",
+                    connected: true,
+                    connected_at: now_epoch_ms(),
+                };
+                broker.emit_client_connected(&client);
+                let msg = members[i % 2].try_recv().unwrap().msg;
+                assert_eq!(
+                    msg.topic.as_str(),
+                    format!("$SYS/brokers/{}/clients/client-{i}/connected", client.node)
+                );
+                assert!(members.iter().all(mpsc::Receiver::is_empty));
+            }
+            assert!(wildcard.try_recv().is_err());
+        }
     }
 }

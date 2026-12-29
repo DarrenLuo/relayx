@@ -190,7 +190,7 @@ impl Broker {
             runtime_config: RwLock::new(config.clone()),
             config,
             router: Router::new(),
-            retainer: Retainer::new(),
+            retainer: Retainer::with_storage(storage.clone()),
             delayed: DelayedManager::with_timer_store(
                 100_000,
                 storage.clone(),
@@ -238,7 +238,7 @@ impl Broker {
                     .spawn_expiry_sweeper(Duration::from_secs(5), a2a_sweeper_rx),
             );
         }
-        hydrate_from_all_stores(&broker);
+        hydrate_from_all_stores(&broker, strict)?;
         broker.attach_cluster_callbacks();
         Ok(broker)
     }
@@ -325,6 +325,18 @@ impl Broker {
         opts: SubOptions,
         tx: mpsc::Sender<Delivery>,
     ) -> Result<bool, ReasonCode> {
+        // The router indexes an exclusive subscription by its inner filter.
+        let exclusive = parse_exclusive_filter(filter.as_str());
+        let sibling = match exclusive {
+            Some(inner) => MqttStr::from(inner),
+            None => MqttStr::from(format!("$exclusive/{filter}")),
+        };
+        if self
+            .subscriptions
+            .contains_key(&(client_id.clone(), sibling))
+        {
+            return Err(ReasonCode::TopicFilterInvalid);
+        }
         if let Some(qname) = parse_queue_topic(filter.as_str()) {
             if self.cluster.mq.get_queue(qname).is_none() {
                 return Err(ReasonCode::TopicFilterInvalid);
@@ -347,7 +359,7 @@ impl Broker {
                 return Err(ReasonCode::TopicFilterInvalid);
             }
         }
-        if let Some(inner) = parse_exclusive_filter(filter.as_str()) {
+        if let Some(inner) = exclusive {
             if !self.exclusive.try_acquire(inner, client_id.as_str()) {
                 return Err(ReasonCode::TopicFilterInvalid);
             }
@@ -366,7 +378,9 @@ impl Broker {
         session_id: SessionId,
     ) -> bool {
         let key = (client_id.clone(), MqttStr::from(filter));
-        self.subscriptions.remove(&key);
+        if self.subscriptions.remove(&key).is_none() {
+            return false;
+        }
         if let Some(qname) = parse_queue_topic(filter) {
             let removed = self.mq_streams.remove_queue_consumer(qname, session_id);
             if removed {
@@ -569,7 +583,7 @@ fn wire_subsystem_callbacks(broker: &Arc<Broker>) {
                 properties: None,
                 created_at: Instant::now(),
             });
-            b.router.dispatch_local_regular(&msg);
+            b.router.dispatch(&msg);
         }));
 
     wire_rule_and_bridge_callbacks(broker);
@@ -637,4 +651,47 @@ fn wire_rule_and_bridge_callbacks(broker: &Arc<Broker>) {
             );
         }
     }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conflicting_aliases_preserve_original_route_and_lock() {
+        let broker = Broker::new(BrokerConfig::default());
+        let client = MqttStr::from("worker");
+        for (first, sibling, locks) in [
+            ("jobs", "$exclusive/jobs", 0),
+            ("$exclusive/jobs", "jobs", 1),
+        ] {
+            let (tx, mut rx) = mpsc::channel(1);
+            let (other, _other_rx) = mpsc::channel(1);
+            let subscribe = |filter: &str, tx| {
+                broker.subscribe_client(&client, &filter.into(), 1, SubOptions::default(), tx)
+            };
+            assert_eq!(subscribe(first, tx), Ok(true));
+            assert_eq!(
+                subscribe(sibling, other),
+                Err(ReasonCode::TopicFilterInvalid)
+            );
+            assert!(!broker.unsubscribe_client(&client, sibling, 1));
+            assert_eq!(broker.exclusive.len(), locks);
+            assert_eq!(broker.list_subscriptions().len(), 1);
+            let msg = Arc::new(Message {
+                topic: "jobs".into(),
+                payload: Bytes::from_static(b"job"),
+                qos: QoS::AtMostOnce,
+                retain: false,
+                sender_session_id: 0,
+                properties: None,
+                created_at: Instant::now(),
+            });
+            assert_eq!(broker.publish(Arc::clone(&msg)).delivered, 1);
+            assert!(Arc::ptr_eq(&rx.try_recv().unwrap().msg, &msg));
+            assert!(broker.unsubscribe_client(&client, first, 1));
+            assert!(broker.exclusive.is_empty());
+            assert_eq!(broker.metrics.snapshot().subscriptions_active, 0);
+        }
+    }
 }

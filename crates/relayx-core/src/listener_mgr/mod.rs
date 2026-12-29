@@ -227,16 +227,32 @@ impl ListenerManager {
         }
 
         let broker = self.upgrade_broker()?;
-        let old_handle = self.take_running_handle(id);
-        stop_handle(old_handle).await;
+        if addr_changed {
+            let started = spawn_listener(&broker, &new_spec, None).await?;
+            stop_handle(self.take_running_handle(id)).await;
+            return self.commit_started_spec(id, new_spec, started);
+        }
 
-        let reuse_addr = if addr_changed {
-            None
-        } else {
-            last_bound.as_deref()
-        };
-        let started = spawn_listener(&broker, &new_spec, reuse_addr).await?;
-        self.commit_started_spec(id, new_spec, started)
+        // Reusing the socket address requires a stop. Check TLS before giving it up.
+        if was_running && new_spec.kind.requires_tls_files() {
+            build_listener_tls(&new_spec)?;
+        }
+        stop_handle(self.take_running_handle(id)).await;
+        let reuse_addr = last_bound.as_deref();
+        match spawn_listener(&broker, &new_spec, reuse_addr).await {
+            Ok(started) => self.commit_started_spec(id, new_spec, started),
+            Err(error) => {
+                if was_running {
+                    let rollback = spawn_listener(&broker, &old_spec, reuse_addr)
+                        .await
+                        .and_then(|started| self.commit_started_spec(id, old_spec, started));
+                    if let Err(rollback_error) = rollback {
+                        tracing::error!(id, %error, %rollback_error, "Listener rollback failed");
+                    }
+                }
+                Err(error)
+            }
+        }
     }
 
     /// Start a stopped listener (no-op if already running).
