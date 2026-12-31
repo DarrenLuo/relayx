@@ -114,7 +114,7 @@ pub use s3::{
     S3Sink, S3SinkConfig, SigV4PutObjectRequest, SigV4SignedRequest,
 };
 pub use tdengine::{TdengineMode, TdengineSink, TdengineSinkConfig};
-pub use template::{render_message_template, render_value_template};
+pub use template::{render_message_template, render_value_template, MessageRenderCtx, SqlDialect};
 pub use tsdb::{
     escape_influx_measurement, escape_influx_string, escape_influx_tag, ClickHouseSink,
     ClickHouseSinkConfig, InfluxDbSink, InfluxDbSinkConfig, TimescaleDbSink, TimescaleDbSinkConfig,

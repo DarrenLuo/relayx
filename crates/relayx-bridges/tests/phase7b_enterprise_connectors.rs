@@ -1287,3 +1287,110 @@ async fn s3_singleton_and_retried_aggregate_put_identical_jsonl() {
         assert_eq!(req.body, format!("{}\n", msg.to_template_value()));
     }
 }
+
+fn kinesis_mock_sink(addr: SocketAddr) -> KinesisSink {
+    let cfg: KinesisSinkConfig = serde_json::from_value(json!({
+        "endpoint":format!("http://{addr}"),"stream_name":"stream","region":"us-east-1",
+        "access_key_id":"id","secret_access_key":"secret"
+    }))
+    .unwrap();
+    KinesisSink::new("stream", cfg).unwrap()
+}
+
+#[tokio::test]
+async fn kinesis_requires_consistent_per_record_results_even_on_success() {
+    let msg = sample_msg("t", "k", b"x");
+    for body in [
+        json!({}),
+        json!({"Records":[]}),
+        json!({"Records":[null]}),
+        json!({"Records":[{},{}]}),
+        json!({"Records":[{}],"FailedRecordCount":null}),
+        json!({"Records":[{}],"FailedRecordCount":1}),
+        json!({"Records":[{"ErrorCode":"error"}],"FailedRecordCount":0}),
+    ] {
+        let (addr, _) = spawn_http_mock(move |_| ("200 OK", body.to_string())).await;
+        assert!(matches!(
+            kinesis_mock_sink(addr).send_one(&msg).await,
+            Err(BridgeError::Protocol(_))
+        ));
+    }
+    let (addr, _) = spawn_http_mock(|_| {
+        (
+            "200 OK",
+            json!({"Records":[{"ErrorCode":null}]}).to_string(),
+        )
+    })
+    .await;
+    kinesis_mock_sink(addr).send_one(&msg).await.unwrap();
+}
+
+#[tokio::test]
+async fn kinesis_counts_wire_bytes_and_raw_record_bytes() {
+    let (addr, log) = spawn_http_mock(|req| {
+        let body: Value = serde_json::from_str(&req.body).unwrap();
+        let n = body["Records"].as_array().unwrap().len();
+        (
+            "200 OK",
+            json!({"Records":vec![json!({"ShardId":"a"});n]}).to_string(),
+        )
+    })
+    .await;
+    let sink = kinesis_mock_sink(addr);
+    let mut msg = sample_msg("t", "k", &vec![1; 1024 * 1024]);
+    assert!(matches!(
+        sink.send_one(&msg).await,
+        Err(BridgeError::Serialization(_))
+    ));
+    msg.payload.pop();
+    sink.send_batch(&vec![msg; 4]).await.unwrap();
+    let log = log.lock();
+    assert_eq!(log.len(), 2);
+    assert!(log.iter().all(|req| req.body.len() <= 5 * 1024 * 1024));
+    assert_eq!(
+        serde_json::from_str::<Value>(&log[0].body).unwrap()["Records"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+}
+
+#[tokio::test]
+async fn event_hubs_chunks_encoded_json_and_skips_already_accepted_events() {
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let (addr, log) = spawn_http_mock(move |_| {
+        if calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 1 {
+            ("503 Service Unavailable", "busy".into())
+        } else {
+            ("200 OK", "{}".into())
+        }
+    })
+    .await;
+    let sink = AzureEventHubsSink::new(
+        "test",
+        serde_json::from_value(json!({
+            "endpoint":format!("http://{addr}"),"event_hub":"hub"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let too_large = sample_msg("t", "k", &vec![b'"'; 524288]);
+    assert!(matches!(
+        sink.send_one(&too_large).await,
+        Err(BridgeError::Serialization(_))
+    ));
+    let mut batch = vec![sample_msg("first", "k", &vec![b'"'; 300000]); 2];
+    batch[1].topic = "second".into();
+    assert!(matches!(
+        sink.send_batch(&batch).await,
+        Err(BridgeError::Http { status: 503, .. })
+    ));
+    sink.send_batch(&batch).await.unwrap();
+    let log = log.lock();
+    assert_eq!(log.len(), 3);
+    assert!(log.iter().all(|req| req.body.len() <= 1024 * 1024));
+    assert!(log[0].body.contains("first"));
+    assert!(log[1].body.contains("second"));
+    assert_eq!(log[1].body, log[2].body);
+}

@@ -8,10 +8,11 @@
 use crate::auth_tls::{
     build_tls_client_config, install_rustls_ring_provider, split_host_port, ClientTlsConfig,
 };
-use crate::template::render_message_template;
+use crate::template::{insert_chunk_size, MessageRenderCtx};
 use crate::types::{BridgeError, BridgeHealth, BridgeMessage, Connector, Sink};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -88,7 +89,9 @@ fn default_pg_timeout() -> u64 {
 }
 
 struct ActivePgClient {
-    client: Arc<Client>,
+    client: Client,
+    stmts: parking_lot::Mutex<HashMap<usize, tokio_postgres::Statement>>,
+    preparing: Mutex<()>,
     driver: JoinHandle<()>,
 }
 
@@ -108,7 +111,7 @@ pub struct PgWireSink {
     compiled_sql: String,
     param_templates: Vec<String>,
     tls_config: Option<rustls::ClientConfig>,
-    active: Mutex<Option<ActivePgClient>>,
+    active: Mutex<Option<Arc<ActivePgClient>>>,
 }
 
 impl PgWireSink {
@@ -117,6 +120,9 @@ impl PgWireSink {
         let (host, port) = split_host_port(&config.server, 5432).map_err(|_| {
             BridgeError::Config("PostgreSQL server address cannot be empty or invalid".into())
         })?;
+        if config.params.len() > 32767 {
+            return Err(BridgeError::Config("too many PostgreSQL parameters".into()));
+        }
         let (compiled_sql, param_templates) = build_prepared_sql_and_templates(&config)?;
         let tls_config = match config.ssl_mode {
             PgSslMode::Disable => None,
@@ -190,10 +196,14 @@ impl PgWireSink {
                 .map_err(|_| BridgeError::Timeout)?
                 .map_err(map_pg_error)?;
             let driver = tokio::spawn(async move {
-                let _ = conn.await;
+                if let Err(e) = conn.await {
+                    tracing::warn!(%e,"PostgreSQL connection closed");
+                }
             });
             Ok(ActivePgClient {
-                client: Arc::new(client),
+                client,
+                stmts: parking_lot::Mutex::default(),
+                preparing: Mutex::default(),
                 driver,
             })
         } else {
@@ -202,28 +212,59 @@ impl PgWireSink {
                 .map_err(|_| BridgeError::Timeout)?
                 .map_err(map_pg_error)?;
             let driver = tokio::spawn(async move {
-                let _ = conn.await;
+                if let Err(e) = conn.await {
+                    tracing::warn!(%e,"PostgreSQL connection closed");
+                }
             });
             Ok(ActivePgClient {
-                client: Arc::new(client),
+                client,
+                stmts: parking_lot::Mutex::default(),
+                preparing: Mutex::default(),
                 driver,
             })
         }
     }
 
-    async fn get_client(&self) -> Result<Arc<Client>, BridgeError> {
-        {
-            let guard = self.active.lock().await;
-            if let Some(active) = guard.as_ref() {
-                if !active.client.is_closed() {
-                    return Ok(Arc::clone(&active.client));
-                }
-            }
+    async fn get_client(&self) -> Result<Arc<ActivePgClient>, BridgeError> {
+        let mut active = self.active.lock().await;
+        if let Some(conn) = active.as_ref().filter(|conn| !conn.client.is_closed()) {
+            return Ok(conn.clone());
         }
-        let fresh = self.open_client().await?;
-        let client = Arc::clone(&fresh.client);
-        *self.active.lock().await = Some(fresh);
-        Ok(client)
+        let conn = Arc::new(self.open_client().await?);
+        *active = Some(conn.clone());
+        Ok(conn)
+    }
+
+    async fn statement(
+        &self,
+        conn: &ActivePgClient,
+        rows: usize,
+    ) -> Result<tokio_postgres::Statement, BridgeError> {
+        // Serialize prepares across concurrent sends on this connection.
+        let _preparing = conn.preparing.lock().await;
+        if let Some(stmt) = conn.stmts.lock().get(&rows).cloned() {
+            return Ok(stmt);
+        }
+        let cols = self.param_templates.len();
+        let mut sql = self.compiled_sql.clone();
+        for row in 1..rows {
+            sql.push_str(", (");
+            for col in 1..=cols {
+                if col > 1 {
+                    sql.push_str(", ");
+                }
+                sql.push('$');
+                sql.push_str(&(row * cols + col).to_string());
+            }
+            sql.push(')');
+        }
+        let stmt = conn
+            .client
+            .prepare_typed(&sql, &vec![Type::UNKNOWN; cols * rows])
+            .await
+            .map_err(map_pg_error)?;
+        conn.stmts.lock().insert(rows, stmt.clone());
+        Ok(stmt)
     }
 
     async fn reset_client(&self) {
@@ -325,7 +366,7 @@ impl Connector for PgWireSink {
 
     async fn connect(&self) -> Result<(), BridgeError> {
         let fresh = self.open_client().await?;
-        *self.active.lock().await = Some(fresh);
+        *self.active.lock().await = Some(Arc::new(fresh));
         Ok(())
     }
 
@@ -338,7 +379,7 @@ impl Connector for PgWireSink {
         let timeout = self.timeout();
         match self.get_client().await {
             Ok(client) => {
-                match tokio::time::timeout(timeout, client.simple_query("SELECT 1")).await {
+                match tokio::time::timeout(timeout, client.client.simple_query("SELECT 1")).await {
                     Ok(Ok(_)) => BridgeHealth::Connected,
                     Ok(Err(e)) => {
                         self.reset_client().await;
@@ -369,29 +410,36 @@ impl Sink for PgWireSink {
         }
         let timeout = self.timeout();
         let client = self.get_client().await?;
-        let param_types = vec![Type::UNKNOWN; self.param_templates.len()];
-
         let res: Result<(), BridgeError> = tokio::time::timeout(timeout, async {
-            let stmt = client
-                .prepare_typed(&self.compiled_sql, &param_types)
-                .await
-                .map_err(map_pg_error)?;
-            for msg in batch {
-                let rendered: Vec<String> = self
-                    .param_templates
-                    .iter()
-                    .map(|tpl| render_message_template(tpl, msg))
-                    .collect();
+            let mut remaining = batch;
+            while !remaining.is_empty() {
+                let cols = self.param_templates.len();
+                let rows = if self.config.sql.is_some() {
+                    1
+                } else {
+                    insert_chunk_size(remaining.len(), cols, 32767)
+                };
+                let stmt = self.statement(&client, rows).await?;
+                let mut rendered = Vec::with_capacity(rows * cols);
+                for msg in &remaining[..rows] {
+                    let ctx = MessageRenderCtx::new(msg);
+                    rendered.extend(self.param_templates.iter().map(|tpl| ctx.render(tpl)));
+                }
                 let refs: Vec<&(dyn ToSql + Sync)> =
                     rendered.iter().map(|s| s as &(dyn ToSql + Sync)).collect();
-                client.execute(&stmt, &refs).await.map_err(map_pg_error)?;
+                client
+                    .client
+                    .execute(&stmt, &refs)
+                    .await
+                    .map_err(map_pg_error)?;
+                remaining = &remaining[rows..];
             }
             Ok(())
         })
         .await
         .map_err(|_| BridgeError::Timeout)?;
 
-        if res.is_err() && client.is_closed() {
+        if res.is_err() && client.client.is_closed() {
             self.reset_client().await;
         }
         res

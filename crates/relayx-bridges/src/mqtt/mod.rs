@@ -6,7 +6,7 @@
 //! - Keep-alive `PINGREQ`/`PINGRESP`, clean `DISCONNECT`, and zero locks across `.await`
 
 use crate::auth_tls::{install_rustls_ring_provider, split_host_port};
-use crate::template::render_message_template;
+use crate::template::MessageRenderCtx;
 use crate::types::{
     BridgeError, BridgeHealth, BridgeMessage, Connector, IngressCallback, Sink, Source,
 };
@@ -237,7 +237,7 @@ fn dispatch_inbound_publish(
             .find(|r| topic_matches(&msg.topic, &r.remote_topic))
         {
             if let Some(tpl) = &rule.local_topic_template {
-                msg.topic = render_message_template(tpl, &msg);
+                msg.topic = MessageRenderCtx::new(&msg).render(tpl);
             }
         }
         cb(msg);
@@ -503,12 +503,13 @@ impl Sink for MqttBridge {
         let timeout = Duration::from_millis(self.config.connect_timeout_ms.max(500));
 
         for msg in batch {
+            let ctx = MessageRenderCtx::new(msg);
             let target_topic = match &self.config.remote_topic_template {
-                Some(tpl) => render_message_template(tpl, msg),
+                Some(tpl) => ctx.render(tpl),
                 None => msg.topic.clone(),
             };
             let payload = match &self.config.payload_template {
-                Some(tpl) => render_message_template(tpl, msg).into_bytes(),
+                Some(tpl) => ctx.render(tpl).into_bytes(),
                 None => msg.payload.clone(),
             };
             let qos_u8 = self.config.egress_qos.unwrap_or(msg.qos).min(2);

@@ -4,7 +4,7 @@
 //! authentication, NATS `PUB` and `HPUB` (with MQTT metadata headers), and flush verification.
 
 use crate::auth_tls::{build_tls_client_config, install_rustls_ring_provider, ClientTlsConfig};
-use crate::template::render_message_template;
+use crate::template::MessageRenderCtx;
 use crate::types::{BridgeError, BridgeHealth, BridgeMessage, Connector, Sink};
 use async_nats::header::{HeaderName, HeaderValue};
 use async_nats::{Client, ConnectOptions, HeaderMap};
@@ -153,8 +153,8 @@ impl NatsSink {
         *self.client.lock().await = None;
     }
 
-    fn format_subject(&self, msg: &BridgeMessage) -> String {
-        let rendered = render_message_template(&self.config.subject_template, msg);
+    fn format_subject(&self, ctx: &MessageRenderCtx<'_>) -> String {
+        let rendered = ctx.render(&self.config.subject_template);
         if self.config.replace_slashes_with_dots {
             rendered.replace('/', ".")
         } else {
@@ -244,10 +244,11 @@ impl Sink for NatsSink {
         }
         let mut prepared = Vec::with_capacity(batch.len());
         for msg in batch {
-            let subject = self.format_subject(msg);
+            let ctx = MessageRenderCtx::new(msg);
+            let subject = self.format_subject(&ctx);
             validate_nats_subject(&subject)?;
             let payload: bytes::Bytes = match &self.config.payload_template {
-                Some(tpl) => render_message_template(tpl, msg).into_bytes().into(),
+                Some(tpl) => ctx.render(tpl).into_bytes().into(),
                 None => bytes::Bytes::copy_from_slice(&msg.payload),
             };
             let headers = self

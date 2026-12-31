@@ -4,7 +4,7 @@
 //! Basic / ApiKey / Bearer authentication, optional ingest pipeline routing, bounded response
 //! body reading via [`relayx_common::http::read_bounded_body`], and per-item error checking.
 
-use crate::template::render_message_template;
+use crate::template::MessageRenderCtx;
 use crate::types::{
     read_http_error_body, BridgeError, BridgeHealth, BridgeMessage, Connector, Sink,
 };
@@ -137,17 +137,18 @@ impl ElasticsearchSink {
         let action_key = self.config.action.as_str();
 
         for msg in batch {
-            let index = render_message_template(&self.config.index, msg);
+            let ctx = MessageRenderCtx::new(msg);
+            let index = ctx.render(&self.config.index);
             let meta = match &self.config.id_template {
                 Some(id_tpl) => {
-                    let id = render_message_template(id_tpl, msg);
+                    let id = ctx.render(id_tpl);
                     json!({ action_key: { "_index": index, "_id": id } })
                 }
                 None => json!({ action_key: { "_index": index } }),
             };
             let doc_line = match &self.config.doc_template {
                 Some(tpl) => {
-                    let rendered = render_message_template(tpl, msg);
+                    let rendered = ctx.render(tpl);
                     serde_json::from_str::<Value>(&rendered)
                         .and_then(|v| serde_json::to_string(&v))
                         .unwrap_or_else(|_| {
@@ -155,9 +156,7 @@ impl ElasticsearchSink {
                                 .unwrap_or_else(|_| "{}".into())
                         })
                 }
-                None => {
-                    serde_json::to_string(&msg.to_template_value()).unwrap_or_else(|_| "{}".into())
-                }
+                None => ctx.into_value().to_string(),
             };
 
             out.push_str(&meta.to_string());

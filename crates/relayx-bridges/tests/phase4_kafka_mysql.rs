@@ -3,9 +3,9 @@
 use bytes::{BufMut, BytesMut};
 use parking_lot::Mutex;
 use relayx_bridges::{
-    encode_record_batch_v2_with_compression, BridgeMessage, KafkaCompression, KafkaOffsetReset,
-    KafkaRecord, KafkaSource, KafkaSourceConfig, MysqlSink, MysqlSinkConfig, MysqlSslMode, Sink,
-    Source,
+    encode_record_batch_v2_with_compression, BridgeMessage, Connector, KafkaCompression,
+    KafkaOffsetReset, KafkaRecord, KafkaSource, KafkaSourceConfig, MysqlSink, MysqlSinkConfig,
+    MysqlSslMode, Sink, Source,
 };
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -261,35 +261,44 @@ fn spawn_mock_mysql_auth_switch_server(
         prep_ok.put_u8(0x00);
         prep_ok.put_u32_le(7);
         prep_ok.put_u16_le(0);
-        prep_ok.put_u16_le(2);
+        prep_ok.put_u16_le(4);
         prep_ok.put_u8(0);
         prep_ok.put_u16_le(0);
         sock.write_all(&encode_mysql_packet(1, &prep_ok))
             .await
             .unwrap();
-        sock.write_all(&encode_mysql_packet(2, &mysql_param_col_def("?")))
-            .await
-            .unwrap();
-        sock.write_all(&encode_mysql_packet(3, &mysql_param_col_def("?")))
-            .await
-            .unwrap();
-
-        let (_, exec) = read_mysql_pkt(&mut sock).await;
-        assert_eq!(exec[0], 0x17);
-        assert_eq!(u32::from_le_bytes([exec[1], exec[2], exec[3], exec[4]]), 7);
-        assert!(exec
-            .windows(b"dev'; DROP TABLE telemetry; --".len())
-            .any(|w| w == b"dev'; DROP TABLE telemetry; --"));
-        sock.write_all(&encode_mysql_packet(1, &[0x00, 1, 0, 2, 0, 0, 0]))
-            .await
-            .unwrap();
-
-        let (_, close) = read_mysql_pkt(&mut sock).await;
-        assert_eq!(close[0], 0x19);
-        assert_eq!(
-            u32::from_le_bytes([close[1], close[2], close[3], close[4]]),
-            7
-        );
+        for seq in 2..=5 {
+            sock.write_all(&encode_mysql_packet(seq, &mysql_param_col_def("?")))
+                .await
+                .unwrap();
+        }
+        let mut executes = 0;
+        loop {
+            let mut hdr = [0; 4];
+            if sock.read(&mut hdr[..1]).await.unwrap() == 0 {
+                break;
+            }
+            sock.read_exact(&mut hdr[1..]).await.unwrap();
+            let mut exec = vec![0; u32::from_le_bytes(hdr) as usize];
+            sock.read_exact(&mut exec).await.unwrap();
+            match exec[0] {
+                0x01 => break,
+                0x19 => continue,
+                0x0e => {}
+                0x17 => {
+                    assert_eq!(u32::from_le_bytes(exec[1..5].try_into().unwrap()), 7);
+                    assert!(exec
+                        .windows(b"dev'; DROP TABLE telemetry; --".len())
+                        .any(|w| w == b"dev'; DROP TABLE telemetry; --"));
+                    executes += 1;
+                }
+                cmd => panic!("unexpected MySQL command {cmd}"),
+            }
+            sock.write_all(&encode_mysql_packet(1, &[0x00, 1, 0, 2, 0, 0, 0]))
+                .await
+                .unwrap();
+        }
+        assert_eq!(executes, 2);
         prepared_sql
     })
 }
@@ -316,7 +325,7 @@ async fn test_mysql_wire_prepared_insert_and_auth_switch_loopback() {
             ],
             ssl_mode: MysqlSslMode::Disable,
             tls: None,
-            pool_size: 2,
+            pool_size: 1,
             timeout_ms: 4_000,
         },
     )
@@ -324,10 +333,15 @@ async fn test_mysql_wire_prepared_insert_and_auth_switch_loopback() {
 
     let mut msg = BridgeMessage::new("sensors/1", br#"{"temp":36.6}"#.to_vec());
     msg.client_id = "dev'; DROP TABLE telemetry; --".into();
-    sink.send_one(&msg).await.unwrap();
-
+    let batch = [msg.clone(), msg];
+    sink.send_batch(&batch).await.unwrap();
+    sink.send_batch(&batch).await.unwrap();
+    sink.disconnect().await.unwrap();
     let sql = srv.await.unwrap();
-    assert_eq!(sql, "INSERT INTO telemetry (device, temp) VALUES (?, ?)");
+    assert_eq!(
+        sql,
+        "INSERT INTO telemetry (device, temp) VALUES (?, ?), (?, ?)"
+    );
 
     // Regression: MysqlSslMode::Require rejects unconfigured TLS fail-closed
     assert!(MysqlSink::new(

@@ -6,7 +6,7 @@
 //! - `TdengineMode::Schemaless`: `POST /influx/v1/write?db={database}&precision={precision}`
 //!   using InfluxDB Line Protocol.
 
-use crate::template::render_message_template;
+use crate::template::{write_sql_value, MessageRenderCtx, SqlDialect};
 use crate::tsdb::{escape_influx_measurement, escape_influx_string, escape_influx_tag};
 use crate::types::{
     read_http_error_body, BridgeError, BridgeHealth, BridgeMessage, Connector, Sink,
@@ -132,24 +132,22 @@ impl TdengineSink {
         if let Some(tpl) = &self.config.sql_template {
             let stmts: Vec<String> = batch
                 .iter()
-                .map(|m| render_message_template(tpl, m))
+                .map(|m| MessageRenderCtx::new(m).render_sql(tpl, SqlDialect::Tdengine))
                 .collect();
             return Ok(stmts.join("; "));
         }
 
         let mut parts = Vec::with_capacity(batch.len());
         for msg in batch {
-            let sub = sanitize_td_subtable(&render_message_template(
-                &self.config.sub_table_template,
-                msg,
-            ))?;
-            let vals = self.format_sql_values(msg);
+            let ctx = MessageRenderCtx::new(msg);
+            let sub = sanitize_td_subtable(&ctx.render(&self.config.sub_table_template))?;
+            let vals = self.format_sql_values(msg, &ctx);
             if let Some(stable) = &self.config.super_table {
                 let tag_vals: Vec<String> = self
                     .config
                     .tags
                     .iter()
-                    .map(|(_, tpl)| td_sql_literal(&render_message_template(tpl, msg)))
+                    .map(|(_, tpl)| td_sql_literal(&ctx.render(tpl)))
                     .collect();
                 parts.push(format!(
                     "{} USING {} TAGS ({}) VALUES ({})",
@@ -169,14 +167,16 @@ impl TdengineSink {
     pub fn build_schemaless_batch(&self, batch: &[BridgeMessage]) -> String {
         let mut lines = Vec::with_capacity(batch.len());
         for msg in batch {
-            let meas = escape_influx_measurement(&render_message_template(
-                &self.config.sub_table_template,
-                msg,
-            ));
-            let mut line = meas;
+            let ctx = MessageRenderCtx::new(msg);
+            let meas = escape_influx_measurement(&ctx.render(&self.config.sub_table_template));
+            let mut line = if meas.is_empty() {
+                "mqtt_messages".into()
+            } else {
+                meas
+            };
             for (tk, tv) in &self.config.tags {
                 let k = escape_influx_tag(tk);
-                let v = escape_influx_tag(&render_message_template(tv, msg));
+                let v = escape_influx_tag(&ctx.render(tv));
                 if !k.is_empty() && !v.is_empty() {
                     line.push(',');
                     line.push_str(&k);
@@ -184,7 +184,7 @@ impl TdengineSink {
                     line.push_str(&v);
                 }
             }
-            let fields = self.format_schemaless_fields(msg);
+            let fields = self.format_schemaless_fields(&ctx);
             let ts = scale_timestamp(msg.timestamp_ms, &self.config.precision);
             line.push(' ');
             line.push_str(&fields);
@@ -195,34 +195,31 @@ impl TdengineSink {
         lines.join("\n")
     }
 
-    fn format_sql_values(&self, msg: &BridgeMessage) -> String {
+    fn format_sql_values(&self, msg: &BridgeMessage, ctx: &MessageRenderCtx<'_>) -> String {
         if self.config.columns.is_empty() {
             return format!(
                 "{}, {}, {}",
                 msg.timestamp_ms,
                 td_sql_literal(&msg.topic),
-                td_sql_literal(&msg.payload_utf8_lossy())
+                td_sql_literal(ctx.raw())
             );
         }
         self.config
             .columns
             .iter()
-            .map(|(_, tpl)| td_sql_literal(&render_message_template(tpl, msg)))
+            .map(|(_, tpl)| td_sql_literal(&ctx.render(tpl)))
             .collect::<Vec<_>>()
             .join(", ")
     }
 
-    fn format_schemaless_fields(&self, msg: &BridgeMessage) -> String {
+    fn format_schemaless_fields(&self, ctx: &MessageRenderCtx<'_>) -> String {
         if self.config.columns.is_empty() {
-            return format!(
-                "payload=\"{}\"",
-                escape_influx_string(&msg.payload_utf8_lossy())
-            );
+            return format!("payload=\"{}\"", escape_influx_string(ctx.raw()));
         }
         let mut out = Vec::with_capacity(self.config.columns.len());
         for (col, tpl) in &self.config.columns {
             let k = escape_influx_tag(col);
-            let rendered = render_message_template(tpl, msg);
+            let rendered = ctx.render(tpl);
             if let Ok(i) = rendered.parse::<i64>() {
                 out.push(format!("{}={}i", k, i));
             } else if let Some(f) = rendered.parse::<f64>().ok().filter(|v| v.is_finite()) {
@@ -249,20 +246,9 @@ impl TdengineSink {
 }
 
 fn td_sql_literal(rendered: &str) -> String {
-    if rendered.parse::<i64>().is_ok()
-        || rendered
-            .parse::<f64>()
-            .map(|f| f.is_finite())
-            .unwrap_or(false)
-        || rendered.eq_ignore_ascii_case("true")
-        || rendered.eq_ignore_ascii_case("false")
-        || rendered.eq_ignore_ascii_case("null")
-    {
-        rendered.to_string()
-    } else {
-        let escaped = rendered.replace('\\', "\\\\").replace('\'', "''");
-        format!("'{}'", escaped)
-    }
+    let mut out = String::new();
+    write_sql_value(&mut out, rendered, false, SqlDialect::Tdengine);
+    out
 }
 
 fn validate_td_ident(ident: &str) -> Result<(), BridgeError> {
@@ -398,5 +384,30 @@ impl Sink for TdengineSink {
             check_tdengine_sql_response(&bytes)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sql_and_schemaless_sinks_escape_message_content() {
+        let cfg = serde_json::from_value(serde_json::json!({
+            "endpoint":"http://localhost","database":"db","sub_table_template":"${clientid}",
+            "sql_template":"VALUES ('${topic}', ${payload_raw})"
+        }))
+        .unwrap();
+        let sink = TdengineSink::new("td", cfg).unwrap();
+        let mut msg = BridgeMessage::new("o'brien\0", b"x\\';drop".to_vec());
+        msg.client_id = "\n\0".into();
+        assert_eq!(
+            sink.build_sql_batch(std::slice::from_ref(&msg)).unwrap(),
+            r"VALUES ('o''brien', 'x\\'';drop')"
+        );
+        assert_eq!(td_sql_literal("a\0b"), "'ab'");
+        assert!(sink
+            .build_schemaless_batch(&[msg])
+            .starts_with("mqtt_messages "));
     }
 }

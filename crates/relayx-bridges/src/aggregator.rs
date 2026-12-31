@@ -7,7 +7,7 @@
 //! to append/swap buffers and is NEVER held across `.await`.
 
 use crate::s3::{S3Sink, S3SinkConfig};
-use crate::template::render_message_template;
+use crate::template::MessageRenderCtx;
 use crate::types::{BridgeError, BridgeHealth, BridgeMessage, Connector, Sink};
 use async_trait::async_trait;
 use parking_lot::Mutex;
@@ -117,10 +117,14 @@ fn default_topic_template() -> String {
 
 /// Encode a slice of [`BridgeMessage`]s into newline-delimited JSON bytes.
 pub fn encode_ndjson_batch(messages: &[BridgeMessage]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(messages.len() * 128);
-    for msg in messages {
-        let line = serde_json::to_vec(&msg.to_template_value()).unwrap_or_else(|_| b"{}".to_vec());
-        out.extend_from_slice(&line);
+    encode_ndjson(messages.iter().map(MessageRenderCtx::new))
+}
+
+fn encode_ndjson<'a>(rows: impl ExactSizeIterator<Item = MessageRenderCtx<'a>>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rows.len() * 128);
+    for ctx in rows {
+        serde_json::to_writer(&mut out, &ctx.into_value())
+            .expect("serializing a JSON value to memory");
         out.push(b'\n');
     }
     out
@@ -132,7 +136,19 @@ pub fn encode_csv_batch(
     columns: &[(String, String)],
     include_header: bool,
 ) -> Vec<u8> {
-    let mut out = String::with_capacity(messages.len() * 96);
+    encode_csv(
+        messages.iter().map(MessageRenderCtx::new),
+        columns,
+        include_header,
+    )
+}
+
+fn encode_csv<'a>(
+    rows: impl ExactSizeIterator<Item = MessageRenderCtx<'a>>,
+    columns: &[(String, String)],
+    include_header: bool,
+) -> Vec<u8> {
+    let mut out = String::with_capacity(rows.len() * 96);
     if include_header {
         let hdrs: Vec<String> = if columns.is_empty() {
             vec![
@@ -149,19 +165,20 @@ pub fn encode_csv_batch(
         out.push('\n');
     }
 
-    for msg in messages {
+    for ctx in rows {
+        let msg = ctx.msg;
         let row: Vec<String> = if columns.is_empty() {
             vec![
                 msg.timestamp_ms.to_string(),
                 csv_escape_field(&msg.topic),
                 csv_escape_field(&msg.client_id),
                 msg.qos.to_string(),
-                csv_escape_field(&msg.payload_utf8_lossy()),
+                csv_escape_field(ctx.raw()),
             ]
         } else {
             columns
                 .iter()
-                .map(|(_, tpl)| csv_escape_field(&render_message_template(tpl, msg)))
+                .map(|(_, tpl)| csv_escape_field(&ctx.render(tpl)))
                 .collect()
         };
         out.push_str(&row.join(","));
@@ -333,22 +350,24 @@ impl BatchAggregatorSink {
         // Keep records staged until success, including if the future is cancelled.
         let (count, topic, client_id, payload) = {
             let pending = self.pending.lock();
-            let Some(first) = pending.messages.first() else {
+            let mut rows = pending
+                .messages
+                .iter()
+                .map(MessageRenderCtx::new)
+                .peekable();
+            let Some(first) = rows.peek() else {
                 return Ok(0);
             };
+            let topic = first.render(&self.config.topic_template);
+            let client_id = first.msg.client_id.clone();
             let payload = match &self.config.format {
-                AggregateFormat::Ndjson => encode_ndjson_batch(&pending.messages),
+                AggregateFormat::Ndjson => encode_ndjson(rows),
                 AggregateFormat::Csv {
                     columns,
                     include_header,
-                } => encode_csv_batch(&pending.messages, columns, *include_header),
+                } => encode_csv(rows, columns, *include_header),
             };
-            (
-                pending.messages.len(),
-                render_message_template(&self.config.topic_template, first),
-                first.client_id.clone(),
-                payload,
-            )
+            (pending.messages.len(), topic, client_id, payload)
         };
         let mut agg = BridgeMessage::new(topic, payload);
         agg.client_id = client_id;

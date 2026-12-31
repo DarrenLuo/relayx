@@ -4,7 +4,7 @@
 //! and status-code validation.
 
 use crate::connector::{OAuth2Config, OAuth2TokenProvider};
-use crate::template::render_message_template;
+use crate::template::MessageRenderCtx;
 use crate::types::{
     read_http_error_body, BridgeError, BridgeHealth, BridgeMessage, Connector, Sink,
 };
@@ -56,18 +56,58 @@ pub struct WebhookSink {
     config: WebhookSinkConfig,
     client: reqwest::Client,
     method: Method,
+    allowed_origin: String,
+    allowed_username: String,
+    allowed_password: Option<String>,
     oauth2: Option<Arc<OAuth2TokenProvider>>,
+}
+
+fn validate_template(raw: &str) -> Result<reqwest::Url, BridgeError> {
+    relayx_common::url::validate_http_url(raw).map_err(|e| BridgeError::Config(e.to_string()))?;
+    let (scheme, rest) = raw.split_once("://").unwrap();
+    let (authority, mut suffix) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    if authority.contains("${") || authority.contains('\\') {
+        return Err(BridgeError::Config(
+            "webhook authority must be static".into(),
+        ));
+    }
+    let mut sample = format!("{scheme}://{authority}");
+    while let Some((prefix, rest)) = suffix.split_once("${") {
+        let (key, tail) = rest
+            .split_once('}')
+            .ok_or_else(|| BridgeError::Config("unterminated webhook placeholder".into()))?;
+        if key.is_empty() || key.contains("${") {
+            return Err(BridgeError::Config("invalid webhook placeholder".into()));
+        }
+        sample.push_str(prefix);
+        sample.push('x');
+        suffix = tail;
+    }
+    sample.push_str(suffix);
+    let parsed = reqwest::Url::parse(&sample).map_err(|e| BridgeError::Config(e.to_string()))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host().is_none() {
+        return Err(BridgeError::Config("invalid webhook origin".into()));
+    }
+    Ok(parsed)
+}
+
+fn encode_segment(value: &str) -> String {
+    match value {
+        "." => "%2E".into(),
+        ".." => "%2E%2E".into(),
+        _ => relayx_common::url::percent_encode_segment(value),
+    }
 }
 
 impl WebhookSink {
     /// Validate configuration and build a [`WebhookSink`].
     pub fn new(name: impl Into<String>, config: WebhookSinkConfig) -> Result<Self, BridgeError> {
-        if config.url.trim().is_empty() {
-            return Err(BridgeError::Config("webhook url cannot be empty".into()));
-        }
+        let url = validate_template(&config.url)?;
         let method = Method::from_bytes(config.method.trim().to_ascii_uppercase().as_bytes())
             .map_err(|_| BridgeError::Config(format!("invalid HTTP method '{}'", config.method)))?;
         let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_millis(config.timeout_ms.max(100)))
             .build()
             .map_err(|e| BridgeError::Config(format!("failed to build HTTP client: {}", e)))?;
@@ -83,8 +123,35 @@ impl WebhookSink {
             config,
             client,
             method,
+            allowed_origin: url.origin().ascii_serialization(),
+            allowed_username: url.username().to_owned(),
+            allowed_password: url.password().map(str::to_owned),
             oauth2,
         })
+    }
+
+    fn render_url(&self, ctx: &MessageRenderCtx<'_>) -> Result<reqwest::Url, BridgeError> {
+        let rendered = ctx.render_with(&self.config.url, encode_segment);
+        // The URL parser resolves even percent-encoded dot segments. Refuse
+        // dynamic path traversal before normalization can erase that evidence.
+        let path = rendered.split(['?', '#']).next().unwrap();
+        if self.config.url.contains("${")
+            && path
+                .split('/')
+                .any(|s| matches!(s, "." | ".." | "%2E" | "%2E%2E" | ".%2E" | "%2E."))
+        {
+            return Err(BridgeError::Protocol("unsafe webhook path segment".into()));
+        }
+        let url =
+            reqwest::Url::parse(&rendered).map_err(|e| BridgeError::Protocol(e.to_string()))?;
+        if !matches!(url.scheme(), "http" | "https")
+            || url.origin().ascii_serialization() != self.allowed_origin
+            || url.username() != self.allowed_username
+            || url.password() != self.allowed_password.as_deref()
+        {
+            return Err(BridgeError::Protocol("webhook destination changed".into()));
+        }
+        Ok(url)
     }
 
     async fn authorize(&self, req: RequestBuilder) -> Result<RequestBuilder, BridgeError> {
@@ -120,8 +187,12 @@ impl WebhookSink {
 
     /// Render a single [`BridgeMessage`] into `(body_string, content_type)`.
     pub fn format_single_body(&self, msg: &BridgeMessage) -> (String, &'static str) {
+        self.single_body(MessageRenderCtx::new(msg))
+    }
+
+    fn single_body(&self, ctx: MessageRenderCtx<'_>) -> (String, &'static str) {
         if let Some(tpl) = &self.config.body_template {
-            let rendered = render_message_template(tpl, msg);
+            let rendered = ctx.render(tpl);
             let ct = if rendered.trim_start().starts_with('{')
                 || rendered.trim_start().starts_with('[')
             {
@@ -131,11 +202,7 @@ impl WebhookSink {
             };
             (rendered, ct)
         } else {
-            let val = msg.to_template_value();
-            (
-                serde_json::to_string(&val).unwrap_or_else(|_| "{}".into()),
-                "application/json",
-            )
+            (ctx.into_value().to_string(), "application/json")
         }
     }
 
@@ -145,7 +212,7 @@ impl WebhookSink {
             .iter()
             .map(|msg| {
                 if let Some(tpl) = &self.config.body_template {
-                    let rendered = render_message_template(tpl, msg);
+                    let rendered = MessageRenderCtx::new(msg).render(tpl);
                     serde_json::from_str::<Value>(&rendered).unwrap_or(Value::String(rendered))
                 } else {
                     msg.to_template_value()
@@ -194,9 +261,11 @@ impl Connector for WebhookSink {
             }
         };
         match req.send().await {
-            Ok(resp) if matches!(resp.status().as_u16(), 401 | 403) => BridgeHealth::Disconnected {
-                reason: format!("webhook probe returned HTTP {}", resp.status()),
-            },
+            Ok(resp) if matches!(resp.status().as_u16(), 300..=399 | 401 | 403) => {
+                BridgeHealth::Disconnected {
+                    reason: format!("webhook probe returned HTTP {}", resp.status()),
+                }
+            }
             Ok(_) => BridgeHealth::Connected,
             Err(e) => BridgeHealth::Disconnected {
                 reason: e.to_string(),
@@ -229,22 +298,102 @@ impl Sink for WebhookSink {
         }
 
         for msg in batch {
-            let url = render_message_template(&self.config.url, msg);
-            let (body, default_ct) = self.format_single_body(msg);
-            let mut req = self.client.request(self.method.clone(), &url).body(body);
+            let ctx = MessageRenderCtx::new(msg);
+            let url = self.render_url(&ctx)?;
+            let mut req = self.client.request(self.method.clone(), url);
             let mut has_ct = false;
             for (k, v) in &self.config.headers {
                 if k.eq_ignore_ascii_case("content-type") {
                     has_ct = true;
                 }
-                let rendered_v = render_message_template(v, msg);
+                let rendered_v = ctx.render(v);
                 req = req.header(k.as_str(), rendered_v);
             }
+            let (body, default_ct) = self.single_body(ctx);
+            req = req.body(body);
             if !has_ct {
                 req = req.header("content-type", default_ct);
             }
             self.deliver(req).await?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn sink(url: &str) -> Result<WebhookSink, BridgeError> {
+        WebhookSink::new(
+            "test",
+            serde_json::from_value(serde_json::json!({"url":url})).unwrap(),
+        )
+    }
+
+    #[test]
+    fn pin_credentials_and_origin_and_encode_values_as_segments() {
+        for url in [
+            "",
+            "file:///tmp/x",
+            "http:///hook",
+            "https://${topic}/",
+            "https://user:${payload}@host/",
+            "http://host:${qos}",
+            "http://example.org/ x",
+            "http://host/\x7f",
+            "https://a/${topic",
+        ] {
+            assert!(matches!(sink(url), Err(BridgeError::Config(_))), "{url}");
+        }
+        let mut sink = sink("http://u:p@127.0.0.1:8080/hook/${topic}?x=${payload_raw}").unwrap();
+        let msg = BridgeMessage::new("//remote/a?b#c", b"x&y=z".to_vec());
+        let ctx = MessageRenderCtx::new(&msg);
+        assert_eq!(
+            sink.render_url(&ctx).unwrap().as_str(),
+            "http://u:p@127.0.0.1:8080/hook/%2F%2Fremote%2Fa%3Fb%23c?x=x%26y%3Dz"
+        );
+        assert_eq!(encode_segment("."), "%2E");
+        assert_eq!(encode_segment(".."), "%2E%2E");
+        assert!(sink
+            .render_url(&MessageRenderCtx::new(&BridgeMessage::new("..", vec![])))
+            .is_err());
+        for url in [
+            "http://u:p@localhost:8080/",
+            "http://v:p@127.0.0.1:8080/",
+            "http://u:q@127.0.0.1:8080/",
+        ] {
+            sink.config.url = url.into();
+            assert!(matches!(
+                sink.render_url(&ctx),
+                Err(BridgeError::Protocol(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn refuses_redirects_for_delivery_and_probe() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/hook", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for method in ["POST", "HEAD"] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 4096];
+                let n = socket.read(&mut buf).await.unwrap();
+                assert!(buf[..n].starts_with(format!("{method} /hook ").as_bytes()));
+                socket.write_all(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /other\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+            }
+        });
+        let sink = sink(&url).unwrap();
+        assert!(matches!(
+            sink.send_one(&BridgeMessage::new("t", vec![])).await,
+            Err(BridgeError::Http { status: 307, .. })
+        ));
+        assert!(matches!(
+            sink.health_check().await,
+            BridgeHealth::Disconnected { .. }
+        ));
+        server.await.unwrap();
     }
 }

@@ -6,7 +6,7 @@
 use crate::auth_tls::{
     build_tls_client_config, install_rustls_ring_provider, split_host_port, ClientTlsConfig,
 };
-use crate::template::render_message_template;
+use crate::template::{insert_chunk_size, MessageRenderCtx};
 use crate::types::{BridgeError, BridgeHealth, BridgeMessage, Connector, Sink};
 use async_trait::async_trait;
 use mysql_async::prelude::Queryable as _;
@@ -92,14 +92,17 @@ impl MysqlSink {
                 "MySQL server and database cannot be empty".into(),
             ));
         }
+        if config.params.len() > 65535 {
+            return Err(BridgeError::Config("too many MySQL parameters".into()));
+        }
         let (resolved_sql, resolved_params) = resolve_mysql_statement(&config)?;
         let ssl_opts = build_mysql_ssl_opts(&config)?;
         let (host, port) = split_host_port(&config.server, 3306)?;
         let max_pool = config.pool_size.max(1);
-        let pool_opts = match PoolConstraints::new(0, max_pool) {
-            Some(c) => PoolOpts::default().with_constraints(c),
-            None => PoolOpts::default(),
-        };
+        // This pool belongs to a single sink. Keep statements across checkouts.
+        let pool_opts = PoolOpts::default()
+            .with_constraints(PoolConstraints::new(1, max_pool).unwrap())
+            .with_reset_connection(false);
 
         let mut builder = OptsBuilder::default()
             .ip_or_hostname(host)
@@ -110,7 +113,7 @@ impl MysqlSink {
             .prefer_socket(false)
             .max_allowed_packet(Some(16 * 1024 * 1024))
             .wait_timeout(Some(28_800))
-            .stmt_cache_size(0);
+            .stmt_cache_size(32);
         if !config.password.is_empty() {
             builder = builder.pass(Some(config.password.clone()));
         }
@@ -308,21 +311,36 @@ impl Sink for MysqlSink {
         let pool = self.get_pool().await;
         tokio::time::timeout(timeout, async {
             let mut conn = pool.get_conn().await.map_err(map_mysql_error)?;
-            let stmt = conn
-                .prep(&self.resolved_sql)
-                .await
-                .map_err(map_mysql_error)?;
-            for msg in batch {
-                let values: Vec<MysqlValue> = self
-                    .resolved_params
-                    .iter()
-                    .map(|tpl| MysqlValue::Bytes(render_message_template(tpl, msg).into_bytes()))
-                    .collect();
+            let mut remaining = batch;
+            let cols = self.resolved_params.len();
+            while !remaining.is_empty() {
+                let rows = if self.config.sql.is_some() {
+                    1
+                } else {
+                    insert_chunk_size(remaining.len(), cols, 65535)
+                };
+                let mut sql = self.resolved_sql.clone();
+                if rows > 1 {
+                    let tuple = format!(", ({})", vec!["?"; cols].join(", "));
+                    for _ in 1..rows {
+                        sql.push_str(&tuple);
+                    }
+                }
+                let stmt = conn.prep(sql).await.map_err(map_mysql_error)?;
+                let mut values = Vec::with_capacity(rows * cols);
+                for msg in &remaining[..rows] {
+                    let ctx = MessageRenderCtx::new(msg);
+                    values.extend(
+                        self.resolved_params
+                            .iter()
+                            .map(|tpl| MysqlValue::Bytes(ctx.render(tpl).into_bytes())),
+                    );
+                }
                 conn.exec_drop(&stmt, Params::Positional(values))
                     .await
                     .map_err(map_mysql_error)?;
+                remaining = &remaining[rows..];
             }
-            let _ = conn.close(stmt).await;
             Ok(())
         })
         .await

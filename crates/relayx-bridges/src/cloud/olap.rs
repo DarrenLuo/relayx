@@ -6,7 +6,7 @@
 pub use super::iotdb::{IoTdbSink, IoTdbSinkConfig};
 
 use super::{build_http_client, validate_http_endpoint};
-use crate::template::render_message_template;
+use crate::template::MessageRenderCtx;
 use crate::tsdb::{
     escape_influx_measurement, escape_influx_string, escape_influx_tag, scale_timestamp_ms,
 };
@@ -368,31 +368,34 @@ impl GreptimeDbSink {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("mqtt_messages");
-        let meas = escape_influx_measurement(&render_message_template(raw_meas, msg));
+        let ctx = MessageRenderCtx::new(msg);
+        let meas = escape_influx_measurement(&ctx.render(raw_meas));
+        let meas = if meas.is_empty() {
+            "mqtt_messages"
+        } else {
+            &meas
+        };
         let mut line = format!("{meas},topic={}", escape_influx_tag(&msg.topic));
         if !msg.client_id.is_empty() {
             line.push_str(",client_id=");
             line.push_str(&escape_influx_tag(&msg.client_id));
         }
         let mut fields = Vec::new();
-        if let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&msg.payload) {
+        if let Value::Object(map) = ctx.payload() {
             for (k, v) in map {
-                let fk = escape_influx_tag(&k);
+                let fk = escape_influx_tag(k);
                 match v {
                     Value::Number(n) => fields.push(format!("{fk}={n}")),
                     Value::Bool(b) => fields.push(format!("{fk}={b}")),
                     Value::String(s) => {
-                        fields.push(format!("{fk}=\"{}\"", escape_influx_string(&s)))
+                        fields.push(format!("{fk}=\"{}\"", escape_influx_string(s)))
                     }
                     _ => {}
                 }
             }
         }
         if fields.is_empty() {
-            fields.push(format!(
-                "payload=\"{}\"",
-                escape_influx_string(&msg.payload_utf8_lossy())
-            ));
+            fields.push(format!("payload=\"{}\"", escape_influx_string(ctx.raw())));
         }
         line.push(' ');
         line.push_str(&fields.join(","));
@@ -478,7 +481,8 @@ impl Sink for GreptimeDbSink {
                     self.config.database.trim()
                 );
                 for msg in batch {
-                    let sql = render_message_template(tpl, msg);
+                    let sql = MessageRenderCtx::new(msg)
+                        .render_sql(tpl, crate::template::SqlDialect::Standard);
                     let resp = self
                         .apply_auth(self.client.post(&url).form(&[("sql", sql)]))
                         .send()

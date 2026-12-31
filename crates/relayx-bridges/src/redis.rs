@@ -5,7 +5,7 @@
 //! multiplexed async connections via `redis::aio::MultiplexedConnection`.
 
 use crate::auth_tls::{install_rustls_ring_provider, split_host_port};
-use crate::template::render_message_template;
+use crate::template::MessageRenderCtx;
 use crate::types::{BridgeError, BridgeHealth, BridgeMessage, Connector, Sink};
 use async_trait::async_trait;
 use redis::aio::MultiplexedConnection;
@@ -109,6 +109,7 @@ fn default_timeout_ms() -> u64 {
 
 /// Build the Redis command argument vector for a single [`BridgeMessage`].
 pub fn build_redis_args(cmd: &RedisCommand, msg: &BridgeMessage) -> Vec<Vec<u8>> {
+    let ctx = MessageRenderCtx::new(msg);
     match cmd {
         RedisCommand::Set {
             key,
@@ -117,8 +118,8 @@ pub fn build_redis_args(cmd: &RedisCommand, msg: &BridgeMessage) -> Vec<Vec<u8>>
         } => {
             let mut args = vec![
                 b"SET".to_vec(),
-                render_message_template(key, msg).into_bytes(),
-                render_message_template(value, msg).into_bytes(),
+                ctx.render(key).into_bytes(),
+                ctx.render(value).into_bytes(),
             ];
             if let Some(ttl) = ttl_secs {
                 args.push(b"EX".to_vec());
@@ -128,39 +129,33 @@ pub fn build_redis_args(cmd: &RedisCommand, msg: &BridgeMessage) -> Vec<Vec<u8>>
         }
         RedisCommand::Publish { channel, message } => vec![
             b"PUBLISH".to_vec(),
-            render_message_template(channel, msg).into_bytes(),
-            render_message_template(message, msg).into_bytes(),
+            ctx.render(channel).into_bytes(),
+            ctx.render(message).into_bytes(),
         ],
         RedisCommand::Lpush { key, value } => vec![
             b"LPUSH".to_vec(),
-            render_message_template(key, msg).into_bytes(),
-            render_message_template(value, msg).into_bytes(),
+            ctx.render(key).into_bytes(),
+            ctx.render(value).into_bytes(),
         ],
         RedisCommand::Rpush { key, value } => vec![
             b"RPUSH".to_vec(),
-            render_message_template(key, msg).into_bytes(),
-            render_message_template(value, msg).into_bytes(),
+            ctx.render(key).into_bytes(),
+            ctx.render(value).into_bytes(),
         ],
         RedisCommand::Hset { key, fields } => {
-            let mut args = vec![
-                b"HSET".to_vec(),
-                render_message_template(key, msg).into_bytes(),
-            ];
+            let mut args = vec![b"HSET".to_vec(), ctx.render(key).into_bytes()];
             for (f, v) in fields {
-                args.push(render_message_template(f, msg).into_bytes());
-                args.push(render_message_template(v, msg).into_bytes());
+                args.push(ctx.render(f).into_bytes());
+                args.push(ctx.render(v).into_bytes());
             }
             args
         }
         RedisCommand::Sadd { key, member } => vec![
             b"SADD".to_vec(),
-            render_message_template(key, msg).into_bytes(),
-            render_message_template(member, msg).into_bytes(),
+            ctx.render(key).into_bytes(),
+            ctx.render(member).into_bytes(),
         ],
-        RedisCommand::Raw { args } => args
-            .iter()
-            .map(|a| render_message_template(a, msg).into_bytes())
-            .collect(),
+        RedisCommand::Raw { args } => args.iter().map(|a| ctx.render(a).into_bytes()).collect(),
     }
 }
 

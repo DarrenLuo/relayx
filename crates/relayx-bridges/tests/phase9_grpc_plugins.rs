@@ -2,7 +2,7 @@
 //! `Describe`, `Probe`, `SendBatch`, server-streaming `Subscribe`, `Authenticate`, `Authorize`,
 //! `ConnectorPluginRegistry`, `ConnectorKind::GrpcPlugin`, `BridgeManager`, and `ResourceRegistry`.
 
-use futures_util::stream;
+use futures_util::{stream, Stream};
 use parking_lot::Mutex;
 use relayx_bridges::{
     ActionConfig, AuthenticateRequest, AuthenticateResponse, AuthorizeRequest, AuthorizeResponse,
@@ -47,7 +47,18 @@ where
     }
 }
 
-type SourceIterStream = stream::Iter<std::vec::IntoIter<Result<SourceMessage, Status>>>;
+struct SourceIterStream {
+    delay: Pin<Box<tokio::time::Sleep>>,
+    messages: stream::Iter<std::vec::IntoIter<Result<SourceMessage, Status>>>,
+}
+
+impl Stream for SourceIterStream {
+    type Item = Result<SourceMessage, Status>;
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        std::task::ready!(self.delay.as_mut().poll(cx));
+        Pin::new(&mut self.messages).poll_next(cx)
+    }
+}
 
 struct StreamFn<F>(F);
 
@@ -199,6 +210,8 @@ async fn serve_send_batch(
                 let inner = r.into_inner();
                 let count = inner.messages.len() as u64;
                 let (accepted, failed) = match inner.connector_name.as_str() {
+                    "deadline" => return Err(Status::deadline_exceeded("deadline")),
+                    "hung" => std::future::pending().await,
                     "zero" => (0, 0),
                     "extra" => (count + 1, 0),
                     "filtered" => (1, 0),
@@ -231,8 +244,8 @@ async fn serve_subscribe(req: http::Request<BoxBody>) -> http::Response<BoxBody>
                 .unwrap_or("erp/inbound")
                 .to_string();
             let slow = inner.source_name == "slow";
-            if slow {
-                tokio::time::sleep(Duration::from_millis(450)).await;
+            if inner.source_name == "hung" {
+                std::future::pending::<()>().await;
             }
             let mut hdrs = HashMap::new();
             hdrs.insert("x-src".into(), inner.source_name);
@@ -260,7 +273,15 @@ async fn serve_subscribe(req: http::Request<BoxBody>) -> http::Response<BoxBody>
                     headers: hdrs,
                 }),
             ];
-            Ok(Response::new(stream::iter(msgs)))
+            let stream = SourceIterStream {
+                delay: Box::pin(tokio::time::sleep(Duration::from_millis(if slow {
+                    450
+                } else {
+                    0
+                }))),
+                messages: stream::iter(msgs),
+            };
+            Ok(Response::new(stream))
         }),
         req,
     )
@@ -371,6 +392,17 @@ async fn test_grpc_plugin_register_describe_refresh_and_validation() {
     );
     assert_eq!(reg.list().len(), 1);
     assert!(reg.get("oracle-erp").is_some());
+
+    let batch = [
+        BridgeMessage::new("t", vec![]),
+        BridgeMessage::new("t", vec![]),
+    ];
+    for (name, healthy) in [("extra", false), ("filtered", false), ("exact", true)] {
+        reg.send_batch("oracle-erp", name, &json!({}), &batch)
+            .await
+            .unwrap();
+        assert_eq!(reg.get("oracle-erp").unwrap().healthy, healthy);
+    }
 
     // Refresh re-runs Describe and updates version.
     let refreshed = reg.refresh("oracle-erp").await.unwrap();
@@ -652,9 +684,22 @@ async fn plugin_checks_counts_without_timing_out_a_long_lived_subscription() {
         config: json!({}),
     };
     let msg = BridgeMessage::new("topic", vec![1]);
+    GrpcPluginSink::new("exact", cfg.clone())
+        .unwrap()
+        .send_batch(&[msg.clone(), msg.clone()])
+        .await
+        .unwrap();
+    for name in ["deadline", "hung"] {
+        let sink = GrpcPluginSink::new(name, cfg.clone()).unwrap();
+        let error = sink.send_one(&msg).await.unwrap_err();
+        assert!(matches!(error, BridgeError::Timeout), "{name}: {error:?}");
+    }
     for name in ["extra", "filtered"] {
         let sink = GrpcPluginSink::new(name, cfg.clone()).unwrap();
-        sink.send_batch(&[msg.clone(), msg.clone()]).await.unwrap();
+        assert!(matches!(
+            sink.send_batch(&[msg.clone(), msg.clone()]).await,
+            Err(BridgeError::Protocol(_))
+        ));
     }
     for name in ["zero", "failed", "partial"] {
         let sink = GrpcPluginSink::new(name, cfg.clone()).unwrap();
@@ -663,6 +708,12 @@ async fn plugin_checks_counts_without_timing_out_a_long_lived_subscription() {
             matches!(err,BridgeError::Protocol(ref reason) if reason.contains("accepted") && reason.contains("failed"))
         );
     }
+    let hung = GrpcPluginSource::new("hung", cfg.clone()).unwrap();
+    let (_stop, rx) = tokio::sync::watch::channel(false);
+    assert!(matches!(
+        hung.start_ingress(Arc::new(|_| {}), rx).await,
+        Err(BridgeError::Timeout)
+    ));
     let source = GrpcPluginSource::new("slow", cfg).unwrap();
     let (_stop, rx) = tokio::sync::watch::channel(false);
     let received = Arc::new(Mutex::new(Vec::new()));

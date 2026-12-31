@@ -241,6 +241,10 @@ impl BridgeMessage {
 
     /// Convert this message into a JSON object suitable for `${field}` template rendering.
     pub fn to_template_value(&self) -> Value {
+        crate::template::MessageRenderCtx::new(self).into_value()
+    }
+
+    pub(crate) fn template_value(&self, payload: Value, raw: String) -> Value {
         let mut m = Map::new();
         m.insert("id".into(), Value::String(self.id.clone()));
         m.insert("topic".into(), Value::String(self.topic.clone()));
@@ -255,11 +259,8 @@ impl BridgeMessage {
                 .unwrap_or(Value::Null),
         );
         m.insert("timestamp".into(), Value::Number(self.timestamp_ms.into()));
-        m.insert("payload".into(), self.payload_json());
-        m.insert(
-            "payload_raw".into(),
-            Value::String(self.payload_utf8_lossy()),
-        );
+        m.insert("payload".into(), payload);
+        m.insert("payload_raw".into(), Value::String(raw));
         if !self.metadata.is_null() {
             m.insert("metadata".into(), self.metadata.clone());
         }
@@ -338,6 +339,9 @@ pub struct BufferConfig {
     /// Maximum messages buffered in memory before spilling to disk or dropping.
     #[serde(default = "default_max_memory_items")]
     pub max_memory_items: usize,
+    /// Maximum bytes retained by queued messages, including pending spills.
+    #[serde(default = "default_max_memory_bytes")]
+    pub max_memory_bytes: usize,
     /// Optional directory for segmented disk spillover files.
     #[serde(default)]
     pub disk_dir: Option<PathBuf>,
@@ -365,6 +369,7 @@ impl Default for BufferConfig {
     fn default() -> Self {
         Self {
             max_memory_items: default_max_memory_items(),
+            max_memory_bytes: default_max_memory_bytes(),
             disk_dir: None,
             max_disk_bytes: default_max_disk_bytes(),
             overflow_policy: OverflowPolicy::DropOldest,
@@ -378,6 +383,9 @@ impl Default for BufferConfig {
 
 fn default_max_memory_items() -> usize {
     10_000
+}
+fn default_max_memory_bytes() -> usize {
+    64 * 1024 * 1024
 }
 fn default_max_disk_bytes() -> u64 {
     64 * 1024 * 1024

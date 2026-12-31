@@ -11,7 +11,7 @@ pub use consumer::{RabbitMqSource, RabbitMqSourceConfig};
 use crate::auth_tls::{
     build_tls_connector, install_rustls_ring_provider, split_host_port, ClientTlsConfig,
 };
-use crate::template::render_message_template;
+use crate::template::MessageRenderCtx;
 use crate::types::{BridgeError, BridgeHealth, BridgeMessage, Connector, Sink};
 use amqprs::callbacks::{ChannelCallback, DefaultConnectionCallback};
 use amqprs::channel::{
@@ -496,10 +496,11 @@ impl Sink for RabbitMqSink {
 
         let res: Result<(), BridgeError> = async {
             for msg in batch {
-                let exchange = render_message_template(&self.config.exchange, msg);
-                let routing_key = render_message_template(&self.config.routing_key, msg);
+                let ctx = MessageRenderCtx::new(msg);
+                let exchange = ctx.render(&self.config.exchange);
+                let routing_key = ctx.render(&self.config.routing_key);
                 let body = match &self.config.payload_template {
-                    Some(tpl) => render_message_template(tpl, msg).into_bytes(),
+                    Some(tpl) => ctx.render(tpl).into_bytes(),
                     None => msg.payload.clone(),
                 };
                 let mut props = BasicProperties::default();

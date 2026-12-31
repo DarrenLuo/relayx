@@ -710,12 +710,15 @@ async fn test_bridge_manager_crud_and_fast_path() {
         })
         .unwrap();
 
+    assert!(mgr.has_matching_bridge("alerts/fire"));
+    assert!(!mgr.has_matching_bridge("alert/fire"));
     assert_eq!(view.id, "wh_1");
     assert_eq!(view.bridge_type, "webhook");
     assert!(mgr.has_active_bridges());
     assert_eq!(mgr.list().len(), 1);
 
     assert!(mgr.delete("wh_1"));
+    assert!(!mgr.has_matching_bridge("alerts/fire"));
     assert!(!mgr.has_active_bridges());
     assert!(mgr.list().is_empty());
 }
@@ -1498,15 +1501,19 @@ fn spawn_mock_pg_scram_server(
                     let stmt_end = body.iter().position(|&b| b == 0).unwrap();
                     let sql_rest = &body[stmt_end + 1..];
                     let sql_end = sql_rest.iter().position(|&b| b == 0).unwrap();
+                    assert!(
+                        captured_sql.is_empty(),
+                        "repeated Parse for cached statement"
+                    );
                     captured_sql = String::from_utf8_lossy(&sql_rest[..sql_end]).into_owned();
                     send_pg_backend_msg(&mut sock, b'1', &[]).await;
                 }
                 b'D' => {
-                    // ParameterDescription: 2 UNKNOWN (705) params + NoData
                     let mut pd = BytesMut::new();
-                    pd.put_i16(2);
-                    pd.put_i32(705);
-                    pd.put_i32(705);
+                    pd.put_i16(4);
+                    for _ in 0..4 {
+                        pd.put_i32(705);
+                    }
                     send_pg_backend_msg(&mut sock, b't', &pd).await;
                     send_pg_backend_msg(&mut sock, b'n', &[]).await;
                 }
@@ -1663,13 +1670,25 @@ async fn test_pg_wire_scram_sha256_tls_and_extended_query() {
 
     let mut sqli_msg = BridgeMessage::new("sensors/1", br#"{"temp":31.5}"#.to_vec());
     sqli_msg.client_id = "dev'; DROP TABLE readings; --".into();
-    pg_sink.send_one(&sqli_msg).await.unwrap();
-    let err = pg_sink.send_one(&sqli_msg).await.unwrap_err();
+    let batch = [sqli_msg.clone(), sqli_msg];
+    pg_sink.send_batch(&batch).await.unwrap();
+    let err = pg_sink.send_batch(&batch).await.unwrap_err();
     assert!(err.to_string().contains("23505"), "got error: {}", err);
 
     let (sql, params) = pg_srv.await.unwrap();
-    assert_eq!(sql, "INSERT INTO readings (device, temp) VALUES ($1, $2)");
-    assert_eq!(params, vec!["dev'; DROP TABLE readings; --", "31.5"]);
+    assert_eq!(
+        sql,
+        "INSERT INTO readings (device, temp) VALUES ($1, $2), ($3, $4)"
+    );
+    assert_eq!(
+        params,
+        vec![
+            "dev'; DROP TABLE readings; --",
+            "31.5",
+            "dev'; DROP TABLE readings; --",
+            "31.5"
+        ]
+    );
 
     let (ca_pem, acceptor) = build_self_signed_tls_acceptor();
     let tls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1815,6 +1834,7 @@ fn spill_oversize_transient_failure_and_truncated_tail() {
     buf.push(spill_message("c"));
     buf.pop_batch(1);
     let path = dir.join("seg_000000000001.bin");
+    buf.flush_disk().unwrap();
     let hidden = dir.join("unavailable");
     std::fs::rename(&path, &hidden).unwrap();
     assert!(matches!(buf.pop_leased_batch(1), Err(BridgeError::Io(_))));
@@ -2017,7 +2037,7 @@ fn drop_oldest_protects_only_the_leased_prefix_and_preserves_the_tail_on_replace
     lease.abort_lease();
     let prepared = HybridBuffer::new(cfg.clone()).unwrap();
     buf.stop();
-    let new = HybridBuffer::replace(&buf, cfg, Some(prepared));
+    let new = HybridBuffer::replace(&buf, cfg, Some(prepared)).unwrap();
     let lease = new.pop_leased_batch(3).unwrap().unwrap();
     assert_eq!(topics(lease.messages()), ["a", "e", "g"]);
     assert_eq!(new.push(spill_message("h")), PushResult::DroppedNewest);
@@ -2039,13 +2059,16 @@ fn spill_eviction_advances_in_place_and_rolls_back_on_failed_cursor_swap() {
     for topic in ["d", "e", "f"] {
         assert_eq!(buf.push(spill_message(topic)), PushResult::DroppedOldest);
     }
+    buf.flush_disk().unwrap();
     assert_eq!(buf.disk_bytes(), bytes * 2);
     assert_eq!(std::fs::metadata(&path).unwrap().len(), bytes * 5);
     std::fs::create_dir(dir.join("cursor.tmp")).unwrap();
-    assert!(matches!(
-        buf.try_push(spill_message("g")),
-        Err(BridgeError::Io(_))
-    ));
+    assert_eq!(
+        buf.try_push(spill_message("g")).unwrap(),
+        PushResult::DroppedOldest
+    );
+    assert!(matches!(buf.flush_disk(), Err(BridgeError::Io(_))));
+    assert_eq!(buf.disk_bytes(), bytes * 2);
     std::fs::remove_dir(dir.join("cursor.tmp")).unwrap();
     assert_eq!(std::fs::metadata(&path).unwrap().len(), bytes * 5);
     drop(buf);
@@ -2066,7 +2089,7 @@ fn stopped_worker_cannot_commit_a_transferred_lease() {
     }
     let lease = buf.pop_leased_batch(2).unwrap().unwrap();
     buf.stop();
-    let new = HybridBuffer::replace(&buf, cfg, None);
+    let new = HybridBuffer::replace(&buf, cfg, None).unwrap();
     assert!(matches!(lease.commit_lease(), Err(BridgeError::Stopped)));
     assert_eq!(topics(&new.pop_batch(3)), ["a", "b", "c"]);
     std::fs::remove_dir_all(dir).unwrap();

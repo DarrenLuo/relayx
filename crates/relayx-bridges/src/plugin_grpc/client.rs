@@ -71,6 +71,23 @@ impl GrpcPluginClient {
         *self.channel.write().await = None;
     }
 
+    async fn with_timeout<T>(
+        &self,
+        fut: impl std::future::Future<Output = Result<T, BridgeError>>,
+    ) -> Result<T, BridgeError> {
+        tokio::time::timeout(Duration::from_millis(self.spec.timeout_ms.max(250)), fut)
+            .await
+            .map_err(|_| BridgeError::Timeout)?
+    }
+
+    async fn ready(&self) -> Result<tonic::client::Grpc<Channel>, BridgeError> {
+        let mut grpc = tonic::client::Grpc::new(self.channel().await?);
+        grpc.ready()
+            .await
+            .map_err(|e| BridgeError::Connection(format!("gRPC plugin not ready: {e}")))?;
+        Ok(grpc)
+    }
+
     fn unary_request<T>(&self, body: T) -> tonic::Request<T> {
         let mut req = tonic::Request::new(body);
         req.set_timeout(Duration::from_millis(self.spec.timeout_ms.max(250)));
@@ -110,18 +127,17 @@ impl GrpcPluginClient {
 
     /// Invoke `ConnectorPlugin/Describe` to discover plugin capabilities and JSON Schema.
     pub async fn describe(&self) -> Result<DescribeResponse, BridgeError> {
-        let ch = self.channel().await?;
-        let mut grpc = tonic::client::Grpc::new(ch);
-        grpc.ready()
-            .await
-            .map_err(|e| BridgeError::Connection(format!("gRPC plugin not ready: {e}")))?;
-        let codec = ProstCodec::<DescribeRequest, DescribeResponse>::default();
-        let path = PathAndQuery::from_static(GRPC_PATH_DESCRIBE);
-        let resp = grpc
-            .unary(self.unary_request(DescribeRequest {}), path, codec)
-            .await
-            .map_err(|s| BridgeError::Protocol(format!("plugin Describe RPC failed: {s}")))?;
-        Ok(resp.into_inner())
+        self.with_timeout(async {
+            let mut grpc = self.ready().await?;
+            let codec = ProstCodec::<DescribeRequest, DescribeResponse>::default();
+            let path = PathAndQuery::from_static(GRPC_PATH_DESCRIBE);
+            let resp = grpc
+                .unary(self.unary_request(DescribeRequest {}), path, codec)
+                .await
+                .map_err(|s| rpc_error("Describe", s))?;
+            Ok(resp.into_inner())
+        })
+        .await
     }
 
     /// Invoke `ConnectorPlugin/Probe` for a connector instance configuration.
@@ -131,32 +147,31 @@ impl GrpcPluginClient {
         config_json: &Value,
     ) -> Result<PluginProbeOutcome, BridgeError> {
         let started = Instant::now();
-        let ch = self.channel().await?;
-        let mut grpc = tonic::client::Grpc::new(ch);
-        grpc.ready()
-            .await
-            .map_err(|e| BridgeError::Connection(format!("gRPC plugin not ready: {e}")))?;
-        let codec = ProstCodec::<ProbeRequest, ProbeResponse>::default();
-        let path = PathAndQuery::from_static(GRPC_PATH_PROBE);
-        let req = ProbeRequest {
-            connector_name: connector_name.to_string(),
-            config_json: serde_json::to_string(config_json).unwrap_or_else(|_| "{}".into()),
-        };
-        let resp = grpc
-            .unary(self.unary_request(req), path, codec)
-            .await
-            .map_err(|s| BridgeError::Protocol(format!("plugin Probe RPC failed: {s}")))?
-            .into_inner();
-        let latency_ms = if resp.latency_ms > 0 {
-            resp.latency_ms
-        } else {
-            started.elapsed().as_millis() as u64
-        };
-        Ok(PluginProbeOutcome {
-            ok: resp.ok,
-            latency_ms,
-            message: resp.message,
+        self.with_timeout(async {
+            let mut grpc = self.ready().await?;
+            let codec = ProstCodec::<ProbeRequest, ProbeResponse>::default();
+            let path = PathAndQuery::from_static(GRPC_PATH_PROBE);
+            let req = ProbeRequest {
+                connector_name: connector_name.to_string(),
+                config_json: config_json.to_string(),
+            };
+            let resp = grpc
+                .unary(self.unary_request(req), path, codec)
+                .await
+                .map_err(|s| rpc_error("Probe", s))?
+                .into_inner();
+            let latency_ms = if resp.latency_ms > 0 {
+                resp.latency_ms
+            } else {
+                started.elapsed().as_millis() as u64
+            };
+            Ok(PluginProbeOutcome {
+                ok: resp.ok,
+                latency_ms,
+                message: resp.message,
+            })
         })
+        .await
     }
 
     /// Invoke `ConnectorPlugin/SendBatch` to deliver a batch of [`BridgeMessage`]s.
@@ -166,34 +181,33 @@ impl GrpcPluginClient {
         config_json: &Value,
         batch: &[BridgeMessage],
     ) -> Result<PluginBatchOutcome, BridgeError> {
-        let ch = self.channel().await?;
-        let mut grpc = tonic::client::Grpc::new(ch);
-        grpc.ready()
-            .await
-            .map_err(|e| BridgeError::Connection(format!("gRPC plugin not ready: {e}")))?;
-        let messages = batch.iter().map(bridge_msg_to_proto).collect();
-        let req = SendBatchRequest {
-            connector_name: connector_name.to_string(),
-            config_json: serde_json::to_string(config_json).unwrap_or_else(|_| "{}".into()),
-            messages,
-        };
-        let codec = ProstCodec::<SendBatchRequest, SendBatchResponse>::default();
-        let path = PathAndQuery::from_static(GRPC_PATH_SEND_BATCH);
-        let resp = grpc
-            .unary(self.unary_request(req), path, codec)
-            .await
-            .map_err(|s| BridgeError::Protocol(format!("plugin SendBatch RPC failed: {s}")))?
-            .into_inner();
-        let error_message = if resp.error_message.trim().is_empty() {
-            None
-        } else {
-            Some(resp.error_message)
-        };
-        Ok(PluginBatchOutcome {
-            accepted: resp.accepted,
-            failed: resp.failed,
-            error_message,
+        self.with_timeout(async {
+            let mut grpc = self.ready().await?;
+            let messages = batch.iter().map(bridge_msg_to_proto).collect();
+            let req = SendBatchRequest {
+                connector_name: connector_name.to_string(),
+                config_json: config_json.to_string(),
+                messages,
+            };
+            let codec = ProstCodec::<SendBatchRequest, SendBatchResponse>::default();
+            let path = PathAndQuery::from_static(GRPC_PATH_SEND_BATCH);
+            let resp = grpc
+                .unary(self.unary_request(req), path, codec)
+                .await
+                .map_err(|s| rpc_error("SendBatch", s))?
+                .into_inner();
+            let error_message = if resp.error_message.trim().is_empty() {
+                None
+            } else {
+                Some(resp.error_message)
+            };
+            Ok(PluginBatchOutcome {
+                accepted: resp.accepted,
+                failed: resp.failed,
+                error_message,
+            })
         })
+        .await
     }
 
     /// Invoke server-streaming `ConnectorPlugin/Subscribe` for an ingress source.
@@ -202,22 +216,21 @@ impl GrpcPluginClient {
         source_name: &str,
         config_json: &Value,
     ) -> Result<tonic::Streaming<SourceMessage>, BridgeError> {
-        let ch = self.channel().await?;
-        let mut grpc = tonic::client::Grpc::new(ch);
-        grpc.ready()
-            .await
-            .map_err(|e| BridgeError::Connection(format!("gRPC plugin not ready: {e}")))?;
-        let req = SubscribeRequest {
-            source_name: source_name.to_string(),
-            config_json: serde_json::to_string(config_json).unwrap_or_else(|_| "{}".into()),
-        };
-        let codec = ProstCodec::<SubscribeRequest, SourceMessage>::default();
-        let path = PathAndQuery::from_static(GRPC_PATH_SUBSCRIBE);
-        let resp = grpc
-            .server_streaming(tonic::Request::new(req), path, codec)
-            .await
-            .map_err(|s| BridgeError::Protocol(format!("plugin Subscribe RPC failed: {s}")))?;
-        Ok(resp.into_inner())
+        self.with_timeout(async {
+            let mut grpc = self.ready().await?;
+            let req = SubscribeRequest {
+                source_name: source_name.to_string(),
+                config_json: config_json.to_string(),
+            };
+            let codec = ProstCodec::<SubscribeRequest, SourceMessage>::default();
+            let path = PathAndQuery::from_static(GRPC_PATH_SUBSCRIBE);
+            let resp = grpc
+                .server_streaming(tonic::Request::new(req), path, codec)
+                .await
+                .map_err(|s| rpc_error("Subscribe", s))?;
+            Ok(resp.into_inner())
+        })
+        .await
     }
 
     /// Invoke `ConnectorPlugin/Authenticate` for an external AuthN chain check.
@@ -226,31 +239,30 @@ impl GrpcPluginClient {
         config_json: &Value,
         req: &PluginAuthRequest,
     ) -> Result<PluginAuthResult, BridgeError> {
-        let ch = self.channel().await?;
-        let mut grpc = tonic::client::Grpc::new(ch);
-        grpc.ready()
-            .await
-            .map_err(|e| BridgeError::Connection(format!("gRPC plugin not ready: {e}")))?;
-        let wire = AuthenticateRequest {
-            config_json: serde_json::to_string(config_json).unwrap_or_else(|_| "{}".into()),
-            client_id: req.client_id.clone(),
-            username: req.username.clone().unwrap_or_default(),
-            password: req.password.clone().unwrap_or_default(),
-            peer_host: req.peer_host.clone(),
-            cert_cn: req.cert_cn.clone().unwrap_or_default(),
-        };
-        let codec = ProstCodec::<AuthenticateRequest, AuthenticateResponse>::default();
-        let path = PathAndQuery::from_static(GRPC_PATH_AUTHENTICATE);
-        let resp = grpc
-            .unary(self.unary_request(wire), path, codec)
-            .await
-            .map_err(|s| BridgeError::Protocol(format!("plugin Authenticate RPC failed: {s}")))?
-            .into_inner();
-        Ok(PluginAuthResult {
-            decision: PluginAuthDecision::from_proto_i32(resp.decision),
-            is_superuser: resp.is_superuser,
-            reason: (!resp.reason.trim().is_empty()).then_some(resp.reason),
+        self.with_timeout(async {
+            let mut grpc = self.ready().await?;
+            let wire = AuthenticateRequest {
+                config_json: config_json.to_string(),
+                client_id: req.client_id.clone(),
+                username: req.username.clone().unwrap_or_default(),
+                password: req.password.clone().unwrap_or_default(),
+                peer_host: req.peer_host.clone(),
+                cert_cn: req.cert_cn.clone().unwrap_or_default(),
+            };
+            let codec = ProstCodec::<AuthenticateRequest, AuthenticateResponse>::default();
+            let path = PathAndQuery::from_static(GRPC_PATH_AUTHENTICATE);
+            let resp = grpc
+                .unary(self.unary_request(wire), path, codec)
+                .await
+                .map_err(|s| rpc_error("Authenticate", s))?
+                .into_inner();
+            Ok(PluginAuthResult {
+                decision: PluginAuthDecision::from_proto_i32(resp.decision),
+                is_superuser: resp.is_superuser,
+                reason: (!resp.reason.trim().is_empty()).then_some(resp.reason),
+            })
         })
+        .await
     }
 
     /// Invoke `ConnectorPlugin/Authorize` for an external AuthZ chain check.
@@ -259,31 +271,42 @@ impl GrpcPluginClient {
         config_json: &Value,
         req: &PluginAuthzRequest,
     ) -> Result<PluginAuthzResult, BridgeError> {
-        let ch = self.channel().await?;
-        let mut grpc = tonic::client::Grpc::new(ch);
-        grpc.ready()
-            .await
-            .map_err(|e| BridgeError::Connection(format!("gRPC plugin not ready: {e}")))?;
-        let wire = AuthorizeRequest {
-            config_json: serde_json::to_string(config_json).unwrap_or_else(|_| "{}".into()),
-            client_id: req.client_id.clone(),
-            username: req.username.clone().unwrap_or_default(),
-            peer_host: req.peer_host.clone(),
-            cert_cn: req.cert_cn.clone().unwrap_or_default(),
-            action: req.action.clone(),
-            topic: req.topic.clone(),
-        };
-        let codec = ProstCodec::<AuthorizeRequest, AuthorizeResponse>::default();
-        let path = PathAndQuery::from_static(GRPC_PATH_AUTHORIZE);
-        let resp = grpc
-            .unary(self.unary_request(wire), path, codec)
-            .await
-            .map_err(|s| BridgeError::Protocol(format!("plugin Authorize RPC failed: {s}")))?
-            .into_inner();
-        Ok(PluginAuthzResult {
-            decision: PluginAuthDecision::from_proto_i32(resp.decision),
-            reason: (!resp.reason.trim().is_empty()).then_some(resp.reason),
+        self.with_timeout(async {
+            let mut grpc = self.ready().await?;
+            let wire = AuthorizeRequest {
+                config_json: config_json.to_string(),
+                client_id: req.client_id.clone(),
+                username: req.username.clone().unwrap_or_default(),
+                peer_host: req.peer_host.clone(),
+                cert_cn: req.cert_cn.clone().unwrap_or_default(),
+                action: req.action.clone(),
+                topic: req.topic.clone(),
+            };
+            let codec = ProstCodec::<AuthorizeRequest, AuthorizeResponse>::default();
+            let path = PathAndQuery::from_static(GRPC_PATH_AUTHORIZE);
+            let resp = grpc
+                .unary(self.unary_request(wire), path, codec)
+                .await
+                .map_err(|s| rpc_error("Authorize", s))?
+                .into_inner();
+            Ok(PluginAuthzResult {
+                decision: PluginAuthDecision::from_proto_i32(resp.decision),
+                reason: (!resp.reason.trim().is_empty()).then_some(resp.reason),
+            })
         })
+        .await
+    }
+}
+
+fn rpc_error(method: &str, status: tonic::Status) -> BridgeError {
+    // Tonic 0.12 reports its transport timeout as Cancelled. It can win
+    // the race with the outer deadline when both timers wake together.
+    if status.code() == tonic::Code::DeadlineExceeded
+        || (status.code() == tonic::Code::Cancelled && status.message() == "Timeout expired")
+    {
+        BridgeError::Timeout
+    } else {
+        BridgeError::Protocol(format!("plugin {method} RPC failed: {status}"))
     }
 }
 

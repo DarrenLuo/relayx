@@ -1,7 +1,7 @@
 //! InfluxDB v1 & v2 Line Protocol HTTP Sink.
 
 use super::{default_timeout_ms, scale_timestamp_ms};
-use crate::template::render_message_template;
+use crate::template::MessageRenderCtx;
 use crate::types::{
     read_http_error_body, BridgeError, BridgeHealth, BridgeMessage, Connector, Sink,
 };
@@ -98,22 +98,22 @@ impl InfluxDbSink {
 
     /// Encode a single [`BridgeMessage`] as an InfluxDB Line Protocol record.
     pub fn encode_line(&self, msg: &BridgeMessage) -> Result<String, BridgeError> {
-        let measurement =
-            escape_influx_measurement(&render_message_template(&self.config.measurement, msg));
+        let ctx = MessageRenderCtx::new(msg);
+        let measurement = escape_influx_measurement(&ctx.render(&self.config.measurement));
+        if measurement.is_empty() {
+            return Err(BridgeError::Protocol("empty InfluxDB measurement".into()));
+        }
         let mut line = String::with_capacity(128);
         line.push_str(&measurement);
-        append_influx_tags(&self.config.tags, msg, &mut line);
+        append_influx_tags(&self.config.tags, &ctx, &mut line);
 
         let mut field_parts = if !self.config.fields.is_empty() {
-            format_explicit_fields(&self.config.fields, msg)
+            format_explicit_fields(&self.config.fields, &ctx)
         } else {
-            format_auto_fields(msg)
+            format_auto_fields(&ctx)
         };
         if field_parts.is_empty() {
-            field_parts.push(format!(
-                "payload=\"{}\"",
-                escape_influx_string(&msg.payload_utf8_lossy())
-            ));
+            field_parts.push(format!("payload=\"{}\"", escape_influx_string(ctx.raw())));
         }
 
         line.push(' ');
@@ -135,10 +135,10 @@ impl InfluxDbSink {
     }
 }
 
-fn append_influx_tags(tags: &[(String, String)], msg: &BridgeMessage, line: &mut String) {
+fn append_influx_tags(tags: &[(String, String)], ctx: &MessageRenderCtx<'_>, line: &mut String) {
     for (tk, tv) in tags {
         let k = escape_influx_tag(tk);
-        let v = escape_influx_tag(&render_message_template(tv, msg));
+        let v = escape_influx_tag(&ctx.render(tv));
         if !k.is_empty() && !v.is_empty() {
             line.push(',');
             line.push_str(&k);
@@ -148,10 +148,10 @@ fn append_influx_tags(tags: &[(String, String)], msg: &BridgeMessage, line: &mut
     }
 }
 
-fn format_explicit_fields(fields: &[(String, String)], msg: &BridgeMessage) -> Vec<String> {
+fn format_explicit_fields(fields: &[(String, String)], ctx: &MessageRenderCtx<'_>) -> Vec<String> {
     let mut parts = Vec::with_capacity(fields.len());
     for (fk, fv_tpl) in fields {
-        let rendered = render_message_template(fv_tpl, msg);
+        let rendered = ctx.render(fv_tpl);
         let fk_esc = escape_influx_tag(fk);
         if let Ok(i) = rendered.parse::<i64>() {
             parts.push(format!("{}={}i", fk_esc, i));
@@ -170,9 +170,9 @@ fn format_explicit_fields(fields: &[(String, String)], msg: &BridgeMessage) -> V
     parts
 }
 
-fn format_auto_fields(msg: &BridgeMessage) -> Vec<String> {
+fn format_auto_fields(ctx: &MessageRenderCtx<'_>) -> Vec<String> {
     let mut parts = Vec::new();
-    match msg.payload_json() {
+    match ctx.payload() {
         Value::Object(map) => {
             let mut keys: Vec<&String> = map.keys().collect();
             keys.sort();
@@ -208,21 +208,21 @@ fn format_auto_fields(msg: &BridgeMessage) -> Vec<String> {
 
 /// Escape commas and spaces in an InfluxDB Line Protocol measurement name.
 pub fn escape_influx_measurement(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        if matches!(c, ',' | ' ') {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out
+    escape_name(s, false)
 }
 
-/// Escape commas, equals signs, and spaces in an InfluxDB tag key, tag value, or field key.
+/// Escape a tag key, value or field key.
 pub fn escape_influx_tag(s: &str) -> String {
+    escape_name(s, true)
+}
+
+fn escape_name(s: &str, tag: bool) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
-        if matches!(c, ',' | '=' | ' ') {
+        if matches!(c, '\0' | '\r' | '\n') {
+            continue;
+        }
+        if matches!(c, ',' | ' ' | '\\') || (tag && c == '=') {
             out.push('\\');
         }
         out.push(c);
@@ -230,14 +230,20 @@ pub fn escape_influx_tag(s: &str) -> String {
     out
 }
 
-/// Escape double quotes and backslashes inside an InfluxDB string field value.
+/// Escape string fields without introducing line breaks.
 pub fn escape_influx_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
-        if matches!(c, '"' | '\\') {
-            out.push('\\');
+        match c {
+            '\0' => {}
+            '\r' => out.push_str("\\r"),
+            '\n' => out.push_str("\\n"),
+            '"' | '\\' => {
+                out.push('\\');
+                out.push(c);
+            }
+            _ => out.push(c),
         }
-        out.push(c);
     }
     out
 }
@@ -304,5 +310,35 @@ impl Sink for InfluxDbSink {
             });
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn templates_and_auto_fields_cannot_inject_new_lines() {
+        assert_eq!(escape_influx_tag("a\r=\n,\0 \\"), r"a\=\,\ \\");
+        assert_eq!(escape_influx_measurement("x\0\r\n\\"), r"x\\");
+        assert_eq!(escape_influx_string("a\0\r\n\"\\"), r#"a\r\n\"\\"#);
+        let cfg = serde_json::from_value(serde_json::json!({
+            "endpoint":"http://localhost","measurement":"${topic}",
+            "tags":[["tag\n","${payload.k}"]]
+        }))
+        .unwrap();
+        let sink = InfluxDbSink::new("test", cfg).unwrap();
+        let mut msg = BridgeMessage::new(
+            "a\r\n,\0",
+            br#"{"k":"a\nb\r\u0000","v\nk":"x\ny"}"#.to_vec(),
+        );
+        let line = sink.encode_line(&msg).unwrap();
+        assert!(!line.contains(['\0', '\r', '\n']));
+        assert!(line.contains(r#"vk="x\ny""#));
+        msg.topic = "\r\n\0".into();
+        assert!(matches!(
+            sink.encode_line(&msg),
+            Err(BridgeError::Protocol(_))
+        ));
     }
 }

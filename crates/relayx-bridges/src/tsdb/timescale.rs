@@ -2,7 +2,7 @@
 
 use super::{default_timeout_ms, validate_sql_ident};
 use crate::pg_wire::{PgSslMode, PgWireConfig, PgWireSink};
-use crate::template::render_message_template;
+use crate::template::MessageRenderCtx;
 use crate::types::{
     read_http_error_body, BridgeError, BridgeHealth, BridgeMessage, Connector, Sink,
 };
@@ -125,8 +125,9 @@ impl TimescaleDbSink {
                     row.insert("ts_ms".into(), Value::Number(msg.timestamp_ms.into()));
                     row.insert("payload".into(), msg.payload_json());
                 } else {
+                    let ctx = MessageRenderCtx::new(msg);
                     for (col, tpl) in &self.config.columns {
-                        let rendered = render_message_template(tpl, msg);
+                        let rendered = ctx.render(tpl);
                         let val = serde_json::from_str::<Value>(&rendered)
                             .unwrap_or(Value::String(rendered));
                         row.insert(col.clone(), val);
@@ -172,8 +173,11 @@ fn sql_literal(v: &Value) -> String {
         Value::Null => "NULL".into(),
         Value::Bool(b) => if *b { "TRUE" } else { "FALSE" }.into(),
         Value::Number(n) => n.to_string(),
-        Value::String(s) => format!("'{}'", s.replace('\'', "''")),
-        other => format!("'{}'", other.to_string().replace('\'', "''")),
+        Value::String(s) => format!("'{}'", s.replace('\0', "").replace('\'', "''")),
+        other => format!(
+            "'{}'",
+            other.to_string().replace('\0', "").replace('\'', "''")
+        ),
     }
 }
 
