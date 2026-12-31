@@ -445,3 +445,63 @@ async fn unacked_confirmable_exhausts_retries_and_unsubscribes() {
         std::io::ErrorKind::WouldBlock
     );
 }
+
+#[tokio::test]
+async fn idle_publishers_are_reaped_without_disconnecting_observers() {
+    let bridge = InMemoryBridge::new();
+    let mut ctx = CoapGatewayCtx {
+        pending_acks: Arc::default(),
+        observer_tasks: JoinSet::new(),
+        socket: Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()),
+        config: CoapConfig::default(),
+        bridge: BridgeHandle::from_arc(bridge.clone()),
+        stats: Arc::default(),
+        guard: UdpPeerGuard::new(Default::default()),
+        observers: Arc::default(),
+        publishers: Arc::default(),
+        clients_registry: Arc::default(),
+        next_mid: Arc::default(),
+    };
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let peer = client.local_addr().unwrap();
+    for cid in ["old-a", "old-b", "observer", "fresh"] {
+        let mut pkt = CoapPacket {
+            msg_type: CoapType::Confirmable,
+            code: code::POST,
+            message_id: 1,
+            token: Bytes::from_static(b"x"),
+            options: uri_path_opts(&[b"ps", b"temp"]),
+            payload: Bytes::new(),
+        };
+        pkt.options.push(CoapOption {
+            number: opt::URI_QUERY,
+            value: Bytes::from(format!("c={cid}")),
+        });
+        ctx.handle_packet(pkt.clone(), peer).await.unwrap();
+        if cid != "fresh" {
+            *ctx.publishers.get_mut(cid).unwrap() = Instant::now() - Duration::from_secs(180);
+        }
+        if cid == "observer" {
+            pkt.code = code::GET;
+            pkt.options.push(CoapOption {
+                number: opt::OBSERVE,
+                value: encode_uint(0),
+            });
+            ctx.handle_packet(pkt, peer).await.unwrap();
+        }
+    }
+    ctx.reap_idle();
+    ctx.reap_idle();
+    assert_eq!(ctx.publishers.len(), 1);
+    assert!(ctx.publishers.contains_key("fresh"));
+    assert_eq!(ctx.clients_registry.len(), 2);
+    for cid in ["observer", "fresh"] {
+        assert!(ctx.clients_registry.contains_key(cid));
+        assert!(bridge.clients.contains_key(cid));
+    }
+    assert_eq!(ctx.stats.snapshot().connections_active, 2);
+    assert_eq!(bridge.client_count(), 2);
+    assert_eq!(bridge.subscription_count(), 1);
+    ctx.shutdown_cleanup();
+    assert_eq!(bridge.client_count(), 0);
+}

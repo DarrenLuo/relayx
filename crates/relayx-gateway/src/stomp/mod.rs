@@ -11,7 +11,7 @@ pub mod codec;
 #[cfg(test)]
 pub(crate) mod tests;
 
-pub use codec::{decode_frame, encode_frame, StompFrame, DEFAULT_MAX_FRAME_SIZE};
+pub use codec::{decode_frame, encode_frame, StompDecoder, StompFrame, DEFAULT_MAX_FRAME_SIZE};
 
 use crate::bridge::{
     now_epoch_ms, try_acquire_conn_permit, BridgeHandle, GatewayClientInfo, GatewayError,
@@ -156,8 +156,9 @@ async fn read_connect_frame(
     deadline: Instant,
     stats: &GatewayStats,
 ) -> Option<StompFrame> {
+    let mut decoder = StompDecoder::new(max_frame_size);
     while Instant::now() < deadline {
-        match decode_frame(read_buf, max_frame_size) {
+        match decoder.decode(read_buf) {
             Ok(Some(frame)) => return Some(frame),
             Ok(None) => match timeout_at(deadline, stream.read_buf(read_buf)).await {
                 Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return None,
@@ -283,9 +284,10 @@ async fn handle_stomp_connection(
     let idle = Duration::from_secs(config.idle_timeout_secs);
     let read_deadline = tokio::time::sleep(idle);
     tokio::pin!(read_deadline);
+    let mut decoder = StompDecoder::new(config.max_frame_size);
     'conn: loop {
         loop {
-            match decode_frame(&mut read_buf, config.max_frame_size) {
+            match decoder.decode(&mut read_buf) {
                 Ok(Some(frame)) => {
                     if !ctx.process_frame(frame).await {
                         break 'conn;

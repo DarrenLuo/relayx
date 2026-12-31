@@ -132,42 +132,40 @@ pub fn encode_frame(frame: &StompFrame) -> Bytes {
     out.freeze()
 }
 
-/// Streaming STOMP 1.2 frame decoder.
-/// Returns `Ok(None)` when more bytes are needed. Strips leading heartbeat `\r`/`\n` EOLs.
+fn heartbeat_len(buf: &[u8]) -> usize {
+    buf.iter()
+        .take_while(|&&b| matches!(b, b'\r' | b'\n'))
+        .count()
+}
+
+fn frame_too_large() -> GatewayError {
+    GatewayError::Protocol("STOMP frame exceeds maximum size".into())
+}
+
+/// Decode one frame, leaving the entire buffer intact on incomplete input.
 pub fn decode_frame(
     buf: &mut BytesMut,
     max_frame_size: usize,
 ) -> Result<Option<StompFrame>, GatewayError> {
-    while let Some(&b) = buf.first() {
-        if b == b'\n' || b == b'\r' {
-            buf.advance(1);
-        } else {
-            break;
-        }
-    }
-    if buf.is_empty() {
-        return Ok(None);
-    }
-
-    let Some((hdr_bytes_end, body_start)) = find_header_end(buf) else {
-        if buf.len() > max_frame_size {
-            return Err(GatewayError::Protocol(
-                "STOMP headers exceed maximum frame size".into(),
-            ));
+    let skip = heartbeat_len(buf);
+    let frame = &buf[skip..];
+    let Some((hdr_end, body_start)) = find_header_end(frame) else {
+        if frame.len() > max_frame_size {
+            return Err(frame_too_large());
         }
         return Ok(None);
     };
-
-    let (command, headers, content_length) =
-        parse_header_block(&buf[..hdr_bytes_end], max_frame_size)?;
-    let Some((body_end, frame_end)) =
-        locate_body_bounds(buf, body_start, content_length, max_frame_size)?
-    else {
+    let budget = max_frame_size.saturating_sub(body_start);
+    let (command, headers, content_length) = parse_header_block(&frame[..hdr_end], budget)?;
+    let Some(len) = body_length(&frame[body_start..], content_length, 0, budget)? else {
+        if frame.len() > max_frame_size {
+            return Err(frame_too_large());
+        }
         return Ok(None);
     };
-
-    let body = Bytes::copy_from_slice(&buf[body_start..body_end]);
-    buf.advance(frame_end);
+    buf.advance(skip + body_start);
+    let body = buf.split_to(len).freeze();
+    buf.advance(1);
     Ok(Some(StompFrame {
         command,
         headers,
@@ -175,12 +173,103 @@ pub fn decode_frame(
     }))
 }
 
+enum DecodePhase {
+    Headers {
+        scan_offset: usize,
+    },
+    Body {
+        command: String,
+        headers: Vec<(String, String)>,
+        content_length: Option<usize>,
+        header_wire_len: usize,
+        scan_offset: usize,
+    },
+}
+
+/// Incremental STOMP decoder. Keep one decoder and receive buffer per connection.
+pub struct StompDecoder {
+    phase: DecodePhase,
+    max_frame_size: usize,
+}
+
+impl StompDecoder {
+    /// Limit each frame including headers and the terminating NUL.
+    pub fn new(max_frame_size: usize) -> Self {
+        Self {
+            phase: DecodePhase::Headers { scan_offset: 0 },
+            max_frame_size,
+        }
+    }
+
+    /// Consume heartbeats and complete headers even when the body is still pending.
+    pub fn decode(&mut self, buf: &mut BytesMut) -> Result<Option<StompFrame>, GatewayError> {
+        if let DecodePhase::Headers { scan_offset } = &mut self.phase {
+            if *scan_offset == 0 {
+                buf.advance(heartbeat_len(buf));
+            }
+            let Some((end, start)) = find_header_end(&buf[*scan_offset..]) else {
+                if buf.len() > self.max_frame_size {
+                    return Err(frame_too_large());
+                }
+                // A CRLF CRLF separator can straddle the next read.
+                *scan_offset = buf.len().saturating_sub(3);
+                return Ok(None);
+            };
+            let header_wire_len = *scan_offset + start;
+            if header_wire_len >= self.max_frame_size {
+                return Err(frame_too_large());
+            }
+            let (command, headers, content_length) = parse_header_block(
+                &buf[..*scan_offset + end],
+                self.max_frame_size - header_wire_len,
+            )?;
+            buf.advance(header_wire_len);
+            self.phase = DecodePhase::Body {
+                command,
+                headers,
+                content_length,
+                header_wire_len,
+                scan_offset: 0,
+            };
+        }
+
+        let DecodePhase::Body {
+            command,
+            headers,
+            content_length,
+            header_wire_len,
+            scan_offset,
+        } = &mut self.phase
+        else {
+            unreachable!()
+        };
+        let Some(len) = body_length(
+            buf,
+            *content_length,
+            *scan_offset,
+            self.max_frame_size - *header_wire_len,
+        )?
+        else {
+            if buf.len() >= self.max_frame_size - *header_wire_len {
+                return Err(frame_too_large());
+            }
+            *scan_offset = buf.len();
+            return Ok(None);
+        };
+        let frame = StompFrame {
+            command: std::mem::take(command),
+            headers: std::mem::take(headers),
+            body: buf.split_to(len).freeze(),
+        };
+        buf.advance(1);
+        self.phase = DecodePhase::Headers { scan_offset: 0 };
+        Ok(Some(frame))
+    }
+}
+
 type ParsedHeaders = (String, Vec<(String, String)>, Option<usize>);
 
-fn parse_header_block(
-    hdr_bytes: &[u8],
-    max_frame_size: usize,
-) -> Result<ParsedHeaders, GatewayError> {
+fn parse_header_block(hdr_bytes: &[u8], body_budget: usize) -> Result<ParsedHeaders, GatewayError> {
     let header_str = std::str::from_utf8(hdr_bytes)
         .map_err(|_| GatewayError::Protocol("STOMP header section is not valid UTF-8".into()))?;
 
@@ -219,7 +308,8 @@ fn parse_header_block(
             let parsed: usize = v.parse().map_err(|_| {
                 GatewayError::Protocol(format!("invalid STOMP content-length '{}'", v))
             })?;
-            if parsed > max_frame_size {
+            // Leave one byte for the NUL without adding to an untrusted length.
+            if parsed >= body_budget {
                 return Err(GatewayError::Protocol(
                     "STOMP content-length exceeds maximum frame size".into(),
                 ));
@@ -231,52 +321,29 @@ fn parse_header_block(
     Ok((command, headers, content_length))
 }
 
-fn locate_body_bounds(
+fn body_length(
     buf: &[u8],
-    body_start: usize,
     content_length: Option<usize>,
-    max_frame_size: usize,
-) -> Result<Option<(usize, usize)>, GatewayError> {
-    if let Some(cl) = content_length {
-        let nul_idx = body_start
-            .checked_add(cl)
-            .ok_or_else(|| GatewayError::Protocol("STOMP body length overflow".into()))?;
-        let total = nul_idx + 1;
-        if total > max_frame_size {
-            return Err(GatewayError::Protocol(
-                "STOMP frame exceeds maximum size".into(),
-            ));
-        }
-        if buf.len() < total {
-            return Ok(None);
-        }
-        if buf[nul_idx] != 0 {
-            return Err(GatewayError::Protocol(
+    scan_offset: usize,
+    budget: usize,
+) -> Result<Option<usize>, GatewayError> {
+    if let Some(len) = content_length {
+        return match buf.get(len) {
+            None => Ok(None),
+            Some(0) => Ok(Some(len)),
+            Some(_) => Err(GatewayError::Protocol(
                 "STOMP frame missing NUL terminator after content-length bytes".into(),
-            ));
-        }
-        return Ok(Some((nul_idx, total)));
+            )),
+        };
     }
-
-    match buf[body_start..].iter().position(|&b| b == 0) {
-        Some(rel_nul) => {
-            let nul_idx = body_start + rel_nul;
-            if nul_idx + 1 > max_frame_size {
-                return Err(GatewayError::Protocol(
-                    "STOMP frame exceeds maximum size".into(),
-                ));
-            }
-            Ok(Some((nul_idx, nul_idx + 1)))
-        }
-        None => {
-            if buf.len() > max_frame_size {
-                return Err(GatewayError::Protocol(
-                    "STOMP frame body exceeds maximum size without NUL".into(),
-                ));
-            }
-            Ok(None)
-        }
+    let end = buf[scan_offset..]
+        .iter()
+        .position(|&b| b == 0)
+        .map(|n| n + scan_offset);
+    if end.is_some_and(|len| len >= budget) {
+        return Err(frame_too_large());
     }
+    Ok(end)
 }
 
 fn find_header_end(buf: &[u8]) -> Option<(usize, usize)> {

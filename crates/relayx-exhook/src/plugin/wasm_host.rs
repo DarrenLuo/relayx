@@ -1,10 +1,9 @@
 //! Safe zero-`unsafe` Wasmtime host ABI (`"env"` module) for WebAssembly EMQX plugins.
 //!
-//! All host calls read/write guest linear memory through bounds-checked `Memory::read` and
-//! `Memory::write`, enforce strict key/value/payload size limits, and charge proportional host
-//! fuel before allocating or cloning buffers.
+//! Bounds-checked guest memory access charges fuel before copying. Context readers
+//! borrow host data and the guest destination simultaneously via Wasmtime.
 
-use super::sandbox::{extract_field, field_raw_byte_len, EvalEffects, MAX_OUTPUT_PAYLOAD_BYTES};
+use super::sandbox::{EvalEffects, MAX_OUTPUT_PAYLOAD_BYTES};
 use super::script::MatchField;
 use super::PluginError;
 use crate::topic::topic_matches_filter;
@@ -42,7 +41,7 @@ pub(super) const ALLOWED_ENV_IMPORTS: &[&str] = &[
 /// Per-invocation mutable store state owned by [`wasmtime::Store`].
 pub(super) struct WasmHostState {
     pub(super) limits: StoreLimits,
-    pub(super) req: HookRequest,
+    pub(super) req: Arc<HookRequest>,
     pub(super) effects: EvalEffects,
     pub(super) kv_state: Arc<DashMap<String, Vec<u8>>>,
     pub(super) max_state_keys: usize,
@@ -69,37 +68,7 @@ fn register_context_readers(linker: &mut Linker<WasmHostState>) -> Result<(), Pl
     bind_field_getter(linker, "get_username", MatchField::Username)?;
     bind_field_getter(linker, "get_peerhost", MatchField::PeerHost)?;
 
-    linker
-        .func_wrap(
-            "env",
-            "get_payload",
-            |mut caller: Caller<'_, WasmHostState>,
-             dst_ptr: i32,
-             dst_cap: i32|
-             -> Result<i32, WasmError> {
-                let raw_len = caller
-                    .data()
-                    .effects
-                    .msg
-                    .as_ref()
-                    .map(|m| m.payload.len())
-                    .unwrap_or(0);
-                if dst_cap == 0 {
-                    return Ok(raw_len.min(i32::MAX as usize) as i32);
-                }
-                charge_host_fuel(&mut caller, raw_len)?;
-                let payload = caller
-                    .data()
-                    .effects
-                    .msg
-                    .as_ref()
-                    .map(|m| m.payload.clone())
-                    .unwrap_or_default();
-                Ok(write_guest_bytes(&mut caller, dst_ptr, dst_cap, &payload))
-            },
-        )
-        .map_err(map_link_err)?;
-
+    bind_field_getter(linker, "get_payload", MatchField::Payload)?;
     bind_get_header(linker)?;
 
     linker
@@ -146,34 +115,7 @@ fn bind_get_header(linker: &mut Linker<WasmHostState>) -> Result<(), PluginError
                 else {
                     return Ok(-1);
                 };
-                let field = MatchField::Header(key.clone());
-                let raw_len = {
-                    let st = caller.data();
-                    let present = st
-                        .effects
-                        .msg
-                        .as_ref()
-                        .and_then(|m| m.headers.get(&key))
-                        .or_else(|| st.req.props.get(&key))
-                        .is_some();
-                    if !present {
-                        return Ok(-1);
-                    }
-                    field_raw_byte_len(&field, &st.req, st.effects.msg.as_ref())
-                };
-                if dst_cap == 0 {
-                    return Ok(raw_len.min(i32::MAX as usize) as i32);
-                }
-                charge_host_fuel(&mut caller, raw_len)?;
-                let value = {
-                    let st = caller.data();
-                    extract_field(&field, &st.req, st.effects.msg.as_ref())
-                        .map(|c| c.into_owned().into_bytes())
-                };
-                let Some(bytes) = value else {
-                    return Ok(-1);
-                };
-                Ok(write_guest_bytes(&mut caller, dst_ptr, dst_cap, &bytes))
+                write_guest_field(&mut caller, &MatchField::Header(key), dst_ptr, dst_cap)
             },
         )
         .map_err(map_link_err)?;
@@ -193,25 +135,38 @@ fn bind_field_getter(
                   dst_ptr: i32,
                   dst_cap: i32|
                   -> Result<i32, WasmError> {
-                let raw_len = {
-                    let st = caller.data();
-                    field_raw_byte_len(&field, &st.req, st.effects.msg.as_ref())
-                };
-                if dst_cap == 0 {
-                    return Ok(raw_len.min(i32::MAX as usize) as i32);
-                }
-                charge_host_fuel(&mut caller, raw_len)?;
-                let bytes = {
-                    let st = caller.data();
-                    extract_field(&field, &st.req, st.effects.msg.as_ref())
-                        .map(|c| c.into_owned().into_bytes())
-                        .unwrap_or_default()
-                };
-                Ok(write_guest_bytes(&mut caller, dst_ptr, dst_cap, &bytes))
+                write_guest_field(&mut caller, &field, dst_ptr, dst_cap)
             },
         )
         .map_err(map_link_err)?;
     Ok(())
+}
+
+fn write_guest_field(
+    caller: &mut Caller<'_, WasmHostState>,
+    field: &MatchField,
+    dst_ptr: i32,
+    dst_cap: i32,
+) -> Result<i32, WasmError> {
+    let state = caller.data();
+    let value = state.effects.field_bytes(&state.req, field);
+    if value.is_none() && matches!(field, MatchField::Header(_)) {
+        return Ok(-1);
+    }
+    let len = value.unwrap_or_default().len();
+    if dst_cap == 0 {
+        return Ok(len.min(i32::MAX as usize) as i32);
+    }
+    charge_host_fuel(caller, len)?;
+    let Some(memory) = guest_memory(caller) else {
+        return Ok(-1);
+    };
+    let (data, state) = memory.data_and_store_mut(&mut *caller);
+    let source = state
+        .effects
+        .field_bytes(&state.req, field)
+        .unwrap_or_default();
+    Ok(write_guest_bytes(data, dst_ptr, dst_cap, source))
 }
 
 fn register_kv_functions(linker: &mut Linker<WasmHostState>) -> Result<(), PluginError> {
@@ -229,18 +184,20 @@ fn register_kv_functions(linker: &mut Linker<WasmHostState>) -> Result<(), Plugi
                 else {
                     return Ok(-1);
                 };
-                let val_len = caller.data().kv_state.get(&key).map(|v| v.len());
-                let Some(len) = val_len else {
+                // Pin one version so the fuel charge covers exactly the bytes read.
+                let kv = Arc::clone(&caller.data().kv_state);
+                let Some(value) = kv.get(&key) else {
                     return Ok(-1);
                 };
                 if dst_cap == 0 {
-                    return Ok(len.min(i32::MAX as usize) as i32);
+                    return Ok(value.len().min(i32::MAX as usize) as i32);
                 }
-                charge_host_fuel(&mut caller, len)?;
-                let Some(bytes) = caller.data().kv_state.get(&key).map(|v| v.clone()) else {
+                charge_host_fuel(&mut caller, value.len())?;
+                let Some(memory) = guest_memory(&mut caller) else {
                     return Ok(-1);
                 };
-                Ok(write_guest_bytes(&mut caller, dst_ptr, dst_cap, &bytes))
+                let (data, _) = memory.data_and_store_mut(&mut caller);
+                Ok(write_guest_bytes(data, dst_ptr, dst_cap, &value))
             },
         )
         .map_err(map_link_err)?;
@@ -372,7 +329,8 @@ fn register_mutation_functions(linker: &mut Linker<WasmHostState>) -> Result<(),
                 let Some(topic) = read_guest_string(&mut caller, ptr, len, MAX_TOPIC_BYTES)? else {
                     return Ok(-1);
                 };
-                caller.data_mut().effects.rewrite_topic(topic);
+                let state = caller.data_mut();
+                state.effects.rewrite_topic(&state.req, topic);
                 Ok(0)
             },
         )
@@ -387,7 +345,8 @@ fn register_mutation_functions(linker: &mut Linker<WasmHostState>) -> Result<(),
                 else {
                     return Ok(-1);
                 };
-                caller.data_mut().effects.prefix_topic(&prefix);
+                let state = caller.data_mut();
+                state.effects.prefix_topic(&state.req, &prefix);
                 Ok(0)
             },
         )
@@ -398,12 +357,18 @@ fn register_mutation_functions(linker: &mut Linker<WasmHostState>) -> Result<(),
             "env",
             "set_payload",
             |mut caller: Caller<'_, WasmHostState>, ptr: i32, len: i32| -> Result<i32, WasmError> {
-                let Some(bytes) =
-                    read_guest_bytes(&mut caller, ptr, len, MAX_OUTPUT_PAYLOAD_BYTES)?
-                else {
+                if ptr < 0 || len as usize > MAX_OUTPUT_PAYLOAD_BYTES {
+                    return Ok(-1);
+                }
+                charge_host_fuel(&mut caller, len as usize)?;
+                let Some(memory) = guest_memory(&mut caller) else {
                     return Ok(-1);
                 };
-                caller.data_mut().effects.set_payload(&bytes);
+                let (data, state) = memory.data_and_store_mut(&mut caller);
+                let Some(bytes) = data.get(ptr as usize..ptr as usize + len as usize) else {
+                    return Ok(-1);
+                };
+                state.effects.set_payload(&state.req, bytes);
                 Ok(0)
             },
         )
@@ -428,7 +393,8 @@ fn register_mutation_functions(linker: &mut Linker<WasmHostState>) -> Result<(),
                 let Some(val) = read_guest_string(&mut caller, val_ptr, val_len, max_val)? else {
                     return Ok(-1);
                 };
-                caller.data_mut().effects.add_user_property(key, val);
+                let state = caller.data_mut();
+                state.effects.add_user_property(&state.req, key, val);
                 Ok(0)
             },
         )
@@ -456,9 +422,9 @@ fn guest_memory(caller: &mut Caller<'_, WasmHostState>) -> Option<Memory> {
 
 fn charge_host_fuel(caller: &mut Caller<'_, WasmHostState>, bytes: usize) -> Result<(), WasmError> {
     let cost = ((bytes / 256) as u64).max(1);
-    let rem = caller.get_fuel().unwrap_or(0);
+    let rem = caller.get_fuel()?;
     if rem < cost {
-        let _ = caller.set_fuel(0);
+        caller.set_fuel(0)?;
         return Err(Trap::OutOfFuel.into());
     }
     caller.set_fuel(rem - cost)?;
@@ -504,24 +470,15 @@ fn read_guest_string(
     Ok(String::from_utf8(bytes).ok())
 }
 
-fn write_guest_bytes(
-    caller: &mut Caller<'_, WasmHostState>,
-    dst_ptr: i32,
-    dst_cap: i32,
-    data: &[u8],
-) -> i32 {
+fn write_guest_bytes(memory: &mut [u8], dst_ptr: i32, dst_cap: i32, data: &[u8]) -> i32 {
     if dst_ptr < 0 || dst_cap < 0 {
         return -1;
     }
-    let Some(mem) = guest_memory(caller) else {
+    let n = data.len().min(dst_cap as usize);
+    let start = dst_ptr as usize;
+    let Some(dst) = memory.get_mut(start..start + n) else {
         return -1;
     };
-    let n = data.len().min(dst_cap as usize);
-    if mem
-        .write(&mut *caller, dst_ptr as usize, &data[..n])
-        .is_err()
-    {
-        return -1;
-    }
-    n.min(i32::MAX as usize) as i32
+    dst.copy_from_slice(&data[..n]);
+    n as i32
 }

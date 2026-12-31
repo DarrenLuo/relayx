@@ -25,6 +25,7 @@ use bytes::Bytes;
 use dashmap::DashMap;
 use relayx_proto::QoS;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
@@ -524,11 +525,20 @@ impl CoapGatewayCtx {
             .filter(|e| now.duration_since(*e.value()) > ttl)
             .map(|e| e.key().clone())
             .collect();
+        if expired.is_empty() {
+            self.guard.reap_idle_buckets();
+            return;
+        }
+        let active_observers: HashSet<String> = self
+            .observers
+            .iter()
+            .map(|entry| entry.client_id.clone())
+            .collect();
+        let bridge = self.bridge.upgrade().ok();
         for cid in expired {
             self.publishers.remove(&cid);
-            let is_observing = self.observers.iter().any(|o| o.value().client_id == cid);
-            if !is_observing && self.clients_registry.remove(&cid).is_some() {
-                if let Ok(br) = self.bridge.upgrade() {
+            if !active_observers.contains(&cid) && self.clients_registry.remove(&cid).is_some() {
+                if let Some(br) = &bridge {
                     br.unregister_client(&cid);
                 }
                 self.stats.on_disconnect();

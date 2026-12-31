@@ -480,3 +480,40 @@ async fn test_plugin_uninstall_start_race_pre_fuel_payload_and_topic_validation(
         assert!(!exhook.has_any_hooks());
     }
 }
+
+#[tokio::test]
+async fn script_properties_are_visible_to_subsequent_rules_without_a_message() {
+    let hooks = Arc::new(ExHookManager::default());
+    let manager = PluginManager::new(hooks.clone());
+    let hook = HookPoint::ClientConnect;
+    let script = SandboxScript {
+        rules: [("original", "first"), ("first", "second")]
+            .into_iter()
+            .map(|(key, next)| SandboxRule {
+                name: next.into(),
+                hooks: vec![],
+                conditions: vec![RuleCondition {
+                    field: MatchField::Header(key.into()),
+                    op: MatchOp::Equals("visible".into()),
+                }],
+                actions: vec![ScriptAction::AddUserProperty {
+                    key: next.into(),
+                    value: "visible".into(),
+                }],
+                stop_on_match: false,
+            })
+            .collect(),
+        max_fuel: None,
+    };
+    manager
+        .install_script(sample_manifest("props", vec![hook], 1000), script)
+        .unwrap();
+    manager.start("props").unwrap();
+    let mut request = HookRequest::for_hook(hook);
+    request.props.insert("original".into(), "visible".into());
+    let result = hooks.run_hook(hook, request).await;
+    assert!(result.message.is_none());
+    for name in ["original", "first", "second"] {
+        assert_eq!(result.props[name], "visible");
+    }
+}

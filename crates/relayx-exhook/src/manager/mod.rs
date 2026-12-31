@@ -52,6 +52,11 @@ pub enum ExHookError {
 pub trait HookCallback: Send + Sync + 'static {
     /// Handle an intercepted EMQX hook event and return its [`HookOutcome`].
     async fn on_hook(&self, hook: HookPoint, req: &HookRequest) -> HookOutcome;
+
+    /// Handle a shared request without copying its payload into an owned runtime.
+    async fn on_hook_shared(&self, hook: HookPoint, req: &Arc<HookRequest>) -> HookOutcome {
+        self.on_hook(hook, req.as_ref()).await
+    }
 }
 
 #[derive(Clone)]

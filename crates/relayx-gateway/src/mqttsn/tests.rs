@@ -518,3 +518,70 @@ fn outbound_ids_wrap_and_make_progress_after_exhaustion() {
         2
     );
 }
+
+#[tokio::test]
+async fn connectionless_qos_neg1_requires_bridge_authentication() {
+    for (enabled, allowed) in [(true, false), (true, true), (false, true)] {
+        let bridge = InMemoryBridge::new();
+        let stats = Arc::new(GatewayStats::default());
+        let (shutdown, rx) = watch::channel(false);
+        let (addr, task) = start_mqttsn_gateway(
+            MqttSnConfig {
+                listen_addr: "127.0.0.1:0".into(),
+                enable_qos3: enabled,
+                ..Default::default()
+            },
+            BridgeHandle::from_arc(bridge.clone()),
+            stats.clone(),
+            Arc::default(),
+            rx,
+        )
+        .await
+        .unwrap();
+        let (auth, mut calls) = mpsc::unbounded_channel();
+        bridge.set_auth_validator(move |cid, username, password| {
+            assert!(username.is_none() && password.is_none());
+            auth.send(cid.to_owned()).unwrap();
+            allowed
+        });
+        let (tx, mut messages) = mpsc::channel(1);
+        bridge
+            .subscribe("ab", QoS::AtMostOnce, "listener", tx)
+            .unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        for name in [*b"+#", *b"ab"] {
+            let pkt = MqttSnPacket::Publish {
+                flags: MqttSnFlags {
+                    qos: MqttSnQoS::QoSNeg1,
+                    topic_id_type: TopicIdType::Short,
+                    ..Default::default()
+                },
+                topic_id: u16::from_be_bytes(name),
+                msg_id: 0,
+                data: Bytes::from_static(b"data"),
+            };
+            client
+                .send_to(&encode_packet(&pkt).unwrap(), addr)
+                .await
+                .unwrap();
+        }
+        // The receive loop processes prior publishes before replying to PING.
+        assert_eq!(
+            send_recv_sn(&client, addr, &MqttSnPacket::PingReq { client_id: None }).await,
+            MqttSnPacket::PingResp
+        );
+        if enabled {
+            assert_eq!(
+                calls.try_recv().unwrap(),
+                format!("mqttsn_qos3_{}", client.local_addr().unwrap())
+            );
+        }
+        assert!(calls.try_recv().is_err());
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.messages_in, u64::from(enabled && allowed));
+        assert_eq!(snapshot.errors, u64::from(enabled && !allowed));
+        assert_eq!(messages.try_recv().is_ok(), enabled && allowed);
+        shutdown.send(true).unwrap();
+        task.await.unwrap();
+    }
+}

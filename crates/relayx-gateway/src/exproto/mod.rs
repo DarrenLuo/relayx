@@ -80,6 +80,10 @@ pub struct ExProtoConfig {
     pub max_connections: usize,
     /// Per-connection MQTT downlink channel capacity.
     pub channel_capacity: usize,
+    /// Number of peer-partitioned UDP workers (default 32).
+    pub udp_workers: usize,
+    /// Maximum queued datagrams per UDP worker (default 256).
+    pub udp_worker_queue_capacity: usize,
     /// UDP flood & session-cap protection (applied in UDP mode).
     pub udp_guard: UdpGuardConfig,
 }
@@ -97,6 +101,8 @@ impl Default for ExProtoConfig {
             idle_timeout_secs: 120,
             max_connections: 10_000,
             channel_capacity: 256,
+            udp_workers: 32,
+            udp_worker_queue_capacity: 256,
             udp_guard: UdpGuardConfig::default(),
         }
     }

@@ -12,13 +12,14 @@ use base64::Engine;
 use bytes::Bytes;
 use dashmap::DashMap;
 use relayx_proto::QoS;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
 struct ExProtoUdpPeer {
     conn_id: String,
@@ -37,17 +38,19 @@ struct ExProtoUdpCtx {
     stats: Arc<GatewayStats>,
     clients_registry: Arc<DashMap<String, GatewayClientInfo>>,
     rpc: Arc<ExProtoRpcClient>,
-    peers: Arc<DashMap<SocketAddr, ExProtoUdpPeer>>,
+    peers: DashMap<SocketAddr, ExProtoUdpPeer>,
+    admission: parking_lot::Mutex<()>,
     guard: Arc<UdpPeerGuard>,
     buf_cap: usize,
 }
 
-struct UdpPeerState<'a> {
+struct UdpPeerState {
     peer: SocketAddr,
-    br: &'a Arc<dyn GatewayBridge>,
-    client_id: &'a mut String,
-    registered: &'a mut bool,
-    tx: &'a mpsc::Sender<GatewayMessage>,
+    conn_id: String,
+    br: Arc<dyn GatewayBridge>,
+    client_id: String,
+    registered: bool,
+    tx: mpsc::Sender<GatewayMessage>,
 }
 
 pub(super) async fn start_exproto_udp(
@@ -69,7 +72,7 @@ pub(super) async fn start_exproto_udp(
     let handle = tokio::spawn(async move {
         let guard = UdpPeerGuard::new(config.udp_guard.clone());
         let buf_cap = config.max_buffer_bytes.clamp(64, 65_535);
-        let ctx = ExProtoUdpCtx {
+        let ctx = Arc::new(ExProtoUdpCtx {
             socket,
             local_addr,
             config,
@@ -77,10 +80,18 @@ pub(super) async fn start_exproto_udp(
             stats,
             clients_registry,
             rpc,
-            peers: Arc::new(DashMap::new()),
+            peers: DashMap::new(),
+            admission: parking_lot::Mutex::new(()),
             guard,
             buf_cap,
-        };
+        });
+        let mut tasks = JoinSet::new();
+        let mut workers = Vec::new();
+        for _ in 0..ctx.config.udp_workers.max(1) {
+            let (tx, rx) = mpsc::channel(ctx.config.udp_worker_queue_capacity.max(1));
+            workers.push(tx);
+            tasks.spawn(Arc::clone(&ctx).run_worker(rx, shutdown_rx.clone()));
+        }
         let mut recv_buf = vec![0u8; buf_cap];
         let mut sweep = tokio::time::interval(Duration::from_secs(15));
 
@@ -100,19 +111,22 @@ pub(super) async fn start_exproto_udp(
                         continue;
                     }
                     ctx.stats.bytes_in.fetch_add(n as u64, Ordering::Relaxed);
-                    ctx.handle_datagram(peer, &recv_buf[..n]).await;
+                    let worker = &workers[worker_index(peer, workers.len())];
+                    if worker.try_send((peer, Bytes::copy_from_slice(&recv_buf[..n]))).is_err() {
+                        ctx.stats.errors.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 _ = sweep.tick() => {
                     ctx.reap_idle();
                 }
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
-                        break;
-                    }
-                }
+                _ = shutdown_rx.changed() => break,
             }
         }
 
+        drop(workers);
+        while let Some(result) = tasks.join_next().await {
+            result.expect("ExProto UDP worker panicked");
+        }
         ctx.shutdown_cleanup();
         tracing::info!("ExProto UDP gateway stopped ({})", local_addr);
     });
@@ -120,63 +134,114 @@ pub(super) async fn start_exproto_udp(
     Ok((local_addr, handle))
 }
 
+fn worker_index(peer: SocketAddr, count: usize) -> usize {
+    let mut hasher = DefaultHasher::new();
+    peer.hash(&mut hasher);
+    hasher.finish() as usize % count
+}
+
 impl ExProtoUdpCtx {
+    async fn run_worker(
+        self: Arc<Self>,
+        mut rx: mpsc::Receiver<(SocketAddr, Bytes)>,
+        mut worker_shut: watch::Receiver<bool>,
+    ) {
+        loop {
+            let packet = tokio::select! {
+                biased;
+                _ = worker_shut.changed() => break,
+                packet = rx.recv() => packet,
+            };
+            let Some((peer, data)) = packet else { break };
+            tokio::select! {
+                biased;
+                _ = worker_shut.changed() => break,
+                () = self.handle_datagram(peer, &data) => {}
+            }
+        }
+    }
+
     async fn handle_datagram(&self, peer: SocketAddr, data: &[u8]) {
-        let Ok(br) = self.bridge.upgrade() else {
-            return;
-        };
-        let Some((conn_id, mut client_id, mut registered, tx)) =
-            self.get_or_create_peer(peer).await
-        else {
+        let Some(mut state) = self.get_or_create_peer(peer).await else {
             return;
         };
 
         let bytes_req = serde_json::json!({
-            "conn": conn_id,
+            "conn": state.conn_id,
             "bytes_b64": BASE64.encode(data),
         });
-        let Ok(resp) = self
+        let resp = match self
             .rpc
             .call("/v1/on_received_bytes", "OnReceivedBytes", &bytes_req)
             .await
-        else {
-            return;
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                self.stats.errors.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(%err, %peer, "ExProto UDP OnReceivedBytes failed");
+                return;
+            }
         };
 
-        let mut peer_state = UdpPeerState {
-            peer,
-            br: &br,
-            client_id: &mut client_id,
-            registered: &mut registered,
-            tx: &tx,
-        };
-        let should_close = self
-            .execute_udp_commands(&mut peer_state, resp.commands)
-            .await;
-
-        if let Some(mut entry) = self.peers.get_mut(&peer) {
-            entry.client_id = client_id;
-            entry.registered = registered;
-        }
+        let should_close = self.execute_udp_commands(&mut state, resp.commands).await;
         if should_close {
             self.cleanup_peer(peer);
+        } else if let Some(mut entry) = self
+            .peers
+            .get_mut(&peer)
+            .filter(|entry| entry.conn_id == state.conn_id)
+        {
+            entry.last_seen = Instant::now();
         }
     }
 
-    async fn get_or_create_peer(
-        &self,
-        peer: SocketAddr,
-    ) -> Option<(String, String, bool, mpsc::Sender<GatewayMessage>)> {
+    async fn get_or_create_peer(&self, peer: SocketAddr) -> Option<UdpPeerState> {
+        let br = self.bridge.upgrade().ok()?;
         if let Some(mut entry) = self.peers.get_mut(&peer) {
             entry.last_seen = Instant::now();
-            return Some((
-                entry.conn_id.clone(),
-                entry.client_id.clone(),
-                entry.registered,
-                entry.tx.clone(),
-            ));
+            return Some(UdpPeerState {
+                peer,
+                conn_id: entry.conn_id.clone(),
+                br,
+                client_id: entry.client_id.clone(),
+                registered: entry.registered,
+                tx: entry.tx.clone(),
+            });
         }
 
+        let (cid, tx) = self.create_peer(peer)?;
+        let created_req = serde_json::json!({
+            "conn": cid,
+            "conninfo": {
+                "socktype": "udp",
+                "peername": peer.to_string(),
+                "sockname": self.local_addr.to_string(),
+            }
+        });
+        if let Err(err) = self
+            .rpc
+            .call("/v1/on_socket_created", "OnSocketCreated", &created_req)
+            .await
+        {
+            self.stats.errors.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(%err, %peer, "ExProto UDP OnSocketCreated failed");
+            self.cleanup_peer(peer);
+            return None;
+        }
+
+        Some(UdpPeerState {
+            peer,
+            conn_id: cid.clone(),
+            br,
+            client_id: cid,
+            registered: false,
+            tx,
+        })
+    }
+
+    fn create_peer(&self, peer: SocketAddr) -> Option<(String, mpsc::Sender<GatewayMessage>)> {
+        // Serialize admission through insertion so concurrent workers respect max_sessions.
+        let _admission = self.admission.lock();
         if !self.guard.can_accept_session(self.peers.len()) {
             self.stats.errors.fetch_add(1, Ordering::Relaxed);
             return None;
@@ -236,25 +301,12 @@ impl ExProtoUdpCtx {
         );
         self.stats.on_connect();
 
-        let created_req = serde_json::json!({
-            "conn": cid,
-            "conninfo": {
-                "socktype": "udp",
-                "peername": peer.to_string(),
-                "sockname": self.local_addr.to_string(),
-            }
-        });
-        let _ = self
-            .rpc
-            .call("/v1/on_socket_created", "OnSocketCreated", &created_req)
-            .await;
-
-        Some((cid.clone(), cid, false, tx))
+        Some((cid, tx))
     }
 
     async fn execute_udp_commands(
         &self,
-        st: &mut UdpPeerState<'_>,
+        st: &mut UdpPeerState,
         commands: Vec<ExProtoCommand>,
     ) -> bool {
         for cmd in commands {
@@ -288,9 +340,13 @@ impl ExProtoUdpCtx {
                     qos,
                     retain,
                 } => self.udp_publish(st, &topic, &payload_b64, qos, retain),
-                ExProtoCommand::Subscribe { topic, qos } => self.udp_subscribe(st, &topic, qos),
+                ExProtoCommand::Subscribe { topic, qos } => {
+                    if !self.udp_subscribe(st, &topic, qos) {
+                        return true;
+                    }
+                }
                 ExProtoCommand::Unsubscribe { topic } => {
-                    let _ = st.br.unsubscribe(&topic, st.client_id);
+                    let _ = st.br.unsubscribe(&topic, &st.client_id);
                 }
             }
         }
@@ -299,7 +355,7 @@ impl ExProtoUdpCtx {
 
     fn udp_authenticate(
         &self,
-        st: &mut UdpPeerState<'_>,
+        st: &mut UdpPeerState,
         cid: String,
         username: Option<String>,
         password: Option<String>,
@@ -313,29 +369,53 @@ impl ExProtoUdpCtx {
         ) {
             return false;
         }
-        if *st.registered && *st.client_id != cid {
+        if st.registered && st.client_id != cid {
             self.clients_registry.remove(st.client_id.as_str());
-            st.br.unregister_client(st.client_id);
+            st.br.unregister_client(&st.client_id);
         }
-        *st.client_id = cid.clone();
+        st.client_id = cid;
+        self.register_udp_client(st, username, keepalive.unwrap_or(60))
+    }
+
+    fn register_udp_client(
+        &self,
+        st: &mut UdpPeerState,
+        username: Option<String>,
+        keepalive: u16,
+    ) -> bool {
         let info = GatewayClientInfo {
-            client_id: cid.clone(),
+            client_id: st.client_id.clone(),
             protocol: "exproto".to_string(),
             peer_addr: st.peer,
             username,
-            keepalive: keepalive.unwrap_or(60),
+            keepalive,
             connected_at_ms: now_epoch_ms(),
         };
-        if st.br.register_client(info.clone()).is_ok() {
-            self.clients_registry.insert(cid, info);
-            *st.registered = true;
+        if let Err(err) = st.br.register_client(info.clone()) {
+            self.stats.errors.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(%err, "ExProto UDP registration failed");
+            return false;
         }
+        self.clients_registry.insert(st.client_id.clone(), info);
+        // Publish registration to the reaper before any further awaits.
+        let Some(mut entry) = self
+            .peers
+            .get_mut(&st.peer)
+            .filter(|entry| entry.conn_id == st.conn_id)
+        else {
+            self.clients_registry.remove(st.client_id.as_str());
+            st.br.unregister_client(&st.client_id);
+            return false;
+        };
+        entry.client_id.clone_from(&st.client_id);
+        entry.registered = true;
+        st.registered = true;
         true
     }
 
     fn udp_publish(
         &self,
-        st: &UdpPeerState<'_>,
+        st: &UdpPeerState,
         topic: &str,
         payload_b64: &str,
         qos: u8,
@@ -346,7 +426,7 @@ impl ExProtoUdpCtx {
                 let q = QoS::from_u8(qos).unwrap_or(QoS::AtMostOnce);
                 if st
                     .br
-                    .publish(topic, Bytes::from(raw), q, retain, st.client_id)
+                    .publish(topic, Bytes::from(raw), q, retain, &st.client_id)
                     .is_ok()
                 {
                     self.stats.messages_in.fetch_add(1, Ordering::Relaxed);
@@ -355,36 +435,42 @@ impl ExProtoUdpCtx {
         }
     }
 
-    fn udp_subscribe(&self, st: &mut UdpPeerState<'_>, topic: &str, qos: u8) {
-        if !*st.registered {
-            let info = GatewayClientInfo {
-                client_id: st.client_id.clone(),
-                protocol: "exproto".to_string(),
-                peer_addr: st.peer,
-                username: None,
-                keepalive: 60,
-                connected_at_ms: now_epoch_ms(),
-            };
-            if st.br.register_client(info.clone()).is_ok() {
-                self.clients_registry.insert(st.client_id.clone(), info);
-                *st.registered = true;
-            }
+    fn udp_subscribe(&self, st: &mut UdpPeerState, topic: &str, qos: u8) -> bool {
+        if !st.registered && !self.register_udp_client(st, None, 60) {
+            return false;
         }
+        // Pin the peer through subscription so cleanup cannot unregister it first.
+        let Some(_entry) = self
+            .peers
+            .get(&st.peer)
+            .filter(|entry| entry.conn_id == st.conn_id)
+        else {
+            return false;
+        };
         let q = QoS::from_u8(qos).unwrap_or(QoS::AtMostOnce);
-        let _ = st.br.subscribe(topic, q, st.client_id, st.tx.clone());
+        if let Err(err) = st.br.subscribe(topic, q, &st.client_id, st.tx.clone()) {
+            self.stats.errors.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(%err, "ExProto UDP subscription failed");
+            return false;
+        }
+        true
     }
 
     fn cleanup_peer(&self, peer: SocketAddr) {
         if let Some((_, entry)) = self.peers.remove(&peer) {
-            entry.downlink_task.abort();
-            if entry.registered {
-                self.clients_registry.remove(&entry.client_id);
-                if let Ok(br) = self.bridge.upgrade() {
-                    br.unregister_client(&entry.client_id);
-                }
-            }
-            self.stats.on_disconnect();
+            self.disconnect(entry);
         }
+    }
+
+    fn disconnect(&self, entry: ExProtoUdpPeer) {
+        entry.downlink_task.abort();
+        if entry.registered {
+            self.clients_registry.remove(&entry.client_id);
+            if let Ok(br) = self.bridge.upgrade() {
+                br.unregister_client(&entry.client_id);
+            }
+        }
+        self.stats.on_disconnect();
     }
 
     fn reap_idle(&self) {
@@ -397,7 +483,12 @@ impl ExProtoUdpCtx {
             .map(|e| *e.key())
             .collect();
         for p in expired {
-            self.cleanup_peer(p);
+            if let Some((_, entry)) = self
+                .peers
+                .remove_if(&p, |_, e| now.duration_since(e.last_seen) > ttl)
+            {
+                self.disconnect(entry);
+            }
         }
         self.guard.reap_idle_buckets();
     }
@@ -409,3 +500,6 @@ impl ExProtoUdpCtx {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
