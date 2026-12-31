@@ -346,9 +346,22 @@ async fn test_lwm2m_observe_update_and_deregister_loopback() {
 
 async fn rebind_device(addr: SocketAddr, location: String) -> UdpSocket {
     let device = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    assert_eq!(
+        registration_request(&device, addr, &location, code::POST).await,
+        code::CHANGED
+    );
+    device
+}
+
+async fn registration_request(
+    device: &UdpSocket,
+    addr: SocketAddr,
+    location: &str,
+    method: u8,
+) -> u8 {
     let update = CoapPacket {
         msg_type: CoapType::Confirmable,
-        code: code::POST,
+        code: method,
         message_id: 11,
         token: Bytes::from_static(b"update"),
         options: vec![
@@ -358,7 +371,7 @@ async fn rebind_device(addr: SocketAddr, location: String) -> UdpSocket {
             },
             CoapOption {
                 number: opt::URI_PATH,
-                value: location.into(),
+                value: Bytes::copy_from_slice(location.as_bytes()),
             },
         ],
         payload: Bytes::new(),
@@ -367,8 +380,64 @@ async fn rebind_device(addr: SocketAddr, location: String) -> UdpSocket {
         .send_to(&encode_packet(&update).unwrap(), addr)
         .await
         .unwrap();
-    assert_eq!(recv_coap(&device).await.code, code::CHANGED);
-    device
+    recv_coap(device).await.code
+}
+
+#[tokio::test]
+async fn locations_are_random_and_guessing_rd1_fails() {
+    let (addr, _, clients, _shutdown) = spawn_test_lwm2m().await;
+    let (device, first) = register_test_device(addr, "first").await;
+    let (_, second) = register_test_device(addr, "second").await;
+    assert_eq!(hex::decode(&first).unwrap().len(), 16);
+    assert_eq!(hex::decode(&second).unwrap().len(), 16);
+    assert_ne!(first, second);
+    assert_eq!(
+        registration_request(&device, addr, "rd1", code::DELETE).await,
+        code::NOT_FOUND
+    );
+    assert_eq!(clients.len(), 2);
+}
+
+#[tokio::test]
+async fn registration_ownership_and_authenticated_peer_migration() {
+    let (addr, bridge, clients, _shutdown) = spawn_test_lwm2m().await;
+    let (device, loc) = register_test_device(addr, "owner").await;
+    let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    assert_eq!(
+        registration_request(&other, addr, &loc, code::DELETE).await,
+        code::UNAUTHORIZED
+    );
+    bridge.set_auth_validator(|_, _, _| false);
+    assert_eq!(
+        registration_request(&other, addr, &loc, code::POST).await,
+        code::UNAUTHORIZED
+    );
+    assert_eq!(
+        clients.get("owner").unwrap().peer_addr,
+        device.local_addr().unwrap()
+    );
+    assert_eq!(
+        registration_request(&device, addr, &loc, code::POST).await,
+        code::CHANGED
+    );
+    bridge.set_auth_validator(|ep, _, _| ep == "owner");
+    assert_eq!(
+        registration_request(&other, addr, &loc, code::POST).await,
+        code::CHANGED
+    );
+    assert_eq!(
+        clients.get("owner").unwrap().peer_addr,
+        other.local_addr().unwrap()
+    );
+    assert_eq!(
+        registration_request(&device, addr, &loc, code::DELETE).await,
+        code::UNAUTHORIZED
+    );
+    assert_eq!(
+        registration_request(&other, addr, &loc, code::DELETE).await,
+        code::DELETED
+    );
+    assert!(clients.is_empty());
 }
 
 #[tokio::test]

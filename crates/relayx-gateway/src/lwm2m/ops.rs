@@ -90,6 +90,19 @@ impl LwM2mGatewayCtx {
             return self.send(peer, &resp).await;
         }
 
+        // Registration requests are serialized by the UDP receive loop.
+        let loc_id = loop {
+            let mut buf = [0u8; 16];
+            if let Err(err) = getrandom::getrandom(&mut buf) {
+                tracing::error!(%err, "LwM2M location generation failed");
+                let resp = pkt.reply(reply_type, code::INTERNAL_SERVER_ERROR, Bytes::new());
+                return self.send(peer, &resp).await;
+            }
+            let id = hex::encode(buf);
+            if !self.ep_by_loc.contains_key(&id) {
+                break id;
+            }
+        };
         if self.sessions_by_ep.contains_key(&params.ep) {
             self.cleanup_endpoint(&params.ep);
         } else if !self.guard.can_accept_session(self.sessions_by_ep.len()) {
@@ -101,7 +114,6 @@ impl LwM2mGatewayCtx {
             return self.send(peer, &resp).await;
         }
 
-        let loc_id = format!("rd{}", self.next_loc_seq.fetch_add(1, Ordering::Relaxed));
         let objects = parse_core_links(&pkt.payload);
         self.install_endpoint_session(&br, peer, &params, &loc_id, &objects)?;
 
@@ -270,6 +282,14 @@ impl LwM2mGatewayCtx {
             return self.send(peer, &resp).await;
         };
 
+        let migrating = self
+            .sessions_by_ep
+            .get(&ep)
+            .is_some_and(|session| session.peer_addr != peer);
+        if migrating && !self.bridge.upgrade()?.authenticate(&ep, None, None, peer) {
+            let resp = pkt.reply(reply_type, code::UNAUTHORIZED, Bytes::new());
+            return self.send(peer, &resp).await;
+        }
         let new_lt = pkt
             .uri_queries()
             .into_iter()
@@ -345,6 +365,15 @@ impl LwM2mGatewayCtx {
             let resp = pkt.reply(reply_type, code::NOT_FOUND, Bytes::new());
             return self.send(peer, &resp).await;
         };
+
+        if !self
+            .sessions_by_ep
+            .get(&ep)
+            .is_some_and(|session| session.peer_addr == peer)
+        {
+            let resp = pkt.reply(reply_type, code::UNAUTHORIZED, Bytes::new());
+            return self.send(peer, &resp).await;
+        }
 
         if let Ok(br) = self.bridge.upgrade() {
             let dereg_topic = format!("{}{}/up/deregister", self.config.mountpoint, ep);
@@ -444,7 +473,9 @@ impl LwM2mGatewayCtx {
 
     pub(super) fn refresh_ep_liveness(&self, ep: &str, peer: SocketAddr) {
         if let Some(mut sess) = self.sessions_by_ep.get_mut(ep) {
-            self.refresh_session(&mut sess, ep, peer);
+            if sess.peer_addr == peer {
+                sess.last_seen = Instant::now();
+            }
         }
     }
 
@@ -455,21 +486,25 @@ impl LwM2mGatewayCtx {
             return;
         }
         session.peer_addr = peer;
+        if let Some(mut info) = self.clients_registry.get_mut(ep) {
+            info.peer_addr = peer;
+        }
         self.ep_by_peer.remove(&old);
         self.ep_by_peer.insert(peer, ep.to_owned());
         // A registration update can rebind the UDP address without ending
         // observations. Move their correlations before the next downlink.
         for active in self.active_observes.iter().filter(|e| e.key().0 == ep) {
             let token = active.value();
-            let (_, cmd) = self.pending_by_tok.remove(&(old, token.clone())).unwrap();
-            let mid = cmd.message_id;
-            if let Some((_, pending)) = self
-                .pending_by_mid
-                .remove_if(&(old, mid), |_, p| p.token == token)
-            {
-                self.pending_by_mid.insert((peer, mid), pending);
+            if let Some((_, cmd)) = self.pending_by_tok.remove(&(old, token.clone())) {
+                let mid = cmd.message_id;
+                if let Some((_, pending)) = self
+                    .pending_by_mid
+                    .remove_if(&(old, mid), |_, p| p.token == token)
+                {
+                    self.pending_by_mid.insert((peer, mid), pending);
+                }
+                self.pending_by_tok.insert((peer, token.clone()), cmd);
             }
-            self.pending_by_tok.insert((peer, token.clone()), cmd);
         }
     }
 }

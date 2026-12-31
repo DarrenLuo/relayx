@@ -113,7 +113,6 @@ pub(super) struct LwM2mGatewayCtx {
     pub(super) pending_by_mid: Arc<DashMap<(SocketAddr, u16), PendingCommand>>,
     pub(super) pending_by_tok: Arc<DashMap<(SocketAddr, Bytes), PendingCommand>>,
     pub(super) clients_registry: Arc<DashMap<String, GatewayClientInfo>>,
-    pub(super) next_loc_seq: Arc<AtomicU64>,
     pub(super) next_mid: Arc<AtomicU16>,
     pub(super) next_tok: Arc<AtomicU64>,
 }
@@ -176,7 +175,6 @@ pub async fn start_lwm2m_gateway(
             pending_by_tok: Arc::new(DashMap::new()),
             active_observes: Arc::new(DashMap::new()),
             clients_registry,
-            next_loc_seq: Arc::new(AtomicU64::new(1)),
             next_mid: Arc::new(AtomicU16::new(1)),
             next_tok: Arc::new(AtomicU64::new(1)),
         };

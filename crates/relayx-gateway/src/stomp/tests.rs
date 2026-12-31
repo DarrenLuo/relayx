@@ -392,3 +392,183 @@ async fn disconnecting_previous_stomp_connection_keeps_live_subscription() {
         "MESSAGE"
     );
 }
+
+#[tokio::test]
+async fn connection_limit_includes_pending_handshakes() {
+    let (_shutdown, rx) = watch::channel(false);
+    let stats = Arc::new(GatewayStats::default());
+    let (addr, _) = start_stomp_gateway(
+        StompConfig {
+            listen_addr: "127.0.0.1:0".into(),
+            max_connections: 1,
+            ..Default::default()
+        },
+        BridgeHandle::from_arc(InMemoryBridge::new()),
+        stats.clone(),
+        Arc::default(),
+        rx,
+    )
+    .await
+    .unwrap();
+    let _first = TcpStream::connect(addr).await.unwrap();
+    let mut second = TcpStream::connect(addr).await.unwrap();
+    let read = timeout(Duration::from_secs(2), second.read_u8())
+        .await
+        .unwrap();
+    assert!(read.is_err());
+    assert_eq!(stats.errors.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn partial_connect_bytes_do_not_extend_deadline() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (mut server, _) = listener.accept().await.unwrap();
+    let deadline = Instant::now() + Duration::from_millis(400);
+    let mut buf = BytesMut::new();
+    let stats = GatewayStats::default();
+    let read = read_connect_frame(
+        &mut server,
+        &mut buf,
+        DEFAULT_MAX_FRAME_SIZE,
+        deadline,
+        &stats,
+    );
+    let trickle = async {
+        for byte in b"CONNECT" {
+            client.write_u8(*byte).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::select! {
+        frame = read => assert!(frame.is_none()),
+        () = trickle => panic!("partial reads extended the handshake deadline"),
+    }
+    assert!(Instant::now() >= deadline);
+    assert!(stats.bytes_in.load(Ordering::Relaxed) > 0);
+}
+
+#[tokio::test]
+async fn transaction_byte_budget_is_shared_and_released() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (mut server, _) = listener.accept().await.unwrap();
+    let br: Arc<dyn GatewayBridge> = InMemoryBridge::new();
+    let (tx, _rx) = mpsc::channel(1);
+    let mut ctx = StompConnCtx {
+        client_id: "tx",
+        br: &br,
+        stream: &mut server,
+        subs: HashMap::new(),
+        unacked: VecDeque::new(),
+        negatively_acked: 0,
+        txs: HashMap::new(),
+        pending_tx_bytes: 0,
+        tx: &tx,
+        stats: &Arc::default(),
+    };
+    let body = Bytes::from(vec![0; MAX_PENDING_TX_BYTES / 2 - 1]);
+    let command = |cmd: &str, id: &str| StompFrame::new(cmd).with_header("transaction", id);
+    let send = |id: &str| {
+        command("SEND", id)
+            .with_header("destination", "t")
+            .with_body(body.clone())
+    };
+    for id in ["a", "b"] {
+        assert!(ctx.process_frame(command("BEGIN", id)).await);
+        assert!(ctx.process_frame(send(id)).await);
+    }
+    assert_eq!(ctx.pending_tx_bytes, MAX_PENDING_TX_BYTES);
+    assert!(ctx.process_frame(command("ABORT", "a")).await);
+    assert_eq!(ctx.pending_tx_bytes, MAX_PENDING_TX_BYTES / 2);
+    assert!(ctx.process_frame(command("COMMIT", "b")).await);
+    assert_eq!(ctx.pending_tx_bytes, 0);
+    for id in ["c", "d"] {
+        assert!(ctx.process_frame(command("BEGIN", id)).await);
+        assert!(ctx.process_frame(send(id)).await);
+    }
+    assert!(!ctx.process_frame(send("c")).await);
+    let response = read_next_stomp(&mut client, &mut BytesMut::new()).await;
+    assert_eq!(response.command, "ERROR");
+    assert_eq!(ctx.pending_tx_bytes, MAX_PENDING_TX_BYTES);
+}
+
+#[tokio::test]
+async fn subscription_limit_rejects_the_next_id() {
+    let (addr, bridge, _shutdown) = spawn_test_stomp().await;
+    let (mut sock, mut buf) = connect_stomp_client(addr, "subscriptions").await;
+    let mut frames = BytesMut::new();
+    for id in 0..MAX_SUBSCRIPTIONS {
+        frames.extend_from_slice(format!("SUBSCRIBE\nid:{id}\ndestination:{id}\n\n\0").as_bytes());
+    }
+    frames.extend_from_slice(b"BEGIN\ntransaction:sync\nreceipt:ready\n\n\0");
+    sock.write_all(&frames).await.unwrap();
+    assert_eq!(
+        read_next_stomp(&mut sock, &mut buf).await.command,
+        "RECEIPT"
+    );
+    assert_eq!(bridge.subscription_count(), MAX_SUBSCRIPTIONS);
+    sock.write_all(b"SUBSCRIBE\nid:extra\ndestination:extra\nreceipt:overflow\n\n\0")
+        .await
+        .unwrap();
+    assert_eq!(read_next_stomp(&mut sock, &mut buf).await.command, "ERROR");
+}
+
+pub(crate) async fn assert_downlinks_do_not_extend_idle(
+    mut sock: TcpStream,
+    bridge: &InMemoryBridge,
+    topic: &str,
+) {
+    let mut buf = [0; 1024];
+    let mut delivered = false;
+    let mut send = tokio::time::interval(Duration::from_millis(100));
+    timeout(Duration::from_secs(3), async {
+        loop {
+            tokio::select! {
+                _ = send.tick() => {
+                    bridge.publish(topic, Bytes::from_static(b"idle"), QoS::AtMostOnce, false, "source").unwrap();
+                }
+                result = sock.read(&mut buf) => {
+                    if result.unwrap() == 0 {
+                        break;
+                    }
+                    delivered = true;
+                }
+            }
+        }
+    }).await.unwrap();
+    assert!(delivered);
+    assert_eq!(bridge.client_count(), 0);
+}
+
+#[tokio::test]
+async fn downlinks_do_not_extend_stomp_uplink_deadline() {
+    let (_shutdown, rx) = watch::channel(false);
+    let bridge = InMemoryBridge::new();
+    let (addr, _) = start_stomp_gateway(
+        StompConfig {
+            listen_addr: "127.0.0.1:0".into(),
+            idle_timeout_secs: 1,
+            ..Default::default()
+        },
+        BridgeHandle::from_arc(bridge.clone()),
+        Arc::default(),
+        Arc::default(),
+        rx,
+    )
+    .await
+    .unwrap();
+    let (mut sock, mut buf) = connect_stomp_client(addr, "idle").await;
+    sock.write_all(b"SUBSCRIBE\nid:sub\ndestination:idle\nreceipt:ready\n\n\0")
+        .await
+        .unwrap();
+    assert_eq!(
+        read_next_stomp(&mut sock, &mut buf).await.command,
+        "RECEIPT"
+    );
+    assert_downlinks_do_not_extend_idle(sock, &bridge, "idle").await;
+}

@@ -529,3 +529,236 @@ async fn test_exhook_body_read_timeout_and_oversized_response_cap() {
 
     stall_task.abort();
 }
+
+#[tokio::test]
+async fn failed_provider_discovery_leaves_registration_and_live_hooks_untouched() {
+    let (url, server) = spawn_http_exhook_server().await;
+    let mgr = ExHookManager::default();
+    let mut cfg = ExHookServerConfig {
+        name: "policy".into(),
+        url: format!("{url}/missing"),
+        request_timeout_ms: u64::MAX,
+        ..Default::default()
+    };
+    assert!(mgr.register_server(cfg.clone()).await.is_err());
+    assert!(mgr.get_server("policy").is_none());
+    assert!(!mgr.has_any_hooks());
+
+    mgr.register_server(ExHookServerConfig {
+        url: url.clone(),
+        ..cfg.clone()
+    })
+    .await
+    .unwrap();
+    assert!(mgr.update_server("policy", cfg.clone()).await.is_err());
+    let live = mgr.get_server("policy").unwrap();
+    assert_eq!(live.url, url);
+    assert_eq!(live.status, "connected");
+    assert_eq!(live.hooks.len(), 2);
+    assert_eq!(
+        mgr.on_client_authorize(
+            HookClientInfo::default(),
+            HookAuthzAction::Publish,
+            "forbidden/topic"
+        )
+        .await,
+        Some(false)
+    );
+
+    cfg.url = "file:///tmp/invalid".into();
+    assert!(mgr
+        .register_server_sync(ExHookServerConfig {
+            name: "invalid".into(),
+            ..cfg
+        })
+        .is_err());
+    server.abort();
+}
+
+#[tokio::test]
+async fn http_discovery_rejects_redirects() {
+    let (url, destination) = spawn_http_exhook_server().await;
+    let app = Router::new().route(
+        "/v1/provider/loaded",
+        post(move || async move {
+            axum::response::Redirect::temporary(&format!("{url}/v1/provider/loaded"))
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let redirect = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mgr = ExHookManager::default();
+    let error = mgr
+        .register_server(ExHookServerConfig {
+            name: "redirect".into(),
+            url: format!("http://{addr}"),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("307"));
+    assert!(!mgr.has_any_hooks());
+    redirect.abort();
+    destination.abort();
+}
+
+#[tokio::test]
+async fn concurrent_writers_publish_consistent_masks_and_chains() {
+    let mgr = Arc::new(ExHookManager::default());
+    let start = Arc::new(std::sync::Barrier::new(3));
+    let writers = [HookPoint::ClientAuthenticate, HookPoint::ClientAuthorize].map(|hook| {
+        let mgr = mgr.clone();
+        let start = start.clone();
+        std::thread::spawn(move || {
+            let id = mgr.add_local_hook("security", hook, 1, vec![], Arc::new(DenyAuthHook));
+            start.wait();
+            for _ in 0..500 {
+                assert!(mgr.set_local_hook_enabled(&id, false));
+                assert!(!mgr.has_hook(hook));
+                assert!(mgr.set_local_hook_enabled(&id, true));
+                assert!(mgr.has_hook(hook));
+            }
+        })
+    });
+    let fixed = HookPoint::MessagePublish;
+    mgr.add_local_hook("fixed", fixed, 1, vec![], Arc::new(DenyAuthHook));
+    start.wait();
+    for _ in 0..2000 {
+        assert!(mgr.has_hook(fixed));
+        assert_eq!(
+            mgr.run_hook(fixed, HookRequest::for_hook(fixed))
+                .await
+                .executed_count,
+            1
+        );
+    }
+    for writer in writers {
+        writer.join().unwrap();
+    }
+    for hook in HookPoint::ALL {
+        let result = mgr.run_hook(hook, HookRequest::for_hook(hook)).await;
+        assert_eq!(mgr.has_hook(hook), result.executed_count == 1);
+    }
+}
+
+struct PauseHook {
+    entered: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl HookCallback for PauseHook {
+    async fn on_hook(&self, _: HookPoint, _: &HookRequest) -> HookOutcome {
+        self.entered.notify_one();
+        self.resume.notified().await;
+        HookOutcome::Ignore
+    }
+}
+
+#[tokio::test]
+async fn in_flight_hook_uses_original_remote_generation() {
+    let (url, server) = spawn_http_exhook_server().await;
+    let mgr = Arc::new(ExHookManager::default());
+    let pause = Arc::new(PauseHook {
+        entered: Default::default(),
+        resume: Default::default(),
+    });
+    mgr.add_local_hook(
+        "pause",
+        HookPoint::MessagePublish,
+        priority::HIGH,
+        vec![],
+        pause.clone(),
+    );
+    mgr.register_server(ExHookServerConfig {
+        name: "old".into(),
+        url: url.clone(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let worker = mgr.clone();
+    let running = tokio::spawn(async move {
+        worker
+            .on_message_publish(HookMessage {
+                topic: "iot/temp".into(),
+                ..Default::default()
+            })
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), pause.entered.notified())
+        .await
+        .unwrap();
+    mgr.update_server(
+        "old",
+        ExHookServerConfig {
+            url: format!("{url}/different"),
+            hooks: vec![HookSpec {
+                name: "client.authenticate".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    pause.resume.notify_one();
+    assert_eq!(running.await.unwrap().unwrap().payload, b":http-enriched");
+    mgr.remove_local_hooks_by_owner("pause");
+    assert!(!mgr.has_hook(HookPoint::MessagePublish));
+    assert!(mgr.has_hook(HookPoint::ClientAuthenticate));
+    server.abort();
+}
+
+#[tokio::test]
+async fn delayed_discovery_cannot_update_a_replacement_server() {
+    let gate = Arc::new(PauseHook {
+        entered: Default::default(),
+        resume: Default::default(),
+    });
+    let handler = gate.clone();
+    let app = Router::new().route(
+        "/v1/provider/loaded",
+        post(move || async move {
+            handler.entered.notify_one();
+            handler.resume.notified().await;
+            Json(serde_json::json!({"hooks": [{"name": "client.authenticate"}]}))
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mgr = Arc::new(ExHookManager::default());
+    let cfg = ExHookServerConfig {
+        name: "deferred".into(),
+        url: format!("http://{addr}"),
+        enable: false,
+        ..Default::default()
+    };
+    mgr.register_server(cfg.clone()).await.unwrap();
+    for enable_only in [true, false] {
+        let worker = mgr.clone();
+        let mut update = cfg.clone();
+        update.enable = true;
+        let pending = tokio::spawn(async move {
+            if enable_only {
+                worker.set_server_enabled("deferred", true).await
+            } else {
+                worker.update_server("deferred", update).await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(2), gate.entered.notified())
+            .await
+            .unwrap();
+        mgr.unregister_server("deferred").await.unwrap();
+        mgr.register_server(cfg.clone()).await.unwrap();
+        gate.resume.notify_one();
+        assert!(matches!(
+            pending.await.unwrap(),
+            Err(ExHookError::NotFound(_))
+        ));
+        assert!(!mgr.get_server("deferred").unwrap().enable);
+        assert!(!mgr.has_any_hooks());
+    }
+    server.abort();
+}

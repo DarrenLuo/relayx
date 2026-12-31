@@ -13,7 +13,10 @@ pub(crate) mod tests;
 
 pub use codec::{decode_frame, encode_frame, StompFrame, DEFAULT_MAX_FRAME_SIZE};
 
-use crate::bridge::{now_epoch_ms, BridgeHandle, GatewayClientInfo, GatewayError, GatewayMessage};
+use crate::bridge::{
+    now_epoch_ms, try_acquire_conn_permit, BridgeHandle, GatewayClientInfo, GatewayError,
+    GatewayMessage,
+};
 use crate::manager::GatewayStats;
 use bytes::{Bytes, BytesMut};
 use dashmap::DashMap;
@@ -28,8 +31,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
+use tokio::time::{timeout, timeout_at, Instant};
 
 const MAX_UNACKED_DELIVERIES: usize = 4096;
+const MAX_PENDING_TX_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SUBSCRIPTIONS: usize = 1_024;
 const MAX_ACTIVE_TRANSACTIONS: usize = 16;
 const MAX_TX_BUFFERED_MESSAGES: usize = 1024;
 
@@ -42,6 +48,10 @@ static STOMP_MSG_SEQ: AtomicU64 = AtomicU64::new(1);
 pub struct StompConfig {
     /// TCP bind address (default `0.0.0.0:61613`).
     pub listen_addr: String,
+    /// Maximum concurrent TCP connections, including handshakes (0 = unlimited).
+    pub max_connections: usize,
+    /// Uplink idle timeout after CONNECT, in seconds (0 = disabled).
+    pub idle_timeout_secs: u64,
     /// Maximum allowed STOMP frame size in bytes (default `1 MiB`).
     pub max_frame_size: usize,
     /// Per-client downlink MQTT delivery channel capacity.
@@ -55,6 +65,8 @@ impl Default for StompConfig {
         Self {
             listen_addr: "0.0.0.0:61613".to_string(),
             max_frame_size: DEFAULT_MAX_FRAME_SIZE,
+            max_connections: 10_000,
+            idle_timeout_secs: 300,
             channel_capacity: 256,
             default_heartbeat_ms: 0,
         }
@@ -75,6 +87,12 @@ struct PendingSend {
     retain: bool,
 }
 
+impl PendingSend {
+    fn buffered_bytes(&self) -> usize {
+        self.destination.len() + self.payload.len()
+    }
+}
+
 /// Start the STOMP 1.2 TCP gateway listener.
 pub async fn start_stomp_gateway(
     config: StompConfig,
@@ -88,11 +106,18 @@ pub async fn start_stomp_gateway(
     tracing::info!("STOMP 1.2 TCP gateway listening on {}", local_addr);
 
     let handle = tokio::spawn(async move {
+        let active_conns = Arc::default();
         loop {
             tokio::select! {
                 res = listener.accept() => {
                     match res {
                         Ok((stream, peer)) => {
+                            let Some(permit) = try_acquire_conn_permit(
+                                &active_conns, config.max_connections,
+                            ) else {
+                                stats.errors.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            };
                             let _ = stream.set_nodelay(true);
                             let cfg_c = config.clone();
                             let br_c = bridge.clone();
@@ -100,6 +125,7 @@ pub async fn start_stomp_gateway(
                             let reg_c = Arc::clone(&clients_registry);
                             let shut_c = shutdown_rx.clone();
                             tokio::spawn(async move {
+                                let _permit = permit;
                                 handle_stomp_connection(stream, peer, cfg_c, br_c, stats_c, reg_c, shut_c).await;
                             });
                         }
@@ -127,20 +153,18 @@ async fn read_connect_frame(
     stream: &mut TcpStream,
     read_buf: &mut BytesMut,
     max_frame_size: usize,
+    deadline: Instant,
     stats: &GatewayStats,
 ) -> Option<StompFrame> {
-    loop {
+    while Instant::now() < deadline {
         match decode_frame(read_buf, max_frame_size) {
             Ok(Some(frame)) => return Some(frame),
-            Ok(None) => {
-                match tokio::time::timeout(Duration::from_secs(15), stream.read_buf(read_buf)).await
-                {
-                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return None,
-                    Ok(Ok(n)) => {
-                        stats.bytes_in.fetch_add(n as u64, Ordering::Relaxed);
-                    }
+            Ok(None) => match timeout_at(deadline, stream.read_buf(read_buf)).await {
+                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return None,
+                Ok(Ok(n)) => {
+                    stats.bytes_in.fetch_add(n as u64, Ordering::Relaxed);
                 }
-            }
+            },
             Err(e) => {
                 let err_f = StompFrame::new("ERROR").with_header("message", e.to_string());
                 let _ = write_frame(stream, &err_f, stats).await;
@@ -148,6 +172,7 @@ async fn read_connect_frame(
             }
         }
     }
+    None
 }
 
 async fn perform_stomp_handshake(
@@ -159,7 +184,9 @@ async fn perform_stomp_handshake(
     stats: &GatewayStats,
     clients_registry: &DashMap<String, GatewayClientInfo>,
 ) -> Option<String> {
-    let connect_frame = read_connect_frame(stream, read_buf, config.max_frame_size, stats).await?;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let connect_frame =
+        read_connect_frame(stream, read_buf, config.max_frame_size, deadline, stats).await?;
     if connect_frame.command != "CONNECT" && connect_frame.command != "STOMP" {
         let _ = send_error(stream, "expected CONNECT or STOMP frame", stats).await;
         return None;
@@ -248,10 +275,14 @@ async fn handle_stomp_connection(
         unacked: VecDeque::new(),
         negatively_acked: 0,
         txs: HashMap::new(),
+        pending_tx_bytes: 0,
         tx: &tx,
         stats: &stats,
     };
 
+    let idle = Duration::from_secs(config.idle_timeout_secs);
+    let read_deadline = tokio::time::sleep(idle);
+    tokio::pin!(read_deadline);
     'conn: loop {
         loop {
             match decode_frame(&mut read_buf, config.max_frame_size) {
@@ -270,10 +301,12 @@ async fn handle_stomp_connection(
         }
 
         tokio::select! {
+            _ = &mut read_deadline, if !idle.is_zero() => break 'conn,
             res = ctx.stream.read_buf(&mut read_buf) => {
                 match res {
                     Ok(0) | Err(_) => break 'conn,
                     Ok(n) => {
+                        read_deadline.set(tokio::time::sleep(idle));
                         ctx.stats.bytes_in.fetch_add(n as u64, Ordering::Relaxed);
                     }
                 }
@@ -302,6 +335,7 @@ struct StompConnCtx<'a> {
     unacked: VecDeque<(String, Arc<str>)>,
     negatively_acked: u64,
     txs: HashMap<String, Vec<PendingSend>>,
+    pending_tx_bytes: usize,
     tx: &'a mpsc::Sender<GatewayMessage>,
     stats: &'a Arc<GatewayStats>,
 }
@@ -349,7 +383,7 @@ impl StompConnCtx<'_> {
             "COMMIT" => self.handle_commit(&frame).await,
             "ABORT" => {
                 if let Some(tx_id) = frame.header("transaction") {
-                    self.txs.remove(tx_id);
+                    self.take_transaction(tx_id);
                 }
                 true
             }
@@ -409,12 +443,18 @@ impl StompConnCtx<'_> {
                 .await;
                 return false;
             }
-            buf.push(PendingSend {
+            let item = PendingSend {
                 destination,
                 payload: frame.body,
                 qos,
                 retain,
-            });
+            };
+            let bytes = item.buffered_bytes();
+            if bytes > MAX_PENDING_TX_BYTES - self.pending_tx_bytes {
+                return self.fail("STOMP transaction byte limit exceeded").await;
+            }
+            self.pending_tx_bytes += bytes;
+            buf.push(item);
             return true;
         }
 
@@ -457,6 +497,9 @@ impl StompConnCtx<'_> {
         };
         if self.subs.contains_key(id.as_str()) {
             return self.fail("duplicate subscription id").await;
+        }
+        if self.subs.len() >= MAX_SUBSCRIPTIONS {
+            return self.fail("STOMP subscription limit exceeded").await;
         }
         let ack = match frame.header("ack").unwrap_or("auto") {
             "auto" => AckMode::Auto,
@@ -539,7 +582,10 @@ impl StompConnCtx<'_> {
             let _ = send_error(self.stream, "BEGIN missing transaction header", self.stats).await;
             return false;
         };
-        if !self.txs.contains_key(tx_id) && self.txs.len() >= MAX_ACTIVE_TRANSACTIONS {
+        if self.txs.contains_key(tx_id) {
+            return self.fail("duplicate transaction id").await;
+        }
+        if self.txs.len() >= MAX_ACTIVE_TRANSACTIONS {
             let _ = send_error(
                 self.stream,
                 "too many active STOMP transactions",
@@ -552,11 +598,17 @@ impl StompConnCtx<'_> {
         true
     }
 
+    fn take_transaction(&mut self, id: &str) -> Option<Vec<PendingSend>> {
+        let items = self.txs.remove(id)?;
+        self.pending_tx_bytes -= items.iter().map(PendingSend::buffered_bytes).sum::<usize>();
+        Some(items)
+    }
+
     async fn handle_commit(&mut self, frame: &StompFrame) -> bool {
         let Some(tx_id) = frame.header("transaction").filter(|id| !id.is_empty()) else {
             return self.fail("COMMIT missing transaction header").await;
         };
-        let Some(items) = self.txs.remove(tx_id) else {
+        let Some(items) = self.take_transaction(tx_id) else {
             return self.fail("COMMIT unknown transaction").await;
         };
         if items
@@ -621,7 +673,9 @@ async fn write_frame(
     stats: &GatewayStats,
 ) -> Result<(), GatewayError> {
     let raw = encode_frame(frame);
-    stream.write_all(&raw).await?;
+    timeout(Duration::from_secs(15), stream.write_all(&raw))
+        .await
+        .map_err(std::io::Error::from)??;
     stats
         .bytes_out
         .fetch_add(raw.len() as u64, Ordering::Relaxed);

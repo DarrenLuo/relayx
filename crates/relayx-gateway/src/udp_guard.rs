@@ -8,10 +8,10 @@
 //! - Background idle-bucket reaper (`reap_idle_buckets`)
 //! - Lock-free atomic observability counters (`UdpGuardSnapshot`)
 
-use dashmap::DashMap;
+use dashmap::{mapref::entry::Entry, DashMap};
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -69,6 +69,9 @@ struct IpBucket {
 pub struct UdpPeerGuard {
     config: UdpGuardConfig,
     buckets: DashMap<IpAddr, IpBucket>,
+    tracked_ips: AtomicUsize,
+    started: Instant,
+    next_sweep_ms: AtomicU64,
     packets_dropped_rate: AtomicU64,
     sessions_rejected_limit: AtomicU64,
     ips_evicted: AtomicU64,
@@ -80,6 +83,9 @@ impl UdpPeerGuard {
         Arc::new(Self {
             config,
             buckets: DashMap::new(),
+            tracked_ips: AtomicUsize::new(0),
+            started: Instant::now(),
+            next_sweep_ms: AtomicU64::new(0),
             packets_dropped_rate: AtomicU64::new(0),
             sessions_rejected_limit: AtomicU64::new(0),
             ips_evicted: AtomicU64::new(0),
@@ -103,43 +109,44 @@ impl UdpPeerGuard {
         let rate = self.config.packets_per_sec_per_ip as f64;
         let burst = (self.config.burst_per_ip.max(1)) as f64;
 
-        // Fast path: existing IP entry
-        if let Some(mut bucket) = self.buckets.get_mut(&ip) {
-            let elapsed = now.duration_since(bucket.last_refill).as_secs_f64();
-            if elapsed > 0.0 {
-                bucket.tokens = (bucket.tokens + elapsed * rate).min(burst);
-                bucket.last_refill = now;
-            }
-            bucket.last_seen = now;
-            if bucket.tokens >= 1.0 {
-                bucket.tokens -= 1.0;
-                return true;
-            } else {
-                self.packets_dropped_rate.fetch_add(1, Ordering::Relaxed);
-                return false;
-            }
-        }
-
-        // New source IP: enforce bounded table capacity against random spoofed-IP floods
         let max_ips = self.config.max_tracked_ips;
-        if max_ips > 0 && self.buckets.len() >= max_ips {
-            // Try bounded eviction of stale buckets before rejecting
-            let evicted = self.evict_stale_bounded(now, 64);
-            if evicted == 0 && self.buckets.len() >= max_ips {
+        let mut bucket = if let Some(bucket) = self.buckets.get_mut(&ip) {
+            bucket
+        } else {
+            if max_ips > 0
+                && self.tracked_ips.load(Ordering::Relaxed) >= max_ips
+                && !self.evict_stale_bounded(now)
+            {
                 self.packets_dropped_rate.fetch_add(1, Ordering::Relaxed);
                 return false;
             }
+            match self.buckets.entry(ip) {
+                Entry::Occupied(entry) => entry.into_ref(),
+                Entry::Vacant(entry) => {
+                    // Reserve a slot even if another shard is admitting a new peer.
+                    let previous = self.tracked_ips.fetch_add(1, Ordering::Relaxed);
+                    if max_ips > 0 && previous >= max_ips {
+                        self.tracked_ips.fetch_sub(1, Ordering::Relaxed);
+                        self.packets_dropped_rate.fetch_add(1, Ordering::Relaxed);
+                        return false;
+                    }
+                    entry.insert(IpBucket {
+                        tokens: burst,
+                        last_refill: now,
+                        last_seen: now,
+                    })
+                }
+            }
+        };
+        let elapsed = now.duration_since(bucket.last_refill).as_secs_f64();
+        bucket.tokens = (bucket.tokens + elapsed * rate).min(burst);
+        bucket.last_refill = now;
+        bucket.last_seen = now;
+        if bucket.tokens < 1.0 {
+            self.packets_dropped_rate.fetch_add(1, Ordering::Relaxed);
+            return false;
         }
-
-        // Insert new bucket already deducting 1.0 token for the current packet
-        self.buckets.insert(
-            ip,
-            IpBucket {
-                tokens: (burst - 1.0).max(0.0),
-                last_refill: now,
-                last_seen: now,
-            },
-        );
+        bucket.tokens -= 1.0;
         true
     }
 
@@ -164,46 +171,48 @@ impl UdpPeerGuard {
         }
         let now = Instant::now();
         let ttl = Duration::from_secs(self.config.idle_timeout_secs.max(1));
-        let stale: Vec<IpAddr> = self
-            .buckets
-            .iter()
-            .filter(|e| now.duration_since(e.value().last_seen) > ttl)
-            .map(|e| *e.key())
-            .collect();
         let mut count = 0;
-        for ip in stale {
-            if self.buckets.remove(&ip).is_some() {
-                count += 1;
-            }
-        }
+        self.buckets.retain(|_, bucket| {
+            let stale = now.duration_since(bucket.last_seen) > ttl;
+            count += usize::from(stale);
+            !stale
+        });
         if count > 0 {
+            self.tracked_ips.fetch_sub(count, Ordering::Relaxed);
             self.ips_evicted.fetch_add(count as u64, Ordering::Relaxed);
         }
         count
     }
 
-    fn evict_stale_bounded(&self, now: Instant, max_evict: usize) -> usize {
+    fn evict_stale_bounded(&self, now: Instant) -> bool {
+        let ms = now.duration_since(self.started).as_millis() as u64;
+        let next = self.next_sweep_ms.load(Ordering::Relaxed);
+        if ms < next
+            || self
+                .next_sweep_ms
+                .compare_exchange(next, ms + 1000, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+        {
+            return false;
+        }
         let ttl = Duration::from_secs(self.config.idle_timeout_secs.max(1));
-        let mut stale = Vec::with_capacity(max_evict.min(64));
-        for entry in self.buckets.iter() {
-            if now.duration_since(entry.value().last_seen) > ttl {
-                stale.push(*entry.key());
-                if stale.len() >= max_evict {
-                    break;
-                }
-            }
+        let stale = self
+            .buckets
+            .iter()
+            .take(64)
+            .find(|entry| now.duration_since(entry.last_seen) > ttl)
+            .map(|entry| *entry.key());
+        let Some(ip) = stale else { return false };
+        if self
+            .buckets
+            .remove_if(&ip, |_, b| now.duration_since(b.last_seen) > ttl)
+            .is_none()
+        {
+            return false;
         }
-        let mut removed = 0;
-        for ip in stale {
-            if self.buckets.remove(&ip).is_some() {
-                removed += 1;
-            }
-        }
-        if removed > 0 {
-            self.ips_evicted
-                .fetch_add(removed as u64, Ordering::Relaxed);
-        }
-        removed
+        self.tracked_ips.fetch_sub(1, Ordering::Relaxed);
+        self.ips_evicted.fetch_add(1, Ordering::Relaxed);
+        true
     }
 
     /// Return a metrics snapshot of dropped packets, rejected sessions, and tracked IPs.
@@ -279,6 +288,32 @@ mod tests {
         // 5th distinct IP rejected while table is full and non-stale
         assert!(!guard.check_packet(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))));
         assert_eq!(guard.snapshot().tracked_ips, 4);
+    }
+
+    #[test]
+    fn full_table_bounds_inspections_and_throttles_sweeps() {
+        let guard = UdpPeerGuard::new(UdpGuardConfig {
+            max_tracked_ips: 256,
+            ..Default::default()
+        });
+        let ip = |n: u32| IpAddr::V4(Ipv4Addr::from(n));
+        for n in 0..256 {
+            assert!(guard.check_packet(ip(n)));
+        }
+        for n in 256..512 {
+            assert!(!guard.check_packet(ip(n)));
+        }
+        let old = Instant::now() - Duration::from_secs(180);
+        let keys: Vec<_> = guard.buckets.iter().map(|e| *e.key()).collect();
+        guard.buckets.get_mut(&keys[64]).unwrap().last_seen = old;
+        guard.next_sweep_ms.store(0, Ordering::Relaxed);
+        assert!(!guard.check_packet(ip(512)));
+        guard.buckets.get_mut(&keys[0]).unwrap().last_seen = old;
+        assert!(!guard.check_packet(ip(513)));
+        guard.next_sweep_ms.store(0, Ordering::Relaxed);
+        assert!(guard.check_packet(ip(514)));
+        assert_eq!(guard.snapshot().ips_evicted, 1);
+        assert_eq!(guard.snapshot().tracked_ips, 256);
     }
 
     #[test]

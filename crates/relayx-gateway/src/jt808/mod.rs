@@ -21,7 +21,10 @@ pub use codec::{
     FRAME_DELIMITER, MAX_FRAME_LEN,
 };
 
-use crate::bridge::{now_epoch_ms, BridgeHandle, GatewayClientInfo, GatewayError, GatewayMessage};
+use crate::bridge::{
+    now_epoch_ms, try_acquire_conn_permit, BridgeHandle, GatewayClientInfo, GatewayError,
+    GatewayMessage,
+};
 use crate::manager::GatewayStats;
 use bytes::{Bytes, BytesMut};
 use codec::to_hex;
@@ -37,6 +40,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
+use tokio::time::{timeout, timeout_at, Instant};
 
 /// JT/T 808 gateway configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -44,6 +48,8 @@ use tokio::task::JoinHandle;
 pub struct Jt808Config {
     /// TCP bind address (default `0.0.0.0:6207`).
     pub listen_addr: String,
+    /// Maximum concurrent TCP connections, including handshakes (0 = unlimited).
+    pub max_connections: usize,
     /// Per-vehicle downlink MQTT command channel capacity.
     pub channel_capacity: usize,
     /// Per-connection idle read timeout in seconds.
@@ -56,6 +62,7 @@ impl Default for Jt808Config {
     fn default() -> Self {
         Self {
             listen_addr: "0.0.0.0:6207".to_string(),
+            max_connections: 10_000,
             channel_capacity: 256,
             idle_timeout_secs: 300,
             auth_code_prefix: "AUTH_".to_string(),
@@ -79,11 +86,18 @@ pub async fn start_jt808_gateway(
     );
 
     let handle = tokio::spawn(async move {
+        let active_conns = Arc::default();
         loop {
             tokio::select! {
                 res = listener.accept() => {
                     match res {
                         Ok((stream, peer)) => {
+                            let Some(permit) = try_acquire_conn_permit(
+                                &active_conns, config.max_connections,
+                            ) else {
+                                stats.errors.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            };
                             let _ = stream.set_nodelay(true);
                             let cfg_c = config.clone();
                             let br_c = bridge.clone();
@@ -91,6 +105,7 @@ pub async fn start_jt808_gateway(
                             let reg_c = Arc::clone(&clients_registry);
                             let shut_c = shutdown_rx.clone();
                             tokio::spawn(async move {
+                                let _permit = permit;
                                 handle_jt808_connection(stream, peer, cfg_c, br_c, stats_c, reg_c, shut_c).await;
                             });
                         }
@@ -128,15 +143,51 @@ struct Jt808ConnState {
 }
 
 impl Jt808ConnState {
-    async fn ensure_registered(&mut self, stream: &mut TcpStream, frame: &Jt808Frame) -> bool {
-        if self.registered_phone.is_some() {
-            return true;
+    fn ensure_registered(&mut self, frame: &Jt808Frame) -> bool {
+        if let Some(phone) = &self.registered_phone {
+            return *phone == frame.phone;
         }
         let cid = format!("jt808_{}", frame.phone);
         if !self
             .br
             .authenticate(&cid, Some(&frame.phone), None, self.peer)
         {
+            return false;
+        }
+        let info = GatewayClientInfo {
+            client_id: cid.clone(),
+            protocol: "jt808".to_string(),
+            peer_addr: self.peer,
+            username: Some(frame.phone.clone()),
+            keepalive: self.config.idle_timeout_secs as u16,
+            connected_at_ms: now_epoch_ms(),
+        };
+        // Serialize registration, subscription and disconnect cleanup per vehicle.
+        let entry = self.clients_registry.entry(cid.clone());
+        if self.br.register_client(info.clone()).is_err() {
+            return false;
+        }
+        let dn_filter = format!("jt808/{}/dn/#", frame.phone);
+        if self
+            .br
+            .subscribe(&dn_filter, QoS::AtMostOnce, &cid, self.tx.clone())
+            .is_err()
+        {
+            self.br.unregister_client(&cid);
+            return false;
+        }
+        entry.insert(info);
+        self.stats.on_connect();
+        self.registered_phone = Some(frame.phone.clone());
+        true
+    }
+
+    async fn dispatch_frame(&mut self, stream: &mut TcpStream, frame: Jt808Frame) -> bool {
+        self.is_v2019 = frame.is_v2019;
+        self.proto_ver = frame.protocol_version;
+        self.server_seq = self.server_seq.wrapping_add(1);
+        if !self.ensure_registered(&frame) {
+            self.stats.errors.fetch_add(1, Ordering::Relaxed);
             let resp = build_general_response(
                 &frame.phone,
                 self.server_seq,
@@ -149,38 +200,10 @@ impl Jt808ConnState {
             let _ = write_jt808(stream, &resp, &self.stats).await;
             return false;
         }
-        let info = GatewayClientInfo {
-            client_id: cid.clone(),
-            protocol: "jt808".to_string(),
-            peer_addr: self.peer,
-            username: Some(frame.phone.clone()),
-            keepalive: self.config.idle_timeout_secs as u16,
-            connected_at_ms: now_epoch_ms(),
-        };
-        if self.br.register_client(info.clone()).is_err() {
-            return false;
-        }
-        let dn_filter = format!("jt808/{}/dn/#", frame.phone);
-        let _ = self
-            .br
-            .subscribe(&dn_filter, QoS::AtMostOnce, &cid, self.tx.clone());
-        self.clients_registry.insert(cid, info);
-        self.stats.on_connect();
-        self.registered_phone = Some(frame.phone.clone());
-        true
-    }
 
-    async fn dispatch_frame(&mut self, stream: &mut TcpStream, frame: Jt808Frame) -> bool {
-        self.is_v2019 = frame.is_v2019;
-        self.proto_ver = frame.protocol_version;
-        if !self.ensure_registered(stream, &frame).await {
-            return false;
-        }
-
-        let client_id = format!("jt808_{}", frame.phone);
-        let topic = format!("jt808/{}/up/{:04x}", frame.phone, frame.msg_id);
-        self.server_seq = self.server_seq.wrapping_add(1);
-
+        let phone = self.registered_phone.as_deref().unwrap();
+        let client_id = format!("jt808_{phone}");
+        let topic = format!("jt808/{phone}/up/{:04x}", frame.msg_id);
         let payload = Bytes::from(Self::build_uplink(&frame).to_string());
         let published = self
             .br
@@ -202,12 +225,12 @@ impl Jt808ConnState {
         };
         let response = if frame.msg_id == msg_id::TERMINAL_REGISTER {
             let auth_code = if result == 0 {
-                format!("{}{}", self.config.auth_code_prefix, frame.phone)
+                format!("{}{}", self.config.auth_code_prefix, phone)
             } else {
                 String::new()
             };
             build_registration_response(
-                &frame.phone,
+                phone,
                 self.server_seq,
                 frame.seq,
                 result,
@@ -217,7 +240,7 @@ impl Jt808ConnState {
             )
         } else {
             build_general_response(
-                &frame.phone,
+                phone,
                 self.server_seq,
                 frame.seq,
                 frame.msg_id,
@@ -313,27 +336,36 @@ async fn handle_jt808_connection(
         proto_ver: 0,
     };
 
-    'conn: loop {
+    let mut read_deadline = Instant::now() + idle_timeout.min(Duration::from_secs(15));
+    'conn: while Instant::now() < read_deadline {
         loop {
             match extract_frame(&mut read_buf) {
                 Ok(Some(frame)) => {
+                    let first = state.registered_phone.is_none();
                     if !state.dispatch_frame(&mut stream, frame).await {
                         break 'conn;
+                    }
+                    if first {
+                        read_deadline = Instant::now() + idle_timeout;
                     }
                 }
                 Ok(None) => break,
                 Err(e) => {
                     state.stats.errors.fetch_add(1, Ordering::Relaxed);
                     tracing::debug!("JT808 decode error from {}: {}", peer, e);
+                    break 'conn;
                 }
             }
         }
 
         tokio::select! {
-            res = tokio::time::timeout(idle_timeout, stream.read_buf(&mut read_buf)) => {
+            res = timeout_at(read_deadline, stream.read_buf(&mut read_buf)) => {
                 match res {
                     Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break 'conn,
                     Ok(Ok(n)) => {
+                        if state.registered_phone.is_some() {
+                            read_deadline = Instant::now() + idle_timeout;
+                        }
                         state.stats.bytes_in.fetch_add(n as u64, Ordering::Relaxed);
                     }
                 }
@@ -353,8 +385,14 @@ async fn handle_jt808_connection(
 
     if let Some(phone) = state.registered_phone {
         let cid = format!("jt808_{}", phone);
-        state.clients_registry.remove(&cid);
-        state.br.unregister_client(&cid);
+        state.clients_registry.remove_if(&cid, |_, current| {
+            if current.peer_addr != state.peer {
+                return false;
+            }
+            let _ = state.br.unsubscribe(&format!("jt808/{phone}/dn/#"), &cid);
+            state.br.unregister_client(&cid);
+            true
+        });
         state.stats.on_disconnect();
     }
 }
@@ -365,7 +403,9 @@ async fn write_jt808(
     stats: &GatewayStats,
 ) -> Result<(), GatewayError> {
     let wire = encode_frame(frame)?;
-    stream.write_all(&wire).await?;
+    timeout(Duration::from_secs(15), stream.write_all(&wire))
+        .await
+        .map_err(std::io::Error::from)??;
     stats
         .bytes_out
         .fetch_add(wire.len() as u64, Ordering::Relaxed);

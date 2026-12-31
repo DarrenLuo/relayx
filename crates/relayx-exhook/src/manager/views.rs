@@ -13,15 +13,13 @@ use std::sync::Arc;
 impl ExHookManager {
     /// List all registered external ExHook servers in descending priority order.
     pub fn list_servers(&self) -> Vec<ExHookServerView> {
-        let mut entries: Vec<Arc<RemoteServerEntry>> =
-            self.servers.iter().map(|e| Arc::clone(e.value())).collect();
-        entries.sort_by(|a, b| {
-            b.priority
-                .load(Ordering::Acquire)
-                .cmp(&a.priority.load(Ordering::Acquire))
-                .then_with(|| a.seq.cmp(&b.seq))
-        });
-        entries.iter().map(|e| server_to_view(e)).collect()
+        let mut entries: Vec<_> = self
+            .servers
+            .iter()
+            .map(|e| (e.seq, server_to_view(&e)))
+            .collect();
+        entries.sort_by_key(|(seq, view)| (std::cmp::Reverse(view.priority), *seq));
+        entries.into_iter().map(|(_, view)| view).collect()
     }
 
     /// Look up a single external ExHook server view by name.
@@ -33,7 +31,7 @@ impl ExHookManager {
     pub fn get_server_config(&self, name: &str) -> Option<ExHookServerConfig> {
         self.servers
             .get(name)
-            .map(|e| e.value().config.read().clone())
+            .map(|e| e.generation.read().config.clone())
     }
 
     /// Return detailed resilience, latency, error, and circuit-breaker metrics for a server.
@@ -60,12 +58,11 @@ impl ExHookManager {
 
     /// Manually reset a server's circuit breaker back to `Closed`.
     pub fn reset_circuit_breaker(&self, name: &str) -> Result<(), ExHookError> {
-        let Some(entry) = self.servers.get(name).map(|e| Arc::clone(e.value())) else {
-            return Err(ExHookError::NotFound(name.to_string()));
-        };
+        let entry = self.server(name)?;
+        let generation = entry.generation.read();
         entry.breaker.reset();
-        if entry.enable.load(Ordering::Acquire) {
-            *entry.status.write() = "connected".to_string();
+        if generation.config.enable {
+            entry.set_status("connected".into());
         }
         Ok(())
     }
@@ -73,22 +70,7 @@ impl ExHookManager {
     /// List hooks registered under external ExHook server `name`.
     pub fn list_server_hooks(&self, name: &str) -> Option<Vec<RegisteredHookView>> {
         let entry = self.servers.get(name)?;
-        let prio = entry.priority.load(Ordering::Acquire);
-        let enable = entry.enable.load(Ordering::Acquire);
-        let hooks = entry.hooks.read();
-        let views = hooks
-            .iter()
-            .map(|h| RegisteredHookView {
-                name: h.hook.as_str().to_string(),
-                owner: name.to_string(),
-                kind: "exhook".to_string(),
-                priority: prio,
-                enable,
-                topics: h.topics.clone(),
-                metrics: h.metrics.snapshot(),
-            })
-            .collect();
-        Some(views)
+        Some(server_hooks(&entry))
     }
 
     /// List all local, plugin, and external hooks sorted by descending priority.
@@ -109,21 +91,7 @@ impl ExHookManager {
             }
         }
         for srv in self.servers.iter() {
-            let name = srv.key().clone();
-            let prio = srv.priority.load(Ordering::Acquire);
-            let enable = srv.enable.load(Ordering::Acquire);
-            let hooks = srv.hooks.read();
-            for h in hooks.iter() {
-                out.push(RegisteredHookView {
-                    name: h.hook.as_str().to_string(),
-                    owner: name.clone(),
-                    kind: "exhook".to_string(),
-                    priority: prio,
-                    enable,
-                    topics: h.topics.clone(),
-                    metrics: h.metrics.snapshot(),
-                });
-            }
+            out.extend(server_hooks(&srv));
         }
         out.sort_by(|a, b| {
             b.priority
@@ -132,6 +100,24 @@ impl ExHookManager {
         });
         out
     }
+}
+
+fn server_hooks(entry: &RemoteServerEntry) -> Vec<RegisteredHookView> {
+    let generation = entry.generation.read();
+    let cfg = &generation.config;
+    generation
+        .hooks
+        .iter()
+        .map(|h| RegisteredHookView {
+            name: h.hook.as_str().to_owned(),
+            owner: cfg.name.clone(),
+            kind: "exhook".into(),
+            priority: cfg.priority,
+            enable: cfg.enable,
+            topics: h.topics.clone(),
+            metrics: h.metrics.snapshot(),
+        })
+        .collect()
 }
 
 pub(super) fn parse_hook_specs(specs: &[HookSpec]) -> Result<Vec<ParsedRemoteHook>, ExHookError> {
@@ -149,25 +135,26 @@ pub(super) fn parse_hook_specs(specs: &[HookSpec]) -> Result<Vec<ParsedRemoteHoo
 }
 
 pub(super) fn server_to_view(entry: &RemoteServerEntry) -> ExHookServerView {
-    let cfg = entry.config.read().clone();
+    let generation = entry.generation.read();
+    let cfg = &generation.config;
     let status = entry.status.read().clone();
     let (circuit_state, consecutive_failures) = entry.breaker.snapshot_state();
     let server_metrics = entry
         .metrics
         .server_snapshot(circuit_state, consecutive_failures);
     ExHookServerView {
-        name: cfg.name,
-        url: cfg.url,
+        name: cfg.name.clone(),
+        url: cfg.url.clone(),
         protocol: cfg.protocol,
-        enable: entry.enable.load(Ordering::Acquire),
-        priority: entry.priority.load(Ordering::Acquire),
+        enable: cfg.enable,
+        priority: cfg.priority,
         status,
         failed_action: cfg.failed_action,
         request_timeout_ms: cfg.request_timeout_ms,
         failure_threshold: cfg.failure_threshold,
         reset_timeout_ms: cfg.reset_timeout_ms,
         circuit_state,
-        hooks: cfg.hooks,
+        hooks: cfg.hooks.clone(),
         metrics: entry.metrics.snapshot(),
         server_metrics,
     }
