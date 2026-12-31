@@ -11,6 +11,7 @@
 use crate::bpapi::CapabilityFlags;
 use crate::error::ClusterError;
 use crate::protocol::{ClusterFrame, ClusterSnapshot};
+use bincode::Options;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
@@ -188,7 +189,6 @@ pub fn decode_compressed_snapshot_with_limit(
 pub(crate) fn maybe_compress_rlog_frame(
     frame: ClusterFrame,
     peer_caps: CapabilityFlags,
-    metrics: &SyncCompressionMetrics,
 ) -> ClusterFrame {
     if !peer_caps.contains(CapabilityFlags::COMPRESSED_SYNC) {
         return frame;
@@ -205,36 +205,199 @@ pub(crate) fn maybe_compress_rlog_frame(
     if payload.len() >= raw.len() {
         return frame;
     }
-    metrics.record_compressed_send(raw.len(), payload.len());
     ClusterFrame::CompressedFrame {
         uncompressed_len: raw.len() as u32,
         payload,
     }
 }
 
-/// Prepare Core -> Replicant `HelloAck` snapshot fields, compressing when negotiated and beneficial.
-pub(crate) fn prepare_handshake_snapshot(
-    snap: ClusterSnapshot,
-    peer_caps: CapabilityFlags,
-    metrics: &SyncCompressionMetrics,
-) -> (Option<ClusterSnapshot>, Option<Vec<u8>>) {
-    if !peer_caps.contains(CapabilityFlags::COMPRESSED_SYNC) {
-        return (Some(snap), None);
+const MAX_CHUNKED_SNAPSHOT_BYTES: usize = 256 * 1024 * 1024;
+const SNAPSHOT_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(PartialEq)]
+struct Transfer {
+    id: u64,
+    seq: u64,
+    count: u32,
+    compressed: bool,
+    raw_len: u64,
+    crc: u32,
+}
+
+pub(super) struct SnapshotRx {
+    transfer: Transfer,
+    next: u32,
+    bytes: Vec<u8>,
+}
+
+impl SnapshotRx {
+    pub(super) fn accept(
+        slot: &mut Option<Self>,
+        frame: ClusterFrame,
+        caps: CapabilityFlags,
+    ) -> Result<Option<ClusterSnapshot>, &'static str> {
+        let ClusterFrame::SnapshotChunk {
+            transfer_id,
+            seq,
+            chunk_index,
+            total_chunks,
+            compressed,
+            uncompressed_len,
+            total_crc32,
+            data,
+        } = frame
+        else {
+            unreachable!()
+        };
+        if !caps.contains(CapabilityFlags::CHUNKED_SNAPSHOT)
+            || (compressed && !caps.contains(CapabilityFlags::COMPRESSED_SYNC))
+            || uncompressed_len > MAX_CHUNKED_SNAPSHOT_BYTES as u64
+            || total_chunks as usize > MAX_CHUNKED_SNAPSHOT_BYTES / SNAPSHOT_CHUNK_BYTES
+            || chunk_index >= total_chunks
+            || data.is_empty()
+            || data.len() > SNAPSHOT_CHUNK_BYTES
+        {
+            return Err("invalid snapshot chunk header");
+        }
+        let transfer = Transfer {
+            id: transfer_id,
+            seq,
+            count: total_chunks,
+            compressed,
+            raw_len: uncompressed_len,
+            crc: total_crc32,
+        };
+        let mut rx = match slot.take() {
+            Some(rx) if rx.transfer == transfer => rx,
+            None => Self {
+                transfer,
+                next: 0,
+                bytes: Vec::new(),
+            },
+            _ => return Err("snapshot transfer changed"),
+        };
+        if rx.next != chunk_index || rx.bytes.len() + data.len() > MAX_CHUNKED_SNAPSHOT_BYTES {
+            return Err("invalid snapshot chunk order or size");
+        }
+        if rx.next == 0 {
+            rx.bytes = data;
+        } else {
+            rx.bytes.extend_from_slice(&data);
+        }
+        rx.next += 1;
+        if rx.next < total_chunks {
+            *slot = Some(rx);
+            return Ok(None);
+        }
+        rx.decode().map(Some)
     }
-    let Ok(raw) = bincode::serialize(&snap) else {
-        return (Some(snap), None);
-    };
-    if raw.len() < DEFAULT_COMPRESS_THRESHOLD_BYTES || raw.len() > MAX_DECOMPRESSED_FRAME_SIZE {
-        return (Some(snap), None);
+
+    fn decode(self) -> Result<ClusterSnapshot, &'static str> {
+        if crc32fast::hash(&self.bytes) != self.transfer.crc {
+            return Err("snapshot checksum mismatch");
+        }
+        let expected = self.transfer.raw_len as usize;
+        let raw = if self.transfer.compressed {
+            zlib_decompress_bounded(&self.bytes, expected)
+                .map_err(|_| "invalid snapshot compression")?
+        } else {
+            self.bytes
+        };
+        if raw.len() != expected {
+            return Err("snapshot length mismatch");
+        }
+        let snap: ClusterSnapshot = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .with_limit(self.transfer.raw_len)
+            .deserialize(&raw)
+            .map_err(|_| "invalid chunked snapshot")?;
+        if snap.seq != self.transfer.seq {
+            return Err("snapshot cut mismatch");
+        }
+        Ok(snap)
     }
-    let Ok(compressed) = zlib_compress(&raw) else {
-        return (Some(snap), None);
-    };
-    if compressed.len() >= raw.len() {
-        return (Some(snap), None);
+}
+
+impl super::ClusterEngine {
+    /// Populate the existing HelloAck if possible, otherwise return the ordered suffix.
+    pub(super) fn prepare_snapshot(
+        &self,
+        ack: &mut ClusterFrame,
+        snap: ClusterSnapshot,
+        caps: CapabilityFlags,
+    ) -> std::io::Result<Vec<ClusterFrame>> {
+        use std::io::{Error, ErrorKind::InvalidData};
+        let envelope =
+            bincode::serialized_size(ack).map_err(|e| Error::new(InvalidData, e))? as usize;
+        let raw = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .with_limit(MAX_CHUNKED_SNAPSHOT_BYTES as u64)
+            .serialize(&snap)
+            .map_err(|e| Error::new(InvalidData, e))?;
+        let raw_len = raw.len();
+        #[cfg(test)]
+        let inline_limit = self.snapshot_inline_limit.load(Ordering::Relaxed) as usize;
+        #[cfg(not(test))]
+        let inline_limit = MAX_DECOMPRESSED_FRAME_SIZE;
+        let compress = caps.contains(CapabilityFlags::COMPRESSED_SYNC)
+            && (raw_len >= DEFAULT_COMPRESS_THRESHOLD_BYTES || raw_len > inline_limit);
+        let compressed = if compress {
+            Some(zlib_compress(&raw).map_err(|e| Error::new(InvalidData, e))?)
+                .filter(|v| v.len() < raw_len)
+        } else {
+            None
+        };
+        let encoded_len = compressed.as_ref().map_or(raw_len, |v| 8 + v.len());
+        if raw_len <= inline_limit && envelope + encoded_len <= super::MAX_CLUSTER_FRAME_SIZE {
+            let ClusterFrame::HelloAck {
+                snapshot,
+                compressed_snapshot,
+                ..
+            } = ack
+            else {
+                unreachable!()
+            };
+            if let Some(data) = compressed {
+                self.sync_compression
+                    .record_compressed_send(raw_len, data.len());
+                *compressed_snapshot = Some(data);
+            } else {
+                *snapshot = Some(snap);
+            }
+            return Ok(Vec::new());
+        }
+        if !caps.contains(CapabilityFlags::CHUNKED_SNAPSHOT) {
+            return Err(Error::new(
+                InvalidData,
+                "peer cannot receive oversized metadata snapshot",
+            ));
+        }
+        let seq = snap.seq;
+        drop(snap);
+        let is_compressed = compressed.is_some();
+        let payload = compressed.unwrap_or(raw);
+        if is_compressed {
+            self.sync_compression
+                .record_compressed_send(raw_len, payload.len());
+        }
+        let transfer_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
+        let total_crc32 = crc32fast::hash(&payload);
+        let chunks = payload.chunks(SNAPSHOT_CHUNK_BYTES);
+        let total_chunks = chunks.len() as u32;
+        Ok(chunks
+            .enumerate()
+            .map(|(index, data)| ClusterFrame::SnapshotChunk {
+                transfer_id,
+                seq,
+                chunk_index: index as u32,
+                total_chunks,
+                compressed: is_compressed,
+                uncompressed_len: raw_len as u64,
+                total_crc32,
+                data: data.to_vec(),
+            })
+            .collect())
     }
-    metrics.record_compressed_send(raw.len(), compressed.len());
-    (None, Some(compressed))
 }
 
 fn zlib_compress(raw: &[u8]) -> Result<Vec<u8>, ClusterError> {

@@ -13,7 +13,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch};
 
-fn sample_msg(topic: &str, payload: &[u8]) -> ForwardedMessage {
+pub(super) fn sample_msg(topic: &str, payload: &[u8]) -> ForwardedMessage {
     ForwardedMessage {
         topic: topic.to_string(),
         payload: payload.to_vec(),
@@ -475,7 +475,7 @@ async fn test_concurrent_add_link_atomic_entry_no_count_leak() {
     assert!(!mgr.has_links());
 }
 
-fn fresh_link_buffer_dir(tag: &str) -> std::path::PathBuf {
+pub(super) fn fresh_link_buffer_dir(tag: &str) -> std::path::PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -1092,5 +1092,26 @@ fn windows_rename_failure_keeps_live_wal_and_retries_compaction() {
         assert!(recovered.pop_committed());
     }
     drop(recovered);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn byte_limit_preserves_recovered_records_when_lowered() {
+    let dir = fresh_link_buffer_dir("bytes");
+    let msg = sample_msg("a", &[1, 2, 3]);
+    let size = bincode::serialized_size(&msg).unwrap() as usize;
+    let buffer = LinkSpillBuffer::open_with_byte_limit("bytes", 10, size * 2, Some(&dir)).unwrap();
+    assert!(buffer.push(msg.clone()));
+    assert!(buffer.push(msg.clone()));
+    assert!(!buffer.push(msg.clone()));
+    drop(buffer);
+    let buffer = LinkSpillBuffer::open_with_byte_limit("bytes", 10, size, Some(&dir)).unwrap();
+    assert_eq!(buffer.len(), 2);
+    assert!(!buffer.push(msg.clone()));
+    assert!(buffer.pop_committed());
+    assert!(!buffer.push(msg.clone()));
+    assert!(buffer.pop_committed());
+    assert!(buffer.push(msg));
+    drop(buffer);
     std::fs::remove_dir_all(dir).unwrap();
 }

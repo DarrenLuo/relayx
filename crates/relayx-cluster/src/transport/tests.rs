@@ -41,6 +41,7 @@ async fn test_qos12_window_backpressure_and_zero_drop_retransmit() {
         qos12_max_buffer: 1024,
         qos12_window_messages: 8,
         forward_batch_max: 4,
+        ..Default::default()
     };
     let metrics = Arc::new(TransportMetrics::default());
     let shard = Arc::new(DataChannelShard::new(0, cfg, Arc::clone(&metrics)));
@@ -98,7 +99,7 @@ async fn test_qos12_window_backpressure_and_zero_drop_retransmit() {
     while received_seqs.len() < 20 {
         let f = shard.next_outbound_frame(gen2).await.unwrap();
         if let ClusterFrame::ForwardReliableBatch { seq, msgs, .. } = f {
-            for m in msgs {
+            for m in Arc::unwrap_or_clone(msgs) {
                 let v = u32::from_be_bytes(m.payload.try_into().unwrap());
                 received_seqs.push(v);
             }
@@ -119,6 +120,7 @@ async fn test_enqueue_async_and_writer_zero_lost_wakeup_stress() {
         qos12_max_buffer: 128,
         qos12_window_messages: 4,
         forward_batch_max: 2,
+        ..Default::default()
     };
     let metrics = Arc::new(TransportMetrics::default());
     let shard = Arc::new(DataChannelShard::new(0, cfg, Arc::clone(&metrics)));
@@ -182,7 +184,7 @@ fn wire_sizes_include_all_properties() {
     let reliable = ClusterFrame::ForwardReliableBatch {
         channel_id: 1,
         seq: 7,
-        msgs: vec![msg.clone()],
+        msgs: Arc::new(vec![msg.clone()]),
     };
     assert_eq!(
         bincode::serialize(&reliable).unwrap().len(),
@@ -307,9 +309,11 @@ async fn retry_split_preserves_order_and_waits_for_full_credit() {
     {
         let mut st = s.reliable.lock();
         for (seq, count) in [(1, 2), (2, 4), (3, 1)] {
+            st.retransmit_bytes += count as usize * message_bytes(&mk_msg("r", 1, 0));
+            st.retransmit_msgs += count as usize;
             st.retransmit.push_back(InFlightBatch {
                 seq,
-                msgs: (0..count).map(|n| mk_msg("r", 1, n)).collect(),
+                msgs: Arc::new((0..count).map(|n| mk_msg("r", 1, n)).collect()),
             });
         }
         st.next_seq = 4;
@@ -321,7 +325,7 @@ async fn retry_split_preserves_order_and_waits_for_full_credit() {
         );
         if seq < 3 {
             let mut st = s.reliable.lock();
-            assert!(s.try_pop_reliable_frame(&mut st, 2, 3, 1).1);
+            assert!(s.try_pop_reliable_frame(&mut st, 2, 3).1);
             drop(st);
         }
         s.on_reliable_ack(seq);
@@ -360,4 +364,52 @@ async fn shared_forward_limits_and_fifo() {
     }
     pool.close_all();
     assert!(pool.next_shared().await.is_none());
+}
+
+#[tokio::test]
+async fn byte_limits_cover_retries_and_allow_one_large_frame() {
+    let msg = mk_msg("b", 1, 1);
+    let size = message_bytes(&msg);
+    let cfg = TransportConfig {
+        qos0_max_bytes: size,
+        qos12_high_watermark_bytes: size - 1,
+        qos12_max_buffer_bytes: size,
+        ..Default::default()
+    };
+    let s = DataChannelShard::new(0, cfg, Arc::default());
+    let gen = s.claim_writer_generation();
+    assert_eq!(s.enqueue_sync(mk_msg("b", 0, 1)), EnqueueOutcome::Enqueued);
+    assert_eq!(s.enqueue_sync(mk_msg("b", 0, 2)), EnqueueOutcome::Dropped);
+    s.next_outbound_frame(gen).await.unwrap();
+    assert_eq!(s.qos0.lock().qos0_bytes, 0);
+    assert_eq!(s.enqueue_async(msg.clone()).await, EnqueueOutcome::Enqueued);
+    assert!(s.is_backpressured());
+    let Some(ClusterFrame::ForwardReliableBatch { msgs, .. }) = s.next_outbound_frame(gen).await
+    else {
+        panic!()
+    };
+    assert_eq!(s.reliable.lock().in_flight_bytes, size);
+    s.requeue_inflight_for_retransmit();
+    assert_eq!(s.reliable.lock().retransmit_bytes, size);
+    assert_eq!(s.enqueue_sync(msg.clone()), EnqueueOutcome::Dropped);
+    let Some(ClusterFrame::ForwardReliableBatch {
+        msgs: retry, seq, ..
+    }) = s.next_outbound_frame(gen).await
+    else {
+        panic!()
+    };
+    assert!(Arc::ptr_eq(&msgs, &retry));
+    let next = s.enqueue_async(msg);
+    tokio::pin!(next);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(5), &mut next)
+            .await
+            .is_err()
+    );
+    s.on_reliable_ack(seq);
+    assert_eq!(s.reliable.lock().bytes(), 0);
+    assert_eq!(next.await, EnqueueOutcome::Enqueued);
+    s.close();
+    assert_eq!(s.reliable.lock().bytes(), 0);
+    assert_eq!(s.enqueue_sync(mk_msg("b", 1, 3)), EnqueueOutcome::Dropped);
 }

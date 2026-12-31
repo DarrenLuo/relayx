@@ -2,13 +2,114 @@
 
 use super::state_machine::CoreStateMachine;
 use crate::protocol::{NodeInfo, NodeRole, RlogEntry, SharedDispatchStrategy};
+use crate::raft_storage::MAX_SNAPSHOT_BYTES;
 use crate::replicated_ds::DsInputRecord;
 use crate::route_table::fnv1a_hash;
 use openraft::SnapshotPolicy;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
-use std::io::Cursor;
+use std::io::{self, Cursor, Seek, SeekFrom};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use tokio::io::{AsyncRead, AsyncSeek, AsyncWrite, ReadBuf};
+
+/// Read-only shared snapshot for replication, or a bounded receiver for an incoming snapshot.
+#[derive(Debug)]
+pub struct SnapshotCursor(SnapshotBuffer);
+
+#[derive(Debug)]
+enum SnapshotBuffer {
+    Shared(Cursor<Arc<Vec<u8>>>),
+    Owned(Cursor<Vec<u8>>),
+}
+
+impl SnapshotCursor {
+    pub(super) fn shared(data: Arc<Vec<u8>>) -> Self {
+        Self(SnapshotBuffer::Shared(Cursor::new(data)))
+    }
+    pub(super) fn receive() -> Self {
+        Self(SnapshotBuffer::Owned(Cursor::new(Vec::new())))
+    }
+    pub(super) fn into_inner(self) -> Arc<Vec<u8>> {
+        match self.0 {
+            SnapshotBuffer::Shared(c) => c.into_inner(),
+            SnapshotBuffer::Owned(c) => Arc::new(c.into_inner()),
+        }
+    }
+}
+
+impl AsyncRead for SnapshotCursor {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match &mut self.0 {
+            SnapshotBuffer::Owned(c) => Pin::new(c).poll_read(cx, buf),
+            SnapshotBuffer::Shared(c) => {
+                let pos = c.position() as usize;
+                let bytes = c.get_ref();
+                let n = buf.remaining().min(bytes.len().saturating_sub(pos));
+                if n > 0 {
+                    buf.put_slice(&bytes[pos..pos + n]);
+                    c.set_position((pos + n) as u64);
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+    }
+}
+
+impl AsyncSeek for SnapshotCursor {
+    fn start_seek(mut self: Pin<&mut Self>, position: SeekFrom) -> io::Result<()> {
+        match &mut self.0 {
+            SnapshotBuffer::Owned(c) => c.seek(position).map(|_| ()),
+            SnapshotBuffer::Shared(c) => {
+                let mut view = Cursor::new(c.get_ref().as_slice());
+                view.set_position(c.position());
+                let pos = view.seek(position)?;
+                c.set_position(pos);
+                Ok(())
+            }
+        }
+    }
+    fn poll_complete(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<u64>> {
+        Poll::Ready(Ok(match &self.0 {
+            SnapshotBuffer::Owned(c) => c.position(),
+            SnapshotBuffer::Shared(c) => c.position(),
+        }))
+    }
+}
+
+impl AsyncWrite for SnapshotCursor {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let SnapshotBuffer::Owned(c) = &mut self.0 else {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "read-only snapshot",
+            )));
+        };
+        if c.position().saturating_add(buf.len() as u64) > MAX_SNAPSHOT_BYTES as u64 {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Raft snapshot exceeds size limit",
+            )));
+        }
+        Pin::new(c).poll_write(cx, buf)
+    }
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
 
 /// Application node descriptor stored inside OpenRaft membership configurations.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,7 +159,7 @@ openraft::declare_raft_types!(
         NodeId = u64,
         Node = EmqxRaftNode,
         Entry = openraft::Entry<EmqxTypeConfig>,
-        SnapshotData = Cursor<Vec<u8>>,
+        SnapshotData = SnapshotCursor,
 );
 
 /// Concrete OpenRaft consensus engine handle for `relayx` Core nodes.
@@ -404,4 +505,23 @@ pub struct RaftStatus {
     /// Current on-disk `raft.wal` size in bytes (`0` when running in-memory).
     #[serde(default)]
     pub wal_bytes: u64,
+}
+
+#[tokio::test]
+async fn shared_cursor_seeks_without_copy_and_bounds_receiver() {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+    let data = Arc::new(vec![1, 2, 3]);
+    let mut cursor = SnapshotCursor::shared(data.clone());
+    cursor.seek(SeekFrom::End(-1)).await.unwrap();
+    assert_eq!(cursor.read_u8().await.unwrap(), 3);
+    assert!(Arc::ptr_eq(&data, &cursor.into_inner()));
+    let mut rx = SnapshotCursor::receive();
+    rx.seek(SeekFrom::Start(MAX_SNAPSHOT_BYTES as u64))
+        .await
+        .unwrap();
+    assert_eq!(
+        rx.write_all(&[1]).await.unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert!(rx.into_inner().is_empty());
 }

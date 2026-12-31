@@ -16,9 +16,20 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+mod arc_vec_u8 {
+    use super::*;
+    pub fn serialize<S: serde::Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(bytes)
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Arc<Vec<u8>>, D::Error> {
+        Vec::deserialize(de).map(Arc::new)
+    }
+}
 
 const HARDSTATE_MAGIC: [u8; 4] = *b"ORHS";
 const WAL_MAGIC: [u8; 4] = *b"ORWL";
@@ -45,7 +56,8 @@ pub struct StoredSnapshot {
     /// OpenRaft snapshot metadata (`last_log_id`, `last_membership`, `snapshot_id`).
     pub meta: SnapshotMeta<u64, EmqxRaftNode>,
     /// Bincode-serialized [`crate::raft::CoreSnapshot`] bytes.
-    pub data: Vec<u8>,
+    #[serde(with = "arc_vec_u8")]
+    pub data: Arc<Vec<u8>>,
 }
 
 /// Framed WAL record capturing OpenRaft log appends, conflict truncations, and log purges.
@@ -115,14 +127,16 @@ impl RaftStorage {
             &hardstate_path,
             HARDSTATE_MAGIC,
             MAX_WAL_RECORD_BYTES,
+            fsync,
         )?;
         reconcile_versioned_tmp::<StoredSnapshot>(
             &dir.join("raft.snap.tmp"),
             &snap_path,
             SNAP_MAGIC,
             MAX_SNAPSHOT_BYTES,
+            fsync,
         )?;
-        reconcile_wal_tmp(&dir.join("raft.wal.tmp"), &wal_path)?;
+        reconcile_wal_tmp(&dir.join("raft.wal.tmp"), &wal_path, fsync)?;
 
         Ok(Self {
             dir,
@@ -275,10 +289,13 @@ impl RaftStorage {
         if snapshot.data.len() > MAX_SNAPSHOT_BYTES {
             return Err(invalid_data("Raft snapshot exceeds size limit"));
         }
-        let payload = serialize_bounded(snapshot, MAX_SNAPSHOT_BYTES)?;
-        let framed = encode_versioned_frame(SNAP_MAGIC, &payload, MAX_SNAPSHOT_BYTES)?;
         let tmp = self.dir.join("raft.snap.tmp");
-        write_atomic_file(&tmp, &self.snap_path, &framed, self.fsync)?;
+        if let Err(err) = write_snapshot(&tmp, snapshot, self.fsync)
+            .and_then(|()| rename_atomic(&tmp, &self.snap_path, self.fsync))
+        {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
         let idx = snapshot.meta.last_log_id.map(|id| id.index).unwrap_or(0);
         self.snapshot_index.store(idx, Ordering::Release);
         Ok(())
@@ -304,26 +321,39 @@ impl RaftStorage {
         let _compact_guard = self.compact_lock.lock();
 
         let purge_payload = serialize_bounded(&WalRecord::Purge { upto }, max_record_bytes)?;
-        let mut new_wal_bytes = encode_wal_frame(&purge_payload)?;
-        let tail = remaining_entries
-            .into_iter()
-            .filter(|e| e.log_id.index > upto.index);
-        encode_chunked_append_frames(tail, max_record_bytes, &mut new_wal_bytes)?;
+        let tmp = self.dir.join("raft.wal.tmp");
+        let write_tmp = || -> io::Result<()> {
+            let mut out = BufWriter::new(File::create(&tmp)?);
+            out.write_all(&encode_wal_frame(&purge_payload)?)?;
+            let tail = remaining_entries
+                .into_iter()
+                .filter(|e| e.log_id.index > upto.index);
+            encode_chunked_append_frames(tail, max_record_bytes, &mut out)?;
+            out.flush()?;
+            if self.fsync {
+                out.get_ref().sync_all()?;
+            }
+            Ok(())
+        };
+        if let Err(error) = write_tmp() {
+            let _ = fs::remove_file(&tmp);
+            return Err(error);
+        }
 
         let mut wal_guard = self.wal_lock.lock();
-        wal_guard.file = None;
-        let wal_tmp = self.dir.join("raft.wal.tmp");
-        write_atomic_file(&wal_tmp, &self.wal_path, &new_wal_bytes, self.fsync)?;
-
-        let mut reopened = OpenOptions::new()
+        drop(wal_guard.file.take());
+        let result = rename_atomic(&tmp, &self.wal_path, self.fsync);
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        let reopened = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.wal_path)?;
-        reopened.seek(SeekFrom::End(0))?;
         self.wal_bytes
-            .store(new_wal_bytes.len() as u64, Ordering::Release);
+            .store(reopened.metadata()?.len(), Ordering::Release);
         wal_guard.file = Some(reopened);
-        Ok(())
+        result
     }
 
     fn write_wal_record(&self, rec: &WalRecord<'_>) -> io::Result<()> {
@@ -365,8 +395,7 @@ impl RaftStorage {
             return Ok(None);
         }
         let payload = decode_versioned_frame(&data, HARDSTATE_MAGIC, MAX_WAL_RECORD_BYTES)?;
-        let hs = bincode::deserialize(payload)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let hs = deserialize_bounded(payload, MAX_WAL_RECORD_BYTES)?;
         Ok(Some(hs))
     }
 
@@ -379,8 +408,7 @@ impl RaftStorage {
             return Ok(None);
         }
         let payload = decode_versioned_frame(&data, SNAP_MAGIC, MAX_SNAPSHOT_BYTES)?;
-        let snap = bincode::deserialize(payload)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let snap = deserialize_bounded(payload, MAX_SNAPSHOT_BYTES)?;
         Ok(Some(snap))
     }
 
@@ -438,6 +466,63 @@ fn invalid_data(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> i
     io::Error::new(io::ErrorKind::InvalidData, error)
 }
 
+pub(crate) fn deserialize_bounded<T: serde::de::DeserializeOwned>(
+    payload: &[u8],
+    max_bytes: usize,
+) -> io::Result<T> {
+    bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .allow_trailing_bytes()
+        .with_limit(max_bytes.min(payload.len()) as u64)
+        .deserialize_from(payload)
+        .map_err(invalid_data)
+}
+
+struct CrcCountingWriter<'a> {
+    out: &'a mut BufWriter<File>,
+    crc: crc32fast::Hasher,
+    len: u32,
+}
+
+impl Write for CrcCountingWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let n = self.out.write(bytes)?;
+        self.crc.update(&bytes[..n]);
+        self.len += n as u32;
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.out.flush()
+    }
+}
+
+fn write_snapshot(tmp: &Path, snapshot: &StoredSnapshot, fsync: bool) -> io::Result<()> {
+    let mut out = BufWriter::new(File::create(tmp)?);
+    out.write_all(&[0; 13])?;
+    let mut writer = CrcCountingWriter {
+        out: &mut out,
+        crc: crc32fast::Hasher::new(),
+        len: 0,
+    };
+    bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .with_limit(MAX_SNAPSHOT_BYTES as u64)
+        .serialize_into(&mut writer, snapshot)
+        .map_err(invalid_data)?;
+    let len = writer.len;
+    let crc = writer.crc.finalize();
+    out.seek(SeekFrom::Start(0))?;
+    out.write_all(&SNAP_MAGIC)?;
+    out.write_all(&[FORMAT_VERSION])?;
+    out.write_all(&len.to_be_bytes())?;
+    out.write_all(&crc.to_be_bytes())?;
+    out.flush()?;
+    if fsync {
+        out.get_ref().sync_all()?;
+    }
+    Ok(())
+}
+
 fn serialize_bounded(value: &impl Serialize, max_bytes: usize) -> io::Result<Vec<u8>> {
     // Preserve bincode::serialize's fixed-width format and check size before allocating.
     bincode::options()
@@ -450,7 +535,7 @@ fn serialize_bounded(value: &impl Serialize, max_bytes: usize) -> io::Result<Vec
 fn encode_chunked_append_frames<'a>(
     entries: impl Iterator<Item = &'a Entry<EmqxTypeConfig>>,
     max_record_bytes: usize,
-    output: &mut Vec<u8>,
+    output: &mut impl Write,
 ) -> io::Result<()> {
     // With fixed-width bincode the discriminant and vector count have constant size.
     let overhead =
@@ -462,7 +547,11 @@ fn encode_chunked_append_frames<'a>(
     let mut remaining = capacity;
     let mut flush = |batch| -> io::Result<()> {
         let payload = serialize_bounded(&WalRecord::Append(Cow::Owned(batch)), max_record_bytes)?;
-        output.extend(encode_wal_frame(&payload)?);
+        let len = checked_payload_len(&payload, MAX_WAL_RECORD_BYTES)?;
+        output.write_all(&WAL_MAGIC)?;
+        output.write_all(&len.to_be_bytes())?;
+        output.write_all(&crc32fast::hash(&payload).to_be_bytes())?;
+        output.write_all(&payload)?;
         Ok(())
     };
     for entry in entries {
@@ -555,7 +644,7 @@ fn decode_next_wal_record(
         }
         return Err(invalid_data("Raft WAL CRC32 mismatch before end of log"));
     }
-    let rec = bincode::deserialize(&payload).map_err(invalid_data)?;
+    let rec = deserialize_bounded(&payload, MAX_WAL_RECORD_BYTES)?;
     Ok(WalDecodeStep::Record(rec, end))
 }
 
@@ -637,6 +726,7 @@ fn reconcile_versioned_tmp<T: for<'de> Deserialize<'de>>(
     final_path: &Path,
     expected_magic: [u8; 4],
     max_bytes: usize,
+    fsync: bool,
 ) -> io::Result<()> {
     if !tmp_path.exists() {
         return Ok(());
@@ -647,14 +737,13 @@ fn reconcile_versioned_tmp<T: for<'de> Deserialize<'de>>(
     }
     if let Ok(bytes) = read_versioned_file(tmp_path, max_bytes) {
         if let Ok(payload) = decode_versioned_frame(&bytes, expected_magic, max_bytes) {
-            if bincode::deserialize::<T>(payload).is_ok() {
+            if deserialize_bounded::<T>(payload, max_bytes).is_ok() {
                 tracing::info!(
                     "Promoting CRC32-verified {} -> {} during Raft crash recovery",
                     tmp_path.display(),
                     final_path.display()
                 );
-                fs::rename(tmp_path, final_path)?;
-                return Ok(());
+                return rename_atomic(tmp_path, final_path, fsync);
             }
         }
     }
@@ -662,12 +751,12 @@ fn reconcile_versioned_tmp<T: for<'de> Deserialize<'de>>(
     Ok(())
 }
 
-fn reconcile_wal_tmp(wal_tmp: &Path, wal_path: &Path) -> io::Result<()> {
+fn reconcile_wal_tmp(wal_tmp: &Path, wal_path: &Path, fsync: bool) -> io::Result<()> {
     if !wal_tmp.exists() {
         return Ok(());
     }
     if !wal_path.exists() {
-        fs::rename(wal_tmp, wal_path)?;
+        rename_atomic(wal_tmp, wal_path, fsync)?;
     } else {
         let _ = fs::remove_file(wal_tmp);
     }
@@ -693,14 +782,17 @@ fn write_atomic_file(
             f.flush()?;
         }
     }
-    if let Err(e) = fs::rename(tmp_path, final_path) {
-        if final_path.exists() {
-            let _ = fs::remove_file(final_path);
-            fs::rename(tmp_path, final_path).map_err(|_| e)?;
-        } else {
-            return Err(e);
-        }
+    rename_atomic(tmp_path, final_path, fsync)
+}
+
+fn rename_atomic(tmp_path: &Path, final_path: &Path, fsync: bool) -> io::Result<()> {
+    fs::rename(tmp_path, final_path)?;
+    #[cfg(unix)]
+    if fsync {
+        File::open(final_path.parent().unwrap())?.sync_all()?;
     }
+    #[cfg(not(unix))]
+    let _ = fsync;
     Ok(())
 }
 

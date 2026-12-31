@@ -1,6 +1,6 @@
 //! Primary control-stream attachment and sharded `gen_rpc` parallel data-channel management.
 
-use super::{read_frame, write_frame};
+use super::{encode_frame, read_frame, write_encoded_frame, write_frame};
 use crate::bpapi::PeerNegotiation;
 use crate::engine::{ClusterEngine, PeerLink};
 use crate::protocol::{ClusterFrame, NodeInfo, NodeStatsSummary};
@@ -89,6 +89,7 @@ impl ClusterEngine {
             info: remote_info.clone(),
             negotiation,
             ctrl_tx,
+            snapshot_rx: Default::default(),
             pool: Arc::clone(&pool),
             last_seen: parking_lot::Mutex::new(Instant::now()),
             stats: parking_lot::Mutex::new(NodeStatsSummary::default()),
@@ -169,9 +170,16 @@ impl ClusterEngine {
                     shared = pool.next_shared() => shared,
                 };
                 let Some(frame) = frame else { break };
+                let payload = match encode_frame(&frame) {
+                    Ok(payload) => payload,
+                    Err(error) => {
+                        tracing::warn!(peer=%rid_w,%error,"Dropping unencodable local control frame");
+                        continue;
+                    }
+                };
                 tokio::select! {
                     _ = close_w.changed() => break,
-                    result = write_frame(&mut wr, &frame) => if result.is_err() { break; },
+                    result = write_encoded_frame(&mut wr, &payload) => if result.is_err() { break; },
                 }
             }
             eng_w.handle_peer_disconnect(&rid_w, link_id);
@@ -389,7 +397,7 @@ impl ClusterEngine {
                 let count = msgs.len() as u32;
                 let Some(ack_seq) = shard.deliver_reliable(Some(gen), seq, || {
                     if let Some(cb) = self.get_callbacks() {
-                        for msg in msgs {
+                        for msg in Arc::unwrap_or_clone(msgs) {
                             cb.on_remote_publish(msg);
                         }
                     }

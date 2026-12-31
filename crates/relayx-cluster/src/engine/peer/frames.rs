@@ -38,6 +38,12 @@ impl ClusterEngine {
             other => other,
         };
         match frame {
+            ClusterFrame::SnapshotChunk { .. } => self.receive_snapshot_chunk(link, frame),
+            ClusterFrame::RlogBatch { .. } | ClusterFrame::HelloAck { .. }
+                if link.snapshot_rx.lock().take().is_some() =>
+            {
+                link.require_resnapshot("metadata interrupted snapshot");
+            }
             ClusterFrame::ForwardBatch(_)
             | ClusterFrame::ForwardReliableBatch { .. }
             | ClusterFrame::ForwardBatchAck { .. }
@@ -107,7 +113,7 @@ impl ClusterEngine {
                 };
                 let Some(ack_seq) = shard.deliver_reliable(None, seq, || {
                     if let Some(cb) = self.get_callbacks() {
-                        for msg in msgs {
+                        for msg in Arc::unwrap_or_clone(msgs) {
                             cb.on_remote_publish(msg);
                         }
                     }
@@ -230,9 +236,7 @@ impl ClusterEngine {
         }
         if let Some(handle) = self.raft_handle() {
             if handle.is_leader() {
-                let _ = self
-                    .raft_write_tx
-                    .send(RaftCommand::RemoveMember { node_id });
+                self.enqueue_raft_write(RaftCommand::RemoveMember { node_id });
             }
         }
     }
@@ -258,9 +262,7 @@ impl ClusterEngine {
                 self.core_clients
                     .remove_if(&client_id, |_, owner| owner == &node_id);
                 if self.raft_handle().is_some_and(|h| h.is_leader()) {
-                    let _ = self
-                        .raft_write_tx
-                        .send(RaftCommand::UnregisterClient { client_id, node_id });
+                    self.enqueue_raft_write(RaftCommand::UnregisterClient { client_id, node_id });
                 }
             }
             ClusterFrame::TakeoverReq {

@@ -101,7 +101,7 @@ impl ClusterEngine {
             return;
         }
         if self.config.role == NodeRole::Core {
-            let _ = self.raft_write_tx.send(RaftCommand::DsAppendBatch {
+            self.enqueue_raft_write(RaftCommand::DsAppendBatch {
                 stream_id,
                 records,
                 max_retention,
@@ -134,7 +134,7 @@ impl ClusterEngine {
             return;
         }
         if self.config.role == NodeRole::Core {
-            let _ = self.raft_write_tx.send(RaftCommand::DsAckCursor {
+            self.enqueue_raft_write(RaftCommand::DsAckCursor {
                 stream_id,
                 consumer_id,
                 ack_seq,

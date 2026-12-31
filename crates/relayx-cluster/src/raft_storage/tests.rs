@@ -148,7 +148,7 @@ fn test_snapshot_save_and_wal_purge_recovery() {
             last_membership: StoredMembership::default(),
             snapshot_id: "1-8-1".into(),
         },
-        data: bincode::serialize(&core_snap).unwrap(),
+        data: bincode::serialize(&core_snap).unwrap().into(),
     };
     storage.save_snapshot(&stored).unwrap();
     storage.purge_wal(log_id(1, n1, 8), &entries[8..]).unwrap();
@@ -207,7 +207,8 @@ fn test_tmp_promotion_after_crash_between_remove_and_rename() -> io::Result<()> 
             cluster_config: BTreeMap::new(),
             state: sm,
         })
-        .unwrap(),
+        .unwrap()
+        .into(),
     };
     let snap_payload = bincode::serialize(&snap).unwrap();
     fs::write(
@@ -262,6 +263,7 @@ fn purge_splits_at_serialized_byte_limit_and_keeps_old_log_on_error() -> io::Res
     let result = storage.purge_wal_with_limit(upto, entries.iter().chain([&oversized]), limit);
     assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::InvalidData));
     assert_eq!(fs::read(&storage.wal_path)?, before);
+    assert!(!dir.join("raft.wal.tmp").exists());
     assert!(storage.wal_lock.lock().file.is_some());
 
     storage.purge_wal_with_limit(upto, &entries, limit)?;
@@ -300,11 +302,11 @@ fn oversized_writes_leave_previous_files_intact() -> io::Result<()> {
     assert_eq!(fs::read(&storage.wal_path)?, wal);
     let mut snapshot = StoredSnapshot {
         meta: SnapshotMeta::default(),
-        data: vec![1],
+        data: Arc::new(vec![1]),
     };
     storage.save_snapshot(&snapshot)?;
     let snap = fs::read(&storage.snap_path)?;
-    snapshot.data = vec![0; MAX_SNAPSHOT_BYTES + 1];
+    snapshot.data = Arc::new(vec![0; MAX_SNAPSHOT_BYTES + 1]);
     assert!(
         matches!(storage.save_snapshot(&snapshot), Err(e) if e.kind() == io::ErrorKind::InvalidData)
     );
@@ -405,6 +407,47 @@ fn complete_oversized_frame_is_fatal_but_incomplete_payload_is_truncated() -> io
     assert_eq!(recovered.entries.len(), 1);
     assert_eq!(file.metadata()?.len(), good_len);
     drop(file);
+    drop(storage);
+    fs::remove_dir_all(dir)
+}
+
+#[test]
+fn rename_error_preserves_live_file_and_snapshot_wire_format() -> io::Result<()> {
+    let dir = temp_dir("atomic");
+    let storage = RaftStorage::open(&dir, true)?;
+    let snapshot = StoredSnapshot {
+        meta: SnapshotMeta::default(),
+        data: Arc::new(vec![1, 2, 3]),
+    };
+    storage.save_snapshot(&snapshot)?;
+    assert!(rename_atomic(&dir.join("missing"), &storage.snap_path, true).is_err());
+    let wire = fs::read(&storage.snap_path)?;
+    let legacy = bincode::serialize(&(&snapshot.meta, snapshot.data.as_ref())).unwrap();
+    assert_eq!(
+        decode_versioned_frame(&wire, SNAP_MAGIC, MAX_SNAPSHOT_BYTES)?,
+        legacy
+    );
+    assert_eq!(storage.load_snapshot()?.unwrap(), snapshot);
+    drop(storage);
+    fs::remove_dir_all(dir)
+}
+
+#[cfg(windows)]
+#[test]
+fn wal_rename_error_reopens_writer_and_keeps_existing_entries() -> io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = temp_dir("wal-swap");
+    let storage = RaftStorage::open(&dir, true)?;
+    storage.append_wal(&[route_entry(1, 1, 1, "first")])?;
+    let reader = OpenOptions::new()
+        .read(true)
+        .share_mode(1 | 2)
+        .open(&storage.wal_path)?;
+    assert!(storage.purge_wal(log_id(1, 1, 1), &[]).is_err());
+    assert!(storage.wal_lock.lock().file.is_some());
+    drop(reader);
+    storage.append_wal(&[route_entry(1, 1, 2, "second")])?;
+    assert_eq!(storage.recover()?.entries.len(), 2);
     drop(storage);
     fs::remove_dir_all(dir)
 }

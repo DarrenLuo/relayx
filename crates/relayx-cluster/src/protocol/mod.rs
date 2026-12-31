@@ -15,6 +15,22 @@ use crate::bpapi::{default_protocol_max, default_protocol_min, CapabilityFlags};
 use crate::replicated_ds::{DsInputRecord, DsRecord};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::sync::Arc;
+
+mod arc_vec {
+    use super::*;
+    pub fn serialize<S: serde::Serializer>(
+        msgs: &[ForwardedMessage],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        msgs.serialize(serializer)
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Arc<Vec<ForwardedMessage>>, D::Error> {
+        Vec::deserialize(deserializer).map(Arc::new)
+    }
+}
 
 /// Legacy pre-`bpapi` wire frame decoder preserving backward compatibility with v1 peers.
 #[derive(Debug, Clone, Deserialize)]
@@ -164,7 +180,8 @@ pub enum ClusterFrame {
         /// Monotonic reliable batch sequence number on `channel_id`.
         seq: u64,
         /// Reliable QoS 1/2 messages in per-topic FIFO order.
-        msgs: Vec<ForwardedMessage>,
+        #[serde(with = "arc_vec")]
+        msgs: Arc<Vec<ForwardedMessage>>,
     },
     /// Receiver flow-control acknowledgement releasing sender window credits.
     ForwardBatchAck {
@@ -381,5 +398,24 @@ pub enum ClusterFrame {
         uncompressed_len: u32,
         /// Pure-Rust `flate2` zlib-compressed inner [`ClusterFrame`] bytes.
         payload: Vec<u8>,
+    },
+    /// Ordered fragment of a negotiated Core metadata snapshot.
+    SnapshotChunk {
+        /// Unique transfer on this link.
+        transfer_id: u64,
+        /// Committed cut covered by the snapshot.
+        seq: u64,
+        /// Zero-based chunk number.
+        chunk_index: u32,
+        /// Number of fragments in this transfer.
+        total_chunks: u32,
+        /// Whether the complete payload is zlib encoded.
+        compressed: bool,
+        /// Expected raw bincode length.
+        uncompressed_len: u64,
+        /// CRC32 of the complete transmitted payload.
+        total_crc32: u32,
+        /// Fragment of at most 4 MiB.
+        data: Vec<u8>,
     },
 }

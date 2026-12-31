@@ -191,9 +191,7 @@ impl ClusterEngine {
         let core_allowed =
             remote_info.role != NodeRole::Core || handle.voters().contains(&remote_info.node_id);
         if handle.is_leader() && core_allowed {
-            let _ = self
-                .raft_write_tx
-                .send(RaftCommand::AddMember(ClusterMember::from(remote_info)));
+            self.enqueue_raft_write(RaftCommand::AddMember(ClusterMember::from(remote_info)));
         }
     }
 }
@@ -202,16 +200,26 @@ pub(in super::super) async fn write_frame<W: AsyncWriteExt + Unpin>(
     w: &mut W,
     frame: &ClusterFrame,
 ) -> io::Result<()> {
+    write_encoded_frame(w, &encode_frame(frame)?).await
+}
+
+fn encode_frame(frame: &ClusterFrame) -> io::Result<Vec<u8>> {
     // Match bincode::serialize's fixed integers. Size checking happens before
     // payload allocation and before any part of the header hits the socket.
-    let payload = bincode::DefaultOptions::new()
+    bincode::DefaultOptions::new()
         .with_fixint_encoding()
         .with_limit(MAX_CLUSTER_FRAME_SIZE as u64)
         .serialize(frame)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+async fn write_encoded_frame<W: AsyncWriteExt + Unpin>(
+    w: &mut W,
+    payload: &[u8],
+) -> io::Result<()> {
     tokio::time::timeout(Duration::from_secs(10), async {
         w.write_all(&(payload.len() as u32).to_be_bytes()).await?;
-        w.write_all(&payload).await
+        w.write_all(payload).await
     })
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "cluster frame write timeout"))?

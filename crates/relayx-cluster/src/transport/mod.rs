@@ -30,7 +30,7 @@ const RELIABLE_HEADER: usize = QOS0_HEADER + 2 + 8;
 
 // Account for every serialized field without walking multi-MiB byte vectors on the hot path.
 // The wire-size regression test compares this calculation to the actual bincode encoding.
-fn message_bytes(msg: &ForwardedMessage) -> usize {
+pub(crate) fn message_bytes(msg: &ForwardedMessage) -> usize {
     let string = |s: &String| 8 + s.len();
     string(&msg.topic) + 8 + msg.payload.len() + 2 + string(&msg.sender_node)
         + 5 // Option tags
@@ -65,7 +65,14 @@ pub const DEFAULT_FORWARD_BATCH_MAX: usize = 256;
 
 /// Transport pool & inter-node QoS 1/2 flow-control tuning options.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TransportConfig {
+    /// Best-effort per-shard byte budget.
+    pub qos0_max_bytes: usize,
+    /// Byte watermark for async publishers, including unacknowledged batches.
+    pub qos12_high_watermark_bytes: usize,
+    /// Hard reliable burst budget for synchronous publishers.
+    pub qos12_max_buffer_bytes: usize,
     /// Parallel TCP data channels per remote peer (default `4`, clamped `1..=16`).
     pub data_channels: usize,
     /// Per-shard QoS 0 queue capacity (best-effort shedding above limit).
@@ -84,6 +91,9 @@ impl Default for TransportConfig {
     fn default() -> Self {
         Self {
             data_channels: DEFAULT_DATA_CHANNELS,
+            qos0_max_bytes: 64 * 1024 * 1024,
+            qos12_high_watermark_bytes: 64 * 1024 * 1024,
+            qos12_max_buffer_bytes: 128 * 1024 * 1024,
             qos0_queue_capacity: 8192,
             qos12_high_watermark: 4096,
             qos12_max_buffer: 65_536,
@@ -174,10 +184,21 @@ pub struct InFlightBatch {
     /// Monotonic per-channel sequence number.
     pub seq: u64,
     /// Ordered messages contained in this reliable batch.
-    pub msgs: Vec<ForwardedMessage>,
+    pub msgs: Arc<Vec<ForwardedMessage>>,
 }
 
+#[derive(Default)]
+struct BestEffortState {
+    queue: VecDeque<ForwardedMessage>,
+    qos0_bytes: usize,
+}
+
+#[derive(Default)]
 struct ReliableState {
+    pending_bytes: usize,
+    in_flight_bytes: usize,
+    retransmit_bytes: usize,
+    retransmit_msgs: usize,
     pending: VecDeque<ForwardedMessage>,
     retransmit: VecDeque<InFlightBatch>,
     in_flight: VecDeque<InFlightBatch>,
@@ -189,13 +210,32 @@ struct ReliableState {
 impl ReliableState {
     fn new() -> Self {
         Self {
-            pending: VecDeque::new(),
-            retransmit: VecDeque::new(),
-            in_flight: VecDeque::new(),
-            in_flight_msgs: 0,
             next_seq: 1,
-            last_acked_seq: 0,
+            ..Self::default()
         }
+    }
+
+    fn depth(&self) -> usize {
+        self.pending.len() + self.in_flight_msgs + self.retransmit_msgs
+    }
+
+    fn bytes(&self) -> usize {
+        self.pending_bytes + self.in_flight_bytes + self.retransmit_bytes
+    }
+
+    fn below_high(&self, cfg: &TransportConfig) -> bool {
+        self.depth() < cfg.qos12_high_watermark.min(cfg.qos12_max_buffer).max(1)
+            && self.bytes()
+                < cfg
+                    .qos12_high_watermark_bytes
+                    .min(cfg.qos12_max_buffer_bytes)
+                    .max(1)
+    }
+
+    fn has_space(&self, cfg: &TransportConfig, bytes: usize) -> bool {
+        self.depth() == 0
+            || (self.depth() < cfg.qos12_max_buffer
+                && self.bytes() + bytes <= cfg.qos12_max_buffer_bytes)
     }
 }
 
@@ -216,7 +256,7 @@ pub struct DataChannelShard {
     pub channel_id: u16,
     config: TransportConfig,
     metrics: Arc<TransportMetrics>,
-    qos0: Mutex<VecDeque<ForwardedMessage>>,
+    qos0: Mutex<BestEffortState>,
     reliable: Mutex<ReliableState>,
     work_notify: Notify,
     space_notify: Notify,
@@ -236,7 +276,7 @@ impl DataChannelShard {
             channel_id,
             config,
             metrics,
-            qos0: Mutex::new(VecDeque::new()),
+            qos0: Mutex::default(),
             reliable: Mutex::new(ReliableState::new()),
             work_notify: Notify::new(),
             space_notify: Notify::new(),
@@ -300,6 +340,10 @@ impl DataChannelShard {
     /// Permanently close this shard and wake all waiting producers and writers.
     pub fn close(&self) {
         self.closed.store(true, Ordering::Release);
+        // Discard pending work immediately, even if a writer still holds the shard.
+        let queued = std::mem::take(&mut *self.qos0.lock());
+        let reliable = std::mem::take(&mut *self.reliable.lock());
+        drop((queued, reliable));
         self.writer_changed.notify_waiters();
         self.stream_attached.store(false, Ordering::Release);
         self.work_notify.notify_waiters();
@@ -307,13 +351,13 @@ impl DataChannelShard {
         self.credit_notify.notify_waiters();
     }
 
-    fn fits_frame(&self, msg: &ForwardedMessage) -> bool {
+    fn fits_frame(&self, msg: &ForwardedMessage, msg_bytes: usize) -> bool {
         let (header, drops) = if msg.qos == 0 {
             (QOS0_HEADER, &self.metrics.qos0_dropped)
         } else {
             (RELIABLE_HEADER, &self.metrics.qos12_overflow_dropped)
         };
-        let bytes = header + message_bytes(msg);
+        let bytes = header + msg_bytes;
         if bytes <= MAX_FRAME_BYTES {
             return true;
         }
@@ -323,28 +367,31 @@ impl DataChannelShard {
     }
 
     /// Synchronous enqueue used on the broker hot publish path.
-    /// Never drops QoS 1/2 messages while below `qos12_max_buffer`.
     pub fn enqueue_sync(&self, msg: ForwardedMessage) -> EnqueueOutcome {
-        if self.closed.load(Ordering::Acquire) || !self.fits_frame(&msg) {
+        let bytes = message_bytes(&msg);
+        if !self.fits_frame(&msg, bytes) {
             return EnqueueOutcome::Dropped;
         }
         if msg.qos == 0 {
-            return self.enqueue_qos0(msg);
+            return self.enqueue_qos0(msg, bytes);
         }
         let mut st = self.reliable.lock();
-        if st.pending.len() >= self.config.qos12_max_buffer.max(1) {
+        if self.closed.load(Ordering::Acquire) {
+            return EnqueueOutcome::Dropped;
+        }
+        if !st.has_space(&self.config, bytes) {
             self.metrics
                 .qos12_overflow_dropped
                 .fetch_add(1, Ordering::Relaxed);
             return EnqueueOutcome::Dropped;
         }
         st.pending.push_back(msg);
-        let len = st.pending.len();
-        let high = self.config.qos12_high_watermark.max(1);
+        st.pending_bytes += bytes;
+        let below_high = st.below_high(&self.config);
         drop(st);
         self.metrics.qos12_enqueued.fetch_add(1, Ordering::Relaxed);
         self.work_notify.notify_one();
-        if len >= high {
+        if !below_high {
             EnqueueOutcome::EnqueuedBackpressured
         } else {
             EnqueueOutcome::Enqueued
@@ -352,26 +399,32 @@ impl DataChannelShard {
     }
 
     /// Async enqueue that applies genuine backpressure awaiting window/buffer drainage
-    /// whenever QoS 1/2 pending depth reaches `qos12_high_watermark`.
+    /// whenever outstanding messages or bytes reach their high watermark.
     pub async fn enqueue_async(&self, msg: ForwardedMessage) -> EnqueueOutcome {
         if msg.qos == 0 {
             return self.enqueue_sync(msg);
         }
-        if !self.fits_frame(&msg) {
+        let bytes = message_bytes(&msg);
+        if !self.fits_frame(&msg, bytes) {
             return EnqueueOutcome::Dropped;
         }
-        let high = self.config.qos12_high_watermark.max(1);
         loop {
             let notified = self.space_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
 
-            if self.closed.load(Ordering::Acquire) {
-                return EnqueueOutcome::Dropped;
-            }
             {
                 let mut st = self.reliable.lock();
-                if st.pending.len() < high {
+                if self.closed.load(Ordering::Acquire) {
+                    return EnqueueOutcome::Dropped;
+                }
+                // A frame-sized singleton must be able to drain even with a smaller budget.
+                if st.depth() == 0
+                    || (st.below_high(&self.config)
+                        && st.has_space(&self.config, bytes)
+                        && st.bytes() + bytes <= self.config.qos12_high_watermark_bytes)
+                {
+                    st.pending_bytes += bytes;
                     st.pending.push_back(msg);
                     drop(st);
                     self.metrics.qos12_enqueued.fetch_add(1, Ordering::Relaxed);
@@ -389,7 +442,7 @@ impl DataChannelShard {
     /// Return `true` if this shard is above its QoS 1/2 backpressure watermark or wire window.
     pub fn is_backpressured(&self) -> bool {
         let st = self.reliable.lock();
-        st.pending.len() >= self.config.qos12_high_watermark.max(1)
+        !st.below_high(&self.config)
             || st.in_flight_msgs >= self.config.qos12_window_messages.max(1)
     }
 
@@ -418,10 +471,11 @@ impl DataChannelShard {
             while st.in_flight.front().is_some_and(|f| f.seq <= ack_seq) {
                 if let Some(done) = st.in_flight.pop_front() {
                     freed += done.msgs.len();
+                    st.in_flight_bytes -= done.msgs.iter().map(message_bytes).sum::<usize>();
                 }
             }
-            st.in_flight_msgs = st.in_flight_msgs.saturating_sub(freed);
-            let below = st.pending.len() < self.config.qos12_high_watermark.max(1);
+            st.in_flight_msgs -= freed;
+            let below = st.below_high(&self.config);
             (freed, below)
         };
 
@@ -450,6 +504,8 @@ impl DataChannelShard {
             requeued_msgs += batch.msgs.len() as u64;
             st.retransmit.push_front(batch);
         }
+        st.retransmit_msgs += st.in_flight_msgs;
+        st.retransmit_bytes += std::mem::take(&mut st.in_flight_bytes);
         st.in_flight_msgs = 0;
         if requeued_msgs > 0 {
             self.metrics
@@ -496,7 +552,6 @@ impl DataChannelShard {
     pub async fn next_outbound_frame(&self, writer_gen: u64) -> Option<ClusterFrame> {
         let batch_max = self.config.forward_batch_max.max(1);
         let window_max = self.config.qos12_window_messages.max(1);
-        let high = self.config.qos12_high_watermark.max(1);
 
         loop {
             let work_notified = self.work_notify.notified();
@@ -506,16 +561,13 @@ impl DataChannelShard {
             work_notified.as_mut().enable();
             credit_notified.as_mut().enable();
 
-            let (reliable, blocked_on_window, wake_producers) = {
+            let (reliable, blocked_on_window) = {
                 let mut st = self.reliable.lock();
                 if !self.is_current_writer(writer_gen) {
                     return None;
                 }
-                self.try_pop_reliable_frame(&mut st, batch_max, window_max, high)
+                self.try_pop_reliable_frame(&mut st, batch_max, window_max)
             };
-            if wake_producers {
-                self.space_notify.notify_waiters();
-            }
             if reliable.is_some() {
                 self.metrics
                     .qos12_sent_batches
@@ -540,14 +592,21 @@ impl DataChannelShard {
         }
     }
 
-    fn enqueue_qos0(&self, msg: ForwardedMessage) -> EnqueueOutcome {
+    fn enqueue_qos0(&self, msg: ForwardedMessage, bytes: usize) -> EnqueueOutcome {
         let mut q = self.qos0.lock();
-        if q.len() >= self.config.qos0_queue_capacity.max(1) {
+        if self.closed.load(Ordering::Acquire) {
+            return EnqueueOutcome::Dropped;
+        }
+        if !q.queue.is_empty()
+            && (q.queue.len() >= self.config.qos0_queue_capacity
+                || q.qos0_bytes + bytes > self.config.qos0_max_bytes)
+        {
             self.metrics.qos0_dropped.fetch_add(1, Ordering::Relaxed);
             return EnqueueOutcome::Dropped;
         }
-        q.push_back(msg);
-        let should_notify = q.len() == 1;
+        q.queue.push_back(msg);
+        q.qos0_bytes += bytes;
+        let should_notify = q.queue.len() == 1;
         drop(q);
         self.metrics.qos0_enqueued.fetch_add(1, Ordering::Relaxed);
         if should_notify {
@@ -562,12 +621,11 @@ impl DataChannelShard {
         let Some(head) = st.retransmit.front_mut() else {
             return;
         };
-        head.msgs.retain(|m| self.fits_frame(m));
         let take = batch_len(head.msgs.iter(), batch_max, RELIABLE_HEADER);
         if take < head.msgs.len() {
             let tail = InFlightBatch {
                 seq: head.seq + 1,
-                msgs: head.msgs.split_off(take),
+                msgs: Arc::new(Arc::make_mut(&mut head.msgs).split_off(take)),
             };
             for batch in st.retransmit.iter_mut().skip(1) {
                 batch.seq += 1;
@@ -582,13 +640,12 @@ impl DataChannelShard {
         st: &mut ReliableState,
         batch_max: usize,
         window_max: usize,
-        high: usize,
-    ) -> (Option<ClusterFrame>, bool, bool) {
+    ) -> (Option<ClusterFrame>, bool) {
         if st.retransmit.is_empty() && st.pending.is_empty() {
-            return (None, false, false);
+            return (None, false);
         }
         if st.in_flight_msgs >= window_max {
-            return (None, true, false);
+            return (None, true);
         }
         self.split_oversized_retry(st, batch_max);
         if st.in_flight_msgs != 0
@@ -597,45 +654,47 @@ impl DataChannelShard {
                 .front()
                 .is_some_and(|b| b.msgs.len() > window_max - st.in_flight_msgs)
         {
-            return (None, true, false);
+            return (None, true);
         }
-        if let Some(re_batch) = st.retransmit.pop_front() {
-            st.in_flight_msgs += re_batch.msgs.len();
-            let frame = ClusterFrame::ForwardReliableBatch {
-                channel_id: self.channel_id,
-                seq: re_batch.seq,
-                msgs: re_batch.msgs.clone(),
-            };
-            st.in_flight.push_back(re_batch);
-            return (Some(frame), false, false);
-        }
-
-        let allowance = (window_max - st.in_flight_msgs).min(batch_max).max(1);
-        let take = batch_len(st.pending.iter(), allowance, RELIABLE_HEADER);
-        let msgs: Vec<_> = st.pending.drain(..take).collect();
-        let seq = st.next_seq;
-        st.next_seq += 1;
-        st.in_flight_msgs += msgs.len();
-        let wake_producers = st.pending.len() < high;
-        st.in_flight.push_back(InFlightBatch {
-            seq,
-            msgs: msgs.clone(),
-        });
+        let batch = if let Some(batch) = st.retransmit.pop_front() {
+            let bytes = batch.msgs.iter().map(message_bytes).sum::<usize>();
+            st.retransmit_bytes -= bytes;
+            st.retransmit_msgs -= batch.msgs.len();
+            st.in_flight_bytes += bytes;
+            batch
+        } else {
+            let allowance = (window_max - st.in_flight_msgs).min(batch_max);
+            let take = batch_len(st.pending.iter(), allowance, RELIABLE_HEADER);
+            let msgs: Vec<_> = st.pending.drain(..take).collect();
+            let bytes = msgs.iter().map(message_bytes).sum::<usize>();
+            st.pending_bytes -= bytes;
+            st.in_flight_bytes += bytes;
+            let seq = st.next_seq;
+            st.next_seq += 1;
+            InFlightBatch {
+                seq,
+                msgs: Arc::new(msgs),
+            }
+        };
+        st.in_flight_msgs += batch.msgs.len();
         let frame = ClusterFrame::ForwardReliableBatch {
             channel_id: self.channel_id,
-            seq,
-            msgs,
+            seq: batch.seq,
+            msgs: Arc::clone(&batch.msgs),
         };
-        (Some(frame), false, wake_producers)
+        st.in_flight.push_back(batch);
+        (Some(frame), false)
     }
 
     fn try_pop_qos0_frame(&self, batch_max: usize, writer_gen: u64) -> Option<ClusterFrame> {
         let mut q = self.qos0.lock();
-        if q.is_empty() || !self.is_current_writer(writer_gen) {
+        if q.queue.is_empty() || !self.is_current_writer(writer_gen) {
             return None;
         }
-        let take = batch_len(q.iter(), batch_max, QOS0_HEADER);
-        Some(ClusterFrame::ForwardBatch(q.drain(..take).collect()))
+        let take = batch_len(q.queue.iter(), batch_max, QOS0_HEADER);
+        let msgs: Vec<_> = q.queue.drain(..take).collect();
+        q.qos0_bytes -= msgs.iter().map(message_bytes).sum::<usize>();
+        Some(ClusterFrame::ForwardBatch(msgs))
     }
 }
 

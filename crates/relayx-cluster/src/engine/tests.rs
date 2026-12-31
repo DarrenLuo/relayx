@@ -129,6 +129,7 @@ fn add_core_link(
         },
         negotiation: PeerNegotiation::new(id.into(), 2, 1, 2, caps, caps),
         ctrl_tx,
+        snapshot_rx: Default::default(),
         pool: Arc::new(ShardedPeerPool::new(
             &engine.options.transport,
             Arc::clone(&engine.transport_metrics),
@@ -1593,4 +1594,217 @@ async fn test_raft_replicated_live_cluster_config_and_restart_survival() {
     cluster.shutdown_all();
     tokio::time::sleep(Duration::from_millis(50)).await;
     let _ = std::fs::remove_dir_all(&root_dir);
+}
+
+#[tokio::test]
+async fn route_overflow_reannounces_live_keys_and_removes_stale_routes() {
+    let engine = ClusterEngine::new(ClusterConfig {
+        enabled: true,
+        ..Default::default()
+    });
+    let rx = engine.route_sync_rx.lock().take().unwrap();
+    let mut writes = engine.raft_write_rx.lock().take().unwrap();
+    let (shutdown, mut stop) = watch::channel(false);
+    engine.on_local_subscribe("a");
+    engine.on_local_unsubscribe("a");
+    engine.on_local_subscribe("a");
+    engine.on_local_subscribe("$share/g/a");
+    let worker = Arc::clone(&engine);
+    let syncer = tokio::spawn(async move {
+        worker.run_route_syncer(rx, &mut stop).await;
+    });
+    let RaftCommand::ApplyRlog { entries, .. } = writes.recv().await.unwrap() else {
+        panic!()
+    };
+    assert!(
+        matches!(entries.as_slice(),[RlogEntry::RouteAdd{filter,..},RlogEntry::SharedAdd{group,..}] if filter=="a" && group=="g")
+    );
+    assert_eq!(engine.route_sync_tx.max_capacity(), 4096);
+    for _ in 0..2048 {
+        engine.on_local_subscribe("b");
+        engine.on_local_unsubscribe("b");
+    }
+    engine.on_local_unsubscribe("a");
+    engine.on_local_subscribe("c");
+    assert!(engine.route_resync_needed.load(Ordering::Acquire));
+    let RaftCommand::ApplyRlog { entries, .. } = writes.recv().await.unwrap() else {
+        panic!()
+    };
+    assert!(entries
+        .iter()
+        .any(|e| matches!(e,RlogEntry::RouteDel{filter,..} if filter=="a")));
+    assert!(entries
+        .iter()
+        .any(|e| matches!(e,RlogEntry::RouteAdd{filter,..} if filter=="c")));
+    assert!(entries
+        .iter()
+        .any(|e| matches!(e,RlogEntry::SharedAdd{group,..} if group=="g")));
+    shutdown.send(true).unwrap();
+    syncer.await.unwrap();
+}
+
+#[tokio::test]
+async fn leaderless_writer_drops_backlog_after_one_wait_and_stops_promptly() {
+    let config = ClusterConfig {
+        node_id: "z".into(),
+        enabled: true,
+        bind_addr: "127.0.0.1:0".into(),
+        ..Default::default()
+    };
+    let engine = ClusterEngine::with_options(
+        config,
+        ClusterOptions {
+            core_voters: vec!["a".into(), "z".into()],
+            ..Default::default()
+        },
+    );
+    let cmd = || RaftCommand::RemoveMember {
+        node_id: "gone".into(),
+    };
+    assert_eq!(engine.raft_write_tx.max_capacity(), 4096);
+    for _ in 0..4097 {
+        engine.enqueue_raft_write(cmd());
+    }
+    assert_eq!(engine.raft_write_dropped.load(Ordering::Relaxed), 1);
+    let (shutdown, stop) = watch::channel(false);
+    engine.start(stop).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while engine.raft_write_dropped.load(Ordering::Relaxed) < 4097 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let (tx, rx) = mpsc::channel(2);
+    tx.send(cmd()).await.unwrap();
+    let (signal, mut stop) = watch::channel(false);
+    let worker = Arc::clone(&engine);
+    let task = tokio::spawn(async move {
+        worker.run_raft_writer_task(rx, &mut stop).await;
+    });
+    tokio::task::yield_now().await;
+    signal.send(true).unwrap();
+    tokio::time::timeout(Duration::from_millis(500), task)
+        .await
+        .unwrap()
+        .unwrap();
+    shutdown.send(true).unwrap();
+}
+
+#[test]
+fn compression_cache_ignores_unrelated_bits_and_counts_each_send() {
+    let engine = ClusterEngine::new(ClusterConfig::default());
+    let mut state = engine.replication.lock();
+    let mut cache = HashMap::new();
+    let entries = [RlogEntry::RouteAdd {
+        filter: "abc/".repeat(300),
+        node_id: "x".into(),
+    }];
+    for (id, extra) in [
+        ("one", CapabilityFlags::empty()),
+        ("two", CapabilityFlags::REPLICATED_DS),
+        ("three", CapabilityFlags::STREAMS),
+    ] {
+        let (link, mut rx) = add_core_link(&engine, id, CapabilityFlags::COMPRESSED_SYNC | extra);
+        state.sent.insert(link.link_id, 0);
+        engine.send_rlog(&mut state, &link, 1, &entries, &mut cache);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClusterFrame::CompressedFrame { .. })
+        ));
+    }
+    assert_eq!(cache.len(), 2);
+    assert_eq!(engine.sync_compression_metrics().compressed_frames_sent, 3);
+}
+
+#[tokio::test]
+async fn primary_writer_survives_local_encode_error() {
+    let engine = ClusterEngine::new(ClusterConfig::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut remote = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (socket, _) = listener.accept().await.unwrap();
+    let caps = CapabilityFlags::ALL_CURRENT;
+    let link = engine.attach_peer_stream(
+        NodeInfo {
+            node_id: "peer".into(),
+            ..engine.self_info.clone()
+        },
+        PeerNegotiation::new("peer".into(), 2, 1, 2, caps, caps),
+        crate::tls::ClusterStream::Plain(socket),
+        false,
+    );
+    link.ctrl_tx
+        .try_send(ClusterFrame::RetainedDel(
+            "x".repeat(MAX_CLUSTER_FRAME_SIZE),
+        ))
+        .unwrap();
+    link.ctrl_tx
+        .try_send(ClusterFrame::RetainedDel("next".into()))
+        .unwrap();
+    let frame = tokio::time::timeout(Duration::from_secs(3), peer::read_frame(&mut remote))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(frame,ClusterFrame::RetainedDel(topic) if topic=="next"));
+    assert!(!link.closed.load(Ordering::Acquire));
+    link.close();
+}
+
+#[test]
+fn snapshot_chunks_install_once_and_reject_corrupt_or_out_of_order_data() {
+    let core = ClusterEngine::new(ClusterConfig::default());
+    let rep = ClusterEngine::new(ClusterConfig {
+        role: NodeRole::Replicant,
+        ..Default::default()
+    });
+    core.snapshot_inline_limit.store(64, Ordering::Relaxed);
+    let caps = CapabilityFlags::CHUNKED_SNAPSHOT;
+    let mut ack = ClusterFrame::HelloAck {
+        node: core.self_info.clone(),
+        peers: vec![],
+        snapshot: None,
+        compressed_snapshot: None,
+        protocol_min: 1,
+        protocol_max: 2,
+        capabilities: caps,
+    };
+    let snapshot = ClusterSnapshot {
+        seq: 7,
+        cluster_config: BTreeMap::from([("test".into(), "x".repeat(4 * 1024 * 1024))]),
+        ..Default::default()
+    };
+    assert!(core
+        .prepare_snapshot(&mut ack, snapshot.clone(), CapabilityFlags::LEGACY_V1)
+        .is_err());
+    let mut chunks = core.prepare_snapshot(&mut ack, snapshot, caps).unwrap();
+    assert_eq!(chunks.len(), 2);
+    assert!(matches!(
+        ack,
+        ClusterFrame::HelloAck {
+            snapshot: None,
+            compressed_snapshot: None,
+            ..
+        }
+    ));
+    let (link, _) = add_core_link(&rep, "sender", caps);
+    rep.receive_snapshot_chunk(&link, chunks[0].clone());
+    assert_eq!(rep.rlog_seq.load(Ordering::Acquire), 0);
+    rep.receive_snapshot_chunk(&link, chunks[1].clone());
+    assert_eq!(rep.rlog_seq.load(Ordering::Acquire), 7);
+    rep.receive_rlog(&link, 8, vec![RlogEntry::UserDel("x".into())]);
+    assert_eq!(rep.rlog_seq.load(Ordering::Acquire), 8);
+    let (bad, _) = add_core_link(&rep, "bad", caps);
+    rep.receive_snapshot_chunk(&bad, chunks[1].clone());
+    assert!(bad.closed.load(Ordering::Acquire));
+    if let ClusterFrame::SnapshotChunk { data, .. } = &mut chunks[1] {
+        data[0] ^= 1;
+    }
+    for chunk in chunks {
+        rep.receive_snapshot_chunk(&link, chunk);
+    }
+    assert!(link.closed.load(Ordering::Acquire));
+    assert!(link.snapshot_rx.lock().is_none());
+    assert_eq!(rep.rlog_seq.load(Ordering::Acquire), 8);
 }
