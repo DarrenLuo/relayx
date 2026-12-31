@@ -58,6 +58,7 @@ pub(super) struct PeerLink {
     pub(super) link_id: u64,
     pub(super) info: NodeInfo,
     pub(super) negotiation: PeerNegotiation,
+    snapshot_rx: parking_lot::Mutex<Option<route_sync::SnapshotRx>>,
     pub(super) ctrl_tx: mpsc::Sender<ClusterFrame>,
     pub(super) pool: Arc<ShardedPeerPool>,
     pub(super) last_seen: parking_lot::Mutex<Instant>,
@@ -139,14 +140,19 @@ pub struct ClusterEngine {
     /// Pre-recovered OpenRaft log store consumed once by `start()`.
     pub(super) pending_log_store: parking_lot::Mutex<Option<EmqxLogStore>>,
     /// Strict-FIFO async write queue bridging sync replication APIs to OpenRaft.
-    pub(super) raft_write_tx: mpsc::UnboundedSender<RaftCommand>,
-    pub(super) raft_write_rx: parking_lot::Mutex<Option<mpsc::UnboundedReceiver<RaftCommand>>>,
+    raft_write_dropped: AtomicU64,
+    pub(super) raft_write_tx: mpsc::Sender<RaftCommand>,
+    pub(super) raft_write_rx: parking_lot::Mutex<Option<mpsc::Receiver<RaftCommand>>>,
     /// Pending request/response RPC waiters keyed by `req_id`.
     pub(super) pending_rpcs: DashMap<u64, oneshot::Sender<ClusterFrame>, RandomState>,
+    #[cfg(test)]
+    snapshot_inline_limit: AtomicU64,
     pub(super) next_req_id: AtomicU64,
     /// Route syncer channel (coalesces local `RouteOp`s before pushing to Core).
-    pub(super) route_sync_tx: mpsc::UnboundedSender<RouteOp>,
-    pub(super) route_sync_rx: parking_lot::Mutex<Option<mpsc::UnboundedReceiver<RouteOp>>>,
+    route_resync_needed: AtomicBool,
+    route_resync_wake: tokio::sync::Notify,
+    pub(super) route_sync_tx: mpsc::Sender<RouteOp>,
+    pub(super) route_sync_rx: parking_lot::Mutex<Option<mpsc::Receiver<RouteOp>>>,
     /// Optional pre-loaded inter-node mTLS context (applied to control & all 4 data channels).
     pub(super) tls: Option<Arc<ClusterTlsContext>>,
     /// Optional sharded Multi-Raft `fjall` LSM Durable Storage engine.
@@ -332,8 +338,8 @@ impl ClusterEngine {
         tls: Option<Arc<ClusterTlsContext>>,
     ) -> Arc<Self> {
         let shared_strategy = options.shared_strategy;
-        let (route_sync_tx, route_sync_rx) = mpsc::unbounded_channel();
-        let (raft_write_tx, raft_write_rx) = mpsc::unbounded_channel();
+        let (route_sync_tx, route_sync_rx) = mpsc::channel(4096);
+        let (raft_write_tx, raft_write_rx) = mpsc::channel(4096);
         let routes = ClusterRouteTable::new(config.node_id.clone());
         let discovery = options
             .discovery
@@ -379,10 +385,15 @@ impl ClusterEngine {
             shared_sm: prepared.shared_sm,
             raft_storage: prepared.storage,
             pending_log_store: parking_lot::Mutex::new(prepared.log_store),
+            raft_write_dropped: AtomicU64::new(0),
             raft_write_tx,
             raft_write_rx: parking_lot::Mutex::new(Some(raft_write_rx)),
             pending_rpcs: DashMap::with_hasher(RandomState::new()),
+            #[cfg(test)]
+            snapshot_inline_limit: AtomicU64::new(route_sync::MAX_DECOMPRESSED_FRAME_SIZE as u64),
             next_req_id: AtomicU64::new(1),
+            route_resync_needed: AtomicBool::new(false),
+            route_resync_wake: tokio::sync::Notify::new(),
             route_sync_tx,
             route_sync_rx: parking_lot::Mutex::new(Some(route_sync_rx)),
             tls,

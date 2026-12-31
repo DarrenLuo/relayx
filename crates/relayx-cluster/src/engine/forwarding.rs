@@ -7,6 +7,7 @@ use crate::protocol::{
 };
 use crate::raft::{ApplyOutcome, RaftCommand};
 use crate::transport::EnqueueOutcome;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,7 +24,40 @@ impl Drop for PendingRpcGuard<'_> {
     }
 }
 
+#[derive(PartialEq, Eq, PartialOrd, Ord, Clone)]
+enum RouteKey {
+    Regular(String),
+    Shared(String, String),
+}
+
+impl RouteKey {
+    fn split(op: RouteOp) -> (Self, bool) {
+        match op {
+            RouteOp::AddRoute { filter } => (Self::Regular(filter), true),
+            RouteOp::DelRoute { filter } => (Self::Regular(filter), false),
+            RouteOp::AddShared { group, filter } => (Self::Shared(group, filter), true),
+            RouteOp::DelShared { group, filter } => (Self::Shared(group, filter), false),
+        }
+    }
+
+    fn into_op(self, add: bool) -> RouteOp {
+        match (self, add) {
+            (Self::Regular(filter), true) => RouteOp::AddRoute { filter },
+            (Self::Regular(filter), false) => RouteOp::DelRoute { filter },
+            (Self::Shared(group, filter), true) => RouteOp::AddShared { group, filter },
+            (Self::Shared(group, filter), false) => RouteOp::DelShared { group, filter },
+        }
+    }
+}
+
 impl ClusterEngine {
+    fn enqueue_route(&self, op: RouteOp) {
+        if let Err(mpsc::error::TrySendError::Full(_)) = self.route_sync_tx.try_send(op) {
+            self.route_resync_needed.store(true, Ordering::Release);
+            self.route_resync_wake.notify_one();
+        }
+    }
+
     /// Notify cluster engine when a local client subscribes to `raw_filter`.
     #[inline]
     pub fn on_local_subscribe(&self, raw_filter: &str) {
@@ -31,7 +65,7 @@ impl ClusterEngine {
             return;
         }
         if let Some(op) = self.routes.on_local_subscribe(raw_filter) {
-            let _ = self.route_sync_tx.send(op);
+            self.enqueue_route(op);
         }
     }
 
@@ -42,7 +76,7 @@ impl ClusterEngine {
             return;
         }
         if let Some(op) = self.routes.on_local_unsubscribe(raw_filter) {
-            let _ = self.route_sync_tx.send(op);
+            self.enqueue_route(op);
         }
     }
 
@@ -274,7 +308,7 @@ impl ClusterEngine {
                 .remove_if(client_id, |_, owner| owner == &self.config.node_id);
             if let Some(handle) = self.raft_handle() {
                 if handle.is_leader() {
-                    let _ = self.raft_write_tx.send(RaftCommand::UnregisterClient {
+                    self.enqueue_raft_write(RaftCommand::UnregisterClient {
                         client_id: client_id.to_string(),
                         node_id: self.config.node_id.clone(),
                     });
@@ -346,42 +380,81 @@ impl ClusterEngine {
 
     pub(super) async fn run_route_syncer(
         self: &Arc<Self>,
-        mut rx: mpsc::UnboundedReceiver<RouteOp>,
+        mut rx: mpsc::Receiver<RouteOp>,
         shutdown: &mut watch::Receiver<bool>,
     ) {
-        let mut batch = Vec::with_capacity(256);
+        let mut announced = BTreeSet::new();
         loop {
-            batch.clear();
+            let mut batch = BTreeMap::new();
             tokio::select! {
-                Some(first) = rx.recv() => {
-                    batch.push(first);
-                    while batch.len() < 500 {
-                        match rx.try_recv() {
-                            Ok(op) => batch.push(op),
-                            Err(_) => break,
-                        }
-                    }
-                    self.flush_route_ops(&batch);
+                biased;
+                _ = shutdown.changed() => break,
+                first = rx.recv() => {
+                    let Some(op) = first else { break };
+                    let (key, add) = RouteKey::split(op);
+                    batch.insert(key, add);
                 }
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() {
-                        break;
-                    }
+                _ = self.route_resync_wake.notified() => {}
+            }
+            let resync = self.route_resync_needed.swap(false, Ordering::AcqRel);
+            // Drain a finite prefix. New events after the snapshot remain queued.
+            for _ in 0..rx.len() {
+                let Ok(op) = rx.try_recv() else { break };
+                let (key, add) = RouteKey::split(op);
+                batch.insert(key, add);
+            }
+            if resync {
+                // Reannounce every live key and repair any dropped unsubscribe.
+                for key in std::mem::take(&mut announced) {
+                    batch.insert(key, false);
+                }
+                for add in batch.values_mut() {
+                    *add = false;
+                }
+                batch.extend(
+                    self.routes
+                        .local_route_ops()
+                        .into_iter()
+                        .map(RouteKey::split),
+                );
+            }
+            let mut ops = Vec::with_capacity(batch.len());
+            for (key, add) in batch {
+                if add {
+                    announced.insert(key.clone());
+                } else {
+                    announced.remove(&key);
+                }
+                ops.push(key.into_op(add));
+            }
+            for page in ops.chunks(500) {
+                tokio::select! {
+                    _ = shutdown.changed() => return,
+                    _ = self.flush_route_ops(page) => {}
                 }
             }
         }
     }
 
-    fn flush_route_ops(&self, ops: &[RouteOp]) {
-        if ops.is_empty() {
-            return;
-        }
+    async fn flush_route_ops(&self, ops: &[RouteOp]) {
         if self.config.role == NodeRole::Core {
             let entries: Vec<RlogEntry> = ops
                 .iter()
                 .map(|op| op_to_rlog(op, &self.config.node_id))
                 .collect();
-            self.submit_core_rlog(entries, Some(self.config.node_id.clone()));
+            let origin_node = Some(self.config.node_id.clone());
+            if self.shared_sm.is_some() {
+                // This async producer can wait for capacity without losing route convergence.
+                let _ = self
+                    .raft_write_tx
+                    .send(RaftCommand::ApplyRlog {
+                        origin_node,
+                        entries,
+                    })
+                    .await;
+            } else {
+                self.submit_core_rlog(entries, origin_node);
+            }
         } else {
             let _guard = self.replication.lock();
             if let Some(core) = self.pick_core_link() {

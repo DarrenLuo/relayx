@@ -55,6 +55,9 @@ pub struct UpsertClusterLinkReq {
     /// Maximum messages buffered while disconnected (default `10_000`).
     #[serde(default)]
     pub max_buffer_messages: Option<usize>,
+    /// Maximum serialized bytes buffered while disconnected (default 64 MiB).
+    #[serde(default)]
+    pub max_buffer_bytes: Option<usize>,
     /// Optional directory for CRC32-verified disk WAL spill buffer.
     #[serde(default)]
     pub buffer_dir: Option<std::path::PathBuf>,
@@ -89,6 +92,7 @@ impl UpsertClusterLinkReq {
             max_buffer_messages: self
                 .max_buffer_messages
                 .unwrap_or(defaults.max_buffer_messages),
+            max_buffer_bytes: self.max_buffer_bytes.unwrap_or(defaults.max_buffer_bytes),
             buffer_dir: self.buffer_dir.or(defaults.buffer_dir),
         }
     }

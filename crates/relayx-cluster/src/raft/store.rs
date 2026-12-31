@@ -7,11 +7,13 @@
 //!   or installs CRC32-verified snapshots (`raft.snap`).
 
 use super::state_machine::CoreStateMachine;
-use super::types::{ApplyOutcome, CoreSnapshot, EmqxRaftNode, EmqxTypeConfig};
+use super::types::{ApplyOutcome, CoreSnapshot, EmqxRaftNode, EmqxTypeConfig, SnapshotCursor};
 use crate::protocol::SharedDispatchStrategy;
 use crate::raft_storage::{
-    RaftHardState, RaftStorage, RecoveredRaftState, StoredSnapshot, MAX_SNAPSHOT_BYTES,
+    deserialize_bounded, RaftHardState, RaftStorage, RecoveredRaftState, StoredSnapshot,
+    MAX_SNAPSHOT_BYTES,
 };
+use bincode::Options;
 use openraft::storage::{LogFlushed, RaftLogStorage, RaftStateMachine};
 use openraft::{
     Entry, EntryPayload, ErrorSubject, ErrorVerb, LogId, LogState, OptionalSend, RaftLogReader,
@@ -20,9 +22,11 @@ use openraft::{
 use parking_lot::{Mutex, RwLock};
 use std::collections::BTreeMap;
 use std::fmt::Debug;
-use std::io::{self, Cursor};
-use std::ops::RangeBounds;
+use std::io;
+use std::ops::{Bound, RangeBounds};
+use std::sync::mpsc;
 use std::sync::Arc;
+use tokio::sync::oneshot;
 
 /// Callback invoked outside locks whenever an OpenRaft entry commits and applies to [`CoreStateMachine`].
 pub type ApplyCallback = Arc<dyn Fn(u64, ApplyOutcome) + Send + Sync>;
@@ -35,7 +39,6 @@ struct LogStoreInner {
     committed: Option<LogId<u64>>,
     last_purged_log_id: Option<LogId<u64>>,
     logs: BTreeMap<u64, Entry<EmqxTypeConfig>>,
-    storage: Option<Arc<RaftStorage>>,
 }
 
 impl LogStoreInner {
@@ -46,12 +49,55 @@ impl LogStoreInner {
             last_purged_log_id: self.last_purged_log_id,
         }
     }
+}
 
-    fn persist_hard_state(&self, hs: &RaftHardState) -> io::Result<()> {
-        if let Some(ref storage) = self.storage {
-            storage.save_hard_state(hs)?;
+type DiskJob = Box<dyn FnOnce(&RaftStorage) + Send>;
+
+struct LogIoWorker {
+    sender: Option<mpsc::Sender<DiskJob>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LogIoWorker {
+    fn start(storage: Arc<RaftStorage>) -> Self {
+        let (tx, rx) = mpsc::channel::<DiskJob>();
+        let thread = std::thread::Builder::new()
+            .name("relayx-raft-io".into())
+            .spawn(move || {
+                for job in rx {
+                    job(&storage);
+                }
+            })
+            .expect("start Raft storage thread");
+        Self {
+            sender: Some(tx),
+            thread: Some(thread),
         }
-        Ok(())
+    }
+
+    async fn run<T: Send + 'static>(
+        &self,
+        op: impl FnOnce(&RaftStorage) -> io::Result<T> + Send + 'static,
+    ) -> io::Result<T> {
+        let (tx, rx) = oneshot::channel();
+        self.sender
+            .as_ref()
+            .unwrap()
+            .send(Box::new(move |storage| {
+                let _ = tx.send(op(storage));
+            }))
+            .map_err(|_| io::Error::other("Raft storage thread stopped"))?;
+        rx.await
+            .map_err(|_| io::Error::other("Raft storage job cancelled"))?
+    }
+}
+
+impl Drop for LogIoWorker {
+    fn drop(&mut self) {
+        drop(self.sender.take());
+        if self.thread.take().unwrap().join().is_err() {
+            tracing::error!("Raft storage thread panicked");
+        }
     }
 }
 
@@ -59,6 +105,7 @@ impl LogStoreInner {
 #[derive(Clone)]
 pub struct EmqxLogStore {
     inner: Arc<Mutex<LogStoreInner>>,
+    worker: Option<Arc<LogIoWorker>>,
 }
 
 impl EmqxLogStore {
@@ -70,8 +117,8 @@ impl EmqxLogStore {
                 committed: None,
                 last_purged_log_id: None,
                 logs: BTreeMap::new(),
-                storage: None,
             })),
+            worker: None,
         }
     }
 
@@ -85,8 +132,8 @@ impl EmqxLogStore {
                 committed,
                 last_purged_log_id: recovered.last_purged_log_id,
                 logs: recovered.entries,
-                storage: Some(storage),
             })),
+            worker: Some(Arc::new(LogIoWorker::start(storage))),
         }
     }
 
@@ -138,13 +185,17 @@ impl RaftLogStorage<EmqxTypeConfig> for EmqxLogStore {
     }
 
     async fn save_vote(&mut self, vote: &Vote<u64>) -> Result<(), StorageError<u64>> {
-        let mut guard = self.inner.lock();
-        let mut next_hs = guard.hard_state();
-        next_hs.vote = Some(*vote);
-        guard
-            .persist_hard_state(&next_hs)
-            .map_err(|e| StorageError::from_io_error(ErrorSubject::Vote, ErrorVerb::Write, e))?;
-        guard.vote = Some(*vote);
+        if let Some(worker) = &self.worker {
+            let mut hs = self.inner.lock().hard_state();
+            hs.vote = Some(*vote);
+            worker
+                .run(move |storage| storage.save_hard_state(&hs))
+                .await
+                .map_err(|e| {
+                    StorageError::from_io_error(ErrorSubject::Vote, ErrorVerb::Write, e)
+                })?;
+        }
+        self.inner.lock().vote = Some(*vote);
         Ok(())
     }
 
@@ -156,13 +207,17 @@ impl RaftLogStorage<EmqxTypeConfig> for EmqxLogStore {
         &mut self,
         committed: Option<LogId<u64>>,
     ) -> Result<(), StorageError<u64>> {
-        let mut guard = self.inner.lock();
-        let mut next_hs = guard.hard_state();
-        next_hs.committed = committed;
-        guard
-            .persist_hard_state(&next_hs)
-            .map_err(|e| StorageError::from_io_error(ErrorSubject::Vote, ErrorVerb::Write, e))?;
-        guard.committed = committed;
+        if let Some(worker) = &self.worker {
+            let mut hs = self.inner.lock().hard_state();
+            hs.committed = committed;
+            worker
+                .run(move |storage| storage.save_hard_state(&hs))
+                .await
+                .map_err(|e| {
+                    StorageError::from_io_error(ErrorSubject::Vote, ErrorVerb::Write, e)
+                })?;
+        }
+        self.inner.lock().committed = committed;
         Ok(())
     }
 
@@ -180,18 +235,28 @@ impl RaftLogStorage<EmqxTypeConfig> for EmqxLogStore {
         I::IntoIter: OptionalSend,
     {
         let batch: Vec<Entry<EmqxTypeConfig>> = entries.into_iter().collect();
-        let mut guard = self.inner.lock();
-        if let Some(ref storage) = guard.storage {
-            if let Err(err) = storage.append_wal(&batch) {
-                let err_msg = err.to_string();
-                callback.log_io_completed(Err(io::Error::new(err.kind(), err_msg.clone())));
-                return Err(StorageError::from_io_error(
-                    ErrorSubject::Logs,
-                    ErrorVerb::Write,
-                    io::Error::new(err.kind(), err_msg),
-                ));
+        let batch = if let Some(worker) = &self.worker {
+            match worker
+                .run(move |storage| {
+                    storage.append_wal(&batch)?;
+                    Ok(batch)
+                })
+                .await
+            {
+                Ok(batch) => batch,
+                Err(err) => {
+                    callback.log_io_completed(Err(io::Error::new(err.kind(), err.to_string())));
+                    return Err(StorageError::from_io_error(
+                        ErrorSubject::Logs,
+                        ErrorVerb::Write,
+                        err,
+                    ));
+                }
             }
-        }
+        } else {
+            batch
+        };
+        let mut guard = self.inner.lock();
         for entry in batch {
             guard.logs.insert(entry.log_id.index, entry);
         }
@@ -201,34 +266,48 @@ impl RaftLogStorage<EmqxTypeConfig> for EmqxLogStore {
     }
 
     async fn truncate(&mut self, log_id: LogId<u64>) -> Result<(), StorageError<u64>> {
-        let mut guard = self.inner.lock();
-        if let Some(ref storage) = guard.storage {
-            storage.truncate_wal(log_id.index).map_err(|e| {
-                StorageError::from_io_error(ErrorSubject::Logs, ErrorVerb::Delete, e)
-            })?;
-        }
-        guard.logs.split_off(&log_id.index);
-        Ok(())
-    }
-
-    async fn purge(&mut self, log_id: LogId<u64>) -> Result<(), StorageError<u64>> {
-        let mut guard = self.inner.lock();
-        let mut next_hs = guard.hard_state();
-        next_hs.last_purged_log_id = Some(log_id);
-        // The WAL marker is recoverable on its own. Never advance hard state
-        // before the entire retained log has passed the frame size checks.
-        if let Some(ref storage) = guard.storage {
-            storage
-                .purge_wal(log_id, guard.logs.values())
+        if let Some(worker) = &self.worker {
+            worker
+                .run(move |storage| storage.truncate_wal(log_id.index))
+                .await
                 .map_err(|e| {
                     StorageError::from_io_error(ErrorSubject::Logs, ErrorVerb::Delete, e)
                 })?;
         }
-        guard
-            .persist_hard_state(&next_hs)
-            .map_err(|e| StorageError::from_io_error(ErrorSubject::Vote, ErrorVerb::Write, e))?;
+        let removed = self.inner.lock().logs.split_off(&log_id.index);
+        drop(removed);
+        Ok(())
+    }
+
+    async fn purge(&mut self, log_id: LogId<u64>) -> Result<(), StorageError<u64>> {
+        if let Some(worker) = &self.worker {
+            let (mut hs, tail) = {
+                let guard = self.inner.lock();
+                let tail: Vec<_> = guard
+                    .logs
+                    .range((Bound::Excluded(log_id.index), Bound::Unbounded))
+                    .map(|(_, e)| e.clone())
+                    .collect();
+                (guard.hard_state(), tail)
+            };
+            hs.last_purged_log_id = Some(log_id);
+            worker
+                .run(move |storage| {
+                    storage.purge_wal(log_id, &tail)?;
+                    storage.save_hard_state(&hs)
+                })
+                .await
+                .map_err(|e| {
+                    StorageError::from_io_error(ErrorSubject::Logs, ErrorVerb::Delete, e)
+                })?;
+        }
+        let mut guard = self.inner.lock();
         guard.last_purged_log_id = Some(log_id);
-        guard.logs.retain(|&idx, _| idx > log_id.index);
+        let mut tail = guard.logs.split_off(&log_id.index);
+        tail.remove(&log_id.index);
+        let removed = std::mem::replace(&mut guard.logs, tail);
+        drop(guard);
+        drop(removed);
         Ok(())
     }
 }
@@ -273,8 +352,7 @@ impl SharedCoreState {
         let Some(stored) = snapshot else {
             return Ok(Self::new(initial_strategy));
         };
-        let mut decoded: CoreSnapshot = bincode::deserialize(&stored.data)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let mut decoded: CoreSnapshot = deserialize_bounded(&stored.data, MAX_SNAPSHOT_BYTES)?;
         sync_snapshot_state(&mut decoded);
         Ok(Arc::new(Self {
             inner: RwLock::new(SmInner {
@@ -349,6 +427,20 @@ pub struct EmqxSnapshotBuilder {
     storage: Option<Arc<RaftStorage>>,
 }
 
+async fn persist_snapshot(
+    storage: Option<&Arc<RaftStorage>>,
+    stored: &StoredSnapshot,
+) -> io::Result<()> {
+    if let Some(storage) = storage {
+        let storage = Arc::clone(storage);
+        let snapshot = stored.clone();
+        tokio::task::spawn_blocking(move || storage.save_snapshot(&snapshot))
+            .await
+            .map_err(io::Error::other)??;
+    }
+    Ok(())
+}
+
 impl RaftSnapshotBuilder<EmqxTypeConfig> for EmqxSnapshotBuilder {
     async fn build_snapshot(&mut self) -> Result<Snapshot<EmqxTypeConfig>, StorageError<u64>> {
         let (meta, core_snap) = {
@@ -374,30 +466,35 @@ impl RaftSnapshotBuilder<EmqxTypeConfig> for EmqxSnapshotBuilder {
             (meta, core_snap)
         };
 
-        let data = bincode::serialize(&core_snap).map_err(|e| {
-            StorageError::from_io_error(
-                ErrorSubject::Snapshot(Some(meta.signature())),
-                ErrorVerb::Write,
-                io::Error::new(io::ErrorKind::InvalidData, e),
-            )
-        })?;
+        let data = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .with_limit(MAX_SNAPSHOT_BYTES as u64)
+            .serialize(&core_snap)
+            .map(Arc::new)
+            .map_err(|e| {
+                StorageError::from_io_error(
+                    ErrorSubject::Snapshot(Some(meta.signature())),
+                    ErrorVerb::Write,
+                    io::Error::new(io::ErrorKind::InvalidData, e),
+                )
+            })?;
         let stored = StoredSnapshot {
             meta: meta.clone(),
             data: data.clone(),
         };
-        if let Some(ref storage) = self.storage {
-            storage.save_snapshot(&stored).map_err(|e| {
+        persist_snapshot(self.storage.as_ref(), &stored)
+            .await
+            .map_err(|e| {
                 StorageError::from_io_error(
                     ErrorSubject::Snapshot(Some(meta.signature())),
                     ErrorVerb::Write,
                     e,
                 )
             })?;
-        }
         self.shared.inner.write().current_snapshot = Some(stored);
         Ok(Snapshot {
             meta,
-            snapshot: Box::new(Cursor::new(data)),
+            snapshot: Box::new(SnapshotCursor::shared(data)),
         })
     }
 }
@@ -452,50 +549,39 @@ impl RaftStateMachine<EmqxTypeConfig> for EmqxStateMachine {
         }
     }
 
-    async fn begin_receiving_snapshot(
-        &mut self,
-    ) -> Result<Box<Cursor<Vec<u8>>>, StorageError<u64>> {
-        Ok(Box::new(Cursor::new(Vec::new())))
+    async fn begin_receiving_snapshot(&mut self) -> Result<Box<SnapshotCursor>, StorageError<u64>> {
+        Ok(Box::new(SnapshotCursor::receive()))
     }
 
     async fn install_snapshot(
         &mut self,
         meta: &SnapshotMeta<u64, EmqxRaftNode>,
-        snapshot: Box<Cursor<Vec<u8>>>,
+        snapshot: Box<SnapshotCursor>,
     ) -> Result<(), StorageError<u64>> {
         let data = snapshot.into_inner();
-        if data.len() > MAX_SNAPSHOT_BYTES {
-            return Err(StorageError::from_io_error(
-                ErrorSubject::Snapshot(Some(meta.signature())),
-                ErrorVerb::Read,
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Raft snapshot exceeds size limit",
-                ),
-            ));
-        }
-        let mut decoded: CoreSnapshot = bincode::deserialize(&data).map_err(|e| {
-            StorageError::from_io_error(
-                ErrorSubject::Snapshot(Some(meta.signature())),
-                ErrorVerb::Read,
-                io::Error::new(io::ErrorKind::InvalidData, e),
-            )
-        })?;
+        let mut decoded: CoreSnapshot =
+            deserialize_bounded(&data, MAX_SNAPSHOT_BYTES).map_err(|e| {
+                StorageError::from_io_error(
+                    ErrorSubject::Snapshot(Some(meta.signature())),
+                    ErrorVerb::Read,
+                    e,
+                )
+            })?;
         sync_snapshot_state(&mut decoded);
 
         let stored = StoredSnapshot {
             meta: meta.clone(),
             data,
         };
-        if let Some(ref storage) = self.storage {
-            storage.save_snapshot(&stored).map_err(|e| {
+        persist_snapshot(self.storage.as_ref(), &stored)
+            .await
+            .map_err(|e| {
                 StorageError::from_io_error(
                     ErrorSubject::Snapshot(Some(meta.signature())),
                     ErrorVerb::Write,
                     e,
                 )
             })?;
-        }
         let installed_state = decoded.state.clone();
         {
             let mut guard = self.shared.inner.write();
@@ -516,7 +602,7 @@ impl RaftStateMachine<EmqxTypeConfig> for EmqxStateMachine {
         let guard = self.shared.inner.read();
         Ok(guard.current_snapshot.as_ref().map(|s| Snapshot {
             meta: s.meta.clone(),
-            snapshot: Box::new(Cursor::new(s.data.clone())),
+            snapshot: Box::new(SnapshotCursor::shared(Arc::clone(&s.data))),
         }))
     }
 }
@@ -529,4 +615,32 @@ fn sync_snapshot_state(snap: &mut CoreSnapshot) {
             .or_insert_with(|| v.clone());
     }
     snap.state.ds.rebuild_time_indexes();
+}
+
+#[tokio::test]
+async fn durable_worker_is_fifo_and_joins_on_last_drop() {
+    let dir = std::env::temp_dir().join(format!("relayx-raft-io-{}", std::process::id()));
+    let disk = Arc::new(RaftStorage::open(&dir, false).unwrap());
+    let recovered = disk.recover().unwrap();
+    let mut store = EmqxLogStore::from_recovered(disk.clone(), recovered);
+    assert!(EmqxLogStore::new_in_memory().worker.is_none());
+    store
+        .worker
+        .as_ref()
+        .unwrap()
+        .run(|_| {
+            assert_eq!(std::thread::current().name(), Some("relayx-raft-io"));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let vote = Vote::new(2, 7);
+    store.save_vote(&vote).await.unwrap();
+    disk.set_fail_writes(true);
+    assert!(store.save_vote(&Vote::new(3, 7)).await.is_err());
+    assert_eq!(store.read_vote().await.unwrap(), Some(vote));
+    drop(store);
+    assert_eq!(Arc::strong_count(&disk), 1);
+    drop(disk);
+    std::fs::remove_dir_all(dir).unwrap();
 }

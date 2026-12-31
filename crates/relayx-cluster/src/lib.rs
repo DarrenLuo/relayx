@@ -35,9 +35,9 @@ pub use cluster_link::{
     is_inbound_loop, next_backoff_ms, stamp_cluster_hop, topic_matches_any,
     topic_matches_link_pattern, would_loop_to_target, ClusterLinkCallback, ClusterLinkConfig,
     ClusterLinkManager, ClusterLinkMetrics, ClusterLinkMetricsView, ClusterLinkView,
-    LinkSpillBuffer, CLUSTER_HOPS_PROP, DEFAULT_MAX_BUFFER_MESSAGES, DEFAULT_MAX_CLUSTER_HOPS,
-    DEFAULT_RECONNECT_MS, DEFAULT_SESSION_EXPIRY_INTERVAL, MAX_RECONNECT_BACKOFF_MS,
-    ORIGIN_CLUSTER_PROP,
+    LinkSpillBuffer, CLUSTER_HOPS_PROP, DEFAULT_MAX_BUFFER_BYTES, DEFAULT_MAX_BUFFER_MESSAGES,
+    DEFAULT_MAX_CLUSTER_HOPS, DEFAULT_RECONNECT_MS, DEFAULT_SESSION_EXPIRY_INTERVAL,
+    MAX_RECONNECT_BACKOFF_MS, ORIGIN_CLUSTER_PROP,
 };
 pub use discovery::{
     build_dns_srv_query, discover_peer_addrs, parse_dns_srv_response, query_dns_srv, resolve_dns_a,

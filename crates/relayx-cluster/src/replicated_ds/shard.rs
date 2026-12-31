@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Replicated state of a single durable message stream or offline session queue.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DsStreamState {
     /// Next sequence number to assign on append (starts at `1`).
     pub next_seq: u64,
@@ -31,7 +31,22 @@ pub struct DsStreamState {
     pub time_index: BTreeSet<(u64, u64)>,
     /// Durable per-consumer ACK cursors (`consumer_id -> highest_acked_seq`).
     pub cursors: BTreeMap<String, u64>,
+    #[serde(skip)]
+    total_bytes_cached: usize,
+    #[serde(skip)]
+    bytes_indexed: bool,
 }
+
+impl PartialEq for DsStreamState {
+    fn eq(&self, other: &Self) -> bool {
+        self.next_seq == other.next_seq
+            && self.records == other.records
+            && self.time_index == other.time_index
+            && self.cursors == other.cursors
+    }
+}
+
+impl Eq for DsStreamState {}
 
 impl Default for DsStreamState {
     fn default() -> Self {
@@ -40,11 +55,31 @@ impl Default for DsStreamState {
             records: VecDeque::new(),
             time_index: BTreeSet::new(),
             cursors: BTreeMap::new(),
+            bytes_indexed: true,
+            total_bytes_cached: 0,
         }
     }
 }
 
 impl DsStreamState {
+    fn ensure_indexes(&mut self) {
+        if !self.bytes_indexed {
+            self.rebuild_time_index();
+        }
+    }
+
+    fn push_record(&mut self, rec: DsRecord) {
+        self.total_bytes_cached += Self::record_byte_size(&rec);
+        self.time_index.insert((rec.timestamp_ms, rec.seq));
+        self.records.push_back(rec);
+    }
+
+    fn evict_first(&mut self) {
+        let rec = self.records.pop_front().unwrap();
+        self.total_bytes_cached -= Self::record_byte_size(&rec);
+        self.time_index.remove(&(rec.timestamp_ms, rec.seq));
+    }
+
     /// Append a batch of input records with bounded FIFO retention, returning `(first_seq, last_seq)`.
     pub fn append_batch(&mut self, inputs: &[DsInputRecord], max_records: usize) -> (u64, u64) {
         if inputs.is_empty() {
@@ -52,13 +87,13 @@ impl DsStreamState {
             return (last, last);
         }
 
+        self.ensure_indexes();
         let cap = max_records.max(1);
         let first_seq = self.next_seq;
         for input in inputs {
             let seq = self.next_seq;
             self.next_seq = self.next_seq.saturating_add(1);
-            self.time_index.insert((input.timestamp_ms, seq));
-            self.records.push_back(DsRecord {
+            self.push_record(DsRecord {
                 seq,
                 topic: input.topic.clone(),
                 payload: input.payload.clone(),
@@ -71,15 +106,14 @@ impl DsStreamState {
         let last_seq = self.next_seq.saturating_sub(1);
 
         while self.records.len() > cap {
-            if let Some(evicted) = self.records.pop_front() {
-                self.time_index.remove(&(evicted.timestamp_ms, evicted.seq));
-            }
+            self.evict_first();
         }
         (first_seq, last_seq)
     }
 
     /// Advance a consumer cursor monotonically and optionally prune records acknowledged by all consumers.
     pub fn ack_cursor(&mut self, consumer_id: &str, ack_seq: u64, prune_acked: bool) -> u64 {
+        self.ensure_indexes();
         if !self.cursors.contains_key(consumer_id)
             && self.cursors.len() >= DEFAULT_DS_MAX_CONSUMERS_PER_STREAM
         {
@@ -105,9 +139,7 @@ impl DsStreamState {
                     .front()
                     .is_some_and(|rec| rec.seq <= min_cursor)
                 {
-                    if let Some(pruned) = self.records.pop_front() {
-                        self.time_index.remove(&(pruned.timestamp_ms, pruned.seq));
-                    }
+                    self.evict_first();
                 }
             }
         }
@@ -116,14 +148,39 @@ impl DsStreamState {
 
     /// Read up to `limit` (clamped to [`DEFAULT_DS_MAX_READ_LIMIT`]) retained records with `seq > after_seq`.
     pub fn read_after(&self, after_seq: u64, limit: usize) -> Vec<DsRecord> {
-        let bounded_limit = limit.min(DEFAULT_DS_MAX_READ_LIMIT);
-        if bounded_limit == 0 {
-            return Vec::new();
-        }
+        self.read_after_bounded_bytes(after_seq, limit, usize::MAX)
+    }
+
+    /// Read a contiguous page within the fixed-width bincode record budget.
+    pub fn read_after_bounded_bytes(
+        &self,
+        after_seq: u64,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Vec<DsRecord> {
         let start = self.records.partition_point(|rec| rec.seq <= after_seq);
-        self.records
-            .range(start..)
-            .take(bounded_limit)
+        Self::page(self.records.range(start..), limit, max_bytes)
+    }
+
+    fn page<'a>(
+        records: impl Iterator<Item = &'a DsRecord>,
+        limit: usize,
+        mut remaining: usize,
+    ) -> Vec<DsRecord> {
+        records
+            .take(limit.min(DEFAULT_DS_MAX_READ_LIMIT))
+            .take_while(|rec| {
+                // Sequence, topic and payload lengths, timestamp, QoS, retain and Option tag.
+                let size = 4 * 8
+                    + 3
+                    + Self::record_byte_size(rec)
+                    + rec.expiry_interval_secs.map_or(0, |_| 4);
+                if size > remaining {
+                    return false;
+                }
+                remaining -= size;
+                true
+            })
             .cloned()
             .collect()
     }
@@ -131,6 +188,8 @@ impl DsStreamState {
     /// Rebuild the secondary `(timestamp_ms, seq)` time index from retained records when empty
     /// (e.g. after upgrading from a pre-Phase-5 Raft snapshot).
     pub fn rebuild_time_index(&mut self) {
+        self.total_bytes_cached = self.records.iter().map(Self::record_byte_size).sum();
+        self.bytes_indexed = true;
         if self.time_index.is_empty() && !self.records.is_empty() {
             for rec in &self.records {
                 self.time_index.insert((rec.timestamp_ms, rec.seq));
@@ -141,33 +200,35 @@ impl DsStreamState {
     /// Query up to `limit` retained records whose `timestamp_ms` falls within `[from_ms, to_ms]`
     /// inclusive, returned in `(timestamp_ms, seq)` order via the secondary time index.
     pub fn query_by_time_range(&self, from_ms: u64, to_ms: u64, limit: usize) -> Vec<DsRecord> {
+        self.query_by_time_range_bounded_bytes(from_ms, to_ms, limit, usize::MAX)
+    }
+
+    /// Query in timestamp order, stopping before cloning a record that exceeds the budget.
+    pub fn query_by_time_range_bounded_bytes(
+        &self,
+        from_ms: u64,
+        to_ms: u64,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Vec<DsRecord> {
         let bounded_limit = limit.min(DEFAULT_DS_MAX_READ_LIMIT);
         if bounded_limit == 0 || from_ms > to_ms || self.records.is_empty() {
             return Vec::new();
         }
         if self.time_index.is_empty() {
-            let mut fallback: Vec<DsRecord> = self
+            let mut fallback: Vec<&DsRecord> = self
                 .records
                 .iter()
                 .filter(|r| r.timestamp_ms >= from_ms && r.timestamp_ms <= to_ms)
-                .cloned()
                 .collect();
             fallback.sort_by_key(|r| (r.timestamp_ms, r.seq));
-            fallback.truncate(bounded_limit);
-            return fallback;
+            return Self::page(fallback.into_iter(), bounded_limit, max_bytes);
         }
-
-        let mut out = Vec::new();
-        for &(_ts, seq) in self
+        let ordered = self
             .time_index
             .range((from_ms, 0)..=(to_ms, u64::MAX))
-            .take(bounded_limit)
-        {
-            if let Some(rec) = self.record_by_seq(seq) {
-                out.push(rec.clone());
-            }
-        }
-        out
+            .filter_map(|&(_, seq)| self.record_by_seq(seq));
+        Self::page(ordered, bounded_limit, max_bytes)
     }
 
     pub(crate) fn record_by_seq(&self, seq: u64) -> Option<&DsRecord> {
@@ -200,7 +261,11 @@ impl DsStreamState {
 
     /// Return the total retained payload + topic byte size across all records in this stream.
     pub fn total_bytes(&self) -> usize {
-        self.records.iter().map(Self::record_byte_size).sum()
+        if self.bytes_indexed {
+            self.total_bytes_cached
+        } else {
+            self.records.iter().map(Self::record_byte_size).sum()
+        }
     }
 
     /// Return up to `limit` most recent retained records in ascending `seq` order.
@@ -222,60 +287,42 @@ impl DsStreamState {
         max_records: Option<usize>,
         max_bytes: Option<usize>,
     ) -> usize {
-        let mut evicted = 0usize;
-        if let Some(cutoff_ms) = min_timestamp_ms {
+        self.ensure_indexes();
+        let before = self.records.len();
+        if let Some(cutoff) = min_timestamp_ms {
             while self
                 .records
                 .front()
-                .is_some_and(|rec| rec.timestamp_ms <= cutoff_ms)
+                .is_some_and(|rec| rec.timestamp_ms <= cutoff)
             {
-                if let Some(rec) = self.records.pop_front() {
-                    self.time_index.remove(&(rec.timestamp_ms, rec.seq));
-                    evicted += 1;
-                }
+                self.evict_first();
             }
         }
-        if let Some(limit) = max_records {
-            while self.records.len() > limit {
-                if let Some(rec) = self.records.pop_front() {
-                    self.time_index.remove(&(rec.timestamp_ms, rec.seq));
-                    evicted += 1;
-                }
-            }
+        while max_records.is_some_and(|limit| self.records.len() > limit)
+            || max_bytes.is_some_and(|cap| self.total_bytes_cached > cap)
+        {
+            self.evict_first();
         }
-        if let Some(byte_cap) = max_bytes {
-            let mut bytes = self.total_bytes();
-            while bytes > byte_cap {
-                let Some(rec) = self.records.pop_front() else {
-                    break;
-                };
-                self.time_index.remove(&(rec.timestamp_ms, rec.seq));
-                bytes = bytes.saturating_sub(Self::record_byte_size(&rec));
-                evicted += 1;
-            }
-        }
-        evicted
+        before - self.records.len()
     }
 
     /// Ingest already-sequenced replicated records strictly above `self.next_seq - 1`.
     ///
     /// Used when hydrating follower or restarted mirrors from committed Raft [`DsState`].
     pub fn ingest_replicated(&mut self, records: &[DsRecord], max_records: usize) -> Vec<DsRecord> {
+        self.ensure_indexes();
         let mut added = Vec::new();
         for rec in records {
             if rec.seq < self.next_seq {
                 continue;
             }
             self.next_seq = rec.seq.saturating_add(1);
-            self.time_index.insert((rec.timestamp_ms, rec.seq));
-            self.records.push_back(rec.clone());
+            self.push_record(rec.clone());
             added.push(rec.clone());
         }
         let cap = max_records.max(1);
         while self.records.len() > cap {
-            if let Some(evicted) = self.records.pop_front() {
-                self.time_index.remove(&(evicted.timestamp_ms, evicted.seq));
-            }
+            self.evict_first();
         }
         added
     }
@@ -369,6 +416,33 @@ impl DsState {
     /// Query the persisted ACK cursor for `(stream_id, consumer_id)` (`0` if never acknowledged).
     pub fn cursor(&self, stream_id: &str, consumer_id: &str) -> u64 {
         self.cursor_opt(stream_id, consumer_id).unwrap_or(0)
+    }
+
+    /// Read a sequence page bounded by serialized record bytes.
+    pub fn read_after_bounded_bytes(
+        &self,
+        stream_id: &str,
+        after_seq: u64,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Vec<DsRecord> {
+        self.get_stream(stream_id)
+            .map(|s| s.read_after_bounded_bytes(after_seq, limit, max_bytes))
+            .unwrap_or_default()
+    }
+
+    /// Read a time page bounded by serialized record bytes.
+    pub fn query_by_time_range_bounded_bytes(
+        &self,
+        stream_id: &str,
+        from_ms: u64,
+        to_ms: u64,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Vec<DsRecord> {
+        self.get_stream(stream_id)
+            .map(|s| s.query_by_time_range_bounded_bytes(from_ms, to_ms, limit, max_bytes))
+            .unwrap_or_default()
     }
 
     /// Query the persisted ACK cursor for `(stream_id, consumer_id)`, returning `None` if absent.
@@ -567,4 +641,46 @@ impl DsState {
             }
         }
     }
+}
+
+#[test]
+fn byte_cache_matches_retention_and_legacy_wire_layout() {
+    let input = DsInputRecord {
+        topic: "abc".into(),
+        payload: vec![1, 2],
+        qos: 1,
+        retain: false,
+        timestamp_ms: 42,
+        expiry_interval_secs: Some(1),
+    };
+    let mut stream = DsStreamState::default();
+    stream.append_batch(&vec![input; 4], 3);
+    assert_eq!(stream.total_bytes(), 15);
+    let wire = bincode::serialize(&stream).unwrap();
+    assert_eq!(
+        wire,
+        bincode::serialize(&(
+            stream.next_seq,
+            &stream.records,
+            &stream.time_index,
+            &stream.cursors
+        ))
+        .unwrap()
+    );
+    let mut decoded: DsStreamState = bincode::deserialize(&wire).unwrap();
+    assert_eq!(stream, decoded);
+    assert_eq!(decoded.total_bytes(), 15);
+    decoded.ack_cursor("c", 2, true);
+    assert!(decoded.bytes_indexed);
+    assert_eq!(decoded.total_bytes(), 10);
+    decoded.prune_retention(None, None, Some(6));
+    assert_eq!(decoded.total_bytes(), 5);
+    let mut mirror = DsStreamState::default();
+    mirror.ingest_replicated(&stream.read_after(0, 10), 2);
+    assert_eq!(mirror.total_bytes(), 10);
+    let bytes = bincode::serialized_size(&mirror.records[0]).unwrap() as usize;
+    assert_eq!(mirror.read_after_bounded_bytes(0, 2, bytes).len(), 1);
+    assert!(mirror
+        .query_by_time_range_bounded_bytes(0, 42, 2, bytes - 1)
+        .is_empty());
 }

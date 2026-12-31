@@ -13,6 +13,7 @@
 
 use crate::protocol::ForwardedMessage;
 use crate::route_table::fnv1a_hash;
+use crate::transport::message_bytes;
 use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
@@ -29,8 +30,17 @@ const WAL_SYNC_INTERVAL: Duration = Duration::from_millis(50);
 /// Default bounded capacity of a Cluster Link outbound WAN buffer.
 pub const DEFAULT_MAX_BUFFER_MESSAGES: usize = 10_000;
 
+/// Default serialized byte budget of a Cluster Link outbound WAN buffer.
+pub const DEFAULT_MAX_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+
+type BufferQueue = VecDeque<Arc<ForwardedMessage>>;
+
 struct BufferInner {
-    queue: VecDeque<ForwardedMessage>,
+    queue: BufferQueue,
+    buffered_bytes: usize,
+    max_buffer_bytes: usize,
+    head_seq: u64,
+    next_seq: u64,
     max_messages: usize,
     file: Option<File>,
     wal_path: Option<PathBuf>,
@@ -94,6 +104,21 @@ impl LinkSpillBuffer {
         max_messages: usize,
         buffer_dir: Option<&Path>,
     ) -> io::Result<Arc<Self>> {
+        Self::open_with_byte_limit(
+            link_name,
+            max_messages,
+            DEFAULT_MAX_BUFFER_BYTES,
+            buffer_dir,
+        )
+    }
+
+    /// Open with independent message-count and serialized-byte limits for new pushes.
+    pub fn open_with_byte_limit(
+        link_name: &str,
+        max_messages: usize,
+        max_buffer_bytes: usize,
+        buffer_dir: Option<&Path>,
+    ) -> io::Result<Arc<Self>> {
         let cap = max_messages.max(1);
         let (queue, file, wal_path, wal_records) = match buffer_dir {
             Some(dir) => {
@@ -103,6 +128,10 @@ impl LinkSpillBuffer {
             None => (VecDeque::new(), None, None, 0),
         };
         let inner = Arc::new(Mutex::new(BufferInner {
+            head_seq: 0,
+            next_seq: queue.len() as u64,
+            buffered_bytes: queue.iter().map(|msg| message_bytes(msg)).sum(),
+            max_buffer_bytes,
             queue,
             max_messages: cap,
             file,
@@ -123,8 +152,12 @@ impl LinkSpillBuffer {
 
     /// Enqueue only after the OS accepts the complete WAL record.
     pub fn push(&self, msg: ForwardedMessage) -> bool {
+        let bytes = message_bytes(&msg);
         let mut guard = self.inner.lock();
-        if !guard.wal_healthy || guard.queue.len() >= guard.max_messages {
+        if !guard.wal_healthy
+            || guard.queue.len() >= guard.max_messages
+            || bytes > guard.max_buffer_bytes.saturating_sub(guard.buffered_bytes)
+        {
             return false;
         }
         if guard.wal_path.is_some() {
@@ -134,7 +167,9 @@ impl LinkSpillBuffer {
             }
             guard.wal_records += 1;
         }
-        guard.queue.push_back(msg);
+        guard.buffered_bytes += bytes;
+        guard.next_seq += 1;
+        guard.queue.push_back(Arc::new(msg));
         drop(guard);
         self.notify.notify_one();
         true
@@ -146,7 +181,8 @@ impl LinkSpillBuffer {
     }
 
     pub(super) fn peek_at(&self, offset: usize) -> Option<ForwardedMessage> {
-        self.inner.lock().queue.get(offset).cloned()
+        let msg = self.inner.lock().queue.get(offset).cloned()?;
+        Some(Arc::unwrap_or_clone(msg))
     }
 
     /// Persist the FIFO commit before forgetting the head. A failed commit is replayable.
@@ -169,7 +205,9 @@ impl LinkSpillBuffer {
                 return false;
             }
         }
-        guard.queue.pop_front();
+        let msg = guard.queue.pop_front().unwrap();
+        guard.buffered_bytes -= message_bytes(&msg);
+        guard.head_seq += 1;
         if guard.queue.is_empty() {
             guard.wal_records = 0;
         }
@@ -247,7 +285,9 @@ fn maintain_wal(inner: &Mutex<BufferInner>, stopping: bool) -> io::Result<()> {
             && guard.wal_records >= guard.max_messages.saturating_mul(2)
             && guard.wal_records > guard.queue.len().saturating_mul(2))
     {
-        compact_wal(guard)?;
+        let snapshot = WalCompaction::capture(&guard);
+        drop(guard);
+        snapshot.compact_wal(inner)?;
     }
     Ok(())
 }
@@ -280,7 +320,7 @@ fn wal_path_for(dir: &Path, link_name: &str) -> PathBuf {
 fn open_and_recover_wal(
     dir: &Path,
     link_name: &str,
-) -> io::Result<(VecDeque<ForwardedMessage>, File, PathBuf, usize)> {
+) -> io::Result<(BufferQueue, File, PathBuf, usize)> {
     std::fs::create_dir_all(dir)?;
     let path = wal_path_for(dir, link_name);
     let tmp_path = path.with_extension("wal.tmp");
@@ -306,35 +346,70 @@ fn reopen_wal(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-fn compact_wal(mut guard: parking_lot::MutexGuard<'_, BufferInner>) -> io::Result<()> {
-    guard.wal_healthy = false;
-    let path = guard.wal_path.clone().expect("disk worker owns a WAL");
-    let tmp_path = path.with_extension("wal.tmp");
-    let mut tmp = BufWriter::new(File::create(&tmp_path)?);
-    for msg in &guard.queue {
-        append_wal_record(&mut tmp, msg)?;
-    }
-    tmp.flush()?;
-    tmp.get_ref().sync_data()?;
-    drop(tmp);
-    // Close both handles for Windows, but never unlink the live WAL. A failed
-    // replacement leaves the original path valid and eligible for recovery.
-    drop(guard.file.take());
-    let replace = std::fs::rename(&tmp_path, &path);
-    guard.file = Some(reopen_wal(&path)?);
-    replace?;
-    guard.wal_records = guard.queue.len();
-    guard.dirty = false;
-    guard.wal_healthy = true;
-    drop(guard);
-    #[cfg(unix)]
-    if let Some(parent) = path.parent() {
-        File::open(parent)?.sync_all()?;
-    }
-    Ok(())
+struct WalCompaction {
+    path: PathBuf,
+    queue: BufferQueue,
+    head: u64,
+    next: u64,
 }
 
-fn scan_valid_wal_records(file: &mut File) -> io::Result<(VecDeque<ForwardedMessage>, u64, usize)> {
+impl WalCompaction {
+    fn capture(guard: &BufferInner) -> Self {
+        Self {
+            path: guard.wal_path.clone().expect("disk worker owns a WAL"),
+            queue: guard.queue.clone(),
+            head: guard.head_seq,
+            next: guard.next_seq,
+        }
+    }
+
+    fn compact_wal(self, inner: &Mutex<BufferInner>) -> io::Result<()> {
+        let path = &self.path;
+        let tmp_path = path.with_extension("wal.tmp");
+        let mut tmp = BufWriter::new(File::create(&tmp_path)?);
+        for msg in &self.queue {
+            append_wal_record(&mut tmp, msg)?;
+        }
+        tmp.flush()?;
+        tmp.get_ref().sync_data()?;
+
+        let mut guard = inner.lock();
+        // Only old heads still represented in the snapshot need commit markers.
+        // New pushes already settled during the rewrite are absent from both files.
+        let committed = guard.head_seq.min(self.next) - self.head;
+        let retained = (self.next.saturating_sub(guard.head_seq)) as usize;
+        if retained == 0 {
+            truncate_wal_empty(tmp.get_mut())?;
+        } else {
+            for _ in 0..committed {
+                tmp.write_all(&commit_marker())?;
+            }
+        }
+        for msg in guard.queue.iter().skip(retained) {
+            append_wal_record(&mut tmp, msg)?;
+        }
+        tmp.flush()?;
+        drop(tmp);
+        drop(guard.file.take());
+        let replace = std::fs::rename(&tmp_path, path);
+        guard.file = Some(reopen_wal(path)?);
+        replace?;
+        guard.wal_records = if retained == 0 {
+            guard.queue.len()
+        } else {
+            self.queue.len() + guard.queue.len() - retained
+        };
+        // Delta records have the same 50 ms sync policy as ordinary pushes.
+        guard.dirty = guard.head_seq != self.head || guard.next_seq != self.next;
+        guard.wal_healthy = true;
+        drop(guard);
+        #[cfg(unix)]
+        File::open(path.parent().unwrap())?.sync_all()?;
+        Ok(())
+    }
+}
+
+fn scan_valid_wal_records(file: &mut File) -> io::Result<(BufferQueue, u64, usize)> {
     file.seek(SeekFrom::Start(0))?;
     let mut queue = VecDeque::new();
     let mut valid_offset = 0u64;
@@ -372,7 +447,7 @@ fn scan_valid_wal_records(file: &mut File) -> io::Result<(VecDeque<ForwardedMess
         valid_offset += 8 + len as u64;
         record_count += 1;
         // A lower capacity on restart must never evict recovered uncommitted messages.
-        queue.push_back(msg);
+        queue.push_back(Arc::new(msg));
     }
     Ok((queue, valid_offset, record_count))
 }
@@ -421,4 +496,35 @@ fn truncate_wal_empty(file: &mut File) -> io::Result<()> {
     file.set_len(0)?;
     file.seek(SeekFrom::Start(0))?;
     Ok(())
+}
+
+#[test]
+fn compaction_reconciles_commits_and_new_pushes_across_complete_drain() {
+    use super::tests::{fresh_link_buffer_dir, sample_msg};
+    let dir = fresh_link_buffer_dir("compaction-delta");
+    let buffer = LinkSpillBuffer::open("delta", 10, Some(&dir)).unwrap();
+    assert!(buffer.push(sample_msg("one", &[1])));
+    assert!(buffer.push(sample_msg("two", &[2])));
+    let snapshot = WalCompaction::capture(&buffer.inner.lock());
+    assert!(buffer.pop_committed());
+    assert!(buffer.push(sample_msg("three", &[3])));
+    snapshot.compact_wal(&buffer.inner).unwrap();
+    drop(buffer);
+    let buffer = LinkSpillBuffer::open("delta", 10, Some(&dir)).unwrap();
+    assert_eq!(buffer.len(), 2);
+    assert_eq!(buffer.peek().unwrap().payload, [2]);
+    let snapshot = WalCompaction::capture(&buffer.inner.lock());
+    for _ in 0..2 {
+        assert!(buffer.pop_committed());
+    }
+    assert!(buffer.push(sample_msg("four", &[4])));
+    assert!(buffer.pop_committed());
+    assert!(buffer.push(sample_msg("five", &[5])));
+    snapshot.compact_wal(&buffer.inner).unwrap();
+    drop(buffer);
+    let recovered = LinkSpillBuffer::open("delta", 10, Some(&dir)).unwrap();
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered.peek().unwrap().payload, [5]);
+    drop(recovered);
+    std::fs::remove_dir_all(dir).unwrap();
 }

@@ -5,7 +5,7 @@
 //! - [`CLUSTER_HOPS_PROP`]: comma-separated list of cluster names that have already forwarded
 //!   the message (prevents both direct 2-cluster ping-pong and multi-cluster cycles `A->B->C->A`).
 
-use super::buffer::DEFAULT_MAX_BUFFER_MESSAGES;
+use super::buffer::{DEFAULT_MAX_BUFFER_BYTES, DEFAULT_MAX_BUFFER_MESSAGES};
 use crate::error::ClusterError;
 use crate::protocol::ForwardedMessage;
 use crate::tls::ClusterTlsConfig;
@@ -41,6 +41,10 @@ fn default_reconnect_ms() -> u64 {
 
 fn default_session_expiry_interval() -> u32 {
     DEFAULT_SESSION_EXPIRY_INTERVAL
+}
+
+fn default_max_buffer_bytes() -> usize {
+    DEFAULT_MAX_BUFFER_BYTES
 }
 
 fn default_max_buffer_messages() -> usize {
@@ -83,6 +87,9 @@ pub struct ClusterLinkConfig {
     /// Maximum outbound messages buffered while the remote link is offline (default: `10_000`).
     #[serde(default = "default_max_buffer_messages")]
     pub max_buffer_messages: usize,
+    /// Maximum serialized bytes retained for offline delivery.
+    #[serde(default = "default_max_buffer_bytes")]
+    pub max_buffer_bytes: usize,
     /// Optional directory for CRC32-verified disk spillover WAL persistence across restarts.
     #[serde(default)]
     pub buffer_dir: Option<PathBuf>,
@@ -103,6 +110,7 @@ impl Default for ClusterLinkConfig {
             clean_start: false,
             session_expiry_interval: DEFAULT_SESSION_EXPIRY_INTERVAL,
             max_buffer_messages: DEFAULT_MAX_BUFFER_MESSAGES,
+            max_buffer_bytes: DEFAULT_MAX_BUFFER_BYTES,
             buffer_dir: None,
         }
     }

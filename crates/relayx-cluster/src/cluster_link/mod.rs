@@ -16,7 +16,7 @@ mod runner;
 #[cfg(test)]
 mod tests;
 
-pub use buffer::{LinkSpillBuffer, DEFAULT_MAX_BUFFER_MESSAGES};
+pub use buffer::{LinkSpillBuffer, DEFAULT_MAX_BUFFER_BYTES, DEFAULT_MAX_BUFFER_MESSAGES};
 pub use config::{
     is_inbound_loop, next_backoff_ms, stamp_cluster_hop, topic_matches_any,
     topic_matches_link_pattern, would_loop_to_target, ClusterLinkConfig, ClusterLinkMetrics,
@@ -144,9 +144,10 @@ impl ClusterLinkManager {
         let buffer = match self.links.entry(cfg.name.clone()) {
             Entry::Occupied(_) => return Err(ClusterError::LinkAlreadyExists(cfg.name)),
             Entry::Vacant(slot) => {
-                let buffer = LinkSpillBuffer::open(
+                let buffer = LinkSpillBuffer::open_with_byte_limit(
                     &cfg.name,
                     cfg.max_buffer_messages,
+                    cfg.max_buffer_bytes,
                     cfg.buffer_dir.as_deref(),
                 )?;
                 let entry = Arc::new(ActiveLink {

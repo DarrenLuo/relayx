@@ -2,7 +2,7 @@
 
 use super::peer::{read_frame, write_frame};
 use super::replication::{PendingCommit, ReplicationState};
-use super::route_sync::{decode_compressed_snapshot, prepare_handshake_snapshot};
+use super::route_sync::{decode_compressed_snapshot, SnapshotRx};
 use super::{ClusterEngine, PeerLink};
 use crate::bpapi::{
     compute_cluster_capabilities, negotiate_protocol, sanitize_snapshot_for_peer, CapabilityFlags,
@@ -20,6 +20,7 @@ use tokio::sync::broadcast::{error::TryRecvError, Receiver};
 struct JoiningFeed {
     cut: u64,
     commits: Receiver<PendingCommit>,
+    chunks: Vec<ClusterFrame>,
 }
 
 impl ClusterEngine {
@@ -181,17 +182,27 @@ impl ClusterEngine {
 
         // Subscribe under the same barrier as the commit hook. Network IO
         // happens outside the barrier, with a bounded buffer for the suffix.
-        let (snap, joining) =
+        let (snap, mut joining) =
             if self.config.role == NodeRole::Core && remote_info.role == NodeRole::Replicant {
                 let state = self.replication.lock();
                 let commits = state.pending.subscribe();
                 let snap = self.export_core_snapshot();
                 let cut = snap.seq;
-                (Some(snap), Some(JoiningFeed { cut, commits }))
+                (
+                    Some(snap),
+                    Some(JoiningFeed {
+                        cut,
+                        commits,
+                        chunks: Vec::new(),
+                    }),
+                )
             } else {
                 (None, None)
             };
-        let ack = self.snapshot_ack(snap, negotiated_caps, self.collect_known_peers());
+        let (ack, chunks) = self.snapshot_ack(snap, negotiated_caps, self.collect_known_peers())?;
+        if let Some(feed) = &mut joining {
+            feed.chunks = chunks;
+        }
         write_frame(&mut stream, &ack).await?;
         self.attach_primary(&remote_info, negotiation, stream, false, None, joining);
         self.maybe_propose_member_added(&remote_info);
@@ -203,26 +214,24 @@ impl ClusterEngine {
         snap: Option<ClusterSnapshot>,
         caps: CapabilityFlags,
         peers: Vec<NodeInfo>,
-    ) -> ClusterFrame {
-        let (snapshot, compressed_snapshot) = snap
-            .map(|snap| {
-                prepare_handshake_snapshot(
-                    sanitize_snapshot_for_peer(snap, caps),
-                    caps,
-                    &self.sync_compression,
-                )
-            })
-            .unwrap_or_default();
+    ) -> io::Result<(ClusterFrame, Vec<ClusterFrame>)> {
         let bp = &self.options.bpapi;
-        ClusterFrame::HelloAck {
+        let mut ack = ClusterFrame::HelloAck {
             node: self.self_info.clone(),
             peers,
-            snapshot,
-            compressed_snapshot,
+            snapshot: None,
+            compressed_snapshot: None,
             protocol_min: bp.protocol_min,
             protocol_max: bp.protocol_max,
             capabilities: bp.capabilities,
-        }
+        };
+        let chunks = match snap {
+            Some(snap) => {
+                self.prepare_snapshot(&mut ack, sanitize_snapshot_for_peer(snap, caps), caps)?
+            }
+            None => Vec::new(),
+        };
+        Ok((ack, chunks))
     }
 
     fn attach_primary(
@@ -266,10 +275,18 @@ impl ClusterEngine {
     }
 
     fn finish_join(&self, state: &mut ReplicationState, link: &PeerLink, mut joining: JoiningFeed) {
+        // The replication barrier keeps all chunks ahead of cut + 1, including live commits.
+        for chunk in joining.chunks {
+            if !link.send_sync_frame(chunk) {
+                return;
+            }
+        }
         state.sent.insert(link.link_id, joining.cut);
         loop {
             match joining.commits.try_recv() {
-                Ok(Some((seq, entries))) => self.send_rlog(state, link, seq, &entries),
+                Ok(Some((seq, entries))) => {
+                    self.send_rlog(state, link, seq, &entries, &mut Default::default())
+                }
                 Err(TryRecvError::Empty) => break,
                 Ok(None) | Err(_) => {
                     self.send_full_snapshot(state, link);
@@ -279,17 +296,24 @@ impl ClusterEngine {
         }
     }
 
-    /// The negotiated HelloAck envelope already carries both wire encodings
-    /// for snapshot sync, including when the Core initiated the connection.
+    /// Resend a full cut using an inline HelloAck or negotiated chunks on the live feed.
     pub(super) fn send_full_snapshot(&self, state: &mut ReplicationState, link: &PeerLink) {
         let snap = self.export_core_snapshot();
         let cut = snap.seq;
-        let ack = self.snapshot_ack(
+        let Ok((ack, chunks)) = self.snapshot_ack(
             Some(snap),
             link.negotiation.negotiated_capabilities,
             Vec::new(),
-        );
-        if link.send_sync_frame(ack) {
+        ) else {
+            link.require_resnapshot("metadata snapshot exceeds negotiated limit");
+            return;
+        };
+        let sent = if chunks.is_empty() {
+            link.send_sync_frame(ack)
+        } else {
+            chunks.into_iter().all(|chunk| link.send_sync_frame(chunk))
+        };
+        if sent {
             state.sent.insert(link.link_id, cut);
         }
     }
@@ -311,6 +335,44 @@ impl ClusterEngine {
             Ok(Some(snap)) => self.install_peer_snapshot(&mut self.replication.lock(), link, snap),
             Ok(None) => {}
             Err(_) => link.require_resnapshot("invalid compressed snapshot"),
+        }
+    }
+
+    pub(super) fn receive_snapshot_chunk(&self, link: &PeerLink, frame: ClusterFrame) {
+        let compressed = matches!(
+            &frame,
+            ClusterFrame::SnapshotChunk {
+                compressed: true,
+                ..
+            }
+        );
+        let result = {
+            let mut slot = link.snapshot_rx.lock();
+            let result =
+                if self.config.role == NodeRole::Replicant && link.info.role == NodeRole::Core {
+                    SnapshotRx::accept(&mut slot, frame, link.negotiation.negotiated_capabilities)
+                } else {
+                    Err("unexpected snapshot sender or receiver")
+                };
+            if result.is_err() {
+                *slot = None;
+            }
+            result
+        };
+        match result {
+            Ok(Some(snap)) => {
+                if compressed {
+                    self.sync_compression.record_decompressed_ok();
+                }
+                self.install_peer_snapshot(&mut self.replication.lock(), link, snap);
+            }
+            Ok(None) => {}
+            Err(reason) => {
+                if compressed {
+                    self.sync_compression.record_decompression_rejected();
+                }
+                link.require_resnapshot(reason);
+            }
         }
     }
 
@@ -483,6 +545,30 @@ mod tests {
         install(&new, 2);
         install(&old, 10);
         assert_eq!(rep.rlog_seq.load(Ordering::Acquire), 2);
+    }
+
+    #[tokio::test]
+    async fn negotiated_chunked_join_then_live_delta() {
+        let (core, addr, _core_stop) =
+            spawn_bpapi_node("chunk-core", NodeRole::Core, vec![], BpapiConfig::default()).await;
+        let (rep, _, _rep_stop) = spawn_bpapi_node(
+            "chunk-rep",
+            NodeRole::Replicant,
+            vec![],
+            BpapiConfig::default(),
+        )
+        .await;
+        core.snapshot_inline_limit.store(1, Ordering::Relaxed);
+        core.on_local_subscribe(&"large/".repeat(300));
+        wait_for(|| core.export_core_snapshot().seq > 0).await;
+        let cut = core.export_core_snapshot().seq;
+        rep.try_join(&addr.to_string()).await.unwrap();
+        core.on_local_subscribe("after");
+        wait_for(|| rep.rlog_seq.load(Ordering::Acquire) > cut).await;
+        assert!(rep.routes.match_remote("after").is_some());
+        assert!(rep.routes.match_remote(&"large/".repeat(300)).is_some());
+        assert!(core.sync_compression_metrics().compressed_frames_sent > 0);
+        assert!(rep.sync_compression_metrics().decompressed_frames_received > 0);
     }
 
     #[tokio::test]

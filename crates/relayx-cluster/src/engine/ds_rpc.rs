@@ -7,13 +7,17 @@ use crate::error::ClusterError;
 use crate::protocol::{ClusterFrame, NodeInfo, NodeRole};
 use crate::raft::{ApplyOutcome, RaftCommand};
 use crate::replicated_ds::{
-    DsRecord, DsShardStatsView, DsStatsView, MultiRaftDsEngine, ReplicatedDsStore,
+    DsRecord, DsShardStatsView, DsState, DsStatsView, MultiRaftDsEngine, ReplicatedDsStore,
     DEFAULT_DS_MAX_BATCH_RECORDS, DEFAULT_DS_SHARDS,
 };
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
+
+const DS_READ_RESP_MAX_BYTES: usize = 16 * 1024 * 1024;
+// Enum discriminant, request id, vector length and cursor.
+const DS_RECORD_BUDGET: usize = DS_READ_RESP_MAX_BYTES - (4 + 8 + 8 + 8);
 
 const DS_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const DS_LEADER_UNSUPPORTED: &str = "Raft leader did not negotiate REPLICATED_DS";
@@ -203,6 +207,24 @@ impl ClusterEngine {
         }
     }
 
+    fn respond_ds_read(
+        &self,
+        link: &PeerLink,
+        req_id: u64,
+        read: impl FnOnce(&DsState) -> (Vec<DsRecord>, u64),
+    ) {
+        let (records, cursor) = self
+            .shared_sm
+            .as_ref()
+            .map(|sm| sm.with_state(|s| read(&s.ds)))
+            .unwrap_or_default();
+        let _ = link.ctrl_tx.try_send(ClusterFrame::DsReadResp {
+            req_id,
+            records,
+            cursor,
+        });
+    }
+
     pub(super) fn handle_ds_rpc_frame(self: &Arc<Self>, link: &Arc<PeerLink>, frame: ClusterFrame) {
         match frame {
             ClusterFrame::DsAppendReq {
@@ -244,41 +266,8 @@ impl ClusterEngine {
                     prune_acked,
                 },
             ),
-            ClusterFrame::DsReadReq {
-                req_id,
-                stream_id,
-                consumer_id,
-                after_seq,
-                limit,
-            } => {
-                let records = self
-                    .read_local_ds_after(&stream_id, after_seq, limit)
-                    .unwrap_or_default();
-                let cursor = consumer_id
-                    .as_deref()
-                    .and_then(|cid| self.read_local_ds_cursor(&stream_id, cid))
-                    .unwrap_or(0);
-                let _ = link.ctrl_tx.try_send(ClusterFrame::DsReadResp {
-                    req_id,
-                    records,
-                    cursor,
-                });
-            }
-            ClusterFrame::DsTimeRangeReq {
-                req_id,
-                stream_id,
-                from_ms,
-                to_ms,
-                limit,
-            } => {
-                let records = self
-                    .query_local_ds_time_range(&stream_id, from_ms, to_ms, limit)
-                    .unwrap_or_default();
-                let _ = link.ctrl_tx.try_send(ClusterFrame::DsReadResp {
-                    req_id,
-                    records,
-                    cursor: 0,
-                });
+            ClusterFrame::DsReadReq { .. } | ClusterFrame::DsTimeRangeReq { .. } => {
+                self.handle_ds_read(link, frame)
             }
             ClusterFrame::ConfigPatchReq { req_id, patch } => {
                 self.spawn_config_patch_handler(link, req_id, patch);
@@ -291,6 +280,82 @@ impl ClusterEngine {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn handle_ds_read(self: &Arc<Self>, link: &Arc<PeerLink>, mut frame: ClusterFrame) {
+        // A follower can still be applying a write already acknowledged to this Replicant.
+        // Forward only the first hop and only to a negotiated DS leader.
+        if link.info.role == NodeRole::Replicant {
+            if let Some(leader) = self.pick_strict_leader_link(None).filter(|peer| {
+                peer.negotiation
+                    .negotiated_capabilities
+                    .contains(CapabilityFlags::REPLICATED_DS)
+            }) {
+                let forwarded = self.next_req_id.fetch_add(1, Ordering::Relaxed);
+                let original = match &mut frame {
+                    ClusterFrame::DsReadReq { req_id, .. }
+                    | ClusterFrame::DsTimeRangeReq { req_id, .. } => {
+                        std::mem::replace(req_id, forwarded)
+                    }
+                    _ => unreachable!(),
+                };
+                let engine = Arc::clone(self);
+                let requester = Arc::clone(link);
+                tokio::spawn(async move {
+                    if let Some(ClusterFrame::DsReadResp {
+                        records, cursor, ..
+                    }) = engine
+                        .rpc_call(&leader, forwarded, frame, DS_RPC_TIMEOUT)
+                        .await
+                    {
+                        let _ = requester.ctrl_tx.try_send(ClusterFrame::DsReadResp {
+                            req_id: original,
+                            records,
+                            cursor,
+                        });
+                    }
+                });
+                return;
+            }
+        }
+        match frame {
+            ClusterFrame::DsReadReq {
+                req_id,
+                stream_id,
+                consumer_id,
+                after_seq,
+                limit,
+            } => {
+                self.respond_ds_read(link, req_id, |ds| {
+                    let records =
+                        ds.read_after_bounded_bytes(&stream_id, after_seq, limit, DS_RECORD_BUDGET);
+                    let cursor = consumer_id
+                        .as_deref()
+                        .map_or(0, |cid| ds.cursor(&stream_id, cid));
+                    (records, cursor)
+                });
+            }
+            ClusterFrame::DsTimeRangeReq {
+                req_id,
+                stream_id,
+                from_ms,
+                to_ms,
+                limit,
+            } => {
+                self.respond_ds_read(link, req_id, |ds| {
+                    let records = ds.query_by_time_range_bounded_bytes(
+                        &stream_id,
+                        from_ms,
+                        to_ms,
+                        limit,
+                        DS_RECORD_BUDGET,
+                    );
+                    (records, 0)
+                });
+            }
+
+            _ => unreachable!(),
         }
     }
 
@@ -419,4 +484,36 @@ fn ds_command_to_frame(req_id: u64, cmd: RaftCommand) -> Option<ClusterFrame> {
         }),
         _ => None,
     }
+}
+
+#[test]
+fn ds_rpc_pages_include_wire_overhead() {
+    use crate::replicated_ds::{DsInputRecord, DsState};
+    let input = DsInputRecord {
+        topic: "a".into(),
+        payload: vec![0; 8 * 1024 * 1024],
+        qos: 1,
+        retain: false,
+        timestamp_ms: 10,
+        expiry_interval_secs: None,
+    };
+    let mut ds = DsState::default();
+    ds.append_batch("x", &[input.clone(), input], None);
+    let records = ds.read_after_bounded_bytes("x", 0, 2, DS_RECORD_BUDGET);
+    assert_eq!(records.len(), 1);
+    assert_eq!(
+        ds.read_after_bounded_bytes("x", records[0].seq, 2, DS_RECORD_BUDGET)[0].seq,
+        2
+    );
+    assert_eq!(
+        ds.query_by_time_range_bounded_bytes("x", 0, 11, 2, DS_RECORD_BUDGET)
+            .len(),
+        1
+    );
+    let frame = ClusterFrame::DsReadResp {
+        req_id: 1,
+        records,
+        cursor: 0,
+    };
+    assert!(bincode::serialized_size(&frame).unwrap() <= DS_READ_RESP_MAX_BYTES as u64);
 }

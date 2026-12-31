@@ -53,6 +53,8 @@ impl CapabilityFlags {
     pub const EXACT_SCHEMA_V2: Self = Self(1 << 6);
     /// Pure-Rust `flate2` compressed incremental route deltas & Core -> Replicant snapshots.
     pub const COMPRESSED_SYNC: Self = Self(1 << 7);
+    /// Metadata snapshots split across sequential control frames.
+    pub const CHUNKED_SNAPSHOT: Self = Self(1 << 8);
 
     /// Full capability set supported by the current RelayX release.
     pub const ALL_CURRENT: Self = Self(
@@ -63,7 +65,8 @@ impl CapabilityFlags {
             | Self::CLUSTER_LINK_WAN.0
             | Self::ROLLING_UPGRADE.0
             | Self::EXACT_SCHEMA_V2.0
-            | Self::COMPRESSED_SYNC.0,
+            | Self::COMPRESSED_SYNC.0
+            | Self::CHUNKED_SNAPSHOT.0,
     );
 
     /// Baseline capabilities assumed for legacy v1 peers that omit `bpapi` fields.
@@ -119,7 +122,7 @@ impl CapabilityFlags {
 
     /// Return canonical human-readable names for every set capability flag.
     pub fn names(self) -> Vec<&'static str> {
-        const TABLE: [(CapabilityFlags, &str); 8] = [
+        const TABLE: [(CapabilityFlags, &str); 9] = [
             (CapabilityFlags::OPENRAFT_V2, "OPENRAFT_V2"),
             (CapabilityFlags::MQ_QUEUES, "MQ_QUEUES"),
             (CapabilityFlags::STREAMS, "STREAMS"),
@@ -127,6 +130,7 @@ impl CapabilityFlags {
             (CapabilityFlags::CLUSTER_LINK_WAN, "CLUSTER_LINK_WAN"),
             (CapabilityFlags::ROLLING_UPGRADE, "ROLLING_UPGRADE"),
             (CapabilityFlags::EXACT_SCHEMA_V2, "EXACT_SCHEMA_V2"),
+            (CapabilityFlags::CHUNKED_SNAPSHOT, "CHUNKED_SNAPSHOT"),
             (CapabilityFlags::COMPRESSED_SYNC, "COMPRESSED_SYNC"),
         ];
         TABLE
@@ -304,6 +308,7 @@ pub fn required_capability_for_frame(frame: &ClusterFrame) -> CapabilityFlags {
         | ClusterFrame::DsReadReq { .. }
         | ClusterFrame::DsTimeRangeReq { .. }
         | ClusterFrame::DsReadResp { .. } => CapabilityFlags::REPLICATED_DS,
+        ClusterFrame::SnapshotChunk { .. } => CapabilityFlags::CHUNKED_SNAPSHOT,
         ClusterFrame::CompressedFrame { .. } => CapabilityFlags::COMPRESSED_SYNC,
         _ => CapabilityFlags::empty(),
     }
@@ -404,7 +409,7 @@ mod tests {
         ));
 
         // All 8 current flags reported by name
-        assert_eq!(CapabilityFlags::ALL_CURRENT.names().len(), 8);
+        assert_eq!(CapabilityFlags::ALL_CURRENT.names().len(), 9);
     }
 
     #[test]

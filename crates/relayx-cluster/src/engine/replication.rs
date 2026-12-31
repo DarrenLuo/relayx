@@ -15,6 +15,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, watch};
+use tokio::time::Instant;
 
 /// A joining peer subscribes before its snapshot is captured. A replacement or
 /// lagged receiver invalidates its buffered suffix and requires a new cut.
@@ -130,16 +131,10 @@ impl ClusterEngine {
             return;
         }
         if self.shared_sm.is_some() {
-            if self
-                .raft_write_tx
-                .send(RaftCommand::ApplyRlog {
-                    origin_node,
-                    entries,
-                })
-                .is_err()
-            {
-                tracing::warn!("Raft writer unavailable, retry metadata write");
-            }
+            self.enqueue_raft_write(RaftCommand::ApplyRlog {
+                origin_node,
+                entries,
+            });
             return;
         }
 
@@ -152,47 +147,78 @@ impl ClusterEngine {
         self.broadcast_rlog(&mut state, entries);
     }
 
+    pub(super) fn enqueue_raft_write(&self, cmd: RaftCommand) {
+        match self.raft_write_tx.try_send(cmd) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                let dropped = self.raft_write_dropped.fetch_add(1, Ordering::Relaxed) + 1;
+                tracing::warn!(dropped, "Raft writer queue full, dropping write");
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => tracing::warn!("Raft writer unavailable"),
+        }
+    }
+
     pub(super) async fn run_raft_writer_task(
         self: &Arc<Self>,
-        mut rx: mpsc::UnboundedReceiver<RaftCommand>,
+        mut rx: mpsc::Receiver<RaftCommand>,
         shutdown: &mut watch::Receiver<bool>,
     ) {
-        loop {
-            tokio::select! {
-                Some(cmd) = rx.recv() => {
-                    self.dispatch_queued_raft_command(cmd).await;
-                }
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() {
-                        break;
-                    }
-                }
+        let mut cooldown = Instant::now();
+        while !*shutdown.borrow() {
+            let cmd = tokio::select! {
+                biased;
+                _ = shutdown.changed() => break,
+                cmd = rx.recv() => match cmd {
+                    Some(cmd) => cmd,
+                    None => break,
+                },
+            };
+            if let Some(target) = self.wait_for_writer_target(shutdown, &mut cooldown).await {
+                self.dispatch_queued_raft_command(cmd, target).await;
+            } else if shutdown.has_changed().is_err() || *shutdown.borrow() {
+                break;
+            } else {
+                self.raft_write_dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
 
-    async fn wait_for_writer_target(&self) -> Option<WriterTarget> {
-        for _ in 0..100 {
-            let handle = self.raft_handle()?;
+    async fn wait_for_writer_target(
+        &self,
+        shutdown: &mut watch::Receiver<bool>,
+        cooldown: &mut Instant,
+    ) -> Option<WriterTarget> {
+        let handle = self.raft_handle()?;
+        let mut metrics = handle.inner().metrics();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
             if handle.is_leader() {
                 return Some(WriterTarget::Local(handle));
             }
-            if let Some(id) = handle.leader_id() {
-                if let Some(link) = self.links.get(&id) {
+            let leader = handle.leader_id();
+            if let Some(id) = &leader {
+                if let Some(link) = self.links.get(id) {
                     return Some(WriterTarget::Remote(Arc::clone(link.value())));
                 }
+            } else if Instant::now() < *cooldown {
+                return None;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::select! {
+                biased;
+                _ = shutdown.changed() => return None,
+                _ = tokio::time::sleep_until(deadline) => {
+                    *cooldown = Instant::now() + Duration::from_secs(2);
+                    tracing::warn!("Raft leader unavailable, dropping queued write");
+                    return None;
+                },
+                result = metrics.changed() => result.ok()?,
+                // A newly connected remote leader need not change Raft metrics.
+                _ = tokio::time::sleep(Duration::from_millis(20)), if leader.is_some() => {},
+            }
         }
-        None
     }
 
-    async fn dispatch_queued_raft_command(&self, cmd: RaftCommand) {
-        // Preserve FIFO through bootstrap and short election/leader-link gaps.
-        let Some(target) = self.wait_for_writer_target().await else {
-            tracing::warn!("Raft leader unavailable, retry write");
-            return;
-        };
+    async fn dispatch_queued_raft_command(&self, cmd: RaftCommand, target: WriterTarget) {
         let leader_link = match target {
             WriterTarget::Local(handle) => {
                 if let Err(err) = handle.propose_fire_and_forget(cmd).await {
@@ -681,12 +707,13 @@ impl ClusterEngine {
     fn broadcast_rlog(&self, state: &mut ReplicationState, entries: Vec<RlogEntry>) {
         // Match CoreStateMachine's one sequence per non-empty metadata batch.
         let seq = self.rlog_seq.fetch_add(1, Ordering::Release) + 1;
+        let mut cache = HashMap::new();
         for link in self
             .links
             .iter()
             .filter(|l| l.info.role == NodeRole::Replicant)
         {
-            self.send_rlog(state, &link, seq, &entries);
+            self.send_rlog(state, &link, seq, &entries, &mut cache);
         }
         // No allocation when there are no pending handshakes.
         let _ = state.pending.send(Some((seq, entries)));
@@ -698,6 +725,7 @@ impl ClusterEngine {
         link: &PeerLink,
         seq: u64,
         entries: &[RlogEntry],
+        cache: &mut HashMap<CapabilityFlags, ClusterFrame>,
     ) {
         let Some(&previous) = state.sent.get(&link.link_id) else {
             return;
@@ -711,16 +739,28 @@ impl ClusterEngine {
         }
         // A real batch still advances this peer's cursor if its negotiated
         // capabilities filter out every entry.
-        let caps = link.negotiation.negotiated_capabilities;
-        let frame = maybe_compress_rlog_frame(
-            ClusterFrame::RlogBatch {
-                seq,
-                entries: filter_rlog_for_peer(entries, caps),
-            },
-            caps,
-            &self.sync_compression,
-        );
-        if link.send_sync_frame(frame) {
+        let caps = link.negotiation.negotiated_capabilities
+            & (CapabilityFlags::MQ_QUEUES
+                | CapabilityFlags::STREAMS
+                | CapabilityFlags::COMPRESSED_SYNC);
+        let frame = cache.entry(caps).or_insert_with(|| {
+            maybe_compress_rlog_frame(
+                ClusterFrame::RlogBatch {
+                    seq,
+                    entries: filter_rlog_for_peer(entries, caps),
+                },
+                caps,
+            )
+        });
+        if link.send_sync_frame(frame.clone()) {
+            if let ClusterFrame::CompressedFrame {
+                uncompressed_len,
+                payload,
+            } = frame
+            {
+                self.sync_compression
+                    .record_compressed_send(*uncompressed_len as usize, payload.len());
+            }
             state.sent.insert(link.link_id, seq);
         }
     }
