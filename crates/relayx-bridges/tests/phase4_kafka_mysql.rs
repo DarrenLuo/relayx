@@ -3,9 +3,9 @@
 use bytes::{BufMut, BytesMut};
 use parking_lot::Mutex;
 use relayx_bridges::{
-    encode_record_batch_v2_with_compression, BridgeMessage, Connector, KafkaCompression,
-    KafkaOffsetReset, KafkaRecord, KafkaSource, KafkaSourceConfig, MysqlSink, MysqlSinkConfig,
-    MysqlSslMode, Sink, Source,
+    encode_record_batch_v2_with_compression, BridgeError, BridgeMessage, Connector,
+    KafkaCompression, KafkaOffsetReset, KafkaRecord, KafkaSource, KafkaSourceConfig, MysqlSink,
+    MysqlSinkConfig, MysqlSslMode, Sink, Source,
 };
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -301,6 +301,59 @@ fn spawn_mock_mysql_auth_switch_server(
         assert_eq!(executes, 2);
         prepared_sql
     })
+}
+
+#[tokio::test]
+async fn mysql_invalidated_statement_disconnects_and_prepares_on_retry() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sink = MysqlSink::new(
+        "reprepare",
+        serde_json::from_value(serde_json::json!({
+            "server": listener.local_addr().unwrap().to_string(),
+            "username": "iot", "database": "mqtt", "pool_size": 1,
+            "table": "telemetry", "params": [["topic", "${topic}"]]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let server = tokio::spawn(async move {
+        for id in [1, 2] {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let hello = build_mysql_handshake_v10("mysql_native_password", b"0123456789abcdefghij");
+            sock.write_all(&hello).await.unwrap();
+            let (seq, _) = read_mysql_pkt(&mut sock).await;
+            let ok = [0, 0, 0, 2, 0, 0, 0];
+            sock.write_all(&encode_mysql_packet(seq + 1, &ok))
+                .await
+                .unwrap();
+
+            let (_, prep) = read_mysql_pkt(&mut sock).await;
+            assert_eq!(&prep, b"\x16INSERT INTO telemetry (topic) VALUES (?)");
+            let prepared = [0, id, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+            sock.write_all(&encode_mysql_packet(1, &prepared))
+                .await
+                .unwrap();
+            sock.write_all(&encode_mysql_packet(2, &mysql_param_col_def("?")))
+                .await
+                .unwrap();
+            let (_, exec) = read_mysql_pkt(&mut sock).await;
+            assert_eq!(exec[..5], [0x17, id, 0, 0, 0]);
+            if id == 1 {
+                // ER_UNKNOWN_STMT_HANDLER (1243, little endian).
+                let err = b"\xff\xdb\x04#HY000Unknown prepared statement handler";
+                sock.write_all(&encode_mysql_packet(1, err)).await.unwrap();
+                assert_eq!(read_mysql_pkt(&mut sock).await.1, [0x01]); // COM_QUIT
+            } else {
+                sock.write_all(&encode_mysql_packet(1, &ok)).await.unwrap();
+            }
+        }
+    });
+    let msg = BridgeMessage::new("sensor", vec![]);
+    assert!(
+        matches!(sink.send_one(&msg).await, Err(BridgeError::Protocol(e)) if e.contains("1243"))
+    );
+    sink.send_one(&msg).await.unwrap();
+    server.await.unwrap();
 }
 
 #[tokio::test]

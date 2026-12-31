@@ -114,6 +114,17 @@ impl StreamManager {
         self.stream_count.load(Ordering::Relaxed) > 0
     }
 
+    /// Whether a stream accepts this topic by filter or direct `$s/{name}` routing.
+    pub fn has_matching_stream(&self, topic: &str) -> bool {
+        if !self.has_streams() {
+            return false;
+        }
+        let direct_name = topic.strip_prefix(STREAM_TOPIC_PREFIX);
+        self.state.read().streams.iter().any(|(name, e)| {
+            direct_name == Some(name.as_str()) || topic_matches(topic, &e.config.topic_filter)
+        })
+    }
+
     /// Return the current number of registered MQTT streams.
     #[inline]
     pub fn stream_count(&self) -> usize {

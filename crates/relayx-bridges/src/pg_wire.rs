@@ -427,19 +427,18 @@ impl Sink for PgWireSink {
                 }
                 let refs: Vec<&(dyn ToSql + Sync)> =
                     rendered.iter().map(|s| s as &(dyn ToSql + Sync)).collect();
-                client
-                    .client
-                    .execute(&stmt, &refs)
-                    .await
-                    .map_err(map_pg_error)?;
+                if let Err(e) = client.client.execute(&stmt, &refs).await {
+                    client.stmts.lock().remove(&rows);
+                    return Err(map_pg_error(e));
+                }
                 remaining = &remaining[rows..];
             }
             Ok(())
         })
         .await
-        .map_err(|_| BridgeError::Timeout)?;
+        .unwrap_or(Err(BridgeError::Timeout));
 
-        if res.is_err() && client.client.is_closed() {
+        if matches!(res, Err(BridgeError::Timeout)) || client.client.is_closed() {
             self.reset_client().await;
         }
         res

@@ -384,6 +384,9 @@ impl GreptimeDbSink {
         if let Value::Object(map) = ctx.payload() {
             for (k, v) in map {
                 let fk = escape_influx_tag(k);
+                if fk.is_empty() {
+                    continue;
+                }
                 match v {
                     Value::Number(n) => fields.push(format!("{fk}={n}")),
                     Value::Bool(b) => fields.push(format!("{fk}={b}")),

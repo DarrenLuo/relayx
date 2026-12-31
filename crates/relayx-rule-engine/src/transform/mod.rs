@@ -367,6 +367,9 @@ impl MessageTransformManager {
 
     /// Whether an enabled transformation matches this MQTT topic.
     pub fn has_matching_transform(&self, topic: &str) -> bool {
+        if !self.has_enabled_transforms() {
+            return false;
+        }
         let index = self.index.read().clone();
         index.matches_any(topic)
     }
@@ -410,11 +413,11 @@ impl MessageTransformManager {
         schemas: Option<&SchemaValidationManager>,
     ) -> TransformOutcome {
         let index = self.index.read().clone();
-        if !index.matches_any(&current.topic) {
-            return TransformOutcome::Unchanged;
-        }
         let mut matches = Vec::new();
         index.topics.collect_matches(&current.topic, &mut matches);
+        if matches.is_empty() {
+            return TransformOutcome::Unchanged;
+        }
         let mut cursor = 0;
         while let Some(&id) = matches.get(cursor) {
             let compiled = &index.rules[id];

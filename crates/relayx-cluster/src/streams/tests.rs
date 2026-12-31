@@ -19,6 +19,29 @@ fn test_stream_cfg(name: &str, filter: &str) -> StreamConfig {
 }
 
 #[test]
+fn has_matching_stream_agrees_with_append() {
+    let sm = StreamManager::new();
+    assert!(!sm.has_matching_stream("status"));
+    sm.create_stream(test_stream_cfg("health", "status"))
+        .unwrap();
+    sm.create_stream(test_stream_cfg("telemetry", "sensors/#"))
+        .unwrap();
+    for (topic, expected) in [
+        ("status", true),
+        ("sensors", true),
+        ("sensors/1/temp", true),
+        ("$s/health", true),
+        ("$s/missing", false),
+        ("$s/health/more", false),
+        ("sensor/1/temp", false),
+    ] {
+        assert_eq!(sm.has_matching_stream(topic), expected, "{topic}");
+        let matched = sm.append_for_topic(topic, vec![], 1);
+        assert_eq!(!matched.is_empty(), expected, "{topic}");
+    }
+}
+
+#[test]
 fn test_stream_crud_validation_and_replay_cursors() {
     let sm = StreamManager::new();
     assert!(!sm.has_streams());

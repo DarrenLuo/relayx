@@ -1,8 +1,6 @@
 //! Pre-routing Schema Validation and Message Transformation pipeline hooks on [`Broker`].
 //!
-//! Keeps zero-overhead ~1ns atomic `is_active()` bypass guards on the hot publish path while
-//! actively enforcing both `drop` and `disconnect` (`0x99 PayloadFormatInvalid` / `kick_client`)
-//! failure actions without bloating [`super::publish`].
+//! Enforces `drop` and `disconnect` (`0x99 PayloadFormatInvalid` / `kick_client`) failure actions.
 
 use super::Broker;
 use crate::router::Message;
@@ -25,8 +23,7 @@ pub(super) enum PipelineReject {
 impl Broker {
     /// Execute optional topic-matched Schema Validation and Message Transformation pipelines.
     ///
-    /// Both stages are guarded by ~1ns atomic `is_active()` checks so plain publishes pay zero
-    /// allocation or lock overhead when no pipeline rules are enabled.
+    /// Validation borrows the payload. Only matching transforms need an owned message.
     #[inline]
     pub(super) fn validate_and_transform_publish(
         &self,
@@ -58,7 +55,12 @@ impl Broker {
                 }
             }
         }
-        if is_local && self.rules.transforms.is_active() {
+        if is_local
+            && self
+                .rules
+                .transforms
+                .has_matching_transform(msg.topic.as_str())
+        {
             return self.apply_message_transform(msg, client_id, username);
         }
         Ok(msg)

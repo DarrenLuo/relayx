@@ -199,6 +199,35 @@ fn unique_items_uses_exact_normalized_json_equality() {
 }
 
 #[test]
+fn lifecycle_rules_select_the_inner_message_payload() {
+    let engine = RuleEngine::new(None);
+    let payload = br#"{"temp":23}"#;
+    for event in [
+        RuleEvent::message_delivered("rx", None, "tx", "sensor", payload, 1, false),
+        RuleEvent::message_acked("rx", None, "tx", "sensor", payload, 1, false),
+        RuleEvent::message_dropped("rx", None, "sensor", payload, 1, false, "expired"),
+    ] {
+        let sql = format!(
+            r#"SELECT payload.temp AS temp FROM "{}" WHERE payload.temp = 23"#,
+            event.topic
+        );
+        assert_eq!(
+            RuleEngine::test_sql(&sql, &event).unwrap(),
+            [json!({"temp":23})]
+        );
+        engine
+            .create_or_update_rule(StoredRule {
+                sql,
+                ..rule(vec![])
+            })
+            .unwrap();
+        assert!(engine.has_matching_rule(&event.topic));
+        engine.evaluate(&event);
+        assert_eq!(engine.get_rule("test").unwrap().metrics.passed, 1);
+    }
+}
+
+#[test]
 fn topic_predicates_follow_mqtt_filters_and_publication() {
     let engine = RuleEngine::new(None);
     let transforms = &engine.transforms;

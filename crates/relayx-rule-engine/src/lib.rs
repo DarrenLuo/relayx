@@ -284,6 +284,9 @@ impl RuleEngine {
 
     /// Whether an enabled rule subscribes to this MQTT topic.
     pub fn has_matching_rule(&self, topic: &str) -> bool {
+        if !self.has_enabled_rules() {
+            return false;
+        }
         let index = self.index.read().clone();
         index.enabled.matches_any(topic)
     }

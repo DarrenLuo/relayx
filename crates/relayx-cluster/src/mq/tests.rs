@@ -22,6 +22,27 @@ fn test_queue_cfg(name: &str, filter: &str) -> QueueConfig {
 }
 
 #[test]
+fn has_matching_queue_agrees_with_enqueue() {
+    let mq = MessageQueueManager::new();
+    assert!(!mq.has_matching_queue("jobs"));
+    mq.create_queue(test_queue_cfg("work", "jobs")).unwrap();
+    mq.create_queue(test_queue_cfg("orders", "orders/+"))
+        .unwrap();
+    for (topic, expected) in [
+        ("jobs", true),
+        ("orders/eu", true),
+        ("$q/work", true),
+        ("$q/missing", false),
+        ("$q/work/more", false),
+        ("orders/eu/new", false),
+    ] {
+        assert_eq!(mq.has_matching_queue(topic), expected, "{topic}");
+        let matched = mq.enqueue_for_topic(topic, vec![], 1, BTreeMap::new());
+        assert_eq!(!matched.is_empty(), expected, "{topic}");
+    }
+}
+
+#[test]
 fn lease_settlement_requires_current_consumer() {
     let mq = MessageQueueManager::new();
     mq.create_queue(test_queue_cfg("jobs", "jobs")).unwrap();

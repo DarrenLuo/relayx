@@ -631,6 +631,6 @@ pub(crate) fn build_rule_event_context(event: &RuleEvent, ts_ms: u64) -> EvalCon
         }
     }
 
-    fields.insert("payload".into(), payload_val);
+    fields.entry("payload").or_insert(payload_val);
     EvalContext::new(logical_topic, fields)
 }

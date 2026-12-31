@@ -91,8 +91,7 @@ impl Broker {
         )
     }
 
-    /// Core publish pipeline with zero-overhead atomic fast-path guards for cluster, rules,
-    /// schema validation, transforms, delayed publish, OTel, bridges, and live trace.
+    /// Core publish pipeline with topic checks before copying messages for optional hooks.
     ///
     /// If a matching validation or transformation rule returns `Disconnect`, asynchronously
     /// kicks the publishing client session via [`Broker::kick_client`] and drops the message.
@@ -388,10 +387,10 @@ impl Broker {
             let fwd = msg_to_forwarded(msg, &self.cluster.config.node_id, client_id);
             self.cluster.cluster_links.forward_publish(&fwd);
         }
-        if self.cluster.mq.has_queues() {
+        if self.cluster.mq.has_matching_queue(msg.topic.as_str()) {
             self.ingest_publish_to_queues(msg);
         }
-        if self.cluster.streams.has_streams() {
+        if self.cluster.streams.has_matching_stream(msg.topic.as_str()) {
             self.ingest_publish_to_streams(msg);
         }
         if let Some(trace) = active_otel {
@@ -407,7 +406,8 @@ impl Broker {
                 },
             );
         }
-        if rule_eval == RuleEvalPolicy::Evaluate && self.rules.has_enabled_rules() {
+        if rule_eval == RuleEvalPolicy::Evaluate && self.rules.has_matching_rule(msg.topic.as_str())
+        {
             let rule_start = Instant::now();
             self.rules.evaluate(&RuleEvent {
                 topic: msg.topic.as_str().to_string(),
@@ -427,7 +427,7 @@ impl Broker {
                 );
             }
         }
-        if self.bridges.has_active_bridges() {
+        if self.bridges.has_matching_bridge(msg.topic.as_str()) {
             let mut bmsg = BridgeMessage::new(msg.topic.as_str(), msg.payload.to_vec());
             bmsg.qos = msg.qos.as_u8();
             bmsg.retain = msg.retain;

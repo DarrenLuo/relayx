@@ -179,6 +179,9 @@ fn format_auto_fields(ctx: &MessageRenderCtx<'_>) -> Vec<String> {
             for k in keys {
                 if let Some(v) = map.get(k) {
                     let fk_esc = escape_influx_tag(k);
+                    if fk_esc.is_empty() {
+                        continue;
+                    }
                     match v {
                         Value::Number(n) => {
                             if let Some(i) = n.as_i64() {

@@ -591,7 +591,7 @@ impl DiskSpillState {
                     let result = self.install(self.advanced(&read));
                     if result.is_ok() {
                         self.sizes.drain(..read.count);
-                        inner.lock().commit();
+                        inner.lock().commit(read.count);
                     } else {
                         inner.lock().release();
                     }

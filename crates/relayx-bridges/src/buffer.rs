@@ -92,11 +92,14 @@ impl BufferInner {
         self.leased_bytes = 0;
     }
 
-    fn commit(&mut self) {
+    fn commit(&mut self, committed_disk: usize) {
         self.memory.drain(..self.leased_memory);
         self.tail.drain(..self.leased_tail);
         self.memory_bytes -= self.leased_bytes;
-        for size in self.disk_sizes.drain(..self.leased_disk) {
+        for size in self
+            .disk_sizes
+            .drain(..committed_disk.min(self.disk_sizes.len()))
+        {
             self.disk_bytes -= u64::from(size);
         }
         if self.disk_sizes.is_empty() {
@@ -235,7 +238,7 @@ impl BatchLease<'_> {
             self.buffer
                 .send(Command::Commit(std::mem::take(&mut self.disk_read), reply))?;
         } else {
-            state.commit();
+            state.commit(0);
         }
         self.settled = true;
         Ok(disk)
@@ -312,7 +315,7 @@ impl HybridBuffer {
             next.memory = std::mem::take(&mut state.memory);
             next.tail = std::mem::take(&mut state.tail);
             next.memory_bytes = std::mem::take(&mut state.memory_bytes);
-            if state.disk_sizes.is_empty() {
+            if next.disk_sizes.is_empty() {
                 let mut tail = std::mem::take(&mut next.tail);
                 next.memory.append(&mut tail);
             }
@@ -421,10 +424,12 @@ impl HybridBuffer {
         lease: &mut BatchLease<'_>,
         (read, messages): PeekResult,
     ) -> Result<(), BridgeError> {
-        let state = self.inner.lock();
+        let mut state = self.inner.lock();
         if state.stopped {
             return Err(BridgeError::Stopped);
         }
+        // An earlier cancelled peek may have repaired a torn segment since reserve.
+        state.leased_disk = read.count.min(state.disk_sizes.len());
         let offset = state.leased_memory;
         drop(state);
         lease.disk_read = read;
@@ -496,7 +501,9 @@ impl HybridBuffer {
         let mut bytes = state.memory_bytes;
         let mut overflow = VecDeque::new();
         while state.memory.len() > cap || bytes > self.config.max_memory_bytes {
-            let msg = state.memory.pop_back().unwrap();
+            let Some(msg) = state.memory.pop_back() else {
+                break;
+            };
             bytes -= msg.bytes;
             overflow.push_front(msg);
         }
@@ -818,6 +825,91 @@ mod tests {
         assert_eq!(buffer.pop_batch(2).len(), 2);
         assert_eq!(buffer.memory_bytes(), 0);
         drop(buffer);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_corrupt_peek_shortens_the_next_disk_lease() {
+        let msg = BridgeMessage::new("a", vec![1]);
+        let dir = std::env::temp_dir().join(format!("relayx-corrupt-peek-{}", msg.id));
+        let buffer = HybridBuffer::new(BufferConfig {
+            disk_dir: Some(dir.clone()),
+            max_memory_items: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        buffer.push(msg.clone());
+        for _ in 0..5 {
+            assert_eq!(buffer.push(msg.clone()), PushResult::SpilledToDisk);
+        }
+        buffer.flush_disk().unwrap();
+        let size = buffer.disk_bytes() / 5;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join("seg_000000000001.bin"))
+            .unwrap()
+            .set_len(2 * size + 1)
+            .unwrap();
+
+        // Reserve both reads before the first can repair the torn segment.
+        let (entered, paused) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
+        buffer.send(Command::Pause(entered, wait)).unwrap();
+        paused.recv().unwrap();
+        {
+            let first = buffer.pop_leased_batch_async(6);
+            tokio::pin!(first);
+            assert!(futures_util::poll!(&mut first).is_pending());
+        }
+        let lease = {
+            let second = buffer.pop_leased_batch_async(6);
+            tokio::pin!(second);
+            assert!(futures_util::poll!(&mut second).is_pending());
+            resume.send(()).unwrap();
+            second.await.unwrap().unwrap()
+        };
+        assert_eq!(lease.messages().len(), 3);
+        assert_eq!(buffer.inner.lock().leased_disk, 2);
+        assert_eq!((buffer.len(), buffer.disk_bytes()), (3, 2 * size));
+        assert_eq!(buffer.push(msg), PushResult::SpilledToDisk);
+        lease.commit_lease().unwrap();
+        assert_eq!((buffer.len(), buffer.disk_bytes()), (1, size));
+        assert_eq!(buffer.pop_batch(1).len(), 1);
+        assert_eq!(
+            (buffer.len(), buffer.disk_bytes(), buffer.memory_bytes()),
+            (0, 0, 0)
+        );
+        drop(buffer);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn replacement_handles_an_oversized_tail_and_merges_it_without_disk() {
+        let msg = BridgeMessage::new("tail", vec![1]);
+        let dir = std::env::temp_dir().join(format!("relayx-replace-tail-{}", msg.id));
+        let mut cfg = BufferConfig {
+            disk_dir: Some(dir.clone()),
+            max_memory_items: 1,
+            max_disk_bytes: encode_record(&msg, u64::MAX).unwrap().len() as u64,
+            ..Default::default()
+        };
+        let old = HybridBuffer::new(cfg.clone()).unwrap();
+        assert_eq!(old.push(msg.clone()), PushResult::QueuedMemory);
+        assert_eq!(old.push(msg.clone()), PushResult::SpilledToDisk);
+        assert_eq!(old.push(msg.clone()), PushResult::DroppedOldest);
+        let size = message_memory_bytes(&msg);
+        cfg.max_memory_bytes = size - 1;
+        let smaller = HybridBuffer::replace(&old, cfg, None).unwrap();
+        assert_eq!(smaller.requeue_front(vec![msg]), 1);
+        assert_eq!((smaller.len(), smaller.memory_bytes()), (2, size));
+
+        let memory_only = HybridBuffer::replace(&smaller, BufferConfig::default(), None).unwrap();
+        assert!(memory_only.inner.lock().tail.is_empty());
+        memory_only.push(BridgeMessage::new("next", vec![]));
+        let batch = memory_only.pop_batch(2);
+        assert_eq!(batch[0].topic, "tail");
+        assert_eq!(batch[1].topic, "next");
+        assert_eq!(memory_only.memory_bytes(), 0);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

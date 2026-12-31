@@ -357,7 +357,7 @@ fn register_mutation_functions(linker: &mut Linker<WasmHostState>) -> Result<(),
             "env",
             "set_payload",
             |mut caller: Caller<'_, WasmHostState>, ptr: i32, len: i32| -> Result<i32, WasmError> {
-                if ptr < 0 || len as usize > MAX_OUTPUT_PAYLOAD_BYTES {
+                if ptr < 0 || len < 0 || len as usize > MAX_OUTPUT_PAYLOAD_BYTES {
                     return Ok(-1);
                 }
                 charge_host_fuel(&mut caller, len as usize)?;

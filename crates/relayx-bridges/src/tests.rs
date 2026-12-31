@@ -262,6 +262,21 @@ fn test_kafka_crc32c_record_batch_and_produce_codec() {
 }
 
 #[test]
+fn line_protocol_skips_keys_that_escape_to_empty() {
+    let config = serde_json::json!({"endpoint":"http://127.0.0.1", "measurement":"data"});
+    let influx =
+        InfluxDbSink::new("influx", serde_json::from_value(config.clone()).unwrap()).unwrap();
+    let greptime = GreptimeDbSink::new("gt", serde_json::from_value(config).unwrap()).unwrap();
+    let msg = BridgeMessage::new("sensor", br#"{"\r\n\u0000":1,"ok":true}"#.to_vec());
+    for line in [
+        influx.encode_line(&msg).unwrap(),
+        greptime.encode_line(&msg),
+    ] {
+        assert_eq!(line.split(' ').nth(1), Some("ok=true"));
+    }
+}
+
+#[test]
 fn test_tsdb_clickhouse_influxdb_timescaledb_encoders() {
     let mut msg = BridgeMessage::new(
         "sensors/room 1",
@@ -1485,7 +1500,6 @@ fn spawn_mock_pg_scram_server(
         let mut captured_sql = String::new();
         let mut captured_params: Vec<String> = Vec::new();
         let mut exec_count = 0usize;
-        let mut fail_next_exec = false;
         loop {
             if sock.read_exact(&mut hdr).await.is_err() {
                 break;
@@ -1518,6 +1532,10 @@ fn spawn_mock_pg_scram_server(
                     send_pg_backend_msg(&mut sock, b'n', &[]).await;
                 }
                 b'B' => {
+                    assert!(
+                        !captured_sql.is_empty(),
+                        "expected a new Parse after an error"
+                    );
                     let p1 = body.iter().position(|&b| b == 0).unwrap() + 1;
                     let p2 = p1 + body[p1..].iter().position(|&b| b == 0).unwrap() + 1;
                     let fmt_cnt = i16::from_be_bytes([body[p2], body[p2 + 1]]) as usize;
@@ -1542,22 +1560,22 @@ fn spawn_mock_pg_scram_server(
                 }
                 b'E' => {
                     exec_count += 1;
-                    if exec_count == 1 {
-                        send_pg_backend_msg(&mut sock, b'C', b"INSERT 0 1\0").await;
+                    if matches!(exec_count, 2 | 3) {
+                        captured_sql.clear();
+                        let err: &[u8] = if exec_count == 2 {
+                            b"SERROR\0C23505\0Mduplicate key value\0DKey already exists\0\0"
+                        } else {
+                            b"SERROR\0C26000\0Mprepared statement does not exist\0\0"
+                        };
+                        send_pg_backend_msg(&mut sock, b'E', err).await;
                     } else {
-                        fail_next_exec = true;
-                        send_pg_backend_msg(
-                            &mut sock,
-                            b'E',
-                            b"SERROR\0C23505\0Mduplicate key value\0DKey already exists\0\0",
-                        )
-                        .await;
+                        send_pg_backend_msg(&mut sock, b'C', b"INSERT 0 1\0").await;
                     }
                 }
                 b'C' => send_pg_backend_msg(&mut sock, b'3', &[]).await,
                 b'S' => {
                     send_pg_backend_msg(&mut sock, b'Z', b"I").await;
-                    if fail_next_exec {
+                    if exec_count == 4 {
                         break;
                     }
                 }
@@ -1642,6 +1660,39 @@ fn spawn_mock_pg_tls_auth_server(
 }
 
 #[tokio::test]
+async fn pg_wire_timeout_closes_the_cached_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sink = PgWireSink::new(
+        "timeout",
+        serde_json::from_value(serde_json::json!({
+            "server": listener.local_addr().unwrap().to_string(), "timeout_ms": 500
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let len = sock.read_u32().await.unwrap();
+        sock.read_exact(&mut vec![0; len as usize - 4])
+            .await
+            .unwrap();
+        send_pg_backend_msg(&mut sock, b'R', &0i32.to_be_bytes()).await;
+        send_pg_backend_msg(&mut sock, b'Z', b"I").await;
+        // Leave the Parse unanswered and wait for the client to close.
+        assert_eq!(sock.read_u8().await.unwrap(), b'P');
+        sock.read_to_end(&mut Vec::new()).await.unwrap();
+    });
+    assert!(matches!(
+        sink.send_one(&BridgeMessage::new("sensor", vec![])).await,
+        Err(BridgeError::Timeout)
+    ));
+    tokio::time::timeout(Duration::from_secs(2), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
 async fn test_pg_wire_scram_sha256_tls_and_extended_query() {
     let pg_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let pg_addr = pg_listener.local_addr().unwrap().to_string();
@@ -1674,6 +1725,9 @@ async fn test_pg_wire_scram_sha256_tls_and_extended_query() {
     pg_sink.send_batch(&batch).await.unwrap();
     let err = pg_sink.send_batch(&batch).await.unwrap_err();
     assert!(err.to_string().contains("23505"), "got error: {}", err);
+    let err = pg_sink.send_batch(&batch).await.unwrap_err();
+    assert!(err.to_string().contains("26000"), "got error: {}", err);
+    pg_sink.send_batch(&batch).await.unwrap();
 
     let (sql, params) = pg_srv.await.unwrap();
     assert_eq!(

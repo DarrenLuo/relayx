@@ -15,12 +15,10 @@ const MAX_WIRE_ITEMS: usize = 65_536;
 
 /// Parse and validate an Apache Avro JSON record schema using `apache-avro`.
 pub fn parse_avro_schema(source: &str) -> Result<AvroSchemaMeta, String> {
-    compile_avro_schema(source).map(|(_, _, meta)| meta)
+    compile_avro_schema(source).map(|(_, meta)| meta)
 }
 
-pub(super) fn compile_avro_schema(
-    source: &str,
-) -> Result<(Value, AvroSchema, AvroSchemaMeta), String> {
+pub(super) fn compile_avro_schema(source: &str) -> Result<(AvroSchema, AvroSchemaMeta), String> {
     let root: Value =
         serde_json::from_str(source).map_err(|e| format!("invalid Avro JSON schema: {e}"))?;
     let parsed =
@@ -42,7 +40,7 @@ pub(super) fn compile_avro_schema(
         namespace: rec.name.namespace.clone(),
         fields,
     };
-    Ok((root, parsed, meta))
+    Ok((parsed, meta))
 }
 
 /// Decode a binary Apache Avro payload against an Avro JSON schema into [`serde_json::Value`].

@@ -336,9 +336,12 @@ impl Sink for MysqlSink {
                             .map(|tpl| MysqlValue::Bytes(ctx.render(tpl).into_bytes())),
                     );
                 }
-                conn.exec_drop(&stmt, Params::Positional(values))
-                    .await
-                    .map_err(map_mysql_error)?;
+                if let Err(err) = conn.exec_drop(&stmt, Params::Positional(values)).await {
+                    if matches!(&err, mysql_async::Error::Server(s) if matches!(s.code, 1243 | 1615)) {
+                        let _ = conn.disconnect().await;
+                    }
+                    return Err(map_mysql_error(err));
+                }
                 remaining = &remaining[rows..];
             }
             Ok(())

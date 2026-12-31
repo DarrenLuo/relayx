@@ -136,9 +136,12 @@ impl WebhookSink {
         // dynamic path traversal before normalization can erase that evidence.
         let path = rendered.split(['?', '#']).next().unwrap();
         if self.config.url.contains("${")
-            && path
-                .split('/')
-                .any(|s| matches!(s, "." | ".." | "%2E" | "%2E%2E" | ".%2E" | "%2E."))
+            && path.split('/').any(|s| {
+                matches!(
+                    s.to_ascii_lowercase().as_str(),
+                    "." | ".." | "%2e" | "%2e%2e" | ".%2e" | "%2e."
+                )
+            })
         {
             return Err(BridgeError::Protocol("unsafe webhook path segment".into()));
         }
@@ -330,6 +333,16 @@ mod tests {
             "test",
             serde_json::from_value(serde_json::json!({"url":url})).unwrap(),
         )
+    }
+
+    #[test]
+    fn rejects_mixed_case_encoded_parent_segment() {
+        let sink = sink("https://example.org/hooks/%2e${payload.x}").unwrap();
+        let msg = BridgeMessage::new("test", br#"{"x":"."}"#.to_vec());
+        assert!(matches!(
+            sink.render_url(&MessageRenderCtx::new(&msg)),
+            Err(BridgeError::Protocol(_))
+        ));
     }
 
     #[test]

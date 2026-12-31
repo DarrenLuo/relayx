@@ -62,7 +62,6 @@ enum CompiledSchema {
         meta: ProtoSchemaMeta,
     },
     Avro {
-        root: Value,
         parsed: Box<AvroSchema>,
         meta: AvroSchemaMeta,
     },
@@ -542,9 +541,8 @@ fn compile_schema(def: &SchemaDefinition) -> Result<CompiledSchema, String> {
             Ok(CompiledSchema::Protobuf { meta })
         }
         SchemaType::Avro => {
-            let (root, parsed, meta) = compile_avro_schema(&def.source)?;
+            let (parsed, meta) = compile_avro_schema(&def.source)?;
             Ok(CompiledSchema::Avro {
-                root,
                 parsed: Box::new(parsed),
                 meta,
             })
@@ -556,9 +554,7 @@ fn schema_to_view(entry: &StoredSchemaEntry) -> SchemaView {
     let metadata = match &entry.compiled {
         CompiledSchema::Json { meta, .. } => meta.clone(),
         CompiledSchema::Protobuf { meta } => ParsedSchemaMeta::Protobuf(meta.clone()),
-        CompiledSchema::Avro {
-            root: _root, meta, ..
-        } => ParsedSchemaMeta::Avro(meta.clone()),
+        CompiledSchema::Avro { meta, .. } => ParsedSchemaMeta::Avro(meta.clone()),
     };
     SchemaView {
         name: entry.def.name.clone(),

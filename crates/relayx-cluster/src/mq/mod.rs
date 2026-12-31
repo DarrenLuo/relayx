@@ -76,6 +76,17 @@ impl MessageQueueManager {
         self.queue_count.load(Ordering::Relaxed) > 0
     }
 
+    /// Whether a queue accepts this topic by filter or direct `$q/{name}` routing.
+    pub fn has_matching_queue(&self, topic: &str) -> bool {
+        if !self.has_queues() {
+            return false;
+        }
+        let direct_name = topic.strip_prefix(QUEUE_TOPIC_PREFIX);
+        self.state.read().queues.iter().any(|(name, b)| {
+            direct_name == Some(name.as_str()) || topic_matches(topic, &b.config.topic_filter)
+        })
+    }
+
     /// Return the current number of registered MQTT queues.
     #[inline]
     pub fn queue_count(&self) -> usize {
