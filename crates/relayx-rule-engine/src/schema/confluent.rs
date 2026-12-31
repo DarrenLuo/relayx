@@ -9,15 +9,22 @@
 
 use super::protobuf::decode_protobuf_by_indexes;
 use super::{
-    decode_avro_to_json, decode_protobuf_to_json, parse_proto_schema, validate_json_schema,
-    SchemaType, SchemaValidationError,
+    avro::decode_avro_with_schema, decode_protobuf_to_json, json_schema::CompiledJsonSchema,
+    parse_proto_schema, ProtoSchemaMeta, SchemaType, SchemaValidationError,
 };
+use apache_avro::Schema as AvroSchema;
 use base64::Engine as _;
-use dashmap::DashMap;
+use dashmap::{mapref::entry::Entry, DashMap};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::hash::Hash;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
 use std::time::{Duration, Instant};
 use thiserror::Error;
+use tokio::sync::watch;
 
 /// Leading magic byte of the Confluent Schema Registry wire format (`0x00`).
 pub const CONFLUENT_MAGIC_BYTE: u8 = 0x00;
@@ -26,7 +33,7 @@ const MAX_PROTO_INDEX_PATH_LEN: usize = 16;
 const MAX_CACHED_SCHEMAS: usize = 4_096;
 
 /// Typed errors returned by [`ConfluentSchemaRegistryClient`] and wire helpers.
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, Error)]
 pub enum ConfluentRegistryError {
     /// Invalid client configuration.
     #[error("confluent registry configuration error: {0}")]
@@ -208,17 +215,85 @@ fn read_zigzag_varint_i32(src: &mut &[u8]) -> Result<i32, ConfluentRegistryError
     Ok(((val >> 1) as i32) ^ -((val & 1) as i32))
 }
 
-struct CachedSchema {
-    record: ConfluentSchemaRecord,
-    cached_at: Instant,
+enum CompiledConfluentSchema {
+    Avro(Box<AvroSchema>),
+    Protobuf(Box<ProtoSchemaMeta>),
+    Json(Box<CompiledJsonSchema>),
 }
 
-/// Async Confluent Schema Registry client with lock-free TTL caching and wire auto-decoding.
+impl CompiledConfluentSchema {
+    fn compile(record: &ConfluentSchemaRecord) -> Result<Self, ConfluentRegistryError> {
+        use ConfluentRegistryError::Protocol;
+        if record.schema_type == SchemaType::Protobuf {
+            let meta = parse_proto_schema(&record.schema).map_err(Protocol)?;
+            return Ok(Self::Protobuf(Box::new(meta)));
+        }
+        let root: Value = serde_json::from_str(&record.schema)
+            .map_err(|e| Protocol(format!("invalid schema document: {e}")))?;
+        if record.schema_type == SchemaType::Avro {
+            let schema = AvroSchema::parse(&root)
+                .map_err(|e| Protocol(format!("invalid Avro schema: {e}")))?;
+            Ok(Self::Avro(Box::new(schema)))
+        } else {
+            Ok(Self::Json(Box::new(
+                CompiledJsonSchema::new(root).map_err(Protocol)?,
+            )))
+        }
+    }
+}
+
+struct CachedSchema {
+    record: ConfluentSchemaRecord,
+    compiled: CompiledConfluentSchema,
+    cached_at: Instant,
+    last_access: AtomicU64,
+}
+
+type FetchResult = Result<Arc<CachedSchema>, ConfluentRegistryError>;
+type Inflight<K> = DashMap<K, watch::Receiver<Option<FetchResult>>>;
+
+struct Leader<'a, K: Eq + Hash> {
+    flights: &'a Inflight<K>,
+    key: K,
+    sender: watch::Sender<Option<FetchResult>>,
+}
+
+impl<K: Eq + Hash> Drop for Leader<'_, K> {
+    fn drop(&mut self) {
+        // Remove the entry before closing the channel. A cancelled fetch wakes
+        // the waiters with RecvError so they can immediately elect a new leader.
+        self.flights.remove(&self.key);
+    }
+}
+
+fn join_flight<K: Clone + Eq + Hash>(
+    flights: &Inflight<K>,
+    key: K,
+) -> Result<Leader<'_, K>, watch::Receiver<Option<FetchResult>>> {
+    match flights.entry(key.clone()) {
+        Entry::Occupied(entry) => Err(entry.get().clone()),
+        Entry::Vacant(entry) => {
+            let (sender, receiver) = watch::channel(None);
+            entry.insert(receiver);
+            Ok(Leader {
+                flights,
+                key,
+                sender,
+            })
+        }
+    }
+}
+
+/// Async Confluent Schema Registry client with TTL caching and wire auto-decoding.
 pub struct ConfluentSchemaRegistryClient {
     config: ConfluentRegistryConfig,
     client: reqwest::Client,
-    by_id: DashMap<u32, CachedSchema>,
-    by_subject: DashMap<String, CachedSchema>,
+    by_id: DashMap<u32, Arc<CachedSchema>>,
+    by_subject: DashMap<String, Arc<CachedSchema>>,
+    inflight_by_id: Inflight<u32>,
+    inflight_by_subject: Inflight<String>,
+    access_seq: AtomicU64,
+    cache_write: parking_lot::Mutex<()>,
 }
 
 impl ConfluentSchemaRegistryClient {
@@ -230,6 +305,7 @@ impl ConfluentSchemaRegistryClient {
             ));
         }
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_millis(config.timeout_ms.max(200)))
             .build()
             .map_err(|e| ConfluentRegistryError::Config(e.to_string()))?;
@@ -238,6 +314,10 @@ impl ConfluentSchemaRegistryClient {
             client,
             by_id: DashMap::new(),
             by_subject: DashMap::new(),
+            inflight_by_id: DashMap::new(),
+            inflight_by_subject: DashMap::new(),
+            access_seq: AtomicU64::new(0),
+            cache_write: parking_lot::Mutex::new(()),
         })
     }
 
@@ -246,31 +326,25 @@ impl ConfluentSchemaRegistryClient {
         &self,
         id: u32,
     ) -> Result<ConfluentSchemaRecord, ConfluentRegistryError> {
-        let ttl = Duration::from_millis(self.config.cache_ttl_ms);
-        if let Some(hit) = self.by_id.get(&id) {
-            if hit.cached_at.elapsed() < ttl {
-                return Ok(hit.record.clone());
-            }
-        }
+        Ok(self.schema_by_id(id).await?.record.clone())
+    }
 
-        let url = format!(
-            "{}/schemas/ids/{}",
-            self.config.endpoint.trim_end_matches('/'),
-            id
-        );
-        let json = self.get_json(&url).await?;
-        let record = parse_registry_response(Some(id), None, &json)?;
-        if self.by_id.len() >= MAX_CACHED_SCHEMAS {
-            self.by_id.clear();
-        }
-        self.by_id.insert(
-            id,
-            CachedSchema {
-                record: record.clone(),
-                cached_at: Instant::now(),
-            },
-        );
-        Ok(record)
+    async fn schema_by_id(&self, id: u32) -> FetchResult {
+        self.fetch_cached(&self.by_id, &self.inflight_by_id, id, async || {
+            let url = format!(
+                "{}/schemas/ids/{id}",
+                self.config.endpoint.trim_end_matches('/')
+            );
+            let json = self.get_json(&url).await?;
+            let record = parse_registry_response(Some(id), None, &json)?;
+            if record.id != id {
+                return Err(ConfluentRegistryError::Protocol(
+                    "schema ID mismatch".into(),
+                ));
+            }
+            self.cache_record(record, None)
+        })
+        .await
     }
 
     /// Fetch the latest version for `subject` (`GET /subjects/{subject}/versions/latest`).
@@ -278,42 +352,117 @@ impl ConfluentSchemaRegistryClient {
         &self,
         subject: &str,
     ) -> Result<ConfluentSchemaRecord, ConfluentRegistryError> {
-        let ttl = Duration::from_millis(self.config.cache_ttl_ms);
-        if let Some(hit) = self.by_subject.get(subject) {
-            if hit.cached_at.elapsed() < ttl {
-                return Ok(hit.record.clone());
+        let hit = self
+            .fetch_cached(
+                &self.by_subject,
+                &self.inflight_by_subject,
+                subject.to_owned(),
+                async || {
+                    let url = format!(
+                        "{}/subjects/{}/versions/latest",
+                        self.config.endpoint.trim_end_matches('/'),
+                        relayx_common::url::percent_encode_segment(subject)
+                    );
+                    let json = self.get_json(&url).await?;
+                    let record = parse_registry_response(None, Some(subject.into()), &json)?;
+                    self.cache_record(record, Some(subject))
+                },
+            )
+            .await?;
+        Ok(hit.record.clone())
+    }
+
+    fn fresh<K: Eq + Hash>(
+        &self,
+        cache: &DashMap<K, Arc<CachedSchema>>,
+        key: &K,
+    ) -> Option<Arc<CachedSchema>> {
+        let hit = cache.get(key)?;
+        if hit.cached_at.elapsed() >= Duration::from_millis(self.config.cache_ttl_ms) {
+            return None;
+        }
+        hit.last_access.fetch_max(
+            self.access_seq.fetch_add(1, Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        Some(Arc::clone(hit.value()))
+    }
+
+    async fn fetch_cached<K: Eq + Hash + Clone>(
+        &self,
+        cache: &DashMap<K, Arc<CachedSchema>>,
+        flights: &Inflight<K>,
+        key: K,
+        fetch: impl AsyncFnOnce() -> FetchResult,
+    ) -> FetchResult {
+        loop {
+            if let Some(hit) = self.fresh(cache, &key) {
+                return Ok(hit);
+            }
+            match join_flight(flights, key.clone()) {
+                Ok(leader) => {
+                    // A prior leader may have completed between lookup and election.
+                    let result = match self.fresh(cache, &key) {
+                        Some(hit) => Ok(hit),
+                        None => fetch().await,
+                    };
+                    leader.sender.send_replace(Some(result.clone()));
+                    return result;
+                }
+                Err(mut receiver) => {
+                    if receiver.changed().await.is_ok() {
+                        return receiver.borrow().as_ref().unwrap().clone();
+                    }
+                }
             }
         }
+    }
 
-        let url = format!(
-            "{}/subjects/{}/versions/latest",
-            self.config.endpoint.trim_end_matches('/'),
-            relayx_common::url::percent_encode_segment(subject)
-        );
-        let json = self.get_json(&url).await?;
-        let record = parse_registry_response(None, Some(subject.to_string()), &json)?;
-        let now = Instant::now();
-        if self.by_id.len() >= MAX_CACHED_SCHEMAS {
-            self.by_id.clear();
+    fn cache_record(&self, record: ConfluentSchemaRecord, subject: Option<&str>) -> FetchResult {
+        let compiled = CompiledConfluentSchema::compile(&record)?;
+        let entry = Arc::new(CachedSchema {
+            record,
+            compiled,
+            cached_at: Instant::now(),
+            last_access: AtomicU64::new(self.access_seq.fetch_add(1, Ordering::Relaxed)),
+        });
+        let _write = self.cache_write.lock();
+        self.insert_cached(&self.by_id, entry.record.id, &entry);
+        if let Some(subject) = subject {
+            self.insert_cached(&self.by_subject, subject.to_owned(), &entry);
         }
-        if self.by_subject.len() >= MAX_CACHED_SCHEMAS {
-            self.by_subject.clear();
+        Ok(entry)
+    }
+
+    fn insert_cached<K: Eq + Hash + Clone>(
+        &self,
+        cache: &DashMap<K, Arc<CachedSchema>>,
+        key: K,
+        entry: &Arc<CachedSchema>,
+    ) {
+        if cache.len() >= MAX_CACHED_SCHEMAS && !cache.contains_key(&key) {
+            let ttl = Duration::from_millis(self.config.cache_ttl_ms);
+            let mut expired = Vec::new();
+            let mut candidates = Vec::new();
+            for hit in cache.iter() {
+                if hit.cached_at.elapsed() >= ttl {
+                    expired.push(hit.key().clone());
+                } else {
+                    candidates.push((hit.last_access.load(Ordering::Relaxed), hit.key().clone()));
+                }
+            }
+            // No DashMap iterator may survive into the removal phase.
+            for key in expired {
+                cache.remove(&key);
+            }
+            if candidates.len() >= MAX_CACHED_SCHEMAS {
+                candidates.sort_unstable_by_key(|(seq, _)| *seq);
+                for (_, key) in candidates.into_iter().take(MAX_CACHED_SCHEMAS / 16) {
+                    cache.remove(&key);
+                }
+            }
         }
-        self.by_id.insert(
-            record.id,
-            CachedSchema {
-                record: record.clone(),
-                cached_at: now,
-            },
-        );
-        self.by_subject.insert(
-            subject.to_string(),
-            CachedSchema {
-                record: record.clone(),
-                cached_at: now,
-            },
-        );
-        Ok(record)
+        cache.insert(key, Arc::clone(entry));
     }
 
     /// Decode a 5-byte Confluent wire-format payload into JSON [`Value`] using its embedded schema ID.
@@ -323,13 +472,14 @@ impl ConfluentSchemaRegistryClient {
         message_type: Option<&str>,
     ) -> Result<(u32, Value), ConfluentRegistryError> {
         let (schema_id, inner) = parse_confluent_wire_envelope(payload)?;
-        let record = self.fetch_schema_by_id(schema_id).await?;
-        let decoded = decode_with_record(&record, inner, message_type)?;
+        let cached = self.schema_by_id(schema_id).await?;
+        let decoded = decode_compiled(&cached.compiled, inner, message_type)?;
         Ok((schema_id, decoded))
     }
 
     /// Clear all cached schemas.
     pub fn invalidate_cache(&self) {
+        let _write = self.cache_write.lock();
         self.by_id.clear();
         self.by_subject.clear();
     }
@@ -438,49 +588,36 @@ fn parse_registry_response(
     })
 }
 
-fn decode_with_record(
-    record: &ConfluentSchemaRecord,
+fn decode_compiled(
+    compiled: &CompiledConfluentSchema,
     inner: &[u8],
     message_type: Option<&str>,
 ) -> Result<Value, ConfluentRegistryError> {
-    match record.schema_type {
-        SchemaType::Avro => {
-            let root: Value = serde_json::from_str(&record.schema).map_err(|e| {
-                ConfluentRegistryError::Protocol(format!("invalid Avro schema JSON: {}", e))
-            })?;
-            decode_avro_to_json(&root, inner).map_err(join_validation_errs)
+    match compiled {
+        CompiledConfluentSchema::Avro(schema) => {
+            decode_avro_with_schema(schema, inner).map_err(join_validation_errs)
         }
-        SchemaType::Protobuf => {
-            let meta =
-                parse_proto_schema(&record.schema).map_err(ConfluentRegistryError::Protocol)?;
+        CompiledConfluentSchema::Protobuf(meta) => {
             let (indexes, proto_bytes) = strip_confluent_proto_message_indexes(inner)?;
             if message_type.is_some() {
-                decode_protobuf_to_json(&meta, proto_bytes, message_type)
+                decode_protobuf_to_json(meta, proto_bytes, message_type)
             } else {
-                decode_protobuf_by_indexes(&meta, proto_bytes, &indexes)
+                decode_protobuf_by_indexes(meta, proto_bytes, &indexes)
             }
             .map_err(join_validation_errs)
         }
-        SchemaType::Json => {
-            let schema_doc: Value = serde_json::from_str(&record.schema).map_err(|e| {
-                ConfluentRegistryError::Protocol(format!("invalid JSON schema document: {}", e))
-            })?;
+        CompiledConfluentSchema::Json(schema) => {
             let instance: Value = serde_json::from_slice(inner).map_err(|e| {
                 ConfluentRegistryError::Decode(format!("invalid JSON payload: {}", e))
             })?;
-            validate_json_schema(&schema_doc, &instance).map_err(join_validation_errs)?;
+            schema.validate(&instance).map_err(join_validation_errs)?;
             Ok(instance)
         }
     }
 }
 
 fn join_validation_errs(errs: Vec<SchemaValidationError>) -> ConfluentRegistryError {
-    let joined = errs
-        .into_iter()
-        .map(|e| e.to_string())
-        .collect::<Vec<_>>()
-        .join("; ");
-    ConfluentRegistryError::Decode(joined)
+    ConfluentRegistryError::Decode(super::join_schema_errors(errs))
 }
 
 #[test]
@@ -503,17 +640,21 @@ fn protobuf_message_indexes_follow_the_descriptor_tree() {
     // Zigzag-encoded index count and path, followed by field 1 = 42.
     let meta = parse_proto_schema(&record.schema).unwrap();
     assert!(decode_protobuf_by_indexes(&meta, &[], &[]).is_err());
+    let compiled = CompiledConfluentSchema::compile(&record).unwrap();
     let nested = [4, 0, 2, 8, 42];
-    assert_eq!(decode_with_record(&record, &nested, None).unwrap()["b"], 42);
+    assert_eq!(decode_compiled(&compiled, &nested, None).unwrap()["b"], 42);
     assert_eq!(
-        decode_with_record(&record, &[2, 2, 8, 42], None).unwrap()["second"],
+        decode_compiled(&compiled, &[2, 2, 8, 42], None).unwrap()["second"],
         42
     );
     assert_eq!(
-        decode_with_record(&record, &nested, Some("Second")).unwrap()["second"],
+        decode_compiled(&compiled, &nested, Some("Second")).unwrap()["second"],
         42
     );
     for path in [&[2, 18][..], &[4, 0, 18], &[4, 0, 4]] {
-        assert!(decode_with_record(&record, path, None).is_err(), "{path:?}");
+        assert!(decode_compiled(&compiled, path, None).is_err(), "{path:?}");
     }
 }
+
+#[cfg(test)]
+mod cache_tests;

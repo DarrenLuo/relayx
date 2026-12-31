@@ -1,31 +1,41 @@
 //! Map, JSONPath, array collection, and extended math built-in functions for EMQX SQL.
 
 use super::eval::values_equal;
+use super::{eval::ValRef, SqlCompiledCache};
 use serde_json::{Map, Number, Value};
+use std::ops::Deref;
 
-pub(super) fn eval_map_and_json_fn(name: &str, args: &[Value]) -> Option<Value> {
+pub(super) fn eval_map_and_json_fn(
+    name: &str,
+    args: &[ValRef<'_>],
+    cache: Option<&SqlCompiledCache>,
+) -> Option<Value> {
     let res = match name {
         "map_put" => fn_map_put(args),
         "map_remove" => fn_map_remove(args),
-        "map_keys" => match args.first() {
+        "map_keys" => match args.first().map(Deref::deref) {
             Some(Value::Object(m)) => {
                 Value::Array(m.keys().map(|k| Value::String(k.clone())).collect())
             }
             _ => Value::Null,
         },
-        "map_values" => match args.first() {
+        "map_values" => match args.first().map(Deref::deref) {
             Some(Value::Object(m)) => Value::Array(m.values().cloned().collect()),
             _ => Value::Null,
         },
-        "json_path" => fn_json_path(args),
+        "json_path" => fn_json_path(args, cache),
         _ => return None,
     };
     Some(res)
 }
 
-fn fn_map_put(args: &[Value]) -> Value {
+fn fn_map_put(args: &[ValRef<'_>]) -> Value {
     // Support both EMQX order `map_put(key, val, map)` and `map_put(map, key, val)`.
-    let (key, val, map) = match (args.first(), args.get(1), args.get(2)) {
+    let (key, val, map) = match (
+        args.first().map(Deref::deref),
+        args.get(1).map(Deref::deref),
+        args.get(2).map(Deref::deref),
+    ) {
         (Some(Value::String(k)), Some(v), Some(Value::Object(m))) => (k, v, m),
         (Some(Value::Object(m)), Some(Value::String(k)), Some(v)) => (k, v, m),
         _ => return Value::Null,
@@ -35,8 +45,11 @@ fn fn_map_put(args: &[Value]) -> Value {
     Value::Object(next)
 }
 
-fn fn_map_remove(args: &[Value]) -> Value {
-    let (key, map) = match (args.first(), args.get(1)) {
+fn fn_map_remove(args: &[ValRef<'_>]) -> Value {
+    let (key, map) = match (
+        args.first().map(Deref::deref),
+        args.get(1).map(Deref::deref),
+    ) {
         (Some(Value::String(k)), Some(Value::Object(m))) => (k, m),
         (Some(Value::Object(m)), Some(Value::String(k))) => (k, m),
         _ => return Value::Null,
@@ -46,8 +59,11 @@ fn fn_map_remove(args: &[Value]) -> Value {
     Value::Object(next)
 }
 
-fn fn_json_path(args: &[Value]) -> Value {
-    let (Some(root_arg), Some(path)) = (args.first(), args.get(1).and_then(|v| v.as_str())) else {
+fn fn_json_path(args: &[ValRef<'_>], cache: Option<&SqlCompiledCache>) -> Value {
+    let (Some(root_arg), Some(path)) = (
+        args.first().map(Deref::deref),
+        args.get(1).and_then(|v| v.as_str()),
+    ) else {
         return Value::Null;
     };
     let owned_root;
@@ -63,55 +79,72 @@ fn fn_json_path(args: &[Value]) -> Value {
         root_arg
     };
 
-    let tokens = parse_json_path_tokens(path);
-    let mut matches = vec![root];
-    let mut wildcard_used = false;
-    for tok in tokens {
-        let mut next = Vec::new();
-        for cur in matches {
-            match tok {
-                PathTok::Wildcard => {
-                    wildcard_used = true;
-                    match cur {
-                        Value::Array(arr) => next.extend(arr.iter()),
-                        Value::Object(obj) => next.extend(obj.values()),
-                        _ => {}
-                    }
-                }
-                PathTok::Index(idx) => {
-                    if let Value::Array(arr) = cur {
-                        if let Some(v) = arr.get(idx) {
-                            next.push(v);
-                        }
-                    }
-                }
-                PathTok::Key(ref k) => match cur {
-                    Value::Object(obj) => {
-                        if let Some(v) = obj.get(k) {
-                            next.push(v);
-                        }
-                    }
-                    Value::Array(arr) => {
-                        if let Ok(idx) = k.parse::<usize>() {
-                            if let Some(v) = arr.get(idx) {
-                                next.push(v);
-                            }
-                        }
-                    }
-                    _ => {}
-                },
-            }
+    let dynamic;
+    let path = match cache.and_then(|c| c.paths.get(path)) {
+        Some(compiled) => compiled.as_ref(),
+        None => {
+            dynamic = CompiledJsonPath::new(path);
+            &dynamic
         }
-        matches = next;
+    };
+    path.evaluate(root)
+}
+
+const MAX_JSON_PATH_VISITS: usize = 50_000;
+
+#[derive(Debug)]
+pub(super) struct CompiledJsonPath {
+    tokens: Vec<PathTok>,
+    wildcard: bool,
+}
+
+impl CompiledJsonPath {
+    pub(super) fn new(path: &str) -> Self {
+        let tokens = parse_json_path_tokens(path);
+        let wildcard = tokens.iter().any(|t| matches!(t, PathTok::Wildcard));
+        Self { tokens, wildcard }
     }
 
-    if wildcard_used {
-        Value::Array(matches.into_iter().cloned().collect())
-    } else {
-        matches.into_iter().next().cloned().unwrap_or(Value::Null)
+    fn evaluate(&self, root: &Value) -> Value {
+        let mut matches = vec![root];
+        let mut budget = MAX_JSON_PATH_VISITS;
+        for tok in &self.tokens {
+            let mut next = Vec::new();
+            for cur in matches {
+                if budget == 0 {
+                    break;
+                }
+                let before = next.len();
+                match tok {
+                    PathTok::Wildcard => match cur {
+                        Value::Array(arr) => next.extend(arr.iter().take(budget)),
+                        Value::Object(obj) => next.extend(obj.values().take(budget)),
+                        _ => {}
+                    },
+                    PathTok::Index(idx) => next.extend(cur.get(*idx)),
+                    PathTok::Key(k) => match cur {
+                        Value::Array(arr) => {
+                            next.extend(k.parse::<usize>().ok().and_then(|i| arr.get(i)))
+                        }
+                        _ => next.extend(cur.get(k)),
+                    },
+                }
+                budget -= (next.len() - before).max(1);
+            }
+            matches = next;
+            if matches.is_empty() {
+                break;
+            }
+        }
+        if self.wildcard {
+            Value::Array(matches.into_iter().cloned().collect())
+        } else {
+            matches.into_iter().next().cloned().unwrap_or(Value::Null)
+        }
     }
 }
 
+#[derive(Debug)]
 enum PathTok {
     Key(String),
     Index(usize),
@@ -162,7 +195,7 @@ fn parse_json_path_tokens(path: &str) -> Vec<PathTok> {
     out
 }
 
-pub(super) fn eval_collection_and_math_ext(name: &str, args: &[Value]) -> Option<Value> {
+pub(super) fn eval_collection_and_math_ext(name: &str, args: &[ValRef<'_>]) -> Option<Value> {
     let res = match name {
         "pow" => match (
             args.first().and_then(|v| v.as_f64()),
@@ -209,13 +242,13 @@ pub(super) fn eval_collection_and_math_ext(name: &str, args: &[Value]) -> Option
         "array_concat" => {
             let mut out = Vec::new();
             for arg in args {
-                if let Value::Array(arr) = arg {
+                if let Value::Array(arr) = &**arg {
                     out.extend(arr.iter().cloned());
                 }
             }
             Value::Array(out)
         }
-        "array_distinct" => match args.first() {
+        "array_distinct" => match args.first().map(Deref::deref) {
             Some(Value::Array(arr)) => {
                 let mut out: Vec<Value> = Vec::new();
                 for el in arr {
@@ -228,7 +261,7 @@ pub(super) fn eval_collection_and_math_ext(name: &str, args: &[Value]) -> Option
             _ => Value::Null,
         },
         "array_slice" => fn_array_slice(args),
-        "array_flatten" => match args.first() {
+        "array_flatten" => match args.first().map(Deref::deref) {
             Some(Value::Array(arr)) => {
                 let mut out = Vec::new();
                 for el in arr {
@@ -246,16 +279,16 @@ pub(super) fn eval_collection_and_math_ext(name: &str, args: &[Value]) -> Option
     Some(res)
 }
 
-fn fn_minmax(args: &[Value], is_min: bool) -> Value {
-    let slice: &[Value] = if args.len() == 1 {
-        if let Value::Array(arr) = &args[0] {
-            arr.as_slice()
-        } else {
-            args
+fn fn_minmax(args: &[ValRef<'_>], is_min: bool) -> Value {
+    if let [arg] = args {
+        if let Value::Array(arr) = &**arg {
+            return minmax(arr.iter(), is_min);
         }
-    } else {
-        args
-    };
+    }
+    minmax(args.iter().map(Deref::deref), is_min)
+}
+
+fn minmax<'a>(slice: impl Iterator<Item = &'a Value>, is_min: bool) -> Value {
     let mut best: Option<&Value> = None;
     let mut best_f = 0.0_f64;
     for v in slice {
@@ -275,8 +308,8 @@ fn fn_minmax(args: &[Value], is_min: bool) -> Value {
     best.cloned().unwrap_or(Value::Null)
 }
 
-fn fn_array_slice(args: &[Value]) -> Value {
-    let Some(Value::Array(arr)) = args.first() else {
+fn fn_array_slice(args: &[ValRef<'_>]) -> Value {
+    let Some(Value::Array(arr)) = args.first().map(Deref::deref) else {
         return Value::Null;
     };
     let start_i = args.get(1).and_then(|v| v.as_i64()).unwrap_or(0);

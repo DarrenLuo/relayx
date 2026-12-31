@@ -14,8 +14,13 @@ mod parser;
 pub use builtins::md5_hex;
 pub use eval::{eval_expr, evaluate_sql, sql_like_match, EvalContext};
 
+use builtins_coll::CompiledJsonPath;
+pub(crate) use eval::eval_sql_predicate_ref;
+use regex_automata::meta::Regex;
 use relayx_proto::topic_matches;
 use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Lifecycle event topic emitted when an MQTT client connects.
 pub const EVENT_CLIENT_CONNECTED: &str = "$events/client_connected";
@@ -50,7 +55,7 @@ pub fn is_event_topic(topic: &str) -> bool {
 }
 
 /// Parsed and validated EMQX SQL rule statement AST.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct CompiledSql {
     /// Statement body (`SELECT`, `FOREACH`, or nested `FOREACH`).
     pub kind: SqlKind,
@@ -58,6 +63,21 @@ pub struct CompiledSql {
     pub from_topics: Vec<String>,
     /// Optional top-level `WHERE` predicate expression.
     pub where_expr: Option<Expr>,
+    pub(crate) cache: SqlCompiledCache,
+}
+
+impl PartialEq for CompiledSql {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && self.from_topics == other.from_topics
+            && self.where_expr == other.where_expr
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SqlCompiledCache {
+    regexes: HashMap<String, Option<Arc<Regex>>>,
+    paths: HashMap<String, Arc<CompiledJsonPath>>,
 }
 
 impl CompiledSql {
@@ -249,33 +269,70 @@ pub fn parse_emqx_sql(sql: &str) -> Result<CompiledSql, String> {
 
 /// Render `${field}` and nested `${payload.temp}` placeholders against a JSON object.
 pub fn render_template(tpl: &str, data: &Value) -> String {
-    let mut out = String::with_capacity(tpl.len());
-    let bytes = tpl.as_bytes();
-    let mut i = 0;
+    CompiledTemplate::new(tpl).render(data)
+}
 
-    while i < bytes.len() {
-        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-            if let Some(rel_end) = tpl[i + 2..].find('}') {
-                let key_path = &tpl[i + 2..i + 2 + rel_end];
-                if let Some(val) = lookup_json_path(data, key_path) {
-                    match val {
-                        Value::String(s) => out.push_str(s),
-                        Value::Null => {}
-                        other => out.push_str(&other.to_string()),
-                    }
-                    i = i + 2 + rel_end + 1;
-                    continue;
-                }
+#[derive(Debug)]
+enum Segment {
+    Literal(String),
+    Placeholder(String),
+}
+
+#[derive(Debug)]
+pub(crate) struct CompiledTemplate {
+    segments: Vec<Segment>,
+    pub(crate) has_placeholders: bool,
+    pub(crate) uses_payload: bool,
+}
+
+impl CompiledTemplate {
+    pub(crate) fn new(mut input: &str) -> Self {
+        let mut segments = Vec::new();
+        let mut has_placeholders = false;
+        let mut uses_payload = false;
+        while let Some((literal, rest)) = input.split_once("${") {
+            let Some((key, tail)) = rest.split_once('}') else {
+                break;
+            };
+            if !literal.is_empty() {
+                segments.push(Segment::Literal(literal.into()));
             }
+            has_placeholders = true;
+            uses_payload |= key == "payload" || key.starts_with("payload.");
+            segments.push(Segment::Placeholder(key.into()));
+            input = tail;
         }
-        if let Some(ch) = tpl[i..].chars().next() {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
+        if !input.is_empty() {
+            segments.push(Segment::Literal(input.into()));
+        }
+        Self {
+            segments,
+            has_placeholders,
+            uses_payload,
         }
     }
-    out
+
+    pub(crate) fn render(&self, data: &Value) -> String {
+        self.render_with(|key| lookup_json_path(data, key).map(builtins::value_to_string))
+    }
+
+    pub(crate) fn render_with(&self, mut lookup: impl FnMut(&str) -> Option<String>) -> String {
+        let mut out = String::new();
+        for segment in &self.segments {
+            match segment {
+                Segment::Literal(text) => out.push_str(text),
+                Segment::Placeholder(key) => match lookup(key) {
+                    Some(value) => out.push_str(&value),
+                    None => {
+                        out.push_str("${");
+                        out.push_str(key);
+                        out.push('}');
+                    }
+                },
+            }
+        }
+        out
+    }
 }
 
 /// Resolve a dot-separated field/array path (e.g. `payload.items.0.name`) inside a JSON [`Value`].

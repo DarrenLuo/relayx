@@ -618,8 +618,6 @@ pub(crate) fn build_rule_event_context(event: &RuleEvent, ts_ms: u64) -> EvalCon
     fields.insert("qos".into(), Value::Number(event.qos.into()));
     fields.insert("retain".into(), Value::Bool(event.retain));
     fields.insert("timestamp".into(), Value::Number(ts_ms.into()));
-    fields.insert("payload".into(), payload_val.clone());
-
     if is_event_topic(&event.topic) {
         if let Value::Object(obj) = &payload_val {
             for (k, v) in obj {
@@ -633,5 +631,6 @@ pub(crate) fn build_rule_event_context(event: &RuleEvent, ts_ms: u64) -> EvalCon
         }
     }
 
+    fields.insert("payload".into(), payload_val);
     EvalContext::new(logical_topic, fields)
 }

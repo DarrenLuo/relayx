@@ -15,9 +15,10 @@ pub use pipeline::{MessageTransformEngine, TransformDryRunResult, TransformOp};
 
 use crate::schema::SchemaValidationManager;
 use crate::sql::{parse_emqx_sql, CompiledSql};
+use crate::topic_index::OrderedIndex;
 use dashmap::DashMap;
-use ops::apply_operations;
-use relayx_proto::topic_matches;
+use ops::{apply_operations, OperationTemplates};
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -257,14 +258,20 @@ pub enum TransformOutcome {
 
 pub(super) struct CompiledTransformRule {
     pub(super) rule: MessageTransformRule,
+    templates: Vec<OperationTemplates>,
+    rewrites_topic: bool,
     pub(super) compiled_sqls: Vec<Option<CompiledSql>>,
     pub(super) matched: AtomicU64,
     pub(super) succeeded: AtomicU64,
     pub(super) failed: AtomicU64,
 }
 
+type TransformIndex = OrderedIndex<CompiledTransformRule>;
+
 /// Concurrent manager executing ordered pre-routing message transformation rules.
 pub struct MessageTransformManager {
+    index: RwLock<Arc<TransformIndex>>,
+    crud_lock: Mutex<()>,
     pub(super) rules: DashMap<String, Arc<CompiledTransformRule>>,
     pub(super) order: parking_lot::RwLock<Vec<String>>,
     pub(super) enabled_count: AtomicUsize,
@@ -282,6 +289,8 @@ impl MessageTransformManager {
     pub fn new() -> Self {
         Self {
             rules: DashMap::new(),
+            index: RwLock::default(),
+            crud_lock: Mutex::new(()),
             order: parking_lot::RwLock::new(Vec::new()),
             enabled_count: AtomicUsize::new(0),
             schemas: parking_lot::RwLock::new(None),
@@ -292,6 +301,8 @@ impl MessageTransformManager {
     pub fn with_schemas(schemas: Arc<SchemaValidationManager>) -> Self {
         Self {
             rules: DashMap::new(),
+            index: RwLock::default(),
+            crud_lock: Mutex::new(()),
             order: parking_lot::RwLock::new(Vec::new()),
             enabled_count: AtomicUsize::new(0),
             schemas: parking_lot::RwLock::new(Some(schemas)),
@@ -311,53 +322,53 @@ impl MessageTransformManager {
 
     /// Create or replace a transformation rule, pre-compiling any embedded SQL statements.
     pub fn upsert_rule(&self, rule: MessageTransformRule) -> Result<TransformRuleView, String> {
-        if rule.name.trim().is_empty() {
-            return Err("transform rule name cannot be empty".into());
-        }
-        if rule.topics.is_empty() {
-            return Err("transform rule must specify at least one topic filter".into());
-        }
+        let _write = self.crud_lock.lock();
+        self.install_rule(rule)
+    }
 
-        let compiled_sqls = compile_transform_sqls(&rule.operations)?;
+    fn install_rule(&self, rule: MessageTransformRule) -> Result<TransformRuleView, String> {
+        validate_rule(&rule)?;
         let name = rule.name.clone();
-        let enabled = rule.enable;
-        let compiled = Arc::new(CompiledTransformRule {
-            rule,
-            compiled_sqls,
-            matched: AtomicU64::new(0),
-            succeeded: AtomicU64::new(0),
-            failed: AtomicU64::new(0),
-        });
-
-        let prev = self.rules.insert(name.clone(), Arc::clone(&compiled));
-        if prev.is_none() {
+        let compiled = Arc::new(CompiledTransformRule::compile(rule)?);
+        if self
+            .rules
+            .insert(name.clone(), Arc::clone(&compiled))
+            .is_none()
+        {
             self.order.write().push(name);
         }
-
-        match (prev.as_ref().map(|p| p.rule.enable), enabled) {
-            (Some(true), false) => {
-                self.enabled_count.fetch_sub(1, Ordering::Release);
-            }
-            (Some(false), true) | (None, true) => {
-                self.enabled_count.fetch_add(1, Ordering::Release);
-            }
-            _ => {}
-        }
-
+        self.publish_index();
         Ok(to_view(&compiled))
     }
 
     /// Delete a transformation rule by name, returning `true` if it existed.
     pub fn delete_rule(&self, name: &str) -> bool {
-        if let Some((_, old)) = self.rules.remove(name) {
-            if old.rule.enable {
-                self.enabled_count.fetch_sub(1, Ordering::Release);
-            }
-            self.order.write().retain(|n| n != name);
-            true
-        } else {
-            false
+        let _write = self.crud_lock.lock();
+        if self.rules.remove(name).is_none() {
+            return false;
         }
+        self.order.write().retain(|n| n != name);
+        self.publish_index();
+        true
+    }
+
+    fn publish_index(&self) {
+        let rules: Vec<_> = self
+            .order
+            .read()
+            .iter()
+            .map(|name| self.rules.get(name).unwrap().value().clone())
+            .filter(|r| r.rule.enable)
+            .collect();
+        let count = rules.len();
+        *self.index.write() = Arc::new(TransformIndex::build(rules, |r| &r.rule.topics));
+        self.enabled_count.store(count, Ordering::Release);
+    }
+
+    /// Whether an enabled transformation matches this MQTT topic.
+    pub fn has_matching_transform(&self, topic: &str) -> bool {
+        let index = self.index.read().clone();
+        index.matches_any(topic)
     }
 
     /// Retrieve a transformation rule view by name.
@@ -376,6 +387,7 @@ impl MessageTransformManager {
 
     /// Enable or disable an existing transformation rule by name, preserving metrics and order.
     pub fn set_enabled(&self, name: &str, enable: bool) -> Option<TransformRuleView> {
+        let _write = self.crud_lock.lock();
         let existing = self.rules.get(name).map(|e| Arc::clone(e.value()))?;
         let mut updated = existing.rule.clone();
         updated.enable = enable;
@@ -388,71 +400,38 @@ impl MessageTransformManager {
         if !self.has_enabled_transforms() {
             return TransformOutcome::Unchanged;
         }
-
-        let names = self.order.read().clone();
         let schemas = self.schemas.read().clone();
-        let mut current = msg;
-        let mut any_matched = false;
+        self.run_pipeline(msg, schemas.as_deref())
+    }
 
-        for name in names {
-            let Some(entry) = self.rules.get(&name) else {
-                continue;
+    fn run_pipeline(
+        &self,
+        mut current: TransformMessage,
+        schemas: Option<&SchemaValidationManager>,
+    ) -> TransformOutcome {
+        let index = self.index.read().clone();
+        if !index.matches_any(&current.topic) {
+            return TransformOutcome::Unchanged;
+        }
+        let mut matches = Vec::new();
+        index.topics.collect_matches(&current.topic, &mut matches);
+        let mut cursor = 0;
+        while let Some(&id) = matches.get(cursor) {
+            let compiled = &index.rules[id];
+            let original_topic = compiled.rewrites_topic.then(|| current.topic.clone());
+            current = match compiled.apply(current, schemas) {
+                TransformOutcome::Transformed(next) => next,
+                outcome => return outcome,
             };
-            let compiled = Arc::clone(entry.value());
-            drop(entry);
-
-            if !compiled.rule.enable
-                || !compiled
-                    .rule
-                    .topics
-                    .iter()
-                    .any(|f| topic_matches(&current.topic, f))
-            {
-                continue;
-            }
-
-            any_matched = true;
-            compiled.matched.fetch_add(1, Ordering::Relaxed);
-
-            match apply_operations(&compiled, &current, schemas.as_deref()) {
-                Ok(next) => {
-                    compiled.succeeded.fetch_add(1, Ordering::Relaxed);
-                    current = next;
-                }
-                Err(reason) => {
-                    compiled.failed.fetch_add(1, Ordering::Relaxed);
-                    if compiled.rule.log_failure {
-                        tracing::warn!(
-                            rule = %compiled.rule.name,
-                            topic = %current.topic,
-                            error = %reason,
-                            "Message transformation failed"
-                        );
-                    }
-                    match compiled.rule.failure_action {
-                        TransformFailureAction::Drop => {
-                            return TransformOutcome::Dropped {
-                                rule: compiled.rule.name.clone(),
-                                reason,
-                            };
-                        }
-                        TransformFailureAction::Disconnect => {
-                            return TransformOutcome::Disconnect {
-                                rule: compiled.rule.name.clone(),
-                                reason,
-                            };
-                        }
-                        TransformFailureAction::Ignore => {}
-                    }
-                }
+            if original_topic.is_some_and(|topic| topic != current.topic) {
+                // A rewrite can both add and remove downstream candidates.
+                index.topics.collect_matches(&current.topic, &mut matches);
+                cursor = matches.partition_point(|&next| next <= id);
+            } else {
+                cursor += 1;
             }
         }
-
-        if any_matched {
-            TransformOutcome::Transformed(current)
-        } else {
-            TransformOutcome::Unchanged
-        }
+        TransformOutcome::Transformed(current)
     }
 
     /// Dry-run a rule definition without installing it or affecting metrics.
@@ -469,15 +448,74 @@ impl MessageTransformManager {
         msg: &TransformMessage,
         schemas: Option<&SchemaValidationManager>,
     ) -> Result<TransformMessage, String> {
-        let compiled_sqls = compile_transform_sqls(&rule.operations)?;
-        let compiled = CompiledTransformRule {
-            rule: rule.clone(),
-            compiled_sqls,
+        let compiled = CompiledTransformRule::compile(rule.clone())?;
+        apply_operations(&compiled, msg.clone(), schemas)
+    }
+}
+
+fn validate_rule(rule: &MessageTransformRule) -> Result<(), String> {
+    if rule.name.trim().is_empty() {
+        return Err("transform rule name cannot be empty".into());
+    }
+    if rule.topics.is_empty() {
+        return Err("transform rule must specify at least one topic filter".into());
+    }
+    Ok(())
+}
+
+impl CompiledTransformRule {
+    fn compile(rule: MessageTransformRule) -> Result<Self, String> {
+        Ok(Self {
+            compiled_sqls: compile_transform_sqls(&rule.operations)?,
+            templates: rule
+                .operations
+                .iter()
+                .map(OperationTemplates::compile)
+                .collect(),
+            rewrites_topic: rule
+                .operations
+                .iter()
+                .any(|op| matches!(op, TransformOperation::RewriteTopic { .. })),
+            rule,
             matched: AtomicU64::new(0),
             succeeded: AtomicU64::new(0),
             failed: AtomicU64::new(0),
-        };
-        apply_operations(&compiled, msg, schemas)
+        })
+    }
+
+    fn apply(
+        &self,
+        current: TransformMessage,
+        schemas: Option<&SchemaValidationManager>,
+    ) -> TransformOutcome {
+        self.matched.fetch_add(1, Ordering::Relaxed);
+        let rollback =
+            (self.rule.failure_action == TransformFailureAction::Ignore).then(|| current.clone());
+        match apply_operations(self, current, schemas) {
+            Ok(next) => {
+                self.succeeded.fetch_add(1, Ordering::Relaxed);
+                TransformOutcome::Transformed(next)
+            }
+            Err(reason) => {
+                self.failed.fetch_add(1, Ordering::Relaxed);
+                if self.rule.log_failure {
+                    tracing::warn!(rule = %self.rule.name, error = %reason, "Message transformation failed");
+                }
+                match self.rule.failure_action {
+                    TransformFailureAction::Drop => TransformOutcome::Dropped {
+                        rule: self.rule.name.clone(),
+                        reason,
+                    },
+                    TransformFailureAction::Disconnect => TransformOutcome::Disconnect {
+                        rule: self.rule.name.clone(),
+                        reason,
+                    },
+                    TransformFailureAction::Ignore => {
+                        TransformOutcome::Transformed(rollback.unwrap())
+                    }
+                }
+            }
+        }
     }
 }
 

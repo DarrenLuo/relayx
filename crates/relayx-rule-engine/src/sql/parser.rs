@@ -1,6 +1,9 @@
 //! EMQX SQL parser powered by `sqlparser` (`0.55`) with lightweight EMQX preprocessing
 //! for `FOREACH ... DO ... INCASE ...`, MQTT topic filters in `FROM`, and `=~` topic matching.
 
+use super::{
+    builtins_coll::CompiledJsonPath, builtins_ext::compile_bounded_regex, SqlCompiledCache,
+};
 use super::{BinaryOp, CompiledSql, Expr, SelectItem, SqlKind, UnaryOp};
 use serde_json::{Number, Value};
 use sqlparser::ast::{
@@ -11,6 +14,7 @@ use sqlparser::dialect::GenericDialect;
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, Tokenizer, Word};
+use std::sync::Arc;
 
 const MAX_SQL_RECURSION: usize = 64;
 const MAX_FOREACH_DEPTH: usize = 8;
@@ -29,7 +33,7 @@ pub(super) fn parse_emqx_sql(sql: &str) -> Result<CompiledSql, String> {
         return Err("empty SQL statement".into());
     }
 
-    if is_word(&tokens[0], "SELECT") {
+    let mut sql = if is_word(&tokens[0], "SELECT") {
         parse_select_statement(&tokens)
     } else if is_word(&tokens[0], "FOREACH") {
         parse_foreach_statement(&tokens)
@@ -38,6 +42,113 @@ pub(super) fn parse_emqx_sql(sql: &str) -> Result<CompiledSql, String> {
             "EMQX SQL must start with SELECT or FOREACH, found '{}'",
             tokens[0]
         ))
+    }?;
+    sql.cache.visit_kind(&sql.kind);
+    if let Some(expr) = &sql.where_expr {
+        sql.cache.visit_expr(expr);
+    }
+    Ok(sql)
+}
+
+impl SqlCompiledCache {
+    fn visit_kind(&mut self, kind: &SqlKind) {
+        let items = match kind {
+            SqlKind::Select { items } => items,
+            SqlKind::Foreach {
+                target,
+                incase,
+                do_items,
+                ..
+            } => {
+                self.visit_expr(target);
+                if let Some(cond) = incase {
+                    self.visit_expr(cond);
+                }
+                do_items
+            }
+            SqlKind::NestedForeach {
+                target,
+                incase,
+                inner,
+                ..
+            } => {
+                self.visit_expr(target);
+                if let Some(cond) = incase {
+                    self.visit_expr(cond);
+                }
+                self.visit_kind(inner);
+                return;
+            }
+        };
+        for item in items {
+            if let SelectItem::Expr { expr, .. } = item {
+                self.visit_expr(expr);
+            }
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &Expr) {
+        match expr {
+            Expr::Ident(_) | Expr::Literal(_) => {}
+            Expr::FieldAccess { base, .. }
+            | Expr::Unary { expr: base, .. }
+            | Expr::IsNull { expr: base, .. } => self.visit_expr(base),
+            Expr::IndexAccess {
+                base: left,
+                index: right,
+            }
+            | Expr::Like {
+                expr: left,
+                pattern: right,
+                ..
+            }
+            | Expr::Binary { left, right, .. } => {
+                self.visit_expr(left);
+                self.visit_expr(right);
+            }
+            Expr::Case {
+                operand,
+                when_clauses,
+                else_expr,
+            } => {
+                if let Some(op) = operand {
+                    self.visit_expr(op);
+                }
+                for (cond, value) in when_clauses {
+                    self.visit_expr(cond);
+                    self.visit_expr(value);
+                }
+                if let Some(other) = else_expr {
+                    self.visit_expr(other);
+                }
+            }
+            Expr::InList { expr, list, .. } => {
+                self.visit_expr(expr);
+                for arg in list {
+                    self.visit_expr(arg);
+                }
+            }
+            Expr::FunctionCall { name, args } => {
+                for arg in args {
+                    self.visit_expr(arg);
+                }
+                if let Some(Expr::Literal(Value::String(s))) = args.get(1) {
+                    match name.as_str() {
+                        "regex_match" | "regex_extract" | "regex_replace" => {
+                            self.regexes
+                                .entry(s.clone())
+                                .or_insert_with(|| compile_bounded_regex(s).map(Arc::new));
+                        }
+                        "json_path" => {
+                            self.paths
+                                .entry(s.clone())
+                                .or_insert_with(|| Arc::new(CompiledJsonPath::new(s)));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -85,6 +196,7 @@ fn parse_select_statement(tokens: &[Token]) -> Result<CompiledSql, String> {
     let (from_topics, where_expr) = parse_from_and_where(&tokens[from_idx + 1..])?;
     let items = parse_select_items(proj_tokens)?;
     Ok(CompiledSql {
+        cache: SqlCompiledCache::default(),
         kind: SqlKind::Select { items },
         from_topics,
         where_expr,
@@ -97,6 +209,7 @@ fn parse_foreach_statement(tokens: &[Token]) -> Result<CompiledSql, String> {
     let (from_topics, where_expr) = parse_from_and_where(&tokens[from_idx + 1..])?;
     let kind = parse_foreach_body(&tokens[..from_idx], 0)?;
     Ok(CompiledSql {
+        cache: SqlCompiledCache::default(),
         kind,
         from_topics,
         where_expr,

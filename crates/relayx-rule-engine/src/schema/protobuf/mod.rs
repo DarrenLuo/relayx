@@ -3,7 +3,7 @@
 
 use super::{
     child_path, ProtoEnumDesc, ProtoFieldDesc, ProtoMessageDesc, ProtoSchemaMeta,
-    SchemaValidationError, MAX_WIRE_BYTES, MAX_WIRE_DEPTH,
+    SchemaValidationError, ValidationErrorCollector, MAX_WIRE_BYTES, MAX_WIRE_DEPTH,
 };
 use base64::Engine as _;
 use prost_reflect::{
@@ -329,13 +329,9 @@ pub(in crate::schema) fn validate_protobuf_json_object(
     message_type: Option<&str>,
 ) -> Result<(), Vec<SchemaValidationError>> {
     let desc = resolve_descriptor(descriptor_pool(meta)?, message_type)?;
-    let mut errors = Vec::new();
+    let mut errors = ValidationErrorCollector::new();
     validate_message(&desc, instance, "", 0, &mut errors);
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(errors)
-    }
+    errors.finish()
 }
 
 fn validate_message(
@@ -343,7 +339,7 @@ fn validate_message(
     value: &Value,
     path: &str,
     depth: usize,
-    errors: &mut Vec<SchemaValidationError>,
+    errors: &mut ValidationErrorCollector,
 ) {
     if depth > MAX_WIRE_DEPTH {
         errors.push(SchemaValidationError::new(
@@ -360,6 +356,9 @@ fn validate_message(
         return;
     };
     for (name, val) in obj {
+        if errors.full() {
+            return;
+        }
         if let Some(field) = desc
             .get_field_by_name(name)
             .or_else(|| desc.get_field_by_json_name(name))
@@ -374,7 +373,7 @@ fn validate_field(
     value: &Value,
     path: &str,
     depth: usize,
-    errors: &mut Vec<SchemaValidationError>,
+    errors: &mut ValidationErrorCollector,
 ) {
     let kind = field.kind();
     if field.is_map() {
@@ -391,6 +390,9 @@ fn validate_field(
         let key_kind = entry.map_entry_key_field().kind();
         let value_kind = entry.map_entry_value_field().kind();
         for (key, val) in map {
+            if errors.full() {
+                return;
+            }
             let item_path = child_path(path, key);
             if !valid_map_key(&key_kind, key) {
                 errors.push(SchemaValidationError::new(
@@ -409,6 +411,9 @@ fn validate_field(
             return;
         };
         for (i, item) in items.iter().enumerate() {
+            if errors.full() {
+                return;
+            }
             validate_kind(&kind, item, &format!("{path}/{i}"), depth, errors);
         }
     } else {
@@ -433,7 +438,7 @@ fn validate_kind(
     value: &Value,
     path: &str,
     depth: usize,
-    errors: &mut Vec<SchemaValidationError>,
+    errors: &mut ValidationErrorCollector,
 ) {
     let valid = match kind {
         Kind::Message(desc) => return validate_message(desc, value, path, depth + 1, errors),

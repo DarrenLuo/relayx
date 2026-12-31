@@ -5,7 +5,7 @@
 //! bounded response body reading via [`relayx_common::http::read_bounded_body`],
 //! and protects broker stability with a lock-safe circuit breaker (never locked across `.await`).
 
-use crate::sql::render_template;
+use crate::sql::{render_template, CompiledTemplate};
 use crate::transform::TransformMessage;
 use relayx_common::circuit_breaker::{CircuitBreaker, CircuitBreakerConfig, CircuitState};
 use serde::{Deserialize, Serialize};
@@ -136,6 +136,8 @@ pub struct AiCompletionMetricsView {
 pub struct AiCompletionProvider {
     config: AiCompletionConfig,
     client: reqwest::Client,
+    system_prompt: Option<CompiledTemplate>,
+    user_prompt: CompiledTemplate,
     breaker: CircuitBreaker,
     requests: AtomicU64,
     succeeded: AtomicU64,
@@ -155,6 +157,7 @@ impl AiCompletionProvider {
             ));
         }
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_millis(config.timeout_ms.max(200)))
             .build()
             .map_err(|e| AiCompletionError::Config(e.to_string()))?;
@@ -165,6 +168,12 @@ impl AiCompletionProvider {
             half_open_max_probes: 1,
         });
         Ok(Self {
+            system_prompt: config
+                .system_prompt
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(CompiledTemplate::new),
+            user_prompt: CompiledTemplate::new(&config.user_prompt_template),
             config,
             client,
             breaker,
@@ -205,15 +214,13 @@ impl AiCompletionProvider {
     /// Render the OpenAI-compatible chat-completions JSON request payload from `ctx`.
     pub fn build_request_body(&self, ctx: &Value) -> Value {
         let mut messages = Vec::with_capacity(2);
-        if let Some(sys) = &self.config.system_prompt {
-            if !sys.trim().is_empty() {
-                messages.push(json!({
-                    "role": "system",
-                    "content": render_template(sys, ctx),
-                }));
-            }
+        if let Some(sys) = &self.system_prompt {
+            messages.push(json!({
+                "role": "system",
+                "content": sys.render(ctx),
+            }));
         }
-        let user_prompt = render_template(&self.config.user_prompt_template, ctx);
+        let user_prompt = self.user_prompt.render(ctx);
         messages.push(json!({
             "role": "user",
             "content": user_prompt,

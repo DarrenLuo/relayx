@@ -1,11 +1,13 @@
 //! Core built-in EMQX SQL scalar, crypto, time, and type functions.
 
 use super::builtins_ext::eval_builtin_ext;
-use super::eval::{is_truthy, EvalContext};
+use super::eval::is_truthy;
+use super::{eval::ValRef, SqlCompiledCache};
 use base64::Engine as _;
 use md5::{Digest as _, Md5};
 use serde_json::{Number, Value};
 use sha2::Sha256;
+use std::ops::Deref;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Compute the lowercase hex-encoded RFC 1321 MD5 digest of `data`.
@@ -21,7 +23,12 @@ pub(super) fn value_to_string(v: &Value) -> String {
     }
 }
 
-pub(super) fn eval_builtin(name: &str, args: &[Value], ctx: &EvalContext) -> Value {
+pub(super) fn eval_builtin(
+    name: &str,
+    args: &[ValRef<'_>],
+    topic: &str,
+    cache: Option<&SqlCompiledCache>,
+) -> Value {
     if let Some(v) = eval_encoding_and_crypto(name, args) {
         return v;
     }
@@ -31,24 +38,24 @@ pub(super) fn eval_builtin(name: &str, args: &[Value], ctx: &EvalContext) -> Val
     if let Some(v) = eval_math_and_cast(name, args) {
         return v;
     }
-    if let Some(v) = eval_context_and_type(name, args, ctx) {
+    if let Some(v) = eval_context_and_type(name, args, topic) {
         return v;
     }
-    eval_builtin_ext(name, args, ctx).unwrap_or(Value::Null)
+    eval_builtin_ext(name, args, cache).unwrap_or(Value::Null)
 }
 
-fn eval_encoding_and_crypto(name: &str, args: &[Value]) -> Option<Value> {
+fn eval_encoding_and_crypto(name: &str, args: &[ValRef<'_>]) -> Option<Value> {
     let res = match name {
-        "json_decode" => match args.first() {
+        "json_decode" => match args.first().map(Deref::deref) {
             Some(Value::String(s)) => serde_json::from_str(s).unwrap_or(Value::Null),
             Some(other) => other.clone(),
             None => Value::Null,
         },
-        "json_encode" => match args.first() {
+        "json_encode" => match args.first().map(Deref::deref) {
             Some(v) => Value::String(serde_json::to_string(v).unwrap_or_default()),
             None => Value::Null,
         },
-        "base64_encode" => match args.first() {
+        "base64_encode" => match args.first().map(Deref::deref) {
             Some(v) => Value::String(
                 base64::engine::general_purpose::STANDARD.encode(value_to_string(v).as_bytes()),
             ),
@@ -61,11 +68,11 @@ fn eval_encoding_and_crypto(name: &str, args: &[Value]) -> Option<Value> {
                 .unwrap_or(Value::Null),
             None => Value::Null,
         },
-        "md5" => match args.first() {
+        "md5" => match args.first().map(Deref::deref) {
             Some(v) if !v.is_null() => Value::String(md5_hex(value_to_string(v).as_bytes())),
             _ => Value::Null,
         },
-        "sha256" => match args.first() {
+        "sha256" => match args.first().map(Deref::deref) {
             Some(v) if !v.is_null() => {
                 let digest = Sha256::digest(value_to_string(v).as_bytes());
                 Value::String(hex::encode(digest))
@@ -77,13 +84,13 @@ fn eval_encoding_and_crypto(name: &str, args: &[Value]) -> Option<Value> {
     Some(res)
 }
 
-fn eval_string_core(name: &str, args: &[Value]) -> Option<Value> {
+fn eval_string_core(name: &str, args: &[ValRef<'_>]) -> Option<Value> {
     let res = match name {
-        "lower" | "lowercase" => match args.first() {
+        "lower" | "lowercase" => match args.first().map(Deref::deref) {
             Some(v) if !v.is_null() => Value::String(value_to_string(v).to_lowercase()),
             _ => Value::Null,
         },
-        "upper" | "uppercase" => match args.first() {
+        "upper" | "uppercase" => match args.first().map(Deref::deref) {
             Some(v) if !v.is_null() => Value::String(value_to_string(v).to_uppercase()),
             _ => Value::Null,
         },
@@ -113,7 +120,7 @@ fn eval_string_core(name: &str, args: &[Value]) -> Option<Value> {
             .and_then(|v| v.as_str())
             .map(|s| Value::String(s.trim_end().into()))
             .unwrap_or(Value::Null),
-        "strlen" | "length" => match args.first() {
+        "strlen" | "length" => match args.first().map(Deref::deref) {
             Some(Value::String(s)) => Value::Number((s.chars().count() as u64).into()),
             Some(Value::Array(a)) => Value::Number((a.len() as u64).into()),
             Some(Value::Object(m)) => Value::Number((m.len() as u64).into()),
@@ -132,7 +139,7 @@ fn eval_string_core(name: &str, args: &[Value]) -> Option<Value> {
     Some(res)
 }
 
-fn eval_split(args: &[Value]) -> Value {
+fn eval_split(args: &[ValRef<'_>]) -> Value {
     let Some(s) = args.first().and_then(|v| v.as_str()) else {
         return Value::Null;
     };
@@ -152,7 +159,7 @@ fn eval_split(args: &[Value]) -> Value {
     Value::Array(parts)
 }
 
-fn eval_substr(args: &[Value]) -> Value {
+fn eval_substr(args: &[ValRef<'_>]) -> Value {
     let Some(s) = args.first().and_then(|v| v.as_str()) else {
         return Value::Null;
     };
@@ -176,14 +183,14 @@ fn eval_substr(args: &[Value]) -> Value {
     Value::String(sliced.iter().collect())
 }
 
-fn eval_math_and_cast(name: &str, args: &[Value]) -> Option<Value> {
+fn eval_math_and_cast(name: &str, args: &[ValRef<'_>]) -> Option<Value> {
     let res = match name {
         "coalesce" => args
             .iter()
             .find(|v| !v.is_null())
-            .cloned()
+            .map(|v| (**v).clone())
             .unwrap_or(Value::Null),
-        "abs" => match args.first() {
+        "abs" => match args.first().map(Deref::deref) {
             Some(Value::Number(n)) => n
                 .as_i64()
                 .map(|i| Value::Number(i.saturating_abs().into()))
@@ -208,12 +215,14 @@ fn eval_math_and_cast(name: &str, args: &[Value]) -> Option<Value> {
         "round" => eval_round(args),
         "str" => args
             .first()
+            .map(Deref::deref)
             .map(|v| Value::String(value_to_string(v)))
             .unwrap_or(Value::Null),
-        "int" => eval_int_cast(args.first()),
-        "float" => eval_float_cast(args.first()),
+        "int" => eval_int_cast(args.first().map(Deref::deref)),
+        "float" => eval_float_cast(args.first().map(Deref::deref)),
         "bool" => args
             .first()
+            .map(Deref::deref)
             .map(|v| Value::Bool(is_truthy(v)))
             .unwrap_or(Value::Bool(false)),
         _ => return None,
@@ -221,7 +230,7 @@ fn eval_math_and_cast(name: &str, args: &[Value]) -> Option<Value> {
     Some(res)
 }
 
-fn eval_round(args: &[Value]) -> Value {
+fn eval_round(args: &[ValRef<'_>]) -> Value {
     let Some(f) = args.first().and_then(|v| v.as_f64()) else {
         return Value::Null;
     };
@@ -269,36 +278,73 @@ fn eval_float_cast(val: Option<&Value>) -> Value {
     }
 }
 
-fn eval_context_and_type(name: &str, args: &[Value], ctx: &EvalContext) -> Option<Value> {
+fn eval_context_and_type(name: &str, args: &[ValRef<'_>], topic: &str) -> Option<Value> {
     let res = match name {
         "now_timestamp" => eval_now_timestamp(args),
-        "topic" => eval_topic(args, ctx),
-        "nth" => match (args.first().and_then(|v| v.as_i64()), args.get(1)) {
+        "topic" => eval_topic(args, topic),
+        "nth" => match (
+            args.first().and_then(|v| v.as_i64()),
+            args.get(1).map(Deref::deref),
+        ) {
             (Some(idx), Some(Value::Array(arr))) if idx > 0 => {
                 arr.get((idx - 1) as usize).cloned().unwrap_or(Value::Null)
             }
             _ => Value::Null,
         },
-        "map_get" => match (args.first().and_then(|v| v.as_str()), args.get(1)) {
-            (Some(k), Some(Value::Object(m))) => m
-                .get(k)
+        "map_get" => match (
+            args.first().and_then(|v| v.as_str()),
+            args.get(1).map(Deref::deref),
+        ) {
+            (Some(k), Some(Value::Object(m))) => m.get(k).cloned().unwrap_or_else(|| {
+                args.get(2)
+                    .map(Deref::deref)
+                    .cloned()
+                    .unwrap_or(Value::Null)
+            }),
+            _ => args
+                .get(2)
+                .map(Deref::deref)
                 .cloned()
-                .unwrap_or_else(|| args.get(2).cloned().unwrap_or(Value::Null)),
-            _ => args.get(2).cloned().unwrap_or(Value::Null),
+                .unwrap_or(Value::Null),
         },
-        "is_null" => Value::Bool(args.first().map(|v| v.is_null()).unwrap_or(true)),
-        "is_not_null" => Value::Bool(args.first().map(|v| !v.is_null()).unwrap_or(false)),
-        "is_str" => Value::Bool(matches!(args.first(), Some(Value::String(_)))),
-        "is_num" => Value::Bool(matches!(args.first(), Some(Value::Number(_)))),
-        "is_bool" => Value::Bool(matches!(args.first(), Some(Value::Bool(_)))),
-        "is_map" => Value::Bool(matches!(args.first(), Some(Value::Object(_)))),
-        "is_array" => Value::Bool(matches!(args.first(), Some(Value::Array(_)))),
+        "is_null" => Value::Bool(
+            args.first()
+                .map(Deref::deref)
+                .map(|v| v.is_null())
+                .unwrap_or(true),
+        ),
+        "is_not_null" => Value::Bool(
+            args.first()
+                .map(Deref::deref)
+                .map(|v| !v.is_null())
+                .unwrap_or(false),
+        ),
+        "is_str" => Value::Bool(matches!(
+            args.first().map(Deref::deref),
+            Some(Value::String(_))
+        )),
+        "is_num" => Value::Bool(matches!(
+            args.first().map(Deref::deref),
+            Some(Value::Number(_))
+        )),
+        "is_bool" => Value::Bool(matches!(
+            args.first().map(Deref::deref),
+            Some(Value::Bool(_))
+        )),
+        "is_map" => Value::Bool(matches!(
+            args.first().map(Deref::deref),
+            Some(Value::Object(_))
+        )),
+        "is_array" => Value::Bool(matches!(
+            args.first().map(Deref::deref),
+            Some(Value::Array(_))
+        )),
         _ => return None,
     };
     Some(res)
 }
 
-fn eval_now_timestamp(args: &[Value]) -> Value {
+fn eval_now_timestamp(args: &[ValRef<'_>]) -> Value {
     let unit = args
         .first()
         .and_then(|v| v.as_str())
@@ -320,13 +366,12 @@ fn eval_now_timestamp(args: &[Value]) -> Value {
     Value::Number(ts.into())
 }
 
-fn eval_topic(args: &[Value], ctx: &EvalContext) -> Value {
+fn eval_topic(args: &[ValRef<'_>], topic: &str) -> Value {
     if args.is_empty() {
-        return Value::String(ctx.topic.clone());
+        return Value::String(topic.to_owned());
     }
     match args[0].as_i64() {
-        Some(idx) if idx > 0 => ctx
-            .topic
+        Some(idx) if idx > 0 => topic
             .split('/')
             .nth((idx - 1) as usize)
             .map(|s| Value::String(s.to_string()))

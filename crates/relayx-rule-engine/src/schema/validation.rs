@@ -6,7 +6,7 @@
 //! per-rule metrics, and side-effect-free `dry_run_validation` diagnostics.
 
 use super::{
-    compile_validation_checks, rule_to_view, update_enabled_count, CompiledValidationRule,
+    append_reason, rule_to_view, CompiledValidationRule, LazyValidationPayload,
     SchemaValidationManager, ValidationCheck, ValidationFailureAction, ValidationMetricsView,
     ValidationOutcome, ValidationRule, ValidationRuleView, ValidationStrategy,
 };
@@ -131,10 +131,11 @@ impl SchemaValidationManager {
 
     /// Strictly create a new validation rule; fails if a rule with the same name already exists.
     pub fn create_validation(&self, rule: ValidationRule) -> Result<ValidationRuleView, String> {
+        let _write = self.crud_lock.lock();
         if self.rules.contains_key(&rule.name) {
             return Err(format!("validation rule '{}' already exists", rule.name));
         }
-        self.upsert_validation(rule)
+        self.upsert_validation_with_log(rule, true)
     }
 
     /// Strictly update an existing validation rule by `name`, preserving its evaluation order and metrics.
@@ -143,6 +144,7 @@ impl SchemaValidationManager {
         name: &str,
         mut rule: ValidationRule,
     ) -> Result<ValidationRuleView, String> {
+        let _write = self.crud_lock.lock();
         let Some(existing) = self.rules.get(name).map(|e| Arc::clone(e.value())) else {
             return Err(format!("validation rule '{}' not found", name));
         };
@@ -155,6 +157,7 @@ impl SchemaValidationManager {
         &self,
         rule: SchemaValidationRule,
     ) -> Result<ValidationRuleView, String> {
+        let _write = self.crud_lock.lock();
         if self.rules.contains_key(&rule.name) {
             return Err(format!("validation rule '{}' already exists", rule.name));
         }
@@ -168,6 +171,7 @@ impl SchemaValidationManager {
         name: &str,
         mut rule: SchemaValidationRule,
     ) -> Result<ValidationRuleView, String> {
+        let _write = self.crud_lock.lock();
         let Some(existing) = self.rules.get(name).map(|e| Arc::clone(e.value())) else {
             return Err(format!("validation rule '{}' not found", name));
         };
@@ -182,6 +186,7 @@ impl SchemaValidationManager {
 
     /// Enable or disable an existing validation rule by name, preserving order and metrics.
     pub fn set_validation_enabled(&self, name: &str, enable: bool) -> Option<ValidationRuleView> {
+        let _write = self.crud_lock.lock();
         let existing = self.rules.get(name).map(|e| Arc::clone(e.value()))?;
         let mut updated = existing.rule.clone();
         updated.enable = enable;
@@ -196,10 +201,12 @@ impl SchemaValidationManager {
         &self,
         ordered_names: &[String],
     ) -> Result<Vec<ValidationRuleView>, String> {
+        let _write = self.crud_lock.lock();
         let mut order = self.rule_order.write();
         validate_permutation(&order, ordered_names, "validation rule")?;
         *order = ordered_names.to_vec();
         drop(order);
+        self.publish_index();
         Ok(self.list_validations())
     }
 
@@ -209,9 +216,11 @@ impl SchemaValidationManager {
         name: &str,
         position: &str,
     ) -> Result<Vec<ValidationRuleView>, String> {
+        let _write = self.crud_lock.lock();
         let mut order = self.rule_order.write();
         apply_position_move(&mut order, name, position, "validation rule")?;
         drop(order);
+        self.publish_index();
         Ok(self.list_validations())
     }
 
@@ -273,23 +282,15 @@ impl SchemaValidationManager {
         if rule.checks.is_empty() {
             return Err("validation rule must specify at least one check".into());
         }
-        let compiled_sql_checks = compile_validation_checks(&rule.checks)?;
-        let temp = CompiledValidationRule {
-            rule: rule.clone(),
-            log_failure: false,
-            compiled_sql_checks,
-            matched: AtomicU64::new(0),
-            succeeded: AtomicU64::new(0),
-            failed: AtomicU64::new(0),
-        };
-
+        let temp = CompiledValidationRule::compile(rule.clone(), false)?;
+        let payload = LazyValidationPayload::new(payload);
         let mut details = Vec::with_capacity(rule.checks.len());
-        let mut errors = Vec::new();
+        let mut reason = String::new();
         let mut any_passed = false;
 
         for (idx, check) in rule.checks.iter().enumerate() {
             let label = check_kind_label(check).to_string();
-            match self.evaluate_check(&temp, idx, check, topic, payload) {
+            match self.evaluate_check(&temp, idx, check, topic, &payload) {
                 Ok(()) => {
                     any_passed = true;
                     details.push(ValidationCheckDetail {
@@ -300,7 +301,7 @@ impl SchemaValidationManager {
                     });
                 }
                 Err(err) => {
-                    errors.push(err.clone());
+                    append_reason(&mut reason, &err);
                     details.push(ValidationCheckDetail {
                         index: idx,
                         check_type: label,
@@ -312,7 +313,7 @@ impl SchemaValidationManager {
         }
 
         let passed = match rule.strategy {
-            ValidationStrategy::AllPass => errors.is_empty(),
+            ValidationStrategy::AllPass => reason.is_empty(),
             ValidationStrategy::AnyPass => any_passed,
         };
         if passed {
@@ -325,7 +326,6 @@ impl SchemaValidationManager {
             });
         }
 
-        let reason = errors.join("; ");
         let outcome = match rule.failure_action {
             ValidationFailureAction::Drop => ValidationOutcome::Dropped {
                 rule: rule.name.clone(),
@@ -356,32 +356,22 @@ impl SchemaValidationManager {
         self.dry_run_validation(&ValidationRule::from(rule.clone()), topic, payload)
     }
 
-    fn upsert_validation_with_log(
+    pub(super) fn upsert_validation_with_log(
         &self,
         rule: ValidationRule,
         log_failure: bool,
     ) -> Result<ValidationRuleView, String> {
         validate_rule_fields(&rule)?;
-        let compiled_sql_checks = compile_validation_checks(&rule.checks)?;
         let name = rule.name.clone();
-        let enabled = rule.enable;
-        let compiled = Arc::new(CompiledValidationRule {
-            rule,
-            log_failure,
-            compiled_sql_checks,
-            matched: AtomicU64::new(0),
-            succeeded: AtomicU64::new(0),
-            failed: AtomicU64::new(0),
-        });
-        let prev = self.rules.insert(name.clone(), Arc::clone(&compiled));
-        if prev.is_none() {
+        let compiled = Arc::new(CompiledValidationRule::compile(rule, log_failure)?);
+        if self
+            .rules
+            .insert(name.clone(), Arc::clone(&compiled))
+            .is_none()
+        {
             self.rule_order.write().push(name);
         }
-        update_enabled_count(
-            &self.enabled_count,
-            prev.as_ref().map(|p| p.rule.enable),
-            enabled,
-        );
+        self.publish_index();
         Ok(rule_to_view(&compiled))
     }
 
@@ -392,23 +382,15 @@ impl SchemaValidationManager {
         log_failure: bool,
     ) -> Result<ValidationRuleView, String> {
         validate_rule_fields(&rule)?;
-        let compiled_sql_checks = compile_validation_checks(&rule.checks)?;
         let name = rule.name.clone();
-        let new_enabled = rule.enable;
         let compiled = Arc::new(CompiledValidationRule {
-            rule,
-            log_failure,
-            compiled_sql_checks,
             matched: AtomicU64::new(existing.matched.load(Ordering::Relaxed)),
             succeeded: AtomicU64::new(existing.succeeded.load(Ordering::Relaxed)),
             failed: AtomicU64::new(existing.failed.load(Ordering::Relaxed)),
+            ..CompiledValidationRule::compile(rule, log_failure)?
         });
-        let prev = self.rules.insert(name, Arc::clone(&compiled));
-        update_enabled_count(
-            &self.enabled_count,
-            prev.as_ref().map(|p| p.rule.enable),
-            new_enabled,
-        );
+        self.rules.insert(name, Arc::clone(&compiled));
+        self.publish_index();
         Ok(rule_to_view(&compiled))
     }
 }
