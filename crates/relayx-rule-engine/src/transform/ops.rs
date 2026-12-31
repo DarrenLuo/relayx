@@ -1,10 +1,12 @@
 //! Transformation operation execution engine and JSON path mutation helpers.
 
 use super::{CompiledTransformRule, TransformMessage, TransformOperation};
+use crate::events::parse_payload_value;
 use crate::schema::{SchemaType, SchemaValidationManager};
-use crate::sql::{evaluate_sql, render_template, EvalContext};
+use crate::sql::{evaluate_sql, lookup_json_path, CompiledTemplate, EvalContext};
 use base64::Engine as _;
 use serde_json::{Map, Value};
+use std::collections::HashMap;
 
 struct TransformState {
     msg: TransformMessage,
@@ -14,11 +16,11 @@ struct TransformState {
 
 pub(super) fn apply_operations(
     compiled: &CompiledTransformRule,
-    input: &TransformMessage,
+    input: TransformMessage,
     schemas: Option<&SchemaValidationManager>,
 ) -> Result<TransformMessage, String> {
     let mut st = TransformState {
-        msg: input.clone(),
+        msg: input,
         working_json: None,
         json_dirty: false,
     };
@@ -56,7 +58,9 @@ fn apply_single_op(
         | TransformOperation::SetJsonField { .. }
         | TransformOperation::CopyField { .. }
         | TransformOperation::RemoveJsonField { .. }
-        | TransformOperation::RenameJsonField { .. } => apply_json_op(st, op, schemas),
+        | TransformOperation::RenameJsonField { .. } => {
+            apply_json_op(st, op, schemas, &compiled.templates[idx])
+        }
         TransformOperation::SetPayload { .. }
         | TransformOperation::Base64EncodePayload
         | TransformOperation::Base64DecodePayload
@@ -66,7 +70,9 @@ fn apply_single_op(
         | TransformOperation::SetRetain { .. }
         | TransformOperation::SetContentType { .. }
         | TransformOperation::SetUserProperty { .. }
-        | TransformOperation::RemoveUserProperty { .. } => apply_metadata_op(st, op),
+        | TransformOperation::RemoveUserProperty { .. } => {
+            apply_metadata_op(st, op, &compiled.templates[idx])
+        }
     }
 }
 
@@ -74,6 +80,7 @@ fn apply_json_op(
     st: &mut TransformState,
     op: &TransformOperation,
     schemas: Option<&SchemaValidationManager>,
+    templates: &OperationTemplates,
 ) -> Result<(), String> {
     match op {
         TransformOperation::DecodeJson => {
@@ -104,19 +111,23 @@ fn apply_json_op(
             decode_with_registry(st, schemas, schema, Some(SchemaType::Avro), None)?;
         }
         TransformOperation::EncodeJson => {
-            let val = match &st.working_json {
-                Some(v) => v.clone(),
-                None => serde_json::from_slice::<Value>(&st.msg.payload)
-                    .map_err(|e| format!("no JSON document to encode: {}", e))?,
-            };
-            st.msg.payload =
-                serde_json::to_vec(&val).map_err(|e| format!("json encode failed: {}", e))?;
-            st.json_dirty = false;
+            if st.working_json.is_none() {
+                st.working_json = Some(
+                    serde_json::from_slice(&st.msg.payload)
+                        .map_err(|e| format!("no JSON document to encode: {e}"))?,
+                );
+            }
+            st.json_dirty = true;
+            flush_dirty_json(st)?;
         }
         TransformOperation::SetJsonField { path, value } => {
-            let ctx = build_template_context(&st.msg, st.working_json.as_ref());
-            let rendered_val = render_json_value(value, &ctx);
             let doc = ensure_json_object(&mut st.working_json, &st.msg.payload)?;
+            let rendered_val = if templates.contains_template {
+                let ctx = TemplateContext::new(&st.msg, templates.uses_payload.then_some(&*doc));
+                templates.render_json(value, &ctx)
+            } else {
+                value.clone()
+            };
             set_json_path(doc, path, rendered_val)?;
             st.json_dirty = true;
         }
@@ -152,8 +163,7 @@ fn apply_payload_op(
 ) -> Result<(), String> {
     match op {
         TransformOperation::SetPayload { template } => {
-            let ctx = build_template_context(&st.msg, st.working_json.as_ref());
-            st.msg.payload = render_template(template, &ctx).into_bytes();
+            st.msg.payload = compiled.templates[idx].render(template, st).into_bytes();
             st.working_json = None;
             st.json_dirty = false;
         }
@@ -174,16 +184,16 @@ fn apply_payload_op(
             st.working_json = None;
         }
         TransformOperation::SqlSelect { .. } => {
-            let Some(sql) = compiled.compiled_sqls.get(idx).and_then(|s| s.as_ref()) else {
-                return Err("missing compiled SQL for SqlSelect operation".into());
-            };
-            let eval_ctx = build_sql_context(&st.msg, st.working_json.as_ref());
+            let sql = compiled.compiled_sqls[idx].as_ref().unwrap();
+            let mut eval_ctx = build_sql_context(&st.msg, st.working_json.take());
             let outputs = evaluate_sql(sql, &eval_ctx);
             if let Some(first) = outputs.into_iter().next() {
                 st.msg.payload = serde_json::to_vec(&first)
                     .map_err(|e| format!("sql output json encode failed: {}", e))?;
                 st.working_json = Some(first);
                 st.json_dirty = false;
+            } else if st.json_dirty {
+                st.working_json = eval_ctx.fields.remove("payload");
             }
         }
         _ => {}
@@ -191,11 +201,14 @@ fn apply_payload_op(
     Ok(())
 }
 
-fn apply_metadata_op(st: &mut TransformState, op: &TransformOperation) -> Result<(), String> {
+fn apply_metadata_op(
+    st: &mut TransformState,
+    op: &TransformOperation,
+    templates: &OperationTemplates,
+) -> Result<(), String> {
     match op {
         TransformOperation::RewriteTopic { template } => {
-            let ctx = build_template_context(&st.msg, st.working_json.as_ref());
-            let new_topic = render_template(template, &ctx);
+            let new_topic = templates.render(template, st);
             if new_topic.is_empty() {
                 return Err("rewritten topic cannot be empty".into());
             }
@@ -204,12 +217,10 @@ fn apply_metadata_op(st: &mut TransformState, op: &TransformOperation) -> Result
         TransformOperation::SetQos { qos } => st.msg.qos = (*qos).min(2),
         TransformOperation::SetRetain { retain } => st.msg.retain = *retain,
         TransformOperation::SetContentType { content_type } => {
-            let ctx = build_template_context(&st.msg, st.working_json.as_ref());
-            st.msg.content_type = Some(render_template(content_type, &ctx));
+            st.msg.content_type = Some(templates.render(content_type, st));
         }
         TransformOperation::SetUserProperty { key, value } => {
-            let ctx = build_template_context(&st.msg, st.working_json.as_ref());
-            let rendered = render_template(value, &ctx);
+            let rendered = templates.render(value, st);
             if let Some((_, existing_v)) = st.msg.user_properties.iter_mut().find(|(k, _)| k == key)
             {
                 *existing_v = rendered;
@@ -322,27 +333,130 @@ fn remove_json_path(root: &mut Value, path: &str) -> Option<Value> {
     cur.as_object_mut()?.remove(segs[segs.len() - 1])
 }
 
-fn render_json_value(val: &Value, ctx: &Value) -> Value {
-    match val {
-        Value::String(s) if s.contains("${") => Value::String(render_template(s, ctx)),
-        Value::Array(arr) => Value::Array(arr.iter().map(|v| render_json_value(v, ctx)).collect()),
-        Value::Object(map) => {
-            let mut out = Map::new();
-            for (k, v) in map {
-                out.insert(k.clone(), render_json_value(v, ctx));
+#[derive(Default)]
+pub(super) struct OperationTemplates {
+    values: HashMap<String, CompiledTemplate>,
+    contains_template: bool,
+    uses_payload: bool,
+}
+
+impl OperationTemplates {
+    pub(super) fn compile(op: &TransformOperation) -> Self {
+        let mut templates = Self::default();
+        match op {
+            TransformOperation::SetJsonField { value, .. } => templates.collect(value),
+            TransformOperation::SetPayload { template }
+            | TransformOperation::RewriteTopic { template }
+            | TransformOperation::SetContentType {
+                content_type: template,
             }
-            Value::Object(out)
+            | TransformOperation::SetUserProperty {
+                value: template, ..
+            } => templates.add(template),
+            _ => {}
         }
-        other => other.clone(),
+        templates
+    }
+
+    fn collect(&mut self, value: &Value) {
+        match value {
+            Value::String(s) => self.add(s),
+            Value::Array(items) => items.iter().for_each(|v| self.collect(v)),
+            Value::Object(map) => map.values().for_each(|v| self.collect(v)),
+            _ => {}
+        }
+    }
+
+    fn add(&mut self, s: &str) {
+        let template = CompiledTemplate::new(s);
+        if template.has_placeholders {
+            self.contains_template = true;
+            self.uses_payload |= template.uses_payload;
+            self.values.insert(s.into(), template);
+        }
+    }
+
+    fn render(&self, s: &str, st: &TransformState) -> String {
+        if !self.contains_template {
+            return s.to_owned();
+        }
+        let parsed;
+        let payload = if !self.uses_payload {
+            None
+        } else if let Some(doc) = &st.working_json {
+            Some(doc)
+        } else {
+            parsed = parse_payload_value(&st.msg.payload);
+            Some(&parsed)
+        };
+        let ctx = TemplateContext::new(&st.msg, payload);
+        self.values[s].render_with(|key| ctx.lookup(key))
+    }
+
+    fn render_json(&self, value: &Value, ctx: &TemplateContext<'_>) -> Value {
+        match value {
+            Value::String(s) => Value::String(match self.values.get(s) {
+                Some(tpl) => tpl.render_with(|key| ctx.lookup(key)),
+                None => s.clone(),
+            }),
+            Value::Array(items) => {
+                Value::Array(items.iter().map(|v| self.render_json(v, ctx)).collect())
+            }
+            Value::Object(map) => Value::Object(
+                map.iter()
+                    .map(|(k, v)| (k.clone(), self.render_json(v, ctx)))
+                    .collect(),
+            ),
+            other => other.clone(),
+        }
     }
 }
 
-fn build_template_context(msg: &TransformMessage, working_json: Option<&Value>) -> Value {
+struct TemplateContext<'a> {
+    msg: &'a TransformMessage,
+    payload: Option<&'a Value>,
+    timestamp: u64,
+}
+
+impl<'a> TemplateContext<'a> {
+    fn new(msg: &'a TransformMessage, payload: Option<&'a Value>) -> Self {
+        Self {
+            msg,
+            payload,
+            timestamp: relayx_common::time::now_epoch_ms(),
+        }
+    }
+
+    fn lookup(&self, key: &str) -> Option<String> {
+        let msg = self.msg;
+        Some(match key {
+            "topic" => msg.topic.clone(),
+            "clientid" => msg.client_id.clone(),
+            "username" => msg.username.clone().unwrap_or_default(),
+            "qos" => msg.qos.to_string(),
+            "retain" => msg.retain.to_string(),
+            "timestamp" => self.timestamp.to_string(),
+            "content_type" => msg.content_type.clone()?,
+            _ => {
+                let payload = self.payload?;
+                let value = if key == "payload" {
+                    payload
+                } else {
+                    lookup_json_path(payload, key.strip_prefix("payload.")?)?
+                };
+                match value {
+                    Value::Null => String::new(),
+                    Value::String(s) => s.clone(),
+                    v => v.to_string(),
+                }
+            }
+        })
+    }
+}
+
+fn build_sql_context(msg: &TransformMessage, working_json: Option<Value>) -> EvalContext {
     let ts_ms = relayx_common::time::now_epoch_ms();
-    let payload_val = working_json.cloned().unwrap_or_else(|| {
-        serde_json::from_slice::<Value>(&msg.payload)
-            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&msg.payload).into_owned()))
-    });
+    let payload_val = working_json.unwrap_or_else(|| parse_payload_value(&msg.payload));
     let mut m = Map::new();
     m.insert("topic".into(), Value::String(msg.topic.clone()));
     m.insert("clientid".into(), Value::String(msg.client_id.clone()));
@@ -360,14 +474,5 @@ fn build_template_context(msg: &TransformMessage, working_json: Option<&Value>) 
     if let Some(ct) = &msg.content_type {
         m.insert("content_type".into(), Value::String(ct.clone()));
     }
-    Value::Object(m)
-}
-
-fn build_sql_context(msg: &TransformMessage, working_json: Option<&Value>) -> EvalContext {
-    let ctx_val = build_template_context(msg, working_json);
-    let fields = match ctx_val {
-        Value::Object(m) => m,
-        _ => Map::new(),
-    };
-    EvalContext::new(msg.topic.clone(), fields)
+    EvalContext::new(msg.topic.clone(), m)
 }

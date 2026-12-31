@@ -1,8 +1,8 @@
 //! Apache Avro schema parser, JSON validator, and binary wire decoder powered by `apache-avro`.
 
 use super::{
-    child_path, AvroFieldDesc, AvroSchemaMeta, SchemaValidationError, MAX_WIRE_BYTES,
-    MAX_WIRE_DEPTH,
+    child_path, AvroFieldDesc, AvroSchemaMeta, SchemaValidationError, ValidationErrorCollector,
+    MAX_WIRE_BYTES, MAX_WIRE_DEPTH,
 };
 use apache_avro::schema::{NamesRef, Namespace, RecordSchema, ResolvedSchema};
 use apache_avro::types::Value as AvroValue;
@@ -59,7 +59,7 @@ pub fn decode_avro_to_json(
     decode_avro_with_schema(&schema, payload)
 }
 
-pub(super) fn decode_avro_with_schema(
+pub(in crate::schema) fn decode_avro_with_schema(
     schema: &AvroSchema,
     payload: &[u8],
 ) -> Result<Value, Vec<SchemaValidationError>> {
@@ -332,7 +332,7 @@ pub(super) fn validate_avro_json(
             format!("failed to resolve Avro schema names: {e}"),
         )]
     })?;
-    let mut errors = Vec::new();
+    let mut errors = ValidationErrorCollector::new();
     validate_value(
         schema,
         instance,
@@ -342,11 +342,7 @@ pub(super) fn validate_avro_json(
         0,
         &mut errors,
     );
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(errors)
-    }
+    errors.finish()
 }
 
 fn validate_value(
@@ -356,7 +352,7 @@ fn validate_value(
     ns: &Namespace,
     path: &str,
     depth: usize,
-    errors: &mut Vec<SchemaValidationError>,
+    errors: &mut ValidationErrorCollector,
 ) {
     if depth > MAX_WIRE_DEPTH {
         errors.push(SchemaValidationError::new(
@@ -370,15 +366,7 @@ fn validate_value(
             return validate_record(rec, value, names, ns, path, depth, errors)
         }
         AvroSchema::Ref { name } => {
-            let fqn = name.fully_qualified_name(ns);
-            let Some(target) = names.get(&fqn) else {
-                errors.push(SchemaValidationError::new(
-                    path,
-                    format!("unresolved Avro named schema '{fqn}'"),
-                ));
-                return;
-            };
-            return validate_value(target, value, names, &fqn.namespace, path, depth, errors);
+            return validate_reference(name, value, names, ns, path, depth, errors)
         }
         AvroSchema::Union(union) => {
             return validate_union(union.variants(), value, names, ns, path, depth, errors)
@@ -386,6 +374,9 @@ fn validate_value(
         AvroSchema::Array(arr) => {
             if let Some(items) = value.as_array() {
                 for (i, item) in items.iter().enumerate() {
+                    if errors.full() {
+                        return;
+                    }
                     validate_value(
                         &arr.items,
                         item,
@@ -403,6 +394,9 @@ fn validate_value(
         AvroSchema::Map(map) => {
             if let Some(obj) = value.as_object() {
                 for (key, item) in obj {
+                    if errors.full() {
+                        return;
+                    }
                     validate_value(
                         &map.types,
                         item,
@@ -458,6 +452,26 @@ fn validate_value(
     }
 }
 
+fn validate_reference(
+    name: &apache_avro::schema::Name,
+    value: &Value,
+    names: &NamesRef<'_>,
+    ns: &Namespace,
+    path: &str,
+    depth: usize,
+    errors: &mut ValidationErrorCollector,
+) {
+    let fqn = name.fully_qualified_name(ns);
+    let Some(target) = names.get(&fqn) else {
+        errors.push(SchemaValidationError::new(
+            path,
+            format!("unresolved Avro named schema '{fqn}'"),
+        ));
+        return;
+    };
+    validate_value(target, value, names, &fqn.namespace, path, depth, errors);
+}
+
 fn validate_union(
     variants: &[AvroSchema],
     value: &Value,
@@ -465,12 +479,12 @@ fn validate_union(
     ns: &Namespace,
     path: &str,
     depth: usize,
-    errors: &mut Vec<SchemaValidationError>,
+    errors: &mut ValidationErrorCollector,
 ) {
     // Prefer a field-level diagnostic over a type mismatch at the union itself.
     let mut nested = Vec::new();
     for branch in variants {
-        let mut branch_errors = Vec::new();
+        let mut branch_errors = ValidationErrorCollector::new();
         validate_value(
             branch,
             value,
@@ -480,11 +494,11 @@ fn validate_union(
             depth + 1,
             &mut branch_errors,
         );
-        if branch_errors.is_empty() {
+        if branch_errors.errors.is_empty() {
             return;
         }
-        if branch_errors.iter().any(|e| e.path != path) {
-            nested = branch_errors;
+        if branch_errors.errors.iter().any(|e| e.path != path) {
+            nested = branch_errors.errors;
         }
     }
     if nested.is_empty() {
@@ -493,7 +507,9 @@ fn validate_union(
             "no matching Avro union branch",
         ));
     } else {
-        errors.extend(nested);
+        for error in nested {
+            errors.push(error);
+        }
     }
 }
 
@@ -504,7 +520,7 @@ fn validate_record(
     ns: &Namespace,
     path: &str,
     depth: usize,
-    errors: &mut Vec<SchemaValidationError>,
+    errors: &mut ValidationErrorCollector,
 ) {
     let Some(obj) = value.as_object() else {
         errors.push(SchemaValidationError::new(
@@ -515,7 +531,10 @@ fn validate_record(
     };
     let fqn = rec.name.fully_qualified_name(ns);
     for field in &rec.fields {
-        let field_path = format!("{path}/{}", field.name);
+        if errors.full() {
+            return;
+        }
+        let field_path = child_path(path, &field.name);
         match obj.get(&field.name) {
             Some(val) => validate_value(
                 &field.schema,

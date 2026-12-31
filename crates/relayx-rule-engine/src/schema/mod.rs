@@ -1,6 +1,8 @@
 //! EMQX-compatible Schema Registry & Schema Validation (`emqx_schema_registry` + `emqx_schema_validation`).
 
 mod avro;
+mod errors;
+use errors::{child_path, ValidationErrorCollector};
 pub mod confluent;
 mod json_schema;
 mod protobuf;
@@ -26,13 +28,16 @@ pub use validation::{
     ValidationCheckDetail, ValidationDryRunResult,
 };
 
-use crate::sql::{eval_expr, parse_emqx_sql, EvalContext};
+use crate::sql::{eval_sql_predicate_ref, parse_emqx_sql, Expr, SqlCompiledCache};
+use crate::topic_index::OrderedIndex;
 use apache_avro::Schema as AvroSchema;
 use avro::{compile_avro_schema, decode_avro_with_schema, validate_avro_json};
 use dashmap::DashMap;
+use json_schema::CompiledJsonSchema;
+use parking_lot::{Mutex, RwLock};
 use protobuf::validate_protobuf_json_object;
-use relayx_proto::topic_matches;
-use serde_json::{Map, Value};
+use serde_json::Value;
+use std::cell::OnceCell;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -48,13 +53,9 @@ impl SchemaValidationError {
     }
 }
 
-fn child_path(path: &str, key: &str) -> String {
-    format!("{path}/{}", key.replace('~', "~0").replace('/', "~1"))
-}
-
 enum CompiledSchema {
     Json {
-        root: Value,
+        root: Arc<CompiledJsonSchema>,
         meta: ParsedSchemaMeta,
     },
     Protobuf {
@@ -75,15 +76,56 @@ struct StoredSchemaEntry {
 pub(super) struct CompiledValidationRule {
     pub(super) rule: ValidationRule,
     pub(super) log_failure: bool,
-    pub(super) compiled_sql_checks: Vec<Option<crate::sql::Expr>>,
+    compiled_sql_checks: Vec<Option<(Expr, SqlCompiledCache)>>,
+    compiled_inline_schemas: Vec<Option<Arc<CompiledJsonSchema>>>,
     pub(super) matched: AtomicU64,
     pub(super) succeeded: AtomicU64,
     pub(super) failed: AtomicU64,
 }
 
+type ValidationIndex = OrderedIndex<CompiledValidationRule>;
+
+struct LazyValidationPayload<'a> {
+    raw: &'a [u8],
+    parsed: OnceCell<Result<Value, serde_json::Error>>,
+    text: OnceCell<Value>,
+}
+
+impl<'a> LazyValidationPayload<'a> {
+    fn new(raw: &'a [u8]) -> Self {
+        Self {
+            raw,
+            parsed: OnceCell::new(),
+            text: OnceCell::new(),
+        }
+    }
+
+    fn json(&self) -> Result<&Value, &serde_json::Error> {
+        self.parsed
+            .get_or_init(|| serde_json::from_slice(self.raw))
+            .as_ref()
+    }
+
+    fn object(&self) -> Option<&Value> {
+        if self.raw.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{') {
+            return self.json().ok();
+        }
+        None
+    }
+
+    fn sql_value(&self) -> &Value {
+        self.json().unwrap_or_else(|_| {
+            self.text
+                .get_or_init(|| Value::String(String::from_utf8_lossy(self.raw).into_owned()))
+        })
+    }
+}
+
 /// Concurrent Schema Registry and topic-matched message validation engine.
 pub struct SchemaValidationManager {
     schemas: DashMap<String, Arc<StoredSchemaEntry>>,
+    index: RwLock<Arc<ValidationIndex>>,
+    crud_lock: Mutex<()>,
     pub(super) rules: DashMap<String, Arc<CompiledValidationRule>>,
     pub(super) rule_order: parking_lot::RwLock<Vec<String>>,
     pub(super) enabled_count: AtomicUsize,
@@ -100,6 +142,8 @@ impl SchemaValidationManager {
     pub fn new() -> Self {
         Self {
             schemas: DashMap::new(),
+            index: RwLock::default(),
+            crud_lock: Mutex::new(()),
             rules: DashMap::new(),
             rule_order: parking_lot::RwLock::new(Vec::new()),
             enabled_count: AtomicUsize::new(0),
@@ -160,13 +204,12 @@ impl SchemaValidationManager {
         payload: &[u8],
         message_type: Option<&str>,
     ) -> Result<Value, Vec<SchemaValidationError>> {
-        let Some(entry) = self.schemas.get(schema_name) else {
+        let Some(entry) = self.schemas.get(schema_name).map(|e| Arc::clone(e.value())) else {
             return Err(vec![SchemaValidationError {
                 path: String::new(),
                 message: format!("schema '{}' not found in registry", schema_name),
             }]);
         };
-        let entry = Arc::clone(entry.value());
         match &entry.compiled {
             CompiledSchema::Json { root, .. } => {
                 let instance: Value = serde_json::from_slice(payload).map_err(|e| {
@@ -175,7 +218,7 @@ impl SchemaValidationManager {
                         message: format!("payload is not valid JSON: {}", e),
                     }]
                 })?;
-                validate_json_schema(root, &instance)?;
+                root.validate(&instance)?;
                 Ok(instance)
             }
             CompiledSchema::Avro { parsed, .. } => {
@@ -243,51 +286,38 @@ impl SchemaValidationManager {
 
     /// Create or replace a topic-matched validation rule.
     pub fn upsert_validation(&self, rule: ValidationRule) -> Result<ValidationRuleView, String> {
-        if rule.name.trim().is_empty() {
-            return Err("validation rule name cannot be empty".into());
-        }
-        if rule.topics.is_empty() {
-            return Err("validation rule must specify at least one topic filter".into());
-        }
-        if rule.checks.is_empty() {
-            return Err("validation rule must specify at least one check".into());
-        }
-
-        let compiled_sql_checks = compile_validation_checks(&rule.checks)?;
-        let name = rule.name.clone();
-        let enabled = rule.enable;
-        let compiled = Arc::new(CompiledValidationRule {
-            rule,
-            log_failure: true,
-            compiled_sql_checks,
-            matched: AtomicU64::new(0),
-            succeeded: AtomicU64::new(0),
-            failed: AtomicU64::new(0),
-        });
-
-        let prev = self.rules.insert(name.clone(), Arc::clone(&compiled));
-        if prev.is_none() {
-            self.rule_order.write().push(name);
-        }
-        update_enabled_count(
-            &self.enabled_count,
-            prev.as_ref().map(|p| p.rule.enable),
-            enabled,
-        );
-        Ok(rule_to_view(&compiled))
+        let _write = self.crud_lock.lock();
+        self.upsert_validation_with_log(rule, true)
     }
 
     /// Delete a validation rule by name, returning `true` if it existed.
     pub fn delete_validation(&self, name: &str) -> bool {
-        if let Some((_, old)) = self.rules.remove(name) {
-            if old.rule.enable {
-                self.enabled_count.fetch_sub(1, Ordering::Release);
-            }
-            self.rule_order.write().retain(|n| n != name);
-            true
-        } else {
-            false
+        let _write = self.crud_lock.lock();
+        if self.rules.remove(name).is_none() {
+            return false;
         }
+        self.rule_order.write().retain(|n| n != name);
+        self.publish_index();
+        true
+    }
+
+    fn publish_index(&self) {
+        let rules: Vec<_> = self
+            .rule_order
+            .read()
+            .iter()
+            .map(|name| self.rules.get(name).unwrap().value().clone())
+            .filter(|r| r.rule.enable)
+            .collect();
+        let count = rules.len();
+        *self.index.write() = Arc::new(ValidationIndex::build(rules, |r| &r.rule.topics));
+        self.enabled_count.store(count, Ordering::Release);
+    }
+
+    /// Whether an enabled validation rule matches this MQTT topic.
+    pub fn has_matching_validation(&self, topic: &str) -> bool {
+        let index = self.index.read().clone();
+        index.matches_any(topic)
     }
 
     /// Retrieve a validation rule view by name.
@@ -310,22 +340,14 @@ impl SchemaValidationManager {
             return ValidationOutcome::Passed;
         }
 
-        let order = self.rule_order.read().clone();
-        for name in order {
-            let Some(entry) = self.rules.get(&name) else {
-                continue;
-            };
-            let compiled = Arc::clone(entry.value());
-            drop(entry);
-
-            if !compiled.rule.enable
-                || !compiled.rule.topics.iter().any(|f| topic_matches(topic, f))
-            {
-                continue;
-            }
-
+        let index = self.index.read().clone();
+        let mut ids = Vec::new();
+        index.topics.collect_matches(topic, &mut ids);
+        let payload = LazyValidationPayload::new(payload);
+        for id in ids {
+            let compiled = &index.rules[id];
             compiled.matched.fetch_add(1, Ordering::Relaxed);
-            match self.evaluate_rule(&compiled, topic, payload) {
+            match self.evaluate_rule(compiled, topic, &payload) {
                 Ok(()) => {
                     compiled.succeeded.fetch_add(1, Ordering::Relaxed);
                 }
@@ -335,7 +357,6 @@ impl SchemaValidationManager {
                         tracing::warn!(
                             rule = %compiled.rule.name,
                             topic = %topic,
-                            error = %reason,
                             "Schema validation failed"
                         );
                     }
@@ -364,130 +385,138 @@ impl SchemaValidationManager {
         &self,
         compiled: &CompiledValidationRule,
         topic: &str,
-        payload: &[u8],
+        payload: &LazyValidationPayload<'_>,
     ) -> Result<(), String> {
-        let mut errors = Vec::new();
-        let mut any_passed = false;
-
+        let mut errors = String::new();
         for (idx, check) in compiled.rule.checks.iter().enumerate() {
-            let res = self.evaluate_check(compiled, idx, check, topic, payload);
-            match res {
-                Ok(()) => {
-                    any_passed = true;
-                    if compiled.rule.strategy == ValidationStrategy::AnyPass {
-                        return Ok(());
-                    }
-                }
-                Err(e) => {
-                    errors.push(e);
-                    if compiled.rule.strategy == ValidationStrategy::AllPass {
-                        return Err(errors.join("; "));
-                    }
-                }
+            match self.evaluate_check(compiled, idx, check, topic, payload) {
+                Ok(()) if compiled.rule.strategy == ValidationStrategy::AnyPass => return Ok(()),
+                Err(e) if compiled.rule.strategy == ValidationStrategy::AllPass => return Err(e),
+                Err(e) => append_reason(&mut errors, &e),
+                Ok(()) => {}
             }
         }
-
-        match compiled.rule.strategy {
-            ValidationStrategy::AllPass if errors.is_empty() => Ok(()),
-            ValidationStrategy::AnyPass if any_passed => Ok(()),
-            _ => Err(errors.join("; ")),
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
         }
     }
 
-    pub(super) fn evaluate_check(
+    fn evaluate_check(
         &self,
         compiled: &CompiledValidationRule,
         idx: usize,
         check: &ValidationCheck,
         topic: &str,
-        payload: &[u8],
+        payload: &LazyValidationPayload<'_>,
     ) -> Result<(), String> {
         match check {
             ValidationCheck::Schema {
                 schema_name,
                 message_type,
-            } => self
-                .validate_with_schema(schema_name, payload, message_type.as_deref())
-                .map_err(join_schema_errors),
-            ValidationCheck::InlineJsonSchema { schema } => {
-                let val: Value = serde_json::from_slice(payload)
-                    .map_err(|e| format!("invalid JSON payload: {}", e))?;
-                validate_json_schema(schema, &val).map_err(join_schema_errors)
+            } => {
+                let entry = self
+                    .schemas
+                    .get(schema_name)
+                    .map(|e| Arc::clone(e.value()))
+                    .ok_or_else(|| format!("schema '{schema_name}' not found in registry"))?;
+                match &entry.compiled {
+                    CompiledSchema::Json { root, .. } => root.validate(
+                        payload
+                            .json()
+                            .map_err(|e| format!("payload is not valid JSON: {e}"))?,
+                    ),
+                    CompiledSchema::Avro { parsed, .. } => match payload.object() {
+                        Some(instance) => validate_avro_json(parsed, instance),
+                        None => decode_avro_with_schema(parsed, payload.raw).map(drop),
+                    },
+                    CompiledSchema::Protobuf { meta } => match payload.object() {
+                        Some(instance) => {
+                            validate_protobuf_json_object(meta, instance, message_type.as_deref())
+                        }
+                        None => decode_protobuf_to_json(meta, payload.raw, message_type.as_deref())
+                            .map(drop),
+                    },
+                }
+                .map_err(join_schema_errors)
+            }
+            ValidationCheck::InlineJsonSchema { .. } => {
+                let val = payload
+                    .json()
+                    .map_err(|e| format!("invalid JSON payload: {e}"))?;
+                compiled.compiled_inline_schemas[idx]
+                    .as_ref()
+                    .unwrap()
+                    .validate(val)
+                    .map_err(join_schema_errors)
             }
             ValidationCheck::Sql { expression } => {
-                let payload_val = serde_json::from_slice::<Value>(payload).unwrap_or_else(|_| {
-                    Value::String(String::from_utf8_lossy(payload).into_owned())
-                });
-                let mut fields = Map::new();
-                fields.insert("topic".into(), Value::String(topic.to_string()));
-                fields.insert("payload".into(), payload_val);
-                let ctx = EvalContext::new(topic.to_string(), fields);
-                let passed = compiled
-                    .compiled_sql_checks
-                    .get(idx)
-                    .and_then(|e| e.as_ref())
-                    .map(|expr| match eval_expr(expr, &ctx) {
-                        Value::Bool(b) => b,
-                        Value::Null => false,
-                        Value::Number(n) => n.as_f64().unwrap_or(0.0) != 0.0,
-                        _ => true,
-                    })
-                    .unwrap_or(false);
-                if passed {
+                let (expr, cache) = compiled.compiled_sql_checks[idx].as_ref().unwrap();
+                if eval_sql_predicate_ref(expr, Some(cache), topic, payload.sql_value()) {
                     Ok(())
                 } else {
-                    Err(format!("SQL check '{}' evaluated to false", expression))
+                    Err(format!("SQL check '{expression}' evaluated to false"))
                 }
             }
         }
     }
 }
 
-pub(super) fn compile_validation_checks(
-    checks: &[ValidationCheck],
-) -> Result<Vec<Option<crate::sql::Expr>>, String> {
-    let mut out = Vec::with_capacity(checks.len());
-    for check in checks {
-        match check {
-            ValidationCheck::Sql { expression } => {
-                let wrapped = format!("SELECT * FROM \"_\" WHERE {}", expression);
-                let parsed = parse_emqx_sql(&wrapped)
-                    .map_err(|e| format!("invalid SQL validation expression: {}", e))?;
-                out.push(parsed.where_expr);
-            }
-            ValidationCheck::InlineJsonSchema { schema } => {
-                if !schema.is_object() && !schema.is_boolean() {
-                    return Err("inline JSON schema must be an object or boolean".into());
+impl CompiledValidationRule {
+    fn compile(rule: ValidationRule, log_failure: bool) -> Result<Self, String> {
+        let mut compiled_sql_checks = Vec::with_capacity(rule.checks.len());
+        let mut compiled_inline_schemas = Vec::with_capacity(rule.checks.len());
+        for check in &rule.checks {
+            let (predicate, inline) = match check {
+                ValidationCheck::Sql { expression } => {
+                    let wrapped = format!("SELECT * FROM \"_\" WHERE {expression}");
+                    let parsed = parse_emqx_sql(&wrapped)
+                        .map_err(|e| format!("invalid SQL validation expression: {e}"))?;
+                    let expr = parsed
+                        .where_expr
+                        .ok_or("missing SQL validation expression")?;
+                    (Some((expr, parsed.cache)), None)
                 }
-                out.push(None);
-            }
-            ValidationCheck::Schema { .. } => out.push(None),
+                ValidationCheck::InlineJsonSchema { schema } => (
+                    None,
+                    Some(Arc::new(CompiledJsonSchema::new(schema.clone())?)),
+                ),
+                ValidationCheck::Schema { .. } => (None, None),
+            };
+            compiled_sql_checks.push(predicate);
+            compiled_inline_schemas.push(inline);
         }
+        Ok(Self {
+            rule,
+            log_failure,
+            compiled_sql_checks,
+            compiled_inline_schemas,
+            matched: AtomicU64::new(0),
+            succeeded: AtomicU64::new(0),
+            failed: AtomicU64::new(0),
+        })
     }
-    Ok(out)
 }
 
-pub(super) fn update_enabled_count(
-    counter: &AtomicUsize,
-    prev_enabled: Option<bool>,
-    new_enabled: bool,
-) {
-    match (prev_enabled, new_enabled) {
-        (Some(true), false) => {
-            counter.fetch_sub(1, Ordering::Release);
-        }
-        (Some(false), true) | (None, true) => {
-            counter.fetch_add(1, Ordering::Release);
-        }
-        _ => {}
+fn append_reason(reason: &mut String, message: &str) {
+    let mut left = errors::MAX_VALIDATION_ERROR_BYTES - reason.len();
+    if left <= 2 {
+        return;
     }
+    if !reason.is_empty() {
+        reason.push_str("; ");
+        left -= 2;
+    }
+    reason.push_str(errors::bounded(message, left));
 }
 
 fn join_schema_errors(errs: Vec<SchemaValidationError>) -> String {
-    errs.iter()
-        .map(|e| e.to_string())
-        .collect::<Vec<_>>()
-        .join("; ")
+    let mut reason = String::new();
+    for error in errs {
+        append_reason(&mut reason, &error.to_string());
+    }
+    reason
 }
 
 fn compile_schema(def: &SchemaDefinition) -> Result<CompiledSchema, String> {
@@ -495,9 +524,6 @@ fn compile_schema(def: &SchemaDefinition) -> Result<CompiledSchema, String> {
         SchemaType::Json => {
             let root: Value = serde_json::from_str(&def.source)
                 .map_err(|e| format!("invalid JSON schema document: {}", e))?;
-            if !root.is_object() && !root.is_boolean() {
-                return Err("JSON schema root must be an object or boolean".into());
-            }
             let title = root
                 .get("title")
                 .and_then(|v| v.as_str())
@@ -507,7 +533,7 @@ fn compile_schema(def: &SchemaDefinition) -> Result<CompiledSchema, String> {
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
             Ok(CompiledSchema::Json {
-                root,
+                root: Arc::new(CompiledJsonSchema::new(root)?),
                 meta: ParsedSchemaMeta::Json { title, root_type },
             })
         }
@@ -560,4 +586,50 @@ pub(super) fn rule_to_view(c: &CompiledValidationRule) -> ValidationRuleView {
             failed: c.failed.load(Ordering::Relaxed),
         },
     }
+}
+
+#[test]
+fn registered_inline_and_sql_checks_share_lazy_payload() {
+    use serde_json::json;
+    let manager = SchemaValidationManager::new();
+    manager
+        .upsert_schema(
+            serde_json::from_value(json!({
+                "name":"document", "type":"json", "source":r#"{"required":["name"]}"#
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    let rule: ValidationRule = serde_json::from_value(json!({
+        "name":"multi", "topics":["source"], "checks":[
+            {"type":"schema","schema_name":"document"},
+            {"type":"inline_json_schema","schema":{"properties":{"name":{"pattern":"^x"}}}},
+            {"type":"sql","expression":"regex_match(payload.name, '^x') AND topic = 'source'"}
+        ]
+    }))
+    .unwrap();
+    let compiled = CompiledValidationRule::compile(rule.clone(), false).unwrap();
+    let payload = LazyValidationPayload::new(br#"{"name":"x"}"#);
+    assert!(payload.parsed.get().is_none());
+    for (idx, check) in rule.checks.iter().enumerate() {
+        manager
+            .evaluate_check(&compiled, idx, check, "source", &payload)
+            .unwrap();
+        assert!(std::ptr::eq(
+            payload.parsed.get().unwrap().as_ref().unwrap(),
+            payload.sql_value()
+        ));
+    }
+    assert!(payload.text.get().is_none());
+    assert!(
+        manager
+            .dry_run_validation(&rule, "source", payload.raw)
+            .unwrap()
+            .passed
+    );
+    manager.upsert_validation(rule).unwrap();
+    assert_eq!(
+        manager.validate_message("source", payload.raw),
+        ValidationOutcome::Passed
+    );
 }

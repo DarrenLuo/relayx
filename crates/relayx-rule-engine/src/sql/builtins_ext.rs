@@ -3,15 +3,17 @@
 
 use super::builtins::value_to_string;
 use super::builtins_coll::{eval_collection_and_math_ext, eval_map_and_json_fn};
-use super::eval::{values_equal, EvalContext};
+use super::eval::values_equal;
+use super::{eval::ValRef, SqlCompiledCache};
 use regex_automata::meta::{Config as RegexConfig, Regex};
 use serde_json::{Number, Value};
+use std::ops::Deref;
 
 const MAX_REGEX_PATTERN_BYTES: usize = 2048;
 const MAX_REGEX_NFA_BYTES: usize = 256 * 1024;
 const MAX_REGEX_REPLACE_OUTPUT_BYTES: usize = 1024 * 1024;
 
-fn compile_bounded_regex(pat: &str) -> Option<Regex> {
+pub(super) fn compile_bounded_regex(pat: &str) -> Option<Regex> {
     if pat.len() > MAX_REGEX_PATTERN_BYTES {
         return None;
     }
@@ -21,17 +23,21 @@ fn compile_bounded_regex(pat: &str) -> Option<Regex> {
         .ok()
 }
 
-pub(super) fn eval_builtin_ext(name: &str, args: &[Value], _ctx: &EvalContext) -> Option<Value> {
+pub(super) fn eval_builtin_ext(
+    name: &str,
+    args: &[ValRef<'_>],
+    cache: Option<&SqlCompiledCache>,
+) -> Option<Value> {
     if let Some(v) = eval_datetime_fn(name, args) {
         return Some(v);
     }
     if let Some(v) = eval_binary_fn(name, args) {
         return Some(v);
     }
-    if let Some(v) = eval_regex_and_string_ext(name, args) {
+    if let Some(v) = eval_regex_and_string_ext(name, args, cache) {
         return Some(v);
     }
-    if let Some(v) = eval_map_and_json_fn(name, args) {
+    if let Some(v) = eval_map_and_json_fn(name, args, cache) {
         return Some(v);
     }
     eval_collection_and_math_ext(name, args)
@@ -41,7 +47,7 @@ pub(super) fn eval_builtin_ext(name: &str, args: &[Value], _ctx: &EvalContext) -
 // Date / Time
 // ----------------------------------------------------------------------------
 
-fn eval_datetime_fn(name: &str, args: &[Value]) -> Option<Value> {
+fn eval_datetime_fn(name: &str, args: &[ValRef<'_>]) -> Option<Value> {
     match name {
         "date_to_unix_ts" => Some(fn_date_to_unix_ts(args)),
         "unix_ts_to_rfc3339" => Some(fn_unix_ts_to_rfc3339(args)),
@@ -49,7 +55,7 @@ fn eval_datetime_fn(name: &str, args: &[Value]) -> Option<Value> {
     }
 }
 
-fn fn_date_to_unix_ts(args: &[Value]) -> Value {
+fn fn_date_to_unix_ts(args: &[ValRef<'_>]) -> Value {
     let (unit, date_str) = match args.len() {
         1 => ("second", args[0].as_str()),
         2 => (args[0].as_str().unwrap_or("second"), args[1].as_str()),
@@ -78,7 +84,7 @@ fn fn_date_to_unix_ts(args: &[Value]) -> Value {
     Value::Number(val.into())
 }
 
-fn fn_unix_ts_to_rfc3339(args: &[Value]) -> Value {
+fn fn_unix_ts_to_rfc3339(args: &[ValRef<'_>]) -> Value {
     let Some(ts) = args.first().and_then(|v| v.as_i64()) else {
         return Value::Null;
     };
@@ -228,15 +234,17 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 // Binary / Hex / Bit-slicing (`subbits`)
 // ----------------------------------------------------------------------------
 
-fn eval_binary_fn(name: &str, args: &[Value]) -> Option<Value> {
+fn eval_binary_fn(name: &str, args: &[ValRef<'_>]) -> Option<Value> {
     let res = match name {
         "bin2hex" => args
             .first()
+            .map(Deref::deref)
             .and_then(value_to_bytes)
             .map(|b| Value::String(hex::encode(b)))
             .unwrap_or(Value::Null),
         "bin2hexstr" => args
             .first()
+            .map(Deref::deref)
             .and_then(value_to_bytes)
             .map(|b| Value::String(hex::encode_upper(b)))
             .unwrap_or(Value::Null),
@@ -263,8 +271,8 @@ fn value_to_bytes(v: &Value) -> Option<Vec<u8>> {
     }
 }
 
-fn fn_subbits(args: &[Value]) -> Value {
-    let Some(bytes) = args.first().and_then(value_to_bytes) else {
+fn fn_subbits(args: &[ValRef<'_>]) -> Value {
+    let Some(bytes) = args.first().map(Deref::deref).and_then(value_to_bytes) else {
         return Value::Null;
     };
     let (start_bit, bit_len, dtype_idx) = if args.len() == 2 {
@@ -368,25 +376,36 @@ fn extract_bits_bytes(bytes: &[u8], start_bit: usize, bit_len: usize) -> Vec<u8>
 // Regex & Extended String Built-ins
 // ----------------------------------------------------------------------------
 
-fn eval_regex_and_string_ext(name: &str, args: &[Value]) -> Option<Value> {
+fn regex_for(pat: &str, cache: Option<&SqlCompiledCache>) -> Option<std::sync::Arc<Regex>> {
+    if let Some(re) = cache.and_then(|c| c.regexes.get(pat)) {
+        return re.clone();
+    }
+    compile_bounded_regex(pat).map(std::sync::Arc::new)
+}
+
+fn eval_regex_and_string_ext(
+    name: &str,
+    args: &[ValRef<'_>],
+    cache: Option<&SqlCompiledCache>,
+) -> Option<Value> {
     let res = match name {
         "regex_match" => match (
             args.first().and_then(|v| v.as_str()),
             args.get(1).and_then(|v| v.as_str()),
         ) {
             (Some(text), Some(pat)) => Value::Bool(
-                compile_bounded_regex(pat)
+                regex_for(pat, cache)
                     .map(|re| re.is_match(text))
                     .unwrap_or(false),
             ),
             _ => Value::Bool(false),
         },
-        "regex_replace" => fn_regex_replace(args),
+        "regex_replace" => fn_regex_replace(args, cache),
         "regex_extract" => match (
             args.first().and_then(|v| v.as_str()),
             args.get(1).and_then(|v| v.as_str()),
         ) {
-            (Some(text), Some(pat)) => compile_bounded_regex(pat)
+            (Some(text), Some(pat)) => regex_for(pat, cache)
                 .and_then(|re| re.find(text))
                 .map(|m| Value::String(text[m.start()..m.end()].to_string()))
                 .unwrap_or(Value::Null),
@@ -418,7 +437,7 @@ fn eval_regex_and_string_ext(name: &str, args: &[Value]) -> Option<Value> {
             },
             _ => Value::Null,
         },
-        "reverse" => match args.first() {
+        "reverse" => match args.first().map(Deref::deref) {
             Some(Value::String(s)) => Value::String(s.chars().rev().collect()),
             Some(Value::Array(arr)) => {
                 let mut rev = arr.clone();
@@ -445,7 +464,7 @@ fn eval_regex_and_string_ext(name: &str, args: &[Value]) -> Option<Value> {
     Some(res)
 }
 
-fn fn_regex_replace(args: &[Value]) -> Value {
+fn fn_regex_replace(args: &[ValRef<'_>], cache: Option<&SqlCompiledCache>) -> Value {
     let (Some(text), Some(pat), Some(rep)) = (
         args.first().and_then(|v| v.as_str()),
         args.get(1).and_then(|v| v.as_str()),
@@ -453,7 +472,7 @@ fn fn_regex_replace(args: &[Value]) -> Value {
     ) else {
         return Value::Null;
     };
-    let Some(re) = compile_bounded_regex(pat) else {
+    let Some(re) = regex_for(pat, cache) else {
         return Value::Null;
     };
     let mut out = String::with_capacity(text.len().min(65_536));
@@ -479,8 +498,11 @@ fn fn_regex_replace(args: &[Value]) -> Value {
     Value::String(out)
 }
 
-fn fn_join(args: &[Value]) -> Value {
-    let (sep, arr) = match (args.first(), args.get(1)) {
+fn fn_join(args: &[ValRef<'_>]) -> Value {
+    let (sep, arr) = match (
+        args.first().map(Deref::deref),
+        args.get(1).map(Deref::deref),
+    ) {
         (Some(Value::String(s)), Some(Value::Array(a))) => (s.as_str(), a),
         (Some(Value::Array(a)), Some(Value::String(s))) => (s.as_str(), a),
         (Some(Value::Array(a)), None) => ("", a),
@@ -490,11 +512,11 @@ fn fn_join(args: &[Value]) -> Value {
     Value::String(parts.join(sep))
 }
 
-fn fn_contains(args: &[Value]) -> Value {
-    let Some(needle) = args.get(1) else {
+fn fn_contains(args: &[ValRef<'_>]) -> Value {
+    let Some(needle) = args.get(1).map(Deref::deref) else {
         return Value::Bool(false);
     };
-    match args.first() {
+    match args.first().map(Deref::deref) {
         Some(Value::String(s)) => {
             Value::Bool(needle.as_str().map(|n| s.contains(n)).unwrap_or(false))
         }
@@ -509,7 +531,7 @@ fn fn_contains(args: &[Value]) -> Value {
     }
 }
 
-fn fn_pad(args: &[Value]) -> Value {
+fn fn_pad(args: &[ValRef<'_>]) -> Value {
     let (Some(s), Some(target_len)) = (
         args.first().and_then(|v| v.as_str()),
         args.get(1).and_then(|v| v.as_u64()),
@@ -539,7 +561,7 @@ fn fn_pad(args: &[Value]) -> Value {
     }
 }
 
-fn fn_sprintf(args: &[Value]) -> Value {
+fn fn_sprintf(args: &[ValRef<'_>]) -> Value {
     let Some(fmt) = args.first().and_then(|v| v.as_str()) else {
         return Value::Null;
     };
@@ -551,7 +573,7 @@ fn fn_sprintf(args: &[Value]) -> Value {
             match chars.next() {
                 Some('%') => out.push('%'),
                 Some('s') => {
-                    if let Some(v) = args.get(idx) {
+                    if let Some(v) = args.get(idx).map(Deref::deref) {
                         out.push_str(&value_to_string(v));
                         idx += 1;
                     }

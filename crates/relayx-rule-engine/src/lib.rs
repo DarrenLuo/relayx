@@ -15,6 +15,10 @@
 //! - `console`: structured audit logging
 
 mod actions;
+mod topic_index;
+use parking_lot::{Mutex, RwLock};
+use std::collections::HashMap;
+use topic_index::OrderedIndex;
 pub mod ai_completion;
 pub mod events;
 pub mod schema;
@@ -56,7 +60,7 @@ pub use transform::{
     TransformOperation, TransformOutcome, TransformRuleView,
 };
 
-use actions::{rule_to_view, DispatchCtx};
+use actions::{rule_to_view, CompiledAction, DispatchCtx};
 use dashmap::DashMap;
 use events::build_rule_event_context;
 use relayx_storage::{StorageBackend, StoredRule, WalOp};
@@ -68,16 +72,35 @@ use std::time::Duration;
 pub(crate) struct CompiledRule {
     pub(crate) meta: StoredRule,
     pub(crate) sql: CompiledSql,
-    pub(crate) actions: Vec<RuleAction>,
+    pub(crate) actions: Vec<CompiledAction>,
     pub(crate) matched: AtomicU64,
     pub(crate) passed: AtomicU64,
     pub(crate) actions_success: AtomicU64,
     pub(crate) actions_failed: AtomicU64,
 }
 
+#[derive(Default)]
+struct RuleIndex {
+    enabled: OrderedIndex<CompiledRule>,
+    events: HashMap<&'static str, Vec<usize>>,
+}
+
+impl RuleIndex {
+    fn matching<'a>(&'a self, topic: &str, ids: &'a mut Vec<usize>) -> &'a [usize] {
+        if let Some(matches) = self.events.get(topic) {
+            return matches;
+        }
+        self.enabled.topics.collect_matches(topic, ids);
+        ids
+    }
+}
+
 /// Concurrent EMQX SQL Rule Engine with integrated transformations, schema validation, and AI completion.
 pub struct RuleEngine {
     rules: DashMap<String, Arc<CompiledRule>>,
+    index: RwLock<Arc<RuleIndex>>,
+    crud_lock: Mutex<()>,
+    async_action_sem: Arc<tokio::sync::Semaphore>,
     enabled_count: AtomicUsize,
     event_rule_count: AtomicUsize,
     pub(crate) http_client: reqwest::Client,
@@ -96,14 +119,18 @@ impl RuleEngine {
     pub fn new(storage: Option<Arc<dyn StorageBackend>>) -> Arc<Self> {
         let http_client = reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
-            .unwrap_or_default();
+            .expect("build rule webhook client");
 
         let schemas = Arc::new(SchemaValidationManager::new());
         let transforms = Arc::new(MessageTransformManager::with_schemas(Arc::clone(&schemas)));
 
         let eng = Arc::new(Self {
             rules: DashMap::new(),
+            index: RwLock::default(),
+            crud_lock: Mutex::new(()),
+            async_action_sem: Arc::new(tokio::sync::Semaphore::new(512)),
             enabled_count: AtomicUsize::new(0),
             event_rule_count: AtomicUsize::new(0),
             http_client,
@@ -118,7 +145,9 @@ impl RuleEngine {
         if let Some(st) = &eng.storage {
             if let Ok(snap) = st.load_snapshot() {
                 for (_, r) in snap.rules {
-                    let _ = eng.upsert_rule_internal(r, false);
+                    if let Err(error) = eng.upsert_rule_internal(r, false) {
+                        tracing::warn!(%error, "Failed to restore stored rule");
+                    }
                 }
             }
         }
@@ -190,7 +219,7 @@ impl RuleEngine {
         for a in &rule.actions {
             let parsed: RuleAction = serde_json::from_value(a.clone())
                 .map_err(|e| format!("invalid action definition: {}", e))?;
-            actions.push(parsed);
+            actions.push(CompiledAction::compile(parsed)?);
         }
 
         let id = rule.id.clone();
@@ -204,13 +233,9 @@ impl RuleEngine {
             actions_failed: AtomicU64::new(0),
         });
 
-        let prev = self.rules.insert(id, Arc::clone(&compiled));
-        update_rule_counters(
-            &self.enabled_count,
-            &self.event_rule_count,
-            prev.as_deref(),
-            &compiled,
-        );
+        let _write = self.crud_lock.lock();
+        self.rules.insert(id, Arc::clone(&compiled));
+        self.publish_index();
 
         if persist {
             if let Some(st) = &self.storage {
@@ -222,13 +247,9 @@ impl RuleEngine {
 
     /// Delete a rule by ID, returning `true` if it existed.
     pub fn delete_rule(&self, id: &str) -> bool {
-        if let Some((_, old)) = self.rules.remove(id) {
-            if old.meta.enable {
-                self.enabled_count.fetch_sub(1, Ordering::Release);
-                if old.sql.has_event_topics() {
-                    self.event_rule_count.fetch_sub(1, Ordering::Release);
-                }
-            }
+        let _write = self.crud_lock.lock();
+        if self.rules.remove(id).is_some() {
+            self.publish_index();
             if let Some(st) = &self.storage {
                 let _ = st.append(&WalOp::DelRule(id.to_string()));
             }
@@ -236,6 +257,35 @@ impl RuleEngine {
         } else {
             false
         }
+    }
+
+    fn publish_index(&self) {
+        let rules: Vec<_> = self
+            .rules
+            .iter()
+            .filter(|r| r.meta.enable)
+            .map(|r| Arc::clone(r.value()))
+            .collect();
+        let count = rules.len();
+        let event_count = rules.iter().filter(|r| r.sql.has_event_topics()).count();
+        let enabled = OrderedIndex::build(rules, |r| &r.sql.from_topics);
+        let events = ALL_EVENT_TOPICS
+            .iter()
+            .map(|&topic| {
+                let mut ids = Vec::new();
+                enabled.topics.collect_matches(topic, &mut ids);
+                (topic, ids)
+            })
+            .collect();
+        *self.index.write() = Arc::new(RuleIndex { enabled, events });
+        self.enabled_count.store(count, Ordering::Release);
+        self.event_rule_count.store(event_count, Ordering::Release);
+    }
+
+    /// Whether an enabled rule subscribes to this MQTT topic.
+    pub fn has_matching_rule(&self, topic: &str) -> bool {
+        let index = self.index.read().clone();
+        index.enabled.matches_any(topic)
     }
 
     /// Retrieve a single rule view by ID.
@@ -266,11 +316,10 @@ impl RuleEngine {
         let ts_ms = now_ms();
         let mut lazy_ctx: Option<EvalContext> = None;
 
-        for entry in self.rules.iter() {
-            let rule = Arc::clone(entry.value());
-            if !rule.meta.enable || !rule.sql.matches_topic(&event.topic) {
-                continue;
-            }
+        let index = self.index.read().clone();
+        let mut ids = Vec::new();
+        for &id in index.matching(&event.topic, &mut ids) {
+            let rule = &index.enabled.rules[id];
             rule.matched.fetch_add(1, Ordering::Relaxed);
             let ctx = lazy_ctx.get_or_insert_with(|| build_rule_event_context(event, ts_ms));
             let outputs = evaluate_sql(&rule.sql, ctx);
@@ -281,7 +330,7 @@ impl RuleEngine {
                 .fetch_add(outputs.len() as u64, Ordering::Relaxed);
             for output in outputs {
                 self.dispatch_actions(
-                    &rule,
+                    rule,
                     &DispatchCtx {
                         output: &output,
                         topic: &ctx.topic,
@@ -307,11 +356,10 @@ impl RuleEngine {
         let ts_ms = now_ms();
         let mut lazy_ctx: Option<EvalContext> = None;
 
-        for entry in self.rules.iter() {
-            let rule = Arc::clone(entry.value());
-            if !rule.meta.enable || !rule.sql.matches_topic(match_topic) {
-                continue;
-            }
+        let index = self.index.read().clone();
+        let mut ids = Vec::new();
+        for &id in index.matching(match_topic, &mut ids) {
+            let rule = &index.enabled.rules[id];
             rule.matched.fetch_add(1, Ordering::Relaxed);
             let ctx = lazy_ctx.get_or_insert_with(|| event.to_eval_context(ts_ms));
             let outputs = evaluate_sql(&rule.sql, ctx);
@@ -320,7 +368,7 @@ impl RuleEngine {
             }
             rule.passed
                 .fetch_add(outputs.len() as u64, Ordering::Relaxed);
-            self.dispatch_event_outputs(&rule, ctx, &outputs);
+            self.dispatch_event_outputs(rule, ctx, &outputs);
         }
     }
 
@@ -358,40 +406,11 @@ impl RuleEngine {
     }
 }
 
-fn update_rule_counters(
-    enabled_count: &AtomicUsize,
-    event_rule_count: &AtomicUsize,
-    prev: Option<&CompiledRule>,
-    next: &CompiledRule,
-) {
-    let enabled = next.meta.enable;
-    let is_ev_rule = next.sql.has_event_topics();
-    match (prev.map(|p| p.meta.enable), enabled) {
-        (Some(true), false) => {
-            enabled_count.fetch_sub(1, Ordering::Release);
-        }
-        (Some(false), true) | (None, true) => {
-            enabled_count.fetch_add(1, Ordering::Release);
-        }
-        _ => {}
-    }
-    let prev_ev = prev
-        .map(|p| p.meta.enable && p.sql.has_event_topics())
-        .unwrap_or(false);
-    match (prev_ev, enabled && is_ev_rule) {
-        (true, false) => {
-            event_rule_count.fetch_sub(1, Ordering::Release);
-        }
-        (false, true) => {
-            event_rule_count.fetch_add(1, Ordering::Release);
-        }
-        _ => {}
-    }
-}
-
 fn now_ms() -> u64 {
     relayx_common::time::now_epoch_ms()
 }
 
+#[cfg(test)]
+mod hardening_tests;
 #[cfg(test)]
 mod tests;
