@@ -1,7 +1,10 @@
 //! Authentication chain (`CONNECT`) and MQTT 5.0 Enhanced Auth (SCRAM-SHA-256) methods
 //! for [`SecurityEngine`].
 
-use super::{AuthRequest, AuthResult, ClientJwtPolicy, SecurityEngine};
+use super::{
+    http_decision, AuthRequest, AuthResult, ClientJwtPolicy, HttpDecision,
+    PendingClientSecurityState, SecurityEngine, StagedAuthOutcome,
+};
 use crate::{
     extract_plugin_id_and_config, extract_x509_identity_der, verify_password, AuthnSource,
     CinfoAuthenticator, CinfoDecision, DbAuthOutcome, LdapAuthProvider, MongoAuthProvider,
@@ -13,121 +16,163 @@ use crate::{
 use std::sync::atomic::Ordering;
 
 impl SecurityEngine {
-    /// Authenticate a connecting client together with an optional X.509 peer certificate (DER).
-    /// Enforces CRL/OCSP revocation when enabled and replaces or clears any previous client cert identity on takeover.
+    /// Parse an X.509 peer identity and enforce synchronous CRL policy.
+    /// Staged authentication additionally checks the OCSP responder when configured.
+    pub fn parse_and_check_peer_cert(
+        &self,
+        peer_cert_der: &[u8],
+    ) -> Result<X509CertIdentity, AuthResult> {
+        if !self
+            .revocation
+            .is_permitted(self.revocation.check_crl_der(peer_cert_der))
+        {
+            return Err(AuthResult::Deny);
+        }
+        extract_x509_identity_der(peer_cert_der).map_err(|_| AuthResult::Deny)
+    }
+
+    /// Evaluate a candidate CONNECT without modifying the installed session.
+    pub async fn authenticate_staged(
+        &self,
+        req: &AuthRequest<'_>,
+        peer_cert_der: Option<&[u8]>,
+    ) -> StagedAuthOutcome {
+        let Some(der) = peer_cert_der else {
+            return self.stage_identity(req, None).await;
+        };
+        let identity = if self.revocation.ocsp.is_enabled() {
+            let status = self.revocation.check_peer_cert_der(der).await;
+            if self.revocation.is_permitted(status) {
+                extract_x509_identity_der(der).map_err(|_| AuthResult::Deny)
+            } else {
+                Err(AuthResult::Deny)
+            }
+        } else {
+            self.parse_and_check_peer_cert(der)
+        };
+        match identity {
+            Ok(cert) => self.stage_identity(req, Some(cert)).await,
+            Err(result) => StagedAuthOutcome {
+                result: self.record_auth_result(result),
+                pending: PendingClientSecurityState::default(),
+            },
+        }
+    }
+
+    /// Authenticate and install a peer identity only after a successful decision.
     pub async fn authenticate_with_cert(
         &self,
         req: &AuthRequest<'_>,
         peer_cert_der: Option<&[u8]>,
     ) -> AuthResult {
-        if self.revocation.is_enabled() {
-            if let Some(der) = peer_cert_der {
-                let status = self.revocation.check_peer_cert_der(der).await;
-                if !self.revocation.is_permitted(status) {
-                    self.auth_failed_cnt.fetch_add(1, Ordering::Relaxed);
-                    return AuthResult::Deny;
-                }
-            }
-        }
-        let identity = peer_cert_der.and_then(|der| extract_x509_identity_der(der).ok());
-        self.authenticate_with_cert_identity(req, identity).await
+        let outcome = self.authenticate_staged(req, peer_cert_der).await;
+        self.commit_allowed(req.client_id, outcome)
     }
 
-    /// Authenticate a connecting client together with an optional pre-parsed [`X509CertIdentity`].
+    /// Authenticate a client with an optional pre-parsed X.509 identity.
     pub async fn authenticate_with_cert_identity(
         &self,
         req: &AuthRequest<'_>,
         identity: Option<X509CertIdentity>,
     ) -> AuthResult {
-        match identity {
-            Some(id) => {
-                self.set_client_cert_identity(req.client_id, id);
-                self.authenticate_internal(req, true).await
-            }
-            None => self.authenticate_internal(req, false).await,
-        }
+        let outcome = self.stage_identity(req, identity).await;
+        self.commit_allowed(req.client_id, outcome)
     }
 
-    /// Authenticate a connecting MQTT client through Ban check + AuthN chain.
-    /// Clears any stale per-client AuthZ cache, JWT ACL, and non-mTLS cert identity on session takeover.
+    /// Authenticate a connecting MQTT client without a certificate.
     pub async fn authenticate(&self, req: &AuthRequest<'_>) -> AuthResult {
-        self.authenticate_internal(req, false).await
+        self.authenticate_with_cert_identity(req, None).await
+    }
+
+    fn commit_allowed(&self, client_id: &str, outcome: StagedAuthOutcome) -> AuthResult {
+        if matches!(outcome.result, AuthResult::Allow { .. }) {
+            self.install_untracked(client_id, Some(outcome.pending));
+        }
+        outcome.result
+    }
+
+    async fn stage_identity(
+        &self,
+        req: &AuthRequest<'_>,
+        cert_identity: Option<X509CertIdentity>,
+    ) -> StagedAuthOutcome {
+        let (result, jwt_policy) = self
+            .authenticate_internal(req, cert_identity.as_ref())
+            .await;
+        let pending = if matches!(result, AuthResult::Allow { .. }) {
+            PendingClientSecurityState {
+                cert_identity,
+                jwt_policy,
+            }
+        } else {
+            PendingClientSecurityState::default()
+        };
+        StagedAuthOutcome {
+            result: self.record_auth_result(result),
+            pending,
+        }
     }
 
     async fn authenticate_internal(
         &self,
         req: &AuthRequest<'_>,
-        preserve_cert: bool,
-    ) -> AuthResult {
-        self.reset_client_session_state(req.client_id, preserve_cert);
-
-        if self.has_banned.load(Ordering::Acquire) && self.is_banned(req) {
-            return self.record_auth_result(AuthResult::Banned);
+        candidate_cert: Option<&X509CertIdentity>,
+    ) -> (AuthResult, Option<ClientJwtPolicy>) {
+        if self.banned_count.load(Ordering::Acquire) > 0 && self.is_banned(req) {
+            return (AuthResult::Banned, None);
         }
-
         if !self.has_any_authn_backend() {
-            return self.record_auth_result(if self.config.allow_anonymous {
-                AuthResult::Allow {
-                    is_superuser: false,
-                }
-            } else {
-                AuthResult::Deny
-            });
+            return (self.anonymous_result(), None);
         }
 
-        for src in self.authn_chain.ordered_enabled_sources() {
+        for entry in self
+            .authn_chain
+            .snapshot()
+            .iter()
+            .filter(|e| e.source.enable)
+        {
+            let src = &entry.source;
+            let mut policy = None;
             let outcome = match src.id.as_str() {
-                AUTHN_SRC_CINFO => self.try_cinfo_auth(req),
+                AUTHN_SRC_CINFO => self.try_cinfo_auth(req, candidate_cert),
                 AUTHN_SRC_BUILTIN => self.try_builtin_auth(req),
-                AUTHN_SRC_JWT => self.try_jwt_auth(req).await,
+                AUTHN_SRC_JWT => self.try_jwt_auth(req).await.map(|(result, jwt_policy)| {
+                    policy = jwt_policy;
+                    result
+                }),
                 AUTHN_SRC_REDIS => self.try_redis_auth(req).await,
                 AUTHN_SRC_POSTGRESQL => self.try_pg_auth(req).await,
                 AUTHN_SRC_MYSQL => self.try_mysql_auth(req).await,
                 AUTHN_SRC_MONGODB => self.try_mongo_auth(req).await,
                 AUTHN_SRC_LDAP => self.try_ldap_auth(req).await,
-                AUTHN_SRC_HTTP => self.try_http_auth(req).await,
-                _ if src.is_grpc_plugin() => self.try_grpc_plugin_auth(&src, req).await,
+                AUTHN_SRC_HTTP => self.try_http_auth(req, candidate_cert).await,
+                _ if src.is_grpc_plugin() => self.try_grpc_plugin_auth(src, req).await,
                 _ => None,
             };
-            match outcome {
-                Some(res @ AuthResult::Allow { .. }) => {
-                    self.authn_chain
-                        .record_outcome(&src.id, SourceDecision::Allow);
-                    return self.record_auth_result(res);
-                }
-                Some(res @ (AuthResult::Deny | AuthResult::Banned)) => {
-                    self.authn_chain
-                        .record_outcome(&src.id, SourceDecision::Deny);
-                    return self.record_auth_result(res);
-                }
-                None => {
-                    self.authn_chain
-                        .record_outcome(&src.id, SourceDecision::Nomatch);
-                }
+            entry.metrics.record(match outcome {
+                Some(AuthResult::Allow { .. }) => SourceDecision::Allow,
+                Some(AuthResult::Deny | AuthResult::Banned) => SourceDecision::Deny,
+                None => SourceDecision::Nomatch,
+            });
+            if let Some(result) = outcome {
+                return (result, policy);
             }
         }
 
-        if self.config.allow_anonymous && req.username.is_none() && req.password.is_none() {
-            self.record_auth_result(AuthResult::Allow {
-                is_superuser: false,
-            })
+        if req.username.is_none() && req.password.is_none() {
+            (self.anonymous_result(), None)
         } else {
-            self.record_auth_result(AuthResult::Deny)
+            (AuthResult::Deny, None)
         }
     }
 
-    fn reset_client_session_state(&self, client_id: &str, preserve_cert: bool) {
-        self.authz_cache.invalidate_client(client_id);
-        if self.has_jwt_acls.load(Ordering::Acquire) && self.jwt_acls.remove(client_id).is_some() {
-            self.has_jwt_acls
-                .store(!self.jwt_acls.is_empty(), Ordering::Release);
-        }
-        if !preserve_cert
-            && self.has_client_certs.load(Ordering::Acquire)
-            && self.client_certs.remove(client_id).is_some()
-        {
-            self.has_client_certs
-                .store(!self.client_certs.is_empty(), Ordering::Release);
+    fn anonymous_result(&self) -> AuthResult {
+        if self.config.allow_anonymous {
+            AuthResult::Allow {
+                is_superuser: false,
+            }
+        } else {
+            AuthResult::Deny
         }
     }
 
@@ -165,10 +210,13 @@ impl SecurityEngine {
         result
     }
 
-    fn try_cinfo_auth(&self, req: &AuthRequest<'_>) -> Option<AuthResult> {
+    fn try_cinfo_auth(
+        &self,
+        req: &AuthRequest<'_>,
+        candidate_cert: Option<&X509CertIdentity>,
+    ) -> Option<AuthResult> {
         let cinfo = self.cinfo_auth.as_ref().filter(|c| c.is_enabled())?;
-        let cert = self.get_client_cert_identity(req.client_id);
-        match cinfo.evaluate(req, cert.as_ref()) {
+        match cinfo.evaluate(req, candidate_cert) {
             CinfoDecision::Allow => Some(AuthResult::Allow {
                 is_superuser: false,
             }),
@@ -194,7 +242,10 @@ impl SecurityEngine {
         }
     }
 
-    async fn try_jwt_auth(&self, req: &AuthRequest<'_>) -> Option<AuthResult> {
+    async fn try_jwt_auth(
+        &self,
+        req: &AuthRequest<'_>,
+    ) -> Option<(AuthResult, Option<ClientJwtPolicy>)> {
         if !self.jwt_auth.is_enabled() {
             return None;
         }
@@ -203,20 +254,18 @@ impl SecurityEngine {
             .jwt_auth
             .verify(token, req.client_id, req.username)
             .await?;
-        if !jwt_res.acl_rules.is_empty() || jwt_res.acl_nomatch.is_some() {
-            self.jwt_acls.insert(
-                req.client_id.to_string(),
-                ClientJwtPolicy {
-                    rules: jwt_res.acl_rules,
-                    nomatch: jwt_res.acl_nomatch,
-                },
-            );
-            self.has_jwt_acls.store(true, Ordering::Release);
-            self.authz_cache.invalidate_client(req.client_id);
-        }
-        Some(AuthResult::Allow {
-            is_superuser: jwt_res.is_superuser,
-        })
+        let policy = (!jwt_res.acl_rules.is_empty() || jwt_res.acl_nomatch.is_some()).then_some(
+            ClientJwtPolicy {
+                rules: jwt_res.acl_rules,
+                nomatch: jwt_res.acl_nomatch,
+            },
+        );
+        Some((
+            AuthResult::Allow {
+                is_superuser: jwt_res.is_superuser,
+            },
+            policy,
+        ))
     }
 
     async fn try_redis_auth(&self, req: &AuthRequest<'_>) -> Option<AuthResult> {
@@ -260,11 +309,13 @@ impl SecurityEngine {
         )
     }
 
-    async fn try_http_auth(&self, req: &AuthRequest<'_>) -> Option<AuthResult> {
+    async fn try_http_auth(
+        &self,
+        req: &AuthRequest<'_>,
+        candidate_cert: Option<&X509CertIdentity>,
+    ) -> Option<AuthResult> {
         let url = self.config.http_auth_url.as_deref()?;
-        let cert_cn = self
-            .get_client_cert_identity(req.client_id)
-            .and_then(|c| c.common_name);
+        let cert_cn = candidate_cert.and_then(|c| c.common_name.as_deref());
         let body = serde_json::json!({
             "clientid": req.client_id,
             "username": req.username.unwrap_or(""),
@@ -272,29 +323,10 @@ impl SecurityEngine {
             "peerhost": req.peer_ip,
             "cert_cn": cert_cn.unwrap_or_default(),
         });
-        let resp = self.http_client.post(url).json(&body).send().await.ok()?;
-        if !resp.status().is_success() {
-            return None;
-        }
-        let Ok(val) = resp.json::<serde_json::Value>().await else {
-            return Some(AuthResult::Allow {
-                is_superuser: false,
-            });
-        };
-        let res = val
-            .get("result")
-            .and_then(|v| v.as_str())
-            .unwrap_or("allow");
-        let is_super = val
-            .get("is_superuser")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        match res {
-            "allow" => Some(AuthResult::Allow {
-                is_superuser: is_super,
-            }),
-            "deny" => Some(AuthResult::Deny),
-            _ => None,
+        match http_decision(self.http_client.post(url).json(&body)).await {
+            Ok(HttpDecision::Allow { is_superuser }) => Some(AuthResult::Allow { is_superuser }),
+            Ok(HttpDecision::Ignore) => None,
+            Ok(HttpDecision::Deny) | Err(()) => Some(AuthResult::Deny),
         }
     }
 
@@ -351,7 +383,7 @@ impl SecurityEngine {
         let res = state.step(auth_data, |u| self.get_scram_credential(u));
         match &res {
             ScramStepResult::Success { username, .. } => {
-                if self.has_banned.load(Ordering::Acquire) {
+                if self.banned_count.load(Ordering::Acquire) > 0 {
                     let req = AuthRequest {
                         client_id,
                         username: Some(username.as_str()),

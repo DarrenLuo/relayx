@@ -18,7 +18,8 @@ pub use csv::{
 pub(crate) use seed::{seed_authn_chain, seed_authz_chain};
 
 use serde::{Deserialize, Serialize};
-use store::OrderedChain;
+use std::sync::{atomic::AtomicU64, Arc};
+use store::{ChainSnapshot, OrderedChain};
 use thiserror::Error;
 
 /// Canonical AuthN source ID for ClientInfo attribute authentication.
@@ -240,6 +241,10 @@ impl Default for AuthnChain {
 }
 
 impl AuthnChain {
+    pub(crate) fn snapshot(&self) -> ChainSnapshot<AuthnSource> {
+        self.inner.snapshot()
+    }
+
     /// Create an empty [`AuthnChain`].
     pub fn new() -> Self {
         Self {
@@ -336,7 +341,7 @@ impl AuthnChain {
         self.update_source(id, Some(enabled), None)
     }
 
-    /// Return `true` if `id` is registered and enabled (or `true` if not tracked by chain).
+    /// Return `true` if `id` is registered and enabled. Missing sources are disabled.
     pub fn is_source_enabled(&self, id: &str) -> bool {
         self.inner.is_source_enabled(id)
     }
@@ -380,6 +385,19 @@ impl Default for AuthzChain {
 }
 
 impl AuthzChain {
+    pub(crate) fn with_cache_generation(mut self, generation: Arc<AtomicU64>) -> Self {
+        self.inner.bind_authz_cache(generation);
+        self
+    }
+
+    pub(crate) fn has_enabled_external(&self) -> bool {
+        self.inner.has_enabled_external()
+    }
+
+    pub(crate) fn snapshot(&self) -> ChainSnapshot<AuthzSource> {
+        self.inner.snapshot()
+    }
+
     /// Create an empty [`AuthzChain`].
     pub fn new() -> Self {
         Self {
@@ -476,7 +494,7 @@ impl AuthzChain {
         self.update_source(id, Some(enabled), None)
     }
 
-    /// Return `true` if `id` is registered and enabled (or `true` if not tracked by chain).
+    /// Return `true` if `id` is registered and enabled. Missing sources are disabled.
     pub fn is_source_enabled(&self, id: &str) -> bool {
         self.inner.is_source_enabled(id)
     }

@@ -11,8 +11,9 @@ use crate::AclAction;
 use dashmap::DashMap;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Configuration for the per-client bounded AuthZ LRU cache.
@@ -57,109 +58,91 @@ pub struct AuthzCacheStats {
     pub generation: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct CacheKey {
-    action: u8,
-    topic: String,
-}
-
-impl CacheKey {
-    fn new(action: AclAction, topic: &str) -> Self {
-        let a = match action {
-            AclAction::Publish => 0,
-            AclAction::Subscribe => 1,
-        };
-        Self {
-            action: a,
-            topic: topic.to_string(),
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
 struct CacheEntry {
     allowed: bool,
     inserted_at: Instant,
     generation: u64,
+    last_used: u64,
 }
 
+#[derive(Default)]
 struct ClientLru {
-    entries: HashMap<CacheKey, CacheEntry>,
-    order: VecDeque<CacheKey>, // front = LRU, back = MRU
+    publish: HashMap<String, CacheEntry>,
+    subscribe: HashMap<String, CacheEntry>,
+    clock: u64,
 }
 
 impl ClientLru {
-    fn new() -> Self {
-        Self {
-            entries: HashMap::new(),
-            order: VecDeque::new(),
+    fn entries(&mut self, action: AclAction) -> &mut HashMap<String, CacheEntry> {
+        match action {
+            AclAction::Publish => &mut self.publish,
+            AclAction::Subscribe => &mut self.subscribe,
         }
     }
 
-    fn get(&mut self, key: &CacheKey, gen: u64, ttl: Duration) -> Option<bool> {
-        let (allowed, valid) = {
-            let e = self.entries.get(key)?;
-            let valid = e.generation == gen && e.inserted_at.elapsed() < ttl;
-            (e.allowed, valid)
-        };
-
-        if !valid {
-            self.entries.remove(key);
-            if let Some(pos) = self.order.iter().position(|k| k == key) {
-                self.order.remove(pos);
-            }
+    fn get(&mut self, action: AclAction, topic: &str, gen: u64, ttl: Duration) -> Option<bool> {
+        self.clock += 1;
+        let now = self.clock;
+        let entries = self.entries(action);
+        let entry = entries.get_mut(topic)?;
+        if entry.generation != gen || entry.inserted_at.elapsed() >= ttl {
+            entries.remove(topic);
             return None;
         }
-
-        // Touch key -> move to MRU (back)
-        if let Some(pos) = self.order.iter().position(|k| k == key) {
-            if let Some(k) = self.order.remove(pos) {
-                self.order.push_back(k);
-            }
-        }
-        Some(allowed)
+        entry.last_used = now;
+        Some(entry.allowed)
     }
 
-    fn put(&mut self, key: CacheKey, allowed: bool, gen: u64, max_size: usize) -> u64 {
-        let mut evicted = 0u64;
-        if max_size == 0 {
-            return 0;
+    fn put(
+        &mut self,
+        action: AclAction,
+        topic: &str,
+        allowed: bool,
+        gen: u64,
+        max_size: usize,
+    ) -> bool {
+        self.clock += 1;
+        let entry = CacheEntry {
+            allowed,
+            inserted_at: Instant::now(),
+            generation: gen,
+            last_used: self.clock,
+        };
+        if let Some(current) = self.entries(action).get_mut(topic) {
+            *current = entry;
+            return false;
         }
-        if self.entries.contains_key(&key) {
-            if let Some(pos) = self.order.iter().position(|k| k == &key) {
-                self.order.remove(pos);
-            }
-        } else {
-            while self.entries.len() >= max_size {
-                if let Some(oldest) = self.order.pop_front() {
-                    self.entries.remove(&oldest);
-                    evicted += 1;
-                } else {
-                    break;
-                }
-            }
+
+        // Only a full cache miss scans the bounded client cache. Hits update a timestamp.
+        let full = self.publish.len() + self.subscribe.len() == max_size;
+        if full {
+            let (action, topic, _) = self
+                .publish
+                .iter()
+                .map(|(k, e)| (AclAction::Publish, k, e.last_used))
+                .chain(
+                    self.subscribe
+                        .iter()
+                        .map(|(k, e)| (AclAction::Subscribe, k, e.last_used)),
+                )
+                .min_by_key(|(_, _, used)| *used)
+                .expect("nonempty client cache");
+            let victim = topic.clone();
+            self.entries(action).remove(&victim);
         }
-        self.order.push_back(key.clone());
-        self.entries.insert(
-            key,
-            CacheEntry {
-                allowed,
-                inserted_at: Instant::now(),
-                generation: gen,
-            },
-        );
-        evicted
+        self.entries(action).insert(topic.to_owned(), entry);
+        full
     }
 }
 
 /// Per-client bounded LRU authorization cache.
 pub struct AuthzCache {
     enabled: AtomicBool,
-    has_entries: AtomicBool,
+    client_count: AtomicUsize,
     max_size_per_client: usize,
     ttl: Duration,
     max_clients: usize,
-    generation: AtomicU64,
+    pub(crate) generation: Arc<AtomicU64>,
     clients: DashMap<String, Mutex<ClientLru>>,
     /// Cumulative cache hit counter.
     pub hits: AtomicU64,
@@ -174,11 +157,11 @@ impl AuthzCache {
     pub fn new(config: AuthzCacheConfig) -> Self {
         Self {
             enabled: AtomicBool::new(config.enabled),
-            has_entries: AtomicBool::new(false),
+            client_count: AtomicUsize::new(0),
             max_size_per_client: config.max_size_per_client,
             ttl: Duration::from_secs(config.ttl_secs.max(1)),
             max_clients: config.max_clients.max(1),
-            generation: AtomicU64::new(1),
+            generation: Arc::new(AtomicU64::new(1)),
             clients: DashMap::new(),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
@@ -203,68 +186,83 @@ impl AuthzCache {
         if !self.is_enabled() {
             return None;
         }
-        let gen = self.generation.load(Ordering::Acquire);
-        let key = CacheKey::new(action, topic);
-        if let Some(entry) = self.clients.get(client_id) {
-            let mut lru = entry.value().lock();
-            if let Some(allowed) = lru.get(&key, gen, self.ttl) {
-                self.hits.fetch_add(1, Ordering::Relaxed);
-                return Some(allowed);
+        if self.client_count.load(Ordering::Acquire) > 0 {
+            if let Some(entry) = self.clients.get(client_id) {
+                let mut lru = entry.lock();
+                if let Some(allowed) = lru.get(action, topic, self.generation(), self.ttl) {
+                    self.hits.fetch_add(1, Ordering::Relaxed);
+                    return Some(allowed);
+                }
             }
         }
         self.misses.fetch_add(1, Ordering::Relaxed);
         None
     }
 
-    /// Insert or refresh a cached authorization decision for `(client_id, action, topic)`.
-    pub fn put(&self, client_id: &str, action: AclAction, topic: &str, allowed: bool) {
-        if !self.is_enabled() || self.max_size_per_client == 0 {
-            return;
-        }
-        let gen = self.generation.load(Ordering::Acquire);
-        let key = CacheKey::new(action, topic);
-
-        if let Some(entry) = self.clients.get(client_id) {
-            let evicted = entry
-                .value()
-                .lock()
-                .put(key, allowed, gen, self.max_size_per_client);
-            if evicted > 0 {
-                self.evictions.fetch_add(evicted, Ordering::Relaxed);
-            }
-            return;
-        }
-
-        // Prevent unbounded client cache growth
-        if self.clients.len() >= self.max_clients {
-            if let Some(victim) = self.clients.iter().next().map(|e| e.key().clone()) {
-                self.clients.remove(&victim);
-                self.evictions.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-
-        let entry = self
-            .clients
-            .entry(client_id.to_string())
-            .or_insert_with(|| Mutex::new(ClientLru::new()));
-        let evicted = entry
-            .value()
-            .lock()
-            .put(key, allowed, gen, self.max_size_per_client);
-        self.has_entries.store(true, Ordering::Release);
-        if evicted > 0 {
-            self.evictions.fetch_add(evicted, Ordering::Relaxed);
-        }
+    /// Current policy generation. Capture before evaluating providers.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
     }
 
-    /// Invalidate cached ACL decisions for a single client (fast ~1ns atomic guard when empty).
-    #[inline]
-    pub fn invalidate_client(&self, client_id: &str) {
-        if !self.has_entries.load(Ordering::Acquire) {
+    /// Insert or refresh a cached authorization decision.
+    pub fn put(&self, client_id: &str, action: AclAction, topic: &str, allowed: bool) {
+        self.put_with_generation(client_id, action, topic, allowed, self.generation());
+    }
+
+    /// Cache a decision only for the policy generation that produced it.
+    pub fn put_with_generation(
+        &self,
+        client_id: &str,
+        action: AclAction,
+        topic: &str,
+        allowed: bool,
+        expected_gen: u64,
+    ) {
+        if !self.is_enabled() || self.max_size_per_client == 0 || self.generation() != expected_gen
+        {
             return;
         }
-        if self.clients.remove(client_id).is_some() && self.clients.is_empty() {
-            self.has_entries.store(false, Ordering::Release);
+        let insert = |lru: &Mutex<ClientLru>| {
+            let mut lru = lru.lock();
+            // Never stamp an in-flight decision with a newer policy generation.
+            if self.generation() == expected_gen
+                && lru.put(
+                    action,
+                    topic,
+                    allowed,
+                    expected_gen,
+                    self.max_size_per_client,
+                )
+            {
+                self.evictions.fetch_add(1, Ordering::Relaxed);
+            }
+        };
+        if let Some(entry) = self.clients.get(client_id) {
+            insert(&entry);
+            return;
+        }
+        if self.client_count.load(Ordering::Acquire) >= self.max_clients {
+            let victim = self.clients.iter().next().map(|e| e.key().clone());
+            if let Some(victim) = victim {
+                if self.clients.remove(&victim).is_some() {
+                    self.client_count.fetch_sub(1, Ordering::AcqRel);
+                    self.evictions.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        let entry = self.clients.entry(client_id.to_owned()).or_insert_with(|| {
+            self.client_count.fetch_add(1, Ordering::AcqRel);
+            Mutex::default()
+        });
+        insert(&entry);
+    }
+
+    /// Invalidate cached ACL decisions for a single client.
+    #[inline]
+    pub fn invalidate_client(&self, client_id: &str) {
+        if self.client_count.load(Ordering::Acquire) > 0 && self.clients.remove(client_id).is_some()
+        {
+            self.client_count.fetch_sub(1, Ordering::AcqRel);
         }
     }
 
@@ -276,15 +274,17 @@ impl AuthzCache {
     /// Clear all in-memory cache entries.
     pub fn clear(&self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
-        self.clients.clear();
-        self.has_entries.store(false, Ordering::Release);
+        self.clients.retain(|_, _| {
+            self.client_count.fetch_sub(1, Ordering::AcqRel);
+            false
+        });
     }
 
     /// Return a point-in-time snapshot of AuthZ cache hit/miss/eviction metrics.
     pub fn stats(&self) -> AuthzCacheStats {
         AuthzCacheStats {
             enabled: self.is_enabled(),
-            cached_clients: self.clients.len(),
+            cached_clients: self.client_count.load(Ordering::Acquire),
             hits: self.hits.load(Ordering::Relaxed),
             misses: self.misses.load(Ordering::Relaxed),
             evictions: self.evictions.load(Ordering::Relaxed),
@@ -320,5 +320,56 @@ mod tests {
         // O(1) global invalidation
         cache.invalidate_all();
         assert_eq!(cache.get("c1", AclAction::Publish, "t/1"), None);
+    }
+
+    #[test]
+    fn capacity_evicts_client_and_rejects_stale_decisions() {
+        let cache = AuthzCache::new(AuthzCacheConfig {
+            max_clients: 1,
+            ..Default::default()
+        });
+        cache.put("a", AclAction::Publish, "t", true);
+        cache.put("b", AclAction::Publish, "t", false);
+        cache.put("b", AclAction::Subscribe, "t", true);
+        assert_eq!(cache.stats().cached_clients, 1);
+        assert_eq!(cache.stats().evictions, 1);
+        assert_eq!(cache.get("a", AclAction::Publish, "t"), None);
+        assert_eq!(cache.get("b", AclAction::Publish, "t"), Some(false));
+        assert_eq!(cache.get("b", AclAction::Subscribe, "t"), Some(true));
+        let stale = cache.generation();
+        cache.invalidate_all();
+        cache.put("b", AclAction::Publish, "t", false);
+        cache.put_with_generation("b", AclAction::Publish, "t", true, stale);
+        assert_eq!(cache.get("b", AclAction::Publish, "t"), Some(false));
+        cache.clear();
+        assert_eq!(cache.stats().cached_clients, 0);
+    }
+
+    #[test]
+    fn concurrent_clear_and_invalidation_keep_exact_client_count() {
+        let cache = AuthzCache::new(AuthzCacheConfig {
+            max_clients: 4,
+            ..Default::default()
+        });
+        std::thread::scope(|scope| {
+            for n in 0..8 {
+                let cache = &cache;
+                scope.spawn(move || {
+                    let client = n.to_string();
+                    for step in 0..100 {
+                        cache.put(&client, AclAction::Subscribe, "topic", true);
+                        if step % 3 == 0 {
+                            cache.invalidate_client(&client);
+                        }
+                    }
+                });
+            }
+            for _ in 0..20 {
+                cache.clear();
+            }
+        });
+        assert_eq!(cache.stats().cached_clients, cache.clients.len());
+        cache.clear();
+        assert_eq!(cache.stats().cached_clients, 0);
     }
 }

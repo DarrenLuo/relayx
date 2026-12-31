@@ -272,6 +272,13 @@ async fn test_hashicorp_vault_transit_encrypt_decrypt_aad_and_error() {
     assert!(status.has_vault_token);
     assert_eq!(status.provider, KmsProvider::Vault);
 
+    assert_eq!(
+        vault.encrypt("db-secret", "conn:pg"),
+        Err(VaultError::KmsConfig(
+            "external KMS requires encrypt_async".into()
+        ))
+    );
+    check_nested_fields(&vault, VAULT_TRANSIT_PREFIX_V1).await;
     let ct = vault.encrypt_async("db-secret", "conn:pg").await.unwrap();
     assert!(ct.starts_with(VAULT_TRANSIT_PREFIX_V1));
     assert!(SecretVault::is_encrypted(&ct));
@@ -359,6 +366,11 @@ async fn test_aws_kms_sigv4_envelope_encryption_dek_cache_and_errors() {
     assert_eq!(dec_calls.load(Ordering::Relaxed), 1);
     assert!(cold.decrypt_async(&c1, "bridge:wrong").await.is_err());
 
+    assert!(matches!(
+        vault.encrypt("x", "bridge:s3"),
+        Err(VaultError::KmsConfig(_))
+    ));
+    check_nested_fields(&vault, AWS_KMS_PREFIX_V1).await;
     let self_test = vault.self_test_kms().await;
     assert!(self_test.ok && self_test.passed);
     assert_eq!(self_test.provider, "aws_kms");
@@ -467,4 +479,101 @@ async fn test_kms_url_path_traversal_and_dek_cache_bound() {
     assert!(enc_len <= 256, "encrypt cache exceeded bound: {enc_len}");
     assert!(dec_len <= 256, "decrypt cache exceeded bound: {dec_len}");
     srv.abort();
+}
+
+async fn check_nested_fields(vault: &SecretVault, prefix: &str) {
+    let mut obj = serde_json::json!({
+        "api_key": "root",
+        "config": {"api_key": "nested", "list": [{"password": "array"}]},
+        "name": "plain"
+    });
+    let original = obj.clone();
+    let fields = ["api_key", "password"];
+    let aad = "connector:wh_prod";
+    vault
+        .encrypt_json_fields_async(&mut obj, &fields, aad)
+        .await
+        .unwrap();
+    let sealed = obj.clone();
+    vault
+        .encrypt_json_fields_async(&mut obj, &fields, aad)
+        .await
+        .unwrap();
+    assert_eq!(obj, sealed);
+    assert_eq!(obj["name"], "plain");
+    for (field, path, value) in [
+        (&obj["api_key"], "api_key", "root"),
+        (&obj["config"]["api_key"], "config.api_key", "nested"),
+        (
+            &obj["config"]["list"][0]["password"],
+            "config.list[0].password",
+            "array",
+        ),
+    ] {
+        let ct = field.as_str().unwrap();
+        assert!(ct.starts_with(prefix));
+        assert_eq!(
+            vault
+                .decrypt_async(ct, &format!("{aad}:{path}"))
+                .await
+                .unwrap(),
+            value
+        );
+    }
+    vault
+        .decrypt_json_fields_async(&mut obj, &fields, aad)
+        .await
+        .unwrap();
+    assert_eq!(obj, original);
+}
+
+#[tokio::test]
+async fn local_nested_fields_preserve_top_level_aad() {
+    let vault = SecretVault::from_master_key([7; 32]).unwrap();
+    check_nested_fields(&vault, VAULT_PREFIX_V1).await;
+}
+
+#[tokio::test]
+async fn kms_clients_reject_redirects_and_oversized_responses() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let vault = SecretVault::disabled();
+    for config in [
+        KmsConfig {
+            provider: KmsProvider::Vault,
+            vault_addr: Some(endpoint.clone()),
+            vault_key_name: Some("test".into()),
+            vault_token: Some("token".into()),
+            ..Default::default()
+        },
+        KmsConfig {
+            provider: KmsProvider::AwsKms,
+            aws_region: Some("us-east-1".into()),
+            aws_key_id: Some("alias/test".into()),
+            aws_endpoint: Some(endpoint.clone()),
+            access_key_id: Some("test".into()),
+            secret_access_key: Some("test".into()),
+            ..Default::default()
+        },
+    ] {
+        vault.configure_kms(config).unwrap();
+        for (response, expected) in [
+            (
+                format!(
+                    "307 Temporary Redirect\r\nLocation: {endpoint}/other\r\nContent-Length: 0"
+                ),
+                "307",
+            ),
+            ("200 OK\r\nContent-Length: 1048577".into(), "1048576"),
+        ] {
+            let (result, ()) = tokio::join!(vault.encrypt_async("secret", "test"), async {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                read_http_request(&mut sock).await.unwrap();
+                let response = format!("HTTP/1.1 {response}\r\nConnection: close\r\n\r\n");
+                sock.write_all(response.as_bytes()).await.unwrap();
+            });
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains(expected), "{error}");
+        }
+    }
 }

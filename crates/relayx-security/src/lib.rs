@@ -105,7 +105,8 @@ pub use vault::{
 pub(crate) use engine::action_matches;
 pub use engine::{
     acl_topic_matches, hash_password, ip_matches, sign_hs256_jwt, verify_hs256_jwt, AclAction,
-    AuthRequest, AuthResult, ClientRateLimiter, ClientSecurityCtx, SecurityConfig, SecurityEngine,
+    AuthRequest, AuthResult, ClientJwtPolicy, ClientRateLimiter, ClientSecurityCtx,
+    PendingClientSecurityState, SecurityConfig, SecurityEngine, StagedAuthOutcome,
 };
 
 /// Alias for [SecurityEngine] for callers referencing SecurityManager.

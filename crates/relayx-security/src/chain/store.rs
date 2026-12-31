@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 #[derive(Default)]
-struct AtomicSourceMetrics {
+pub(crate) struct AtomicSourceMetrics {
     matched: AtomicU64,
     allow: AtomicU64,
     deny: AtomicU64,
@@ -18,7 +18,7 @@ struct AtomicSourceMetrics {
 }
 
 impl AtomicSourceMetrics {
-    fn record(&self, decision: SourceDecision) {
+    pub(crate) fn record(&self, decision: SourceDecision) {
         match decision {
             SourceDecision::Allow => {
                 self.matched.fetch_add(1, Ordering::Relaxed);
@@ -115,45 +115,82 @@ impl ChainItem for AuthzSource {
     }
 }
 
-struct ChainEntry<S> {
-    source: S,
-    metrics: Arc<AtomicSourceMetrics>,
+#[derive(Clone)]
+pub(crate) struct ChainEntry<S> {
+    pub(crate) source: S,
+    pub(crate) metrics: Arc<AtomicSourceMetrics>,
 }
 
+pub(crate) type ChainSnapshot<S> = Arc<[Arc<ChainEntry<S>>]>;
+
 pub(super) struct OrderedChain<S> {
-    entries: RwLock<Vec<ChainEntry<S>>>,
+    entries: RwLock<ChainSnapshot<S>>,
     has_enabled_grpc_plugin: AtomicBool,
+    generation: Option<Arc<AtomicU64>>,
+    external_ids: Vec<String>,
+    has_enabled_external: AtomicBool,
 }
 
 impl<S: ChainItem> OrderedChain<S> {
     pub(super) fn new() -> Self {
-        Self {
-            entries: RwLock::new(Vec::new()),
-            has_enabled_grpc_plugin: AtomicBool::new(false),
-        }
+        Self::from_sources(Vec::new())
     }
 
     pub(super) fn from_sources(sources: Vec<S>) -> Self {
         let has_grpc = sources.iter().any(|s| s.is_enabled() && s.is_grpc_plugin());
         let entries = sources
             .into_iter()
-            .map(|source| ChainEntry {
-                source,
-                metrics: Arc::new(AtomicSourceMetrics::default()),
+            .map(|source| {
+                Arc::new(ChainEntry {
+                    source,
+                    metrics: Arc::new(AtomicSourceMetrics::default()),
+                })
             })
             .collect();
         Self {
             entries: RwLock::new(entries),
             has_enabled_grpc_plugin: AtomicBool::new(has_grpc),
+            generation: None,
+            external_ids: Vec::new(),
+            has_enabled_external: AtomicBool::new(false),
         }
     }
 
-    fn refresh_flags(&self, guard: &[ChainEntry<S>]) {
-        let has_grpc = guard
+    // The engine seeds exactly the configured remote providers. Keep their IDs
+    // across removal and re-addition, independently of their current enable flags.
+    pub(super) fn bind_authz_cache(&mut self, generation: Arc<AtomicU64>) {
+        self.generation = Some(generation);
+        self.external_ids = self
+            .ordered_enabled_ids()
+            .into_iter()
+            .filter(|id| !matches!(id.as_str(), super::AUTHZ_SRC_JWT | super::AUTHZ_SRC_BUILTIN))
+            .collect();
+        *self.has_enabled_external.get_mut() = !self.external_ids.is_empty();
+    }
+
+    pub(super) fn has_enabled_external(&self) -> bool {
+        self.has_enabled_external.load(Ordering::Acquire)
+    }
+
+    pub(super) fn snapshot(&self) -> ChainSnapshot<S> {
+        Arc::clone(&self.entries.read())
+    }
+
+    // Publish flags and invalidate cached decisions before releasing the writer lock.
+    fn publish(&self, guard: &mut ChainSnapshot<S>, entries: Vec<Arc<ChainEntry<S>>>) {
+        let has_grpc = entries
             .iter()
             .any(|e| e.source.is_enabled() && e.source.is_grpc_plugin());
+        *guard = entries.into();
         self.has_enabled_grpc_plugin
             .store(has_grpc, Ordering::Release);
+        if let Some(generation) = &self.generation {
+            let enabled = guard.iter().any(|e| {
+                e.source.is_enabled() && self.external_ids.iter().any(|id| id == e.source.id())
+            });
+            self.has_enabled_external.store(enabled, Ordering::Release);
+            generation.fetch_add(1, Ordering::AcqRel);
+        }
     }
 
     #[inline]
@@ -200,8 +237,9 @@ impl<S: ChainItem> OrderedChain<S> {
         let snap = metrics.snapshot();
         let pos = guard.len();
         let cloned = source.clone();
-        guard.push(ChainEntry { source, metrics });
-        self.refresh_flags(&guard);
+        let mut entries = guard.to_vec();
+        entries.push(Arc::new(ChainEntry { source, metrics }));
+        self.publish(&mut guard, entries);
         Ok((cloned, pos, snap))
     }
 
@@ -212,13 +250,11 @@ impl<S: ChainItem> OrderedChain<S> {
         config: Option<serde_json::Value>,
     ) -> Result<(S, usize, SourceMetricsSnapshot), ChainError> {
         let mut guard = self.entries.write();
-        let Some((pos, entry)) = guard
-            .iter_mut()
-            .enumerate()
-            .find(|(_, e)| e.source.id() == id)
-        else {
+        let Some(pos) = guard.iter().position(|e| e.source.id() == id) else {
             return Err(ChainError::NotFound(id.to_string()));
         };
+        let mut entries = guard.to_vec();
+        let entry = Arc::make_mut(&mut entries[pos]);
         if let Some(en) = enable {
             entry.source.set_enabled(en);
         }
@@ -226,7 +262,7 @@ impl<S: ChainItem> OrderedChain<S> {
             entry.source.set_config(cfg);
         }
         let result = (entry.source.clone(), pos, entry.metrics.snapshot());
-        self.refresh_flags(&guard);
+        self.publish(&mut guard, entries);
         Ok(result)
     }
 
@@ -235,9 +271,10 @@ impl<S: ChainItem> OrderedChain<S> {
         let Some(pos) = guard.iter().position(|e| e.source.id() == id) else {
             return Err(ChainError::NotFound(id.to_string()));
         };
-        let removed = guard.remove(pos);
-        self.refresh_flags(&guard);
-        Ok((removed.source, pos, removed.metrics.snapshot()))
+        let mut entries = guard.to_vec();
+        let removed = entries.remove(pos);
+        self.publish(&mut guard, entries);
+        Ok((removed.source.clone(), pos, removed.metrics.snapshot()))
     }
 
     pub(super) fn move_source(&self, id: &str, position: Position) -> Result<usize, ChainError> {
@@ -258,20 +295,22 @@ impl<S: ChainItem> OrderedChain<S> {
             }
             _ => {}
         }
-        let item = guard.remove(cur_idx);
+        let mut entries = guard.to_vec();
+        let item = entries.remove(cur_idx);
+        let target = |id: &str| {
+            entries
+                .iter()
+                .position(|e| e.source.id() == id)
+                .expect("validated target")
+        };
         let new_idx = match position {
             Position::Front => 0,
-            Position::Rear => guard.len(),
-            Position::Before(other) => guard
-                .iter()
-                .position(|e| e.source.id() == other.as_str())
-                .unwrap_or(guard.len()),
-            Position::After(other) => guard
-                .iter()
-                .position(|e| e.source.id() == other.as_str())
-                .map_or(guard.len(), |idx| idx + 1),
+            Position::Rear => entries.len(),
+            Position::Before(other) => target(&other),
+            Position::After(other) => target(&other) + 1,
         };
-        guard.insert(new_idx, item);
+        entries.insert(new_idx, item);
+        self.publish(&mut guard, entries);
         Ok(new_idx)
     }
 
@@ -280,7 +319,7 @@ impl<S: ChainItem> OrderedChain<S> {
             .read()
             .iter()
             .find(|e| e.source.id() == id)
-            .is_none_or(|e| e.source.is_enabled())
+            .is_some_and(|e| e.source.is_enabled())
     }
 
     pub(super) fn metrics(&self, id: &str) -> Option<SourceMetricsSnapshot> {

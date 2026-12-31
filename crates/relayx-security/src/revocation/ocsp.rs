@@ -231,8 +231,9 @@ impl OcspChecker {
         if self.cache.len() >= self.config.max_cache_entries {
             self.cache.retain(|_, v| v.expires_at_ms > now_ms);
             if self.cache.len() >= self.config.max_cache_entries {
-                if let Some(first_key) = self.cache.iter().next().map(|e| e.key().clone()) {
-                    self.cache.remove(&first_key);
+                let victim = self.cache.iter().next().map(|e| e.key().clone());
+                if let Some(victim) = victim {
+                    self.cache.remove(&victim);
                 }
             }
         }
@@ -361,4 +362,23 @@ fn extract_issuer_key_hash_pem(pem: &str) -> Result<[u8; 32], RevocationError> {
         .subject_public_key
         .raw_bytes();
     Ok(Sha256::digest(key_bits).into())
+}
+
+#[test]
+fn capacity_evicts_unexpired_ocsp_result() {
+    let checker = OcspChecker::new(OcspConfig {
+        max_cache_entries: 1,
+        ..Default::default()
+    });
+    let key = |serial| OcspCacheKey {
+        issuer_name_hash: [0; 32],
+        serial: vec![serial],
+    };
+    checker.insert_cache(key(1), RevocationStatus::Good, 0);
+    checker.insert_cache(key(2), RevocationStatus::Revoked, 1);
+    assert_eq!(checker.cache_len(), 1);
+    assert_eq!(
+        checker.cache.get(&key(2)).unwrap().status,
+        RevocationStatus::Revoked
+    );
 }

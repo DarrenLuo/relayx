@@ -283,7 +283,8 @@ impl ClientLimiter {
         let cfg = self.config.read().clone();
         let max_tracked = cfg.max_tracked_clients.max(1);
         if self.clients.len() >= max_tracked {
-            if let Some(victim) = self.clients.iter().next().map(|e| e.key().clone()) {
+            let victim = self.clients.iter().next().map(|e| e.key().clone());
+            if let Some(victim) = victim {
                 self.clients.remove(&victim);
             }
         }
@@ -431,6 +432,21 @@ impl RateLimiter {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn capacity_evicts_prior_client() {
+        let limiter = ClientLimiter::new(ClientLimiterConfig {
+            enabled: true,
+            max_msg_rate: 1,
+            msg_burst: 1,
+            max_tracked_clients: 1,
+            ..Default::default()
+        });
+        assert!(limiter.check_publish("a", 1, 1).is_allowed());
+        assert!(limiter.check_publish("b", 1, 1).is_allowed());
+        assert_eq!(limiter.tracked_clients(), 1);
+        assert!(limiter.clients.contains_key("b"));
+    }
+
     use super::*;
     use std::thread;
 

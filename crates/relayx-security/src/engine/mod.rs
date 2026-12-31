@@ -5,6 +5,8 @@
 mod admin;
 mod authn;
 mod authz;
+#[cfg(test)]
+mod tests;
 
 use crate::chain::{seed_authn_chain, seed_authz_chain};
 use crate::{
@@ -16,15 +18,15 @@ use crate::{
     NamespaceConfig, NamespaceManager, OverloadConfig, OverloadDecision, OverloadProtection,
     PasswordHashAlgo, PgAuthConfig, PgAuthProvider, RateLimitConfig, RateLimiter, RedisAuthConfig,
     RedisAuthenticator, RevocationChecker, RevocationConfig, ScramCredential, SecretVault,
-    SlowSubsConfig, SlowSubsMonitor, TopicMetricsRegistry, TopicRewriteEngine, X509CertIdentity,
-    X509Error,
+    SlowSubsConfig, SlowSubsMonitor, TopicMetricsRegistry, TopicRewriteEngine, VaultError,
+    X509CertIdentity, X509Error,
 };
 use dashmap::DashMap;
 use parking_lot::{Mutex, RwLock};
 use relayx_common::time::now_epoch_ms;
 use relayx_storage::{StorageBackend, StoredAclRule, StoredBanned, StoredUser};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -178,10 +180,58 @@ pub struct ClientSecurityCtx {
     pub is_superuser: bool,
 }
 
+/// Authorization claims from a verified JWT.
 #[derive(Debug, Clone)]
-pub(super) struct ClientJwtPolicy {
-    pub(super) rules: Vec<JwtAclRule>,
-    pub(super) nomatch: Option<bool>,
+pub struct ClientJwtPolicy {
+    /// Rules evaluated in claim order.
+    pub rules: Vec<JwtAclRule>,
+    /// Optional fallback when no rule matches.
+    pub nomatch: Option<bool>,
+}
+
+/// Candidate identity and ACLs to install after a successful session takeover.
+#[derive(Debug, Clone, Default)]
+pub struct PendingClientSecurityState {
+    /// Identity of the connecting peer.
+    pub cert_identity: Option<X509CertIdentity>,
+    /// ACL policy of the verified token, if present.
+    pub jwt_policy: Option<ClientJwtPolicy>,
+}
+
+/// Authentication decision and uncommitted client state.
+#[derive(Debug, Clone)]
+pub struct StagedAuthOutcome {
+    /// Authentication decision for the candidate connection.
+    pub result: AuthResult,
+    /// Commit only after an allow decision and successful session installation.
+    pub pending: PendingClientSecurityState,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "result", rename_all = "lowercase")]
+enum HttpDecision {
+    Allow {
+        #[serde(default)]
+        is_superuser: bool,
+    },
+    Deny,
+    Ignore,
+}
+
+async fn http_decision(request: reqwest::RequestBuilder) -> Result<HttpDecision, ()> {
+    let resp = request.send().await.map_err(|_| ())?;
+    if !resp.status().is_success() {
+        return Err(());
+    }
+    let bytes = relayx_common::http::read_bounded_body(resp, 64 * 1024)
+        .await
+        .map_err(|_| ())?;
+    // Serde also accepts positional arrays for internally tagged enums.
+    // The webhook protocol requires a JSON object with a named result.
+    if !bytes.trim_ascii_start().starts_with(b"{") {
+        return Err(());
+    }
+    serde_json::from_slice(&bytes).map_err(|_| ())
 }
 
 #[derive(Debug, Clone)]
@@ -228,9 +278,12 @@ pub struct SecurityEngine {
     pub(super) jwt_acls: DashMap<String, ClientJwtPolicy>,
     pub(super) client_certs: DashMap<String, X509CertIdentity>,
     pub(super) has_acl_rules: AtomicBool,
-    pub(super) has_banned: AtomicBool,
-    pub(super) has_jwt_acls: AtomicBool,
-    pub(super) has_client_certs: AtomicBool,
+    banned_count: AtomicUsize,
+    cidr_bans: RwLock<Vec<admin::CidrBan>>,
+    cidr_count: AtomicUsize,
+    jwt_acl_count: AtomicUsize,
+    cert_count: AtomicUsize,
+    session_generations: DashMap<String, u64>,
     conn_limiter: Option<Mutex<TokenBucket>>,
     pub(super) redis_auth: Option<RedisAuthenticator>,
     pub(super) http_client: reqwest::Client,
@@ -290,6 +343,26 @@ pub struct SecurityEngine {
 impl SecurityEngine {
     /// Construct and hydrate a [`SecurityEngine`] from `config` and optional durable `storage`.
     pub fn new(config: SecurityConfig, storage: Option<Arc<dyn StorageBackend>>) -> Arc<Self> {
+        let vault = SecretVault::from_env().unwrap_or_else(|error| {
+            tracing::error!(%error, "Invalid vault configuration, starting with encryption disabled");
+            SecretVault::disabled()
+        });
+        Self::with_vault(config, storage, vault)
+    }
+
+    /// Construct the engine, rejecting an invalid configured vault master key.
+    pub fn try_new(
+        config: SecurityConfig,
+        storage: Option<Arc<dyn StorageBackend>>,
+    ) -> Result<Arc<Self>, VaultError> {
+        Ok(Self::with_vault(config, storage, SecretVault::from_env()?))
+    }
+
+    fn with_vault(
+        config: SecurityConfig,
+        storage: Option<Arc<dyn StorageBackend>>,
+        vault: SecretVault,
+    ) -> Arc<Self> {
         let snap = storage
             .as_ref()
             .and_then(|st| st.load_snapshot().ok())
@@ -300,14 +373,11 @@ impl SecurityEngine {
             users.insert(u, rec);
         }
         let has_acl = !snap.acl_rules.is_empty();
-        let banned = DashMap::new();
-        let has_banned = !snap.banned.is_empty();
-        for (k, b) in snap.banned {
-            banned.insert(k, b);
-        }
-
+        let authz_cache = AuthzCache::new(config.authz_cache.clone());
+        let authz_chain =
+            seed_authz_chain(&config).with_cache_generation(Arc::clone(&authz_cache.generation));
         let providers = build_auth_providers(&config);
-        Arc::new(Self {
+        let engine = Arc::new(Self {
             conn_limiter: (config.max_conn_rate > 0)
                 .then(|| Mutex::new(TokenBucket::new(config.max_conn_rate))),
             redis_auth: providers.redis_auth,
@@ -321,7 +391,7 @@ impl SecurityEngine {
             rate_limiter: RateLimiter::new(config.rate_limit.clone()),
             namespaces: NamespaceManager::new(config.namespaces.clone()),
             revocation: RevocationChecker::new(config.revocation.clone()),
-            authz_cache: AuthzCache::new(config.authz_cache.clone()),
+            authz_cache,
             flapping: FlappingDetector::new(config.flapping.clone()),
             overload: OverloadProtection::new(config.overload.clone()),
             slow_subs: SlowSubsMonitor::new(config.slow_subs.clone(), config.node_name.clone()),
@@ -339,27 +409,34 @@ impl SecurityEngine {
                 snap.audit_logs,
                 storage.clone(),
             ),
-            vault: SecretVault::from_env().unwrap_or_else(|_| SecretVault::disabled()),
+            vault,
             authn_chain: seed_authn_chain(&config),
-            authz_chain: seed_authz_chain(&config),
+            authz_chain,
             config,
             users,
             scram_users: DashMap::new(),
             acl_rules: RwLock::new(snap.acl_rules),
-            banned,
+            banned: DashMap::new(),
             jwt_acls: DashMap::new(),
             client_certs: DashMap::new(),
             has_acl_rules: AtomicBool::new(has_acl),
-            has_banned: AtomicBool::new(has_banned),
-            has_jwt_acls: AtomicBool::new(false),
-            has_client_certs: AtomicBool::new(false),
+            banned_count: AtomicUsize::new(0),
+            cidr_bans: RwLock::new(Vec::new()),
+            cidr_count: AtomicUsize::new(0),
+            jwt_acl_count: AtomicUsize::new(0),
+            cert_count: AtomicUsize::new(0),
+            session_generations: DashMap::new(),
             plugin_auth_hook: RwLock::new(None),
             has_plugin_auth_hook: AtomicBool::new(false),
             storage,
             auth_success_cnt: AtomicU64::new(0),
             auth_failed_cnt: AtomicU64::new(0),
             acl_denied_cnt: AtomicU64::new(0),
-        })
+        });
+        for ban in snap.banned.into_values() {
+            engine.insert_ban(ban);
+        }
+        engine
     }
 
     /// Check global connection rate limit AND overload protection shedding (returns `false` when throttled/shed).
@@ -382,30 +459,6 @@ impl SecurityEngine {
         }
     }
 
-    /// Returns `true` if any async AuthZ backend (HTTP webhook, PostgreSQL, MySQL, or LDAP) is active.
-    #[inline]
-    pub fn has_async_authz(&self) -> bool {
-        self.config.http_authz_url.is_some()
-            || self
-                .pg_auth
-                .as_ref()
-                .is_some_and(|p| p.is_enabled() && p.config().authz_query.is_some())
-            || self
-                .mysql_auth
-                .as_ref()
-                .is_some_and(|m| m.is_enabled() && m.config().authz_query.is_some())
-            || self
-                .mongo_auth
-                .as_ref()
-                .is_some_and(MongoAuthProvider::has_authz)
-            || self
-                .ldap_auth
-                .as_ref()
-                .is_some_and(LdapAuthProvider::has_authz)
-            || (self.has_plugin_auth_hook.load(Ordering::Acquire)
-                && self.authz_chain.has_enabled_grpc_plugin())
-    }
-
     /// Create a per-client message rate limiter (if configured).
     #[inline]
     pub fn new_client_msg_limiter(&self) -> Option<ClientRateLimiter> {
@@ -416,9 +469,61 @@ impl SecurityEngine {
 
     /// Associate a parsed X.509 client certificate identity (CN / SANs) with a connecting client.
     pub fn set_client_cert_identity(&self, client_id: &str, identity: X509CertIdentity) {
-        self.client_certs.insert(client_id.to_string(), identity);
-        self.has_client_certs.store(true, Ordering::Release);
+        self.replace_cert(client_id, Some(identity));
         self.authz_cache.invalidate_client(client_id);
+    }
+
+    /// Remove a client's certificate identity and any decisions based on it.
+    pub fn clear_client_cert_identity(&self, client_id: &str) {
+        self.replace_cert(client_id, None);
+        self.authz_cache.invalidate_client(client_id);
+    }
+
+    fn replace_cert(&self, client_id: &str, cert: Option<X509CertIdentity>) {
+        if let Some(cert) = cert {
+            self.cert_count.fetch_add(1, Ordering::AcqRel);
+            if self
+                .client_certs
+                .insert(client_id.to_owned(), cert)
+                .is_some()
+            {
+                self.cert_count.fetch_sub(1, Ordering::AcqRel);
+            }
+        } else if self.cert_count.load(Ordering::Acquire) > 0
+            && self.client_certs.remove(client_id).is_some()
+        {
+            self.cert_count.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    fn install_state(&self, client_id: &str, state: PendingClientSecurityState) {
+        self.replace_cert(client_id, state.cert_identity);
+        if let Some(policy) = state.jwt_policy {
+            self.jwt_acl_count.fetch_add(1, Ordering::AcqRel);
+            if self.jwt_acls.insert(client_id.to_owned(), policy).is_some() {
+                self.jwt_acl_count.fetch_sub(1, Ordering::AcqRel);
+            }
+        } else if self.jwt_acl_count.load(Ordering::Acquire) > 0
+            && self.jwt_acls.remove(client_id).is_some()
+        {
+            self.jwt_acl_count.fetch_sub(1, Ordering::AcqRel);
+        }
+        self.authz_cache.invalidate_client(client_id);
+    }
+
+    /// Install an accepted candidate while excluding disconnect cleanup for this client.
+    pub fn commit_client_security_state(
+        &self,
+        client_id: &str,
+        session_gen: u64,
+        state: PendingClientSecurityState,
+    ) {
+        let mut generation = self
+            .session_generations
+            .entry(client_id.to_owned())
+            .or_insert(session_gen);
+        *generation = session_gen;
+        self.install_state(client_id, state);
     }
 
     /// Extract and associate an X.509 identity directly from raw DER peer certificate bytes.
@@ -434,7 +539,7 @@ impl SecurityEngine {
 
     /// Retrieve the X.509 certificate identity associated with `client_id`, if present.
     pub fn get_client_cert_identity(&self, client_id: &str) -> Option<X509CertIdentity> {
-        if !self.has_client_certs.load(Ordering::Acquire) {
+        if self.cert_count.load(Ordering::Acquire) == 0 {
             return None;
         }
         self.client_certs.get(client_id).map(|e| e.value().clone())
@@ -476,22 +581,44 @@ impl SecurityEngine {
         MountpointEngine::resolve_prefix(template, client_id, username, peer_ip, cert_cn.as_deref())
     }
 
-    /// Clean up per-client security caches/state on disconnect and evaluate flapping detection.
-    /// Returns `true` if flapping detection auto-banned the client.
-    pub fn on_client_disconnected(&self, client_id: &str) -> bool {
-        self.authz_cache.invalidate_client(client_id);
-        self.rate_limiter.client.remove_client(client_id);
-        if self.has_jwt_acls.load(Ordering::Acquire) && self.jwt_acls.remove(client_id).is_some() {
-            self.has_jwt_acls
-                .store(!self.jwt_acls.is_empty(), Ordering::Release);
+    /// Clean up only the installed generation. A displaced connection has no side effects.
+    pub fn on_client_disconnected_gen(&self, client_id: &str, session_gen: u64) {
+        let removed = self.session_generations.remove_if(client_id, |_, current| {
+            if *current != session_gen {
+                return false;
+            }
+            self.clear_session(client_id);
+            true
+        });
+        if removed.is_some() {
+            self.record_disconnect(client_id);
         }
-        if self.has_client_certs.load(Ordering::Acquire)
-            && self.client_certs.remove(client_id).is_some()
-        {
-            self.has_client_certs
-                .store(!self.client_certs.is_empty(), Ordering::Release);
-        }
+    }
 
+    /// Clean up unconditionally for callers without session generations.
+    /// Returns whether flapping detection auto-banned this client.
+    pub fn on_client_disconnected(&self, client_id: &str) -> bool {
+        self.install_untracked(client_id, None);
+        self.record_disconnect(client_id)
+    }
+
+    fn install_untracked(&self, client_id: &str, state: Option<PendingClientSecurityState>) {
+        let entry = self.session_generations.entry(client_id.to_owned());
+        match state {
+            Some(state) => self.install_state(client_id, state),
+            None => self.clear_session(client_id),
+        }
+        if let dashmap::mapref::entry::Entry::Occupied(active) = entry {
+            active.remove();
+        }
+    }
+
+    fn clear_session(&self, client_id: &str) {
+        self.install_state(client_id, PendingClientSecurityState::default());
+        self.rate_limiter.client.remove_client(client_id);
+    }
+
+    fn record_disconnect(&self, client_id: &str) -> bool {
         let Some(ev) = self.flapping.record_disconnect(client_id) else {
             return false;
         };
@@ -549,10 +676,11 @@ fn build_auth_providers(config: &SecurityConfig) -> BuiltAuthProviders {
         })
         .map(RedisAuthenticator::new);
     let http_client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(3))
         .no_proxy()
         .build()
-        .unwrap_or_default();
+        .expect("build authentication HTTP client");
     BuiltAuthProviders {
         redis_auth,
         http_client,

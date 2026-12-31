@@ -260,9 +260,14 @@ impl SecretVault {
 
     /// Encrypt `plaintext` synchronously using the local `AES-256-GCM` keyring.
     ///
-    /// When no local key is configured, returns `plaintext` unchanged (safe passthrough).
+    /// Only a disabled vault permits plaintext passthrough. External KMS requires async I/O.
     pub fn encrypt(&self, plaintext: &str, aad: &str) -> Result<String, VaultError> {
         let guard = self.inner.read();
+        if self.kms.read().has_active_external() {
+            return Err(VaultError::KmsConfig(
+                "external KMS requires encrypt_async".into(),
+            ));
+        }
         let Some(key_id) = guard.active_key_id.as_deref() else {
             return Ok(plaintext.to_string());
         };
@@ -375,6 +380,53 @@ impl SecretVault {
                 client.encrypt(plaintext, aad).await
             }
         }
+    }
+
+    /// Encrypt plaintext once using the active provider.
+    pub async fn encrypt_if_needed_async(
+        &self,
+        value: &str,
+        aad: &str,
+    ) -> Result<String, VaultError> {
+        if Self::is_encrypted(value) {
+            return Ok(value.to_owned());
+        }
+        self.encrypt_async(value, aad).await
+    }
+
+    /// Encrypt matching string fields at any depth. Nested AAD uses dotted
+    /// paths and array indices, for example connector:wh_prod:headers[0].api_key.
+    pub async fn encrypt_json_fields_async(
+        &self,
+        obj: &mut serde_json::Value,
+        fields: &[&str],
+        aad_prefix: &str,
+    ) -> Result<(), VaultError> {
+        let enabled = self.is_enabled();
+        for (value, aad) in secret_fields(obj, fields, aad_prefix) {
+            let ciphertext = self.encrypt_if_needed_async(value, &aad).await?;
+            // A provider may have been disabled between two fields.
+            if enabled && !Self::is_encrypted(&ciphertext) {
+                return Err(VaultError::NotConfigured);
+            }
+            *value = ciphertext;
+        }
+        Ok(())
+    }
+
+    /// Decrypt matching local and external ciphertexts using the original field paths.
+    pub async fn decrypt_json_fields_async(
+        &self,
+        obj: &mut serde_json::Value,
+        fields: &[&str],
+        aad_prefix: &str,
+    ) -> Result<(), VaultError> {
+        for (value, aad) in secret_fields(obj, fields, aad_prefix) {
+            if Self::is_encrypted(value) {
+                *value = self.decrypt_async(value, &aad).await?;
+            }
+        }
+        Ok(())
     }
 
     /// Decrypt any local or external KMS ciphertext asynchronously, routing by ciphertext prefix.
@@ -494,6 +546,42 @@ impl SecretVault {
         }
         Ok(())
     }
+}
+
+fn secret_fields<'a>(
+    obj: &'a mut serde_json::Value,
+    fields: &[&str],
+    aad_prefix: &str,
+) -> Vec<(&'a mut String, String)> {
+    use serde_json::Value;
+    let mut secrets = Vec::new();
+    let mut stack = vec![(obj, format!("{aad_prefix}:"))];
+    while let Some((node, path)) = stack.pop() {
+        match node {
+            Value::Object(map) => {
+                for (key, child) in map {
+                    match child {
+                        Value::String(value) => {
+                            if !value.is_empty() && fields.contains(&key.as_str()) {
+                                secrets.push((value, format!("{path}{key}")));
+                            }
+                        }
+                        Value::Object(_) => stack.push((child, format!("{path}{key}."))),
+                        Value::Array(_) => stack.push((child, format!("{path}{key}"))),
+                        _ => {}
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for (index, child) in items.iter_mut().enumerate() {
+                    let suffix = if child.is_object() { "." } else { "" };
+                    stack.push((child, format!("{path}[{index}]{suffix}")));
+                }
+            }
+            _ => {}
+        }
+    }
+    secrets
 }
 
 /// Decode a 32-byte AES-256 master key from either 64-character hex or standard base64.

@@ -190,7 +190,6 @@ baduser,,false\r\n\
         .authz_chain
         .set_enabled(AUTHZ_SRC_BUILTIN, false)
         .unwrap();
-    engine.authz_cache.invalidate_all();
     assert!(!engine.authorize(&ctx, AclAction::Publish, "sensors/temp"));
 }
 

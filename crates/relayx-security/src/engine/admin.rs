@@ -12,6 +12,25 @@ use std::net::IpAddr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+pub(super) struct CidrBan {
+    key: String,
+    net: IpNet,
+    until_ms: Option<u64>,
+}
+
+fn ban_key(as_type: &str, who: &str) -> String {
+    if as_type == "peerhost" {
+        if let Ok(ip) = who.parse::<IpAddr>() {
+            return format!("peerhost:{ip}");
+        }
+    }
+    format!("{as_type}:{who}")
+}
+
+fn is_network(as_type: &str, who: &str) -> bool {
+    as_type == "peerhost_net" || (as_type == "peerhost" && who.contains('/'))
+}
+
 impl SecurityEngine {
     /// Add a built-in user using `config.default_hash_algo` (defaults to backward-compatible SHA-256).
     pub fn add_user(&self, username: String, password: &str, is_superuser: bool) {
@@ -140,32 +159,59 @@ impl SecurityEngine {
 
     /// Ban a client ID, username, peer IP, or CIDR subnet (`peerhost_net`) with optional expiry.
     pub fn ban(&self, as_type: String, who: String, reason: String, until_ms: Option<u64>) {
-        let key = format!("{as_type}:{who}");
         let rec = StoredBanned {
             who,
             as_type,
             reason,
             until_ms,
         };
-        self.banned.insert(key.clone(), rec.clone());
-        self.has_banned.store(true, Ordering::Release);
+        let key = self.insert_ban(rec.clone());
         if let Some(st) = &self.storage {
             let _ = st.append(&WalOp::PutBanned(key, rec));
         }
     }
 
-    /// Remove an existing ban entry, returning `true` if it was present.
-    pub fn unban(&self, as_type: &str, who: &str) -> bool {
-        let key = format!("{as_type}:{who}");
-        let existed = self.banned.remove(&key).is_some();
-        self.has_banned
-            .store(!self.banned.is_empty(), Ordering::Release);
-        if existed {
-            if let Some(st) = &self.storage {
-                let _ = st.append(&WalOp::DelBanned(key));
+    pub(super) fn insert_ban(&self, rec: StoredBanned) -> String {
+        let key = ban_key(&rec.as_type, &rec.who);
+        let network = is_network(&rec.as_type, &rec.who)
+            .then(|| rec.who.parse::<IpNet>().ok())
+            .flatten();
+        let until_ms = rec.until_ms;
+        let mut index = network.map(|_| self.cidr_bans.write());
+        self.banned_count.fetch_add(1, Ordering::AcqRel);
+        if self.banned.insert(key.clone(), rec).is_some() {
+            self.banned_count.fetch_sub(1, Ordering::AcqRel);
+            if let Some(bans) = &mut index {
+                bans.retain(|b| b.key != key);
             }
         }
-        existed
+        if let (Some(net), Some(mut bans)) = (network, index) {
+            bans.push(CidrBan {
+                key: key.clone(),
+                net,
+                until_ms,
+            });
+            self.cidr_count.store(bans.len(), Ordering::Release);
+        }
+        key
+    }
+
+    /// Remove an existing ban entry, returning whether it was present.
+    pub fn unban(&self, as_type: &str, who: &str) -> bool {
+        let key = ban_key(as_type, who);
+        let index = is_network(as_type, who).then(|| self.cidr_bans.write());
+        if self.banned.remove(&key).is_none() {
+            return false;
+        }
+        self.banned_count.fetch_sub(1, Ordering::AcqRel);
+        if let Some(mut bans) = index {
+            bans.retain(|b| b.key != key);
+            self.cidr_count.store(bans.len(), Ordering::Release);
+        }
+        if let Some(st) = &self.storage {
+            let _ = st.append(&WalOp::DelBanned(key));
+        }
+        true
     }
 
     /// Return all currently registered ban-list entries.
@@ -175,14 +221,16 @@ impl SecurityEngine {
 
     /// Register an [`ExternalPluginAuthHook`] used by `grpc_plugin` AuthN/AuthZ chain sources.
     pub fn set_plugin_auth_hook(&self, hook: Arc<dyn ExternalPluginAuthHook>) {
-        *self.plugin_auth_hook.write() = Some(hook);
+        let mut current = self.plugin_auth_hook.write();
+        *current = Some(hook);
         self.has_plugin_auth_hook.store(true, Ordering::Release);
         self.authz_cache.invalidate_all();
     }
 
     /// Remove any registered [`ExternalPluginAuthHook`].
     pub fn clear_plugin_auth_hook(&self) {
-        *self.plugin_auth_hook.write() = None;
+        let mut current = self.plugin_auth_hook.write();
+        *current = None;
         self.has_plugin_auth_hook.store(false, Ordering::Release);
         self.authz_cache.invalidate_all();
     }
@@ -197,42 +245,26 @@ impl SecurityEngine {
 
     pub(super) fn is_banned(&self, req: &AuthRequest<'_>) -> bool {
         let now = now_ms();
-        let exact_keys = [
-            format!("clientid:{}", req.client_id),
-            format!("peerhost:{}", req.peer_ip),
-        ];
-        for key in exact_keys {
-            if self.is_active_ban_key(&key, now) {
-                return true;
-            }
+        if self.is_active_ban_key(&format!("clientid:{}", req.client_id), now)
+            || req
+                .username
+                .is_some_and(|u| self.is_active_ban_key(&format!("username:{u}"), now))
+        {
+            return true;
         }
-        if let Some(u) = req.username {
-            if self.is_active_ban_key(&format!("username:{u}"), now) {
-                return true;
-            }
-        }
-        self.is_cidr_banned(req.peer_ip, now)
+        let Ok(ip) = req.peer_ip.parse::<IpAddr>() else {
+            return self.is_active_ban_key(&format!("peerhost:{}", req.peer_ip), now);
+        };
+        self.is_active_ban_key(&format!("peerhost:{ip}"), now)
+            || (self.cidr_count.load(Ordering::Acquire) > 0
+                && self.cidr_bans.read().iter().any(|ban| {
+                    ban.until_ms.is_none_or(|until| until > now) && ban.net.contains(&ip)
+                }))
     }
 
     fn is_active_ban_key(&self, key: &str, now: u64) -> bool {
         self.banned
             .get(key)
             .is_some_and(|b| b.until_ms.is_none_or(|u| u > now))
-    }
-
-    fn is_cidr_banned(&self, peer_ip: &str, now: u64) -> bool {
-        let Ok(peer_addr) = peer_ip.parse::<IpAddr>() else {
-            return false;
-        };
-        self.banned.iter().any(|entry| {
-            let b = entry.value();
-            let is_cidr =
-                b.as_type == "peerhost_net" || (b.as_type == "peerhost" && b.who.contains('/'));
-            is_cidr
-                && b.until_ms.is_none_or(|u| u > now)
-                && b.who
-                    .parse::<IpNet>()
-                    .is_ok_and(|net| net.contains(&peer_addr))
-        })
     }
 }

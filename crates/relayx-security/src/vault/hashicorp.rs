@@ -93,6 +93,7 @@ impl HashiCorpVaultKms {
             ));
         }
         let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_millis(config.timeout_ms.max(200)))
             .no_proxy()
             .build()
@@ -192,16 +193,16 @@ impl HashiCorpVaultKms {
             .await
             .map_err(|e| VaultError::KmsBackend(format!("Vault Transit request failed: {e}")))?;
         let status = resp.status();
-        let text = resp
-            .text()
+        let body = relayx_common::http::read_bounded_body(resp, 1024 * 1024)
             .await
             .map_err(|e| VaultError::KmsBackend(format!("Vault Transit read failed: {e}")))?;
         if !status.is_success() {
+            let text = String::from_utf8_lossy(&body);
             return Err(VaultError::KmsBackend(format!(
                 "Vault Transit HTTP {status}: {text}"
             )));
         }
-        serde_json::from_str(&text)
+        serde_json::from_slice(&body)
             .map_err(|e| VaultError::KmsBackend(format!("Vault Transit invalid JSON: {e}")))
     }
 }

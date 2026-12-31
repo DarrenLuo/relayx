@@ -488,3 +488,104 @@ async fn udp_datagrams_share_a_socket_within_a_batch() {
     let (_, second) = udp.recv_from(&mut buf).await.unwrap();
     assert_eq!(first, second);
 }
+
+#[test]
+fn audit_and_alarm_ingestion_limit_utf8_and_details() {
+    let large = "abc".to_owned() + &"\u{1f525}".repeat(524288);
+    let audit = AuditLogger::new(vec![], None);
+    let entry = audit.record(
+        &large,
+        &large,
+        &large,
+        &large,
+        Some(large.clone()),
+        serde_json::json!({"data": large}),
+    );
+    assert!(entry.actor.len() <= 256 && entry.action.len() <= 256);
+    assert!(entry.resource.len() <= 512 && entry.result.len() <= 64);
+    assert!(entry.source_ip.unwrap().len() <= 64);
+    assert_eq!(entry.details["truncated"], true);
+    let alarms = AlarmManager::new("node", HashMap::new(), vec![], None);
+    let alarm = alarms.activate(&large, &large, serde_json::json!([large]));
+    assert!(alarm.name.len() <= MAX_ALARM_NAME && alarm.message.len() <= 1024);
+    assert_eq!(alarm.details["truncated"], true);
+    assert!(alarms.deactivate(&large).is_some());
+}
+
+#[test]
+fn active_alarm_limit_evicts_oldest_even_when_timestamps_tie() {
+    let alarms = AlarmManager::new("node", HashMap::new(), vec![], None);
+    for n in 0..DEFAULT_MAX_ACTIVE_ALARMS {
+        alarms.activate(n.to_string(), "active", serde_json::Value::Null);
+    }
+    alarms.activate("0", "updated", serde_json::Value::Null);
+    assert!(alarms.list_history().is_empty());
+    alarms.activate("next", "new", serde_json::Value::Null);
+    assert_eq!(alarms.active_count(), DEFAULT_MAX_ACTIVE_ALARMS);
+    assert_eq!(alarms.list_history()[0].name, "0");
+}
+
+#[tokio::test]
+async fn webhook_status_and_transport_errors_omit_credentials() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let audit = AuditLogger::new(vec![], None);
+    let cfg = AuditExportConfig {
+        enabled: true,
+        webhook_url: Some(format!(
+            "http://alice:password@{addr}/path?token=secret#hidden"
+        )),
+        batch_size: 1,
+        ..Default::default()
+    };
+    assert!(!format!("{cfg:?}").contains("password"));
+    let status = audit.configure_export(cfg).unwrap();
+    assert_eq!(status.webhook_url.unwrap(), format!("http://{addr}/path"));
+    audit.record(
+        "user",
+        "event",
+        "resource",
+        "failure",
+        None,
+        serde_json::Value::Null,
+    );
+    let error = tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            if let Some(error) = audit.export_status().last_error {
+                break error;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    for secret in ["alice", "password", "secret", "hidden"] {
+        assert!(!error.contains(secret));
+    }
+}
+
+#[tokio::test]
+async fn webhook_reports_redirect_without_forwarding_batch() {
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/ingest", server.local_addr().unwrap());
+    let audit = AuditLogger::new(vec![], None);
+    audit
+        .configure_export(AuditExportConfig {
+            webhook_url: Some(endpoint.clone()),
+            webhook_auth_header: Some("Bearer secret".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let (result, ()) = tokio::join!(audit.test_export(), async {
+        let (mut sock, _) = server.accept().await.unwrap();
+        let mut request = [0; 4096];
+        sock.read_exact(&mut request[..4]).await.unwrap();
+        let response = format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: {endpoint}/new\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        sock.write_all(response.as_bytes()).await.unwrap();
+        sock.shutdown().await.unwrap();
+        sock.read_to_end(&mut Vec::new()).await.unwrap();
+    });
+    assert_eq!(result.webhook_ok, Some(false));
+    assert!(result.error.unwrap().contains("307"));
+}

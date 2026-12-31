@@ -92,7 +92,10 @@ impl fmt::Debug for AuditExportConfig {
             .field("syslog_tcp_addr", &self.syslog_tcp_addr)
             .field("syslog_facility", &self.syslog_facility)
             .field("syslog_app_name", &self.syslog_app_name)
-            .field("webhook_url", &self.webhook_url)
+            .field(
+                "webhook_url",
+                &self.webhook_url.as_deref().and_then(redacted_webhook),
+            )
             .field(
                 "has_webhook_auth_header",
                 &self
@@ -197,14 +200,14 @@ impl ExportMetrics {
 enum Sink {
     Udp(String),
     Tcp(String),
-    Webhook(String),
+    Webhook(String, reqwest::Client),
 }
 
 /// Non-blocking SIEM audit exporter with one bounded channel per destination.
 pub struct AuditExporter {
     config: AuditExportConfig,
     hostname: String,
-    http: reqwest::Client,
+    http: Option<reqwest::Client>,
     metrics: Arc<ExportMetrics>,
     queues: Vec<mpsc::Sender<StoredAuditEntry>>,
 }
@@ -215,7 +218,7 @@ impl AuditExporter {
         Self {
             config: AuditExportConfig::default(),
             hostname,
-            http: build_http_client(),
+            http: None,
             metrics: Arc::new(ExportMetrics::default()),
             queues: Vec::new(),
         }
@@ -229,7 +232,11 @@ impl AuditExporter {
         hostname: String,
     ) -> Result<Self, String> {
         let normalized = normalize_and_validate(config, previous)?;
-        let http = build_http_client();
+        let http = normalized
+            .webhook_url
+            .as_ref()
+            .map(|_| build_http_client())
+            .transpose()?;
         let metrics = Arc::new(ExportMetrics::default());
 
         let mut queues = Vec::new();
@@ -238,7 +245,11 @@ impl AuditExporter {
                 for sink in [
                     normalized.syslog_udp_addr.clone().map(Sink::Udp),
                     normalized.syslog_tcp_addr.clone().map(Sink::Tcp),
-                    normalized.webhook_url.clone().map(Sink::Webhook),
+                    normalized
+                        .webhook_url
+                        .clone()
+                        .zip(http.clone())
+                        .map(|(url, client)| Sink::Webhook(url, client)),
                 ]
                 .into_iter()
                 .flatten()
@@ -249,7 +260,6 @@ impl AuditExporter {
                         sink,
                         normalized.clone(),
                         hostname.clone(),
-                        http.clone(),
                         Arc::clone(&metrics),
                     ));
                     queues.push(sender);
@@ -314,7 +324,11 @@ impl AuditExporter {
             syslog_tcp_addr: self.config.syslog_tcp_addr.clone(),
             syslog_facility: self.config.syslog_facility,
             syslog_app_name: self.config.syslog_app_name.clone(),
-            webhook_url: self.config.webhook_url.clone(),
+            webhook_url: self
+                .config
+                .webhook_url
+                .as_deref()
+                .and_then(redacted_webhook),
             has_webhook_auth_header: self
                 .config
                 .webhook_auth_header
@@ -381,7 +395,7 @@ impl AuditExporter {
                 let url = self.config.webhook_url.as_deref()?;
                 Some(
                     send_webhook_batch(
-                        &self.http,
+                        self.http.as_ref().expect("configured webhook client"),
                         url,
                         self.config.webhook_auth_header.as_deref(),
                         &batch,
@@ -429,7 +443,6 @@ async fn run_export_worker(
     sink: Sink,
     cfg: AuditExportConfig,
     hostname: String,
-    http: reqwest::Client,
     metrics: Arc<ExportMetrics>,
 ) {
     let flush_delay = Duration::from_millis(cfg.flush_interval_ms.max(50));
@@ -464,10 +477,10 @@ async fn run_export_worker(
                 &metrics.exported_syslog,
                 send_syslog_tcp(&mut tcp_conn, addr, &syslog_lines()).await,
             ),
-            Sink::Webhook(url) => (
+            Sink::Webhook(url, http) => (
                 "webhook",
                 &metrics.exported_webhook,
-                send_webhook_batch(&http, url, cfg.webhook_auth_header.as_deref(), &batch).await,
+                send_webhook_batch(http, url, cfg.webhook_auth_header.as_deref(), &batch).await,
             ),
         };
         match result {
@@ -498,7 +511,7 @@ async fn send_webhook_batch(
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("webhook request failed: {e}"))?;
+        .map_err(|e| format!("webhook request failed: {}", e.without_url()))?;
     let status = resp.status();
     if !status.is_success() {
         return Err(format!("webhook HTTP {status}"));
@@ -506,13 +519,23 @@ async fn send_webhook_batch(
     Ok(())
 }
 
-fn build_http_client() -> reqwest::Client {
+fn redacted_webhook(raw: &str) -> Option<String> {
+    let url = reqwest::Url::parse(raw).ok()?;
+    Some(format!(
+        "{}{}",
+        url.origin().ascii_serialization(),
+        url.path()
+    ))
+}
+
+fn build_http_client() -> Result<reqwest::Client, String> {
     ensure_rustls_ring_provider();
     reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(5))
         .no_proxy()
         .build()
-        .unwrap_or_default()
+        .map_err(|e| e.without_url().to_string())
 }
 
 fn normalize_and_validate(
