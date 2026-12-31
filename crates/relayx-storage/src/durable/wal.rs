@@ -9,6 +9,11 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod snapshot;
+#[cfg(test)]
+pub(super) use snapshot::write_snapshot_with_chunk_size;
+pub(crate) use snapshot::{load_snapshot, write_snapshot};
+
 pub(super) const FRAME_MAGIC: [u8; 4] = *b"EMQX";
 pub(super) const FRAME_HEADER_LEN: usize = 14; // magic(4) + kind(1) + flags(1) + len(4) + crc32(4)
 pub(super) const MAX_FRAME_PAYLOAD_LEN: usize = 64 * 1024 * 1024; // 64 MiB safety cap
@@ -16,6 +21,9 @@ pub(super) const MAX_FRAME_PAYLOAD_LEN: usize = 64 * 1024 * 1024; // 64 MiB safe
 pub(crate) const KIND_WAL_OP: u8 = 1;
 pub(super) const KIND_STREAM_MSG: u8 = 2;
 pub(crate) const KIND_SNAPSHOT: u8 = 3;
+pub(super) const KIND_SNAPSHOT_START: u8 = 4;
+pub(super) const KIND_SNAPSHOT_CHUNK: u8 = 5;
+pub(super) const KIND_SNAPSHOT_END: u8 = 6;
 
 pub(super) fn write_wal_frames(inner: &Inner, batch: Vec<(WalOp, Vec<u8>)>) -> io::Result<()> {
     let count = batch.len() as u64;
@@ -57,27 +65,125 @@ pub(super) fn compact_inner(
     // `state.snap.bin.tmp` and `fs::rename` never race and older snapshots never overwrite newer ones.
     let _compact_guard = inner.compact_exec_lock.lock();
 
-    // Hold the writer lock through installation. No write can land between the
-    // snapshot cut and the new WAL, even when replacing state during import.
-    let mut wal = inner.wal_writer.lock();
-    let snap = override_snap
-        .cloned()
-        .unwrap_or_else(|| inner.snapshot.read().clone());
-    wal.install_snapshot(
-        &inner.dir,
-        "wal-",
-        "state.snap.bin",
-        &snap,
-        inner.config.effective_sync_mode(),
-    )?;
-    if override_snap.is_some() {
-        *inner.snapshot.write() = snap;
-    }
+    let mode = inner.config.effective_sync_mode();
+    let result = match override_snap {
+        Some(snap) => install_snapshot(inner, snap, mode),
+        None => compact_wal(
+            &inner.dir,
+            "wal-",
+            "state.snap.bin",
+            mode,
+            &inner.wal_writer,
+            &inner.wal_ops_since_compact,
+            &inner.last_wal_sync_ms,
+            || inner.snapshot.read().clone(),
+        ),
+    };
+    result.inspect_err(|_| {
+        inner.compaction_failures.fetch_add(1, Ordering::Relaxed);
+    })?;
     let _ = fs::remove_file(inner.dir.join("state.wal"));
-    inner.wal_ops_since_compact.store(0, Ordering::Relaxed);
-    drop(wal);
     prune_stream_segments(inner);
     inner.compactions_completed.fetch_add(1, Ordering::Relaxed);
+    Ok(())
+}
+
+// The caller serializes compactions. Only the cut and bookkeeping need to
+// exclude appends. A post-cut writer may itself seal more segments.
+pub(super) fn compact_wal<T: serde::Serialize>(
+    dir: &Path,
+    prefix: &str,
+    name: &str,
+    mode: SyncMode,
+    writer: &parking_lot::Mutex<WalWriteState>,
+    ops: &AtomicU64,
+    last_sync: &AtomicU64,
+    capture: impl FnOnce() -> T,
+) -> io::Result<()> {
+    let tmp = dir.join(format!("{name}.tmp"));
+    let file = File::create(&tmp)?;
+    let (snapshot, count, cut, rotated) = {
+        let mut wal = writer.lock();
+        let snapshot = capture();
+        let count = ops.load(Ordering::Relaxed);
+        let active = wal.active.segment_id;
+        let rotate = active == 1 || wal.active.size_bytes != 0;
+        let cut = if rotate {
+            if let Err(err) = wal.active.rotate(dir, prefix, mode, last_sync) {
+                drop(wal);
+                drop(file);
+                let _ = fs::remove_file(&tmp);
+                return Err(err);
+            }
+            wal.closed_segment_ids.push(active);
+            active
+        } else {
+            active - 1
+        };
+        (snapshot, count, cut, rotate)
+    };
+
+    if let Err(err) =
+        write_snapshot(file, &snapshot, cut, mode).and_then(|()| fs::rename(&tmp, dir.join(name)))
+    {
+        let _ = fs::remove_file(&tmp);
+        if rotated {
+            writer.lock().rollback_rotation(dir, prefix, cut)?;
+        }
+        return Err(err);
+    }
+    // Once renamed, the cut is visible to recovery. On a directory sync
+    // error retain the entire WAL chain and never resume appending at cut.
+    #[cfg(unix)]
+    if mode != SyncMode::OsBuffered {
+        File::open(dir)?.sync_all()?;
+    }
+    let obsolete: Vec<_> = {
+        let mut wal = writer.lock();
+        ops.store(
+            ops.load(Ordering::Relaxed).saturating_sub(count),
+            Ordering::Relaxed,
+        );
+        let end = wal.closed_segment_ids.partition_point(|id| *id <= cut);
+        wal.closed_segment_ids.drain(..end).collect()
+    };
+    for id in obsolete {
+        let _ = fs::remove_file(segment_path(dir, prefix, id));
+    }
+    Ok(())
+}
+
+// Imports replace the live state. Keep the writer locked until the new
+// snapshot, WAL and in-memory state all agree on the replacement.
+fn install_snapshot(inner: &Inner, snapshot: &StorageSnapshot, mode: SyncMode) -> io::Result<()> {
+    let tmp = inner.dir.join("state.snap.bin.tmp");
+    let file = File::create(&tmp)?;
+    let mut wal = inner.wal_writer.lock();
+    let cut = wal.active.segment_id;
+    let next = write_snapshot(file, snapshot, cut, mode)
+        .and_then(|()| new_segment(&inner.dir, "wal-", cut))
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&tmp);
+        })?;
+    if let Err(err) = fs::rename(&tmp, inner.dir.join("state.snap.bin")) {
+        let _ = fs::remove_file(&tmp);
+        drop(next.file);
+        fs::remove_file(next.path)?;
+        return Err(err);
+    }
+    wal.active = next;
+    wal.closed_segment_ids.push(cut);
+    *inner.snapshot.write() = snapshot.clone();
+    inner.wal_ops_since_compact.store(0, Ordering::Relaxed);
+    #[cfg(unix)]
+    if mode != SyncMode::OsBuffered {
+        File::open(&inner.dir)?.sync_all()?;
+    }
+    let obsolete = std::mem::take(&mut wal.closed_segment_ids);
+    drop(wal);
+    for id in obsolete {
+        let _ = fs::remove_file(segment_path(&inner.dir, "wal-", id));
+    }
     Ok(())
 }
 
@@ -174,48 +280,19 @@ impl WalWriteState {
         self.active.append_frame(bytes, mode, last_sync)
     }
 
-    pub(crate) fn install_snapshot<T: serde::Serialize>(
-        &mut self,
-        dir: &Path,
-        prefix: &str,
-        name: &str,
-        snapshot: &T,
-        mode: SyncMode,
-    ) -> io::Result<()> {
-        let cut = self.active.segment_id;
-        let tmp = dir.join(format!("{name}.tmp"));
-        let snap = dir.join(name);
-        write_snapshot(File::create(&tmp)?, snapshot, cut, mode)?;
-        let next = new_segment(dir, prefix, cut)?;
-        if let Err(err) = fs::rename(tmp, snap) {
-            let path = next.path;
-            drop(next.file);
-            fs::remove_file(path)?;
-            return Err(err);
-        }
-        self.active = next;
-        for id in self.closed_segment_ids.drain(..).chain([cut]) {
-            let _ = fs::remove_file(segment_path(dir, prefix, id));
+    fn rollback_rotation(&mut self, dir: &Path, prefix: &str, cut: u64) -> io::Result<()> {
+        if self.active.segment_id == cut + 1
+            && self.active.size_bytes == 0
+            && self.closed_segment_ids.last() == Some(&cut)
+        {
+            let previous = open_active_segment(dir, prefix, cut)?;
+            let empty = std::mem::replace(&mut self.active, previous);
+            self.closed_segment_ids.pop();
+            drop(empty.file);
+            fs::remove_file(empty.path)?;
         }
         Ok(())
     }
-}
-
-pub(super) fn write_snapshot(
-    mut file: File,
-    snapshot: &impl serde::Serialize,
-    cut: u64,
-    mode: SyncMode,
-) -> io::Result<()> {
-    let mut payload = cut.to_le_bytes().to_vec();
-    serde_json::to_writer(&mut payload, snapshot).map_err(invalid)?;
-    let frame = encode_frame(KIND_SNAPSHOT, &payload)?;
-    file.write_all(&frame)?;
-    file.flush()?;
-    if mode != SyncMode::OsBuffered {
-        file.sync_all()?;
-    }
-    Ok(())
 }
 
 fn invalid(e: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
@@ -268,7 +345,7 @@ fn compute_crc(kind: u8, flags: u8, len_bytes: [u8; 4], payload: &[u8]) -> u32 {
     h.finalize()
 }
 
-pub(crate) fn encode_frame(kind: u8, payload: &[u8]) -> io::Result<Vec<u8>> {
+fn frame_header(kind: u8, payload: &[u8]) -> io::Result<[u8; FRAME_HEADER_LEN]> {
     if payload.len() > MAX_FRAME_PAYLOAD_LEN {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -279,12 +356,18 @@ pub(crate) fn encode_frame(kind: u8, payload: &[u8]) -> io::Result<Vec<u8>> {
     let len_bytes = len_u32.to_le_bytes();
     let crc = compute_crc(kind, 0, len_bytes, payload);
 
+    let mut header = [0; FRAME_HEADER_LEN];
+    header[..4].copy_from_slice(&FRAME_MAGIC);
+    header[4] = kind;
+    header[6..10].copy_from_slice(&len_bytes);
+    header[10..].copy_from_slice(&crc.to_le_bytes());
+    Ok(header)
+}
+
+pub(crate) fn encode_frame(kind: u8, payload: &[u8]) -> io::Result<Vec<u8>> {
+    let header = frame_header(kind, payload)?;
     let mut out = Vec::with_capacity(FRAME_HEADER_LEN + payload.len());
-    out.extend_from_slice(&FRAME_MAGIC);
-    out.push(kind);
-    out.push(0u8);
-    out.extend_from_slice(&len_bytes);
-    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&header);
     out.extend_from_slice(payload);
     Ok(out)
 }
@@ -455,67 +538,6 @@ pub(crate) fn truncate_torn_tail(path: &Path, valid_offset: u64) -> io::Result<(
     file.set_len(valid_offset)?;
     file.sync_data()?;
     Ok(())
-}
-
-fn decode_snapshot<T: serde::de::DeserializeOwned>(bytes: &[u8], legacy: bool) -> Option<(T, u64)> {
-    let (KIND_SNAPSHOT, payload) = decode_single_frame(bytes)? else {
-        return None;
-    };
-    if let Some((id, json)) = payload.split_at_checked(8) {
-        if let Ok(snapshot) = serde_json::from_slice(json) {
-            return Some((snapshot, u64::from_le_bytes(id.try_into().ok()?)));
-        }
-    }
-    if legacy {
-        return serde_json::from_slice(payload).ok().map(|s| (s, 0));
-    }
-    None
-}
-
-pub(crate) fn load_snapshot<T: serde::de::DeserializeOwned + Default>(
-    dir: &Path,
-    name: &str,
-    prefix: &str,
-    skipped: &mut u64,
-) -> io::Result<(T, u64)> {
-    let path = dir.join(name);
-    let legacy = name == "state.snap.bin";
-    let prev = dir.join(format!("{name}.prev"));
-    if path.try_exists()? {
-        if let Some(snapshot) = decode_snapshot(&fs::read(&path)?, legacy) {
-            return Ok(snapshot);
-        }
-    } else if !prev.try_exists()? {
-        let json = dir.join("state.snap.json");
-        if legacy && json.try_exists()? {
-            return Ok((
-                serde_json::from_slice(&fs::read(json)?).map_err(invalid)?,
-                0,
-            ));
-        }
-        return Ok((T::default(), 0));
-    }
-
-    let corrupt = || {
-        invalid(format!(
-            "invalid {name} and no recoverable previous snapshot"
-        ))
-    };
-    if !prev.try_exists()? {
-        return Err(corrupt());
-    }
-    let (snapshot, cut) = decode_snapshot(&fs::read(prev)?, legacy).ok_or_else(corrupt)?;
-    let segments = discover_segments(dir, prefix)?;
-    // recover_wal checks every subsequent ID as well. Never synthesize an
-    // empty active segment when recovering from the previous generation.
-    if !segments
-        .iter()
-        .any(|(id, _)| cut.checked_add(1) == Some(*id))
-    {
-        return Err(corrupt());
-    }
-    *skipped += 1;
-    Ok((snapshot, cut))
 }
 
 pub(crate) fn segment_path(dir: &Path, prefix: &str, segment_id: u64) -> PathBuf {

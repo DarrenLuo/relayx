@@ -181,6 +181,7 @@ struct Inner {
     stream_next_seq: AtomicU64,
     wal_ops_since_compact: AtomicU64,
     compactions_completed: AtomicU64,
+    compaction_failures: AtomicU64,
     group_commit_batches: AtomicU64,
     corrupted_frames_skipped: AtomicU64,
     evicted_segments: AtomicU64,
@@ -232,6 +233,7 @@ impl SegmentedDurableStorage {
             stream_next_seq: AtomicU64::new(recovered.max_stream_seq + 1),
             wal_ops_since_compact: AtomicU64::new(recovered.wal_ops_replayed),
             compactions_completed: AtomicU64::new(0),
+            compaction_failures: AtomicU64::new(0),
             group_commit_batches: AtomicU64::new(0),
             corrupted_frames_skipped: AtomicU64::new(recovered.corrupted_skipped),
             evicted_segments: AtomicU64::new(0),
@@ -292,6 +294,11 @@ impl SegmentedDurableStorage {
             max_disk_bytes: self.inner.config.max_disk_bytes,
             sync_mode: self.inner.config.effective_sync_mode(),
         }
+    }
+
+    /// Number of failed automatic and manual compactions since opening this store.
+    pub fn compaction_failures(&self) -> u64 {
+        self.inner.compaction_failures.load(Ordering::Relaxed)
     }
 
     /// Return current total bytes used on disk by this storage directory.

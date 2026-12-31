@@ -222,11 +222,18 @@ fn session_compaction_failure_retains_closed_segments_and_active_writer() {
     assert_eq!(segments.len(), 3);
     fs::create_dir(dir.join("sessions.snap.bin.tmp")).unwrap();
     assert!(store.compact().is_err());
+    fs::remove_dir(dir.join("sessions.snap.bin.tmp")).unwrap();
+    // Fail after the temporary file has been created and the cut sealed.
+    fs::create_dir(dir.join(SESSION_SNAP_FILE)).unwrap();
+    assert!(store.compact().is_err());
+    fs::remove_dir(dir.join(SESSION_SNAP_FILE)).unwrap();
+    assert!(!dir.join("sessions.snap.bin.tmp").exists());
     assert_eq!(
         discover_segments(&dir, SESSION_SEG_PREFIX).unwrap(),
         segments
     );
-    assert_eq!(store.wal.lock().writer.closed_segment_ids, [1, 2]);
+    assert_eq!(store.compaction_failures(), 2);
+    assert_eq!(store.wal.lock().closed_segment_ids, [1, 2]);
     store.save_inbound_qos2("c", 7).unwrap();
     drop(store);
     let store = DurableSessionStore::open(&dir).unwrap();

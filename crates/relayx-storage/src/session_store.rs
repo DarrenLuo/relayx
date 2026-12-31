@@ -9,9 +9,9 @@ mod wal;
 #[cfg(test)]
 mod tests;
 
-use crate::durable::compaction::{StoreWal, StoreWriter};
+use crate::durable::compaction::StoreWal;
 use crate::durable::wal::{load_snapshot, recover_wal};
-use crate::durable::SyncMode;
+use crate::durable::{SyncMode, WalWriteState};
 use crate::StoredSub;
 use parking_lot::RwLock;
 use relayx_common::time::now_epoch_ms;
@@ -471,6 +471,11 @@ impl DurableSessionStore {
         }
     }
 
+    /// Number of failed automatic and manual compactions since opening this store.
+    pub fn compaction_failures(&self) -> u64 {
+        self.wal.compaction_failures()
+    }
+
     /// Atomically snapshot all persistent sessions to `sessions.snap.bin` and prune obsolete WAL segments.
     pub fn compact(&self) -> io::Result<()> {
         self.wal.compact()
@@ -481,7 +486,7 @@ impl DurableSessionStore {
         self.write_op_locked(&mut wal, op)
     }
 
-    fn write_op_locked(&self, wal: &mut StoreWriter, op: SessionWalOp) -> io::Result<usize> {
+    fn write_op_locked(&self, wal: &mut WalWriteState, op: SessionWalOp) -> io::Result<usize> {
         self.wal.append(wal, &op, self.config.segment_max_bytes)?;
         Ok(apply_session_op(
             &mut self.clients.write(),

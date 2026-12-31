@@ -3,17 +3,11 @@
 
 use super::{now_ms, wal, SyncMode, WalWriteState};
 use parking_lot::{Mutex, MutexGuard};
-use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
-
-pub(crate) struct StoreWriter {
-    pub(crate) writer: WalWriteState,
-    ops_since_compact: u64,
-}
 
 struct SnapshotState<T> {
     dir: PathBuf,
@@ -22,7 +16,9 @@ struct SnapshotState<T> {
     mode: SyncMode,
     threshold: u64,
     records: Box<dyn Fn() -> Vec<T> + Send + Sync>,
-    wal: Mutex<StoreWriter>,
+    wal: Mutex<WalWriteState>,
+    ops_since_compact: AtomicU64,
+    compaction_failures: AtomicU64,
     compact_lock: Mutex<()>,
     completed: AtomicU64,
     last_sync_ms: AtomicU64,
@@ -31,35 +27,22 @@ struct SnapshotState<T> {
 impl<T: serde::Serialize> SnapshotState<T> {
     fn compact(&self, automatic: bool) -> io::Result<()> {
         let _guard = self.compact_lock.lock();
-        if automatic && self.wal.lock().ops_since_compact < self.threshold {
+        if automatic && self.ops_since_compact.load(Ordering::Relaxed) < self.threshold {
             return Ok(());
         }
-        let tmp = self.dir.join(format!("{}.tmp", self.name));
-        let file = File::create(&tmp)?;
-        let (cut, records, count) = {
-            let mut wal = self.wal.lock();
-            let records = (self.records)();
-            let cut = wal.writer.active.segment_id;
-            // Seal the cut before releasing the writer. A crash or failed
-            // install leaves the old snapshot and its full WAL chain intact.
-            wal.writer
-                .active
-                .rotate(&self.dir, self.prefix, self.mode, &self.last_sync_ms)?;
-            wal.writer.closed_segment_ids.push(cut);
-            (cut, records, wal.ops_since_compact)
-        };
-        wal::write_snapshot(file, &records, cut, self.mode)?;
-        fs::rename(tmp, self.dir.join(self.name))?;
-        let obsolete: Vec<_> = {
-            let mut wal = self.wal.lock();
-            wal.ops_since_compact -= count;
-            let closed = &mut wal.writer.closed_segment_ids;
-            let end = closed.partition_point(|id| *id <= cut);
-            closed.drain(..end).collect()
-        };
-        for id in obsolete {
-            let _ = fs::remove_file(wal::segment_path(&self.dir, self.prefix, id));
-        }
+        wal::compact_wal(
+            &self.dir,
+            self.prefix,
+            self.name,
+            self.mode,
+            &self.wal,
+            &self.ops_since_compact,
+            &self.last_sync_ms,
+            &self.records,
+        )
+        .inspect_err(|_| {
+            self.compaction_failures.fetch_add(1, Ordering::Relaxed);
+        })?;
         self.completed.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
@@ -88,10 +71,9 @@ impl<T: serde::Serialize + 'static> StoreWal<T> {
             mode,
             threshold,
             records: Box::new(records),
-            wal: Mutex::new(StoreWriter {
-                writer,
-                ops_since_compact: 0,
-            }),
+            wal: Mutex::new(writer),
+            ops_since_compact: AtomicU64::new(0),
+            compaction_failures: AtomicU64::new(0),
             compact_lock: Mutex::new(()),
             completed: AtomicU64::new(0),
             last_sync_ms: AtomicU64::new(now_ms()),
@@ -120,7 +102,7 @@ impl<T: serde::Serialize + 'static> StoreWal<T> {
         Ok(store)
     }
 
-    pub(crate) fn lock(&self) -> MutexGuard<'_, StoreWriter> {
+    pub(crate) fn lock(&self) -> MutexGuard<'_, WalWriteState> {
         self.state.wal.lock()
     }
 
@@ -128,14 +110,14 @@ impl<T: serde::Serialize + 'static> StoreWal<T> {
     // in memory, so a woken compactor always sees a consistent prefix.
     pub(crate) fn append(
         &self,
-        wal: &mut StoreWriter,
+        wal: &mut WalWriteState,
         op: &impl serde::Serialize,
         limit: u64,
     ) -> io::Result<()> {
         let raw =
             serde_json::to_vec(op).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         let frame = wal::encode_frame(wal::KIND_WAL_OP, &raw)?;
-        wal.writer.append(
+        wal.append(
             &self.state.dir,
             self.state.prefix,
             &frame,
@@ -143,11 +125,11 @@ impl<T: serde::Serialize + 'static> StoreWal<T> {
             self.state.mode,
             &self.state.last_sync_ms,
         )?;
-        wal.ops_since_compact += 1;
+        let count = self.state.ops_since_compact.fetch_add(1, Ordering::Relaxed) + 1;
         if let Some(wake) = &self.wake {
             // A failed snapshot should retry at the next threshold, never
             // on every single append while the filesystem is unhealthy.
-            if wal.ops_since_compact.is_multiple_of(self.state.threshold) {
+            if count.is_multiple_of(self.state.threshold) {
                 let _ = wake.try_send(());
             }
         }
@@ -156,6 +138,10 @@ impl<T: serde::Serialize + 'static> StoreWal<T> {
 
     pub(crate) fn compact(&self) -> io::Result<()> {
         self.state.compact(false)
+    }
+
+    pub(crate) fn compaction_failures(&self) -> u64 {
+        self.state.compaction_failures.load(Ordering::Relaxed)
     }
 
     pub(crate) fn completed(&self) -> u64 {
@@ -170,7 +156,7 @@ impl<T> Drop for StoreWal<T> {
             let _ = worker.join();
         }
         if matches!(self.state.mode, SyncMode::PeriodicMs(_)) {
-            if let Err(err) = self.state.wal.lock().writer.active.file.sync_data() {
+            if let Err(err) = self.state.wal.lock().active.file.sync_data() {
                 tracing::warn!(%err, "Failed to sync final WAL segment");
             }
         }

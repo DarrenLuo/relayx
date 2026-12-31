@@ -815,6 +815,349 @@ fn test_disk_quota_eviction_stream_ttl_and_backup_restore() {
 }
 
 #[test]
+fn single_frame_snapshots_accept_both_historical_state_formats() {
+    let dir = temp_dir("v1");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("state.snap.bin");
+    let data = vec!["legacy".to_string(), "state".to_string()];
+    let json = serde_json::to_vec(&data).unwrap();
+    let read = || wal::load_snapshot::<Vec<String>>(&dir, "state.snap.bin", "wal-", &mut 0);
+    for cut in [0_u64, 37] {
+        let mut payload = if cut == 0 {
+            Vec::new()
+        } else {
+            cut.to_le_bytes().to_vec()
+        };
+        payload.extend_from_slice(&json);
+        let mut frame = encode_frame(wal::KIND_SNAPSHOT, &payload).unwrap();
+        fs::write(&path, &frame).unwrap();
+        assert_eq!(read().unwrap(), (data.clone(), cut));
+        frame.push(0);
+        fs::write(&path, &frame).unwrap();
+        assert_eq!(read().unwrap_err().kind(), io::ErrorKind::InvalidData);
+        frame.pop();
+        frame[10] ^= 1;
+        fs::write(&path, &frame).unwrap();
+        assert_eq!(read().unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn chunked_snapshot_checks_frames_and_stream_summary() {
+    use wal::{FRAME_HEADER_LEN, KIND_SNAPSHOT_CHUNK, KIND_SNAPSHOT_END, KIND_SNAPSHOT_START};
+    let dir = temp_dir("v2");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("state.snap.bin");
+    let data = "a🍊".repeat(40);
+    let json = serde_json::to_vec(&data).unwrap();
+    wal::write_snapshot_with_chunk_size(
+        File::create(&path).unwrap(),
+        &data,
+        42,
+        SyncMode::OsBuffered,
+        64,
+    )
+    .unwrap();
+    let read = || wal::load_snapshot::<String>(&dir, "state.snap.bin", "wal-", &mut 0);
+    assert_eq!(read().unwrap(), (data, 42));
+
+    let bytes = fs::read(&path).unwrap();
+    let start = encode_frame(KIND_SNAPSHOT_START, &[2, 42, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+    assert!(bytes.starts_with(&start));
+    let mut offset = start.len();
+    for chunk in json.chunks(64) {
+        let frame = encode_frame(KIND_SNAPSHOT_CHUNK, chunk).unwrap();
+        assert!(bytes[offset..].starts_with(&frame));
+        offset += frame.len();
+    }
+    let mut end = Vec::from(4_u64.to_le_bytes());
+    end.extend_from_slice(&(json.len() as u64).to_le_bytes());
+    end.extend_from_slice(&crc32fast::hash(&json).to_le_bytes());
+    assert_eq!(
+        &bytes[offset..],
+        encode_frame(KIND_SNAPSHOT_END, &end).unwrap()
+    );
+
+    let reject = |bad: &[u8]| {
+        fs::write(&path, bad).unwrap();
+        assert_eq!(read().unwrap_err().kind(), io::ErrorKind::InvalidData);
+    };
+    for len in [0, 13, start.len(), offset - 1, offset, bytes.len() - 1] {
+        reject(&bytes[..len]);
+    }
+    for index in [
+        0,
+        5,
+        10,
+        start.len(),
+        start.len() + 5,
+        start.len() + 10,
+        start.len() + FRAME_HEADER_LEN + 1,
+        offset + 10,
+    ] {
+        let mut bad = bytes.clone();
+        bad[index] ^= 1;
+        reject(&bad);
+    }
+    for index in [0, 8, 16] {
+        // Recompute the END frame's own CRC so only stream verification can fail.
+        let mut corrupt = end.clone();
+        corrupt[index] ^= 1;
+        let mut bad = bytes[..offset].to_vec();
+        bad.extend(encode_frame(KIND_SNAPSHOT_END, &corrupt).unwrap());
+        reject(&bad);
+    }
+    let mut bad = encode_frame(KIND_SNAPSHOT_START, &[3, 42, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+    bad.extend_from_slice(&bytes[start.len()..]);
+    reject(&bad);
+    let mut bad = bytes.clone();
+    bad[start.len() + 6..start.len() + 10].copy_from_slice(&u32::MAX.to_le_bytes());
+    reject(&bad);
+    let mut bad = bytes.clone();
+    bad[5] = 1;
+    let crc = crc32fast::hash(&[&bad[4..10], &bad[FRAME_HEADER_LEN..start.len()]].concat());
+    bad[10..14].copy_from_slice(&crc.to_le_bytes());
+    reject(&bad);
+    let mut bad = bytes.clone();
+    bad.push(b' ');
+    reject(&bad);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn snapshot_requires_exactly_one_json_value_even_with_valid_checksums() {
+    let dir = temp_dir("extra-json");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("state.snap.bin");
+    for (extra, valid) in [(" \n\t", true), ("{}", false), ("\0", false)] {
+        let mut bytes =
+            encode_frame(wal::KIND_SNAPSHOT_START, &[2, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+        for chunk in [b"[]".as_slice(), extra.as_bytes()] {
+            bytes.extend(encode_frame(wal::KIND_SNAPSHOT_CHUNK, chunk).unwrap());
+        }
+        let json = format!("[]{extra}");
+        let mut end = Vec::from(2_u64.to_le_bytes());
+        end.extend_from_slice(&(json.len() as u64).to_le_bytes());
+        end.extend_from_slice(&crc32fast::hash(json.as_bytes()).to_le_bytes());
+        bytes.extend(encode_frame(wal::KIND_SNAPSHOT_END, &end).unwrap());
+        fs::write(&path, bytes).unwrap();
+        let result = wal::load_snapshot::<Vec<String>>(&dir, "state.snap.bin", "wal-", &mut 0);
+        if valid {
+            assert_eq!(result.unwrap(), (Vec::new(), 0));
+        } else {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn snapshot_compaction_exceeds_single_frame_limit() {
+    let dir = temp_dir("large-snapshot");
+    let cfg = DurableStorageConfig {
+        group_commit_interval_ms: 0,
+        enable_background_compaction: false,
+        sync_mode: SyncMode::OsBuffered,
+        ..Default::default()
+    };
+    let store = SegmentedDurableStorage::open_with_config(&dir, cfg.clone()).unwrap();
+    // 0xff expands to four bytes per element in JSON. Each WAL op fits in
+    // one frame, but the aggregate snapshot exceeds 64 MiB.
+    for i in 0..4 {
+        store
+            .append(&WalOp::PutRetained(StoredRetained {
+                topic: format!("large/{i}"),
+                payload: vec![255; 4 * 1024 * 1024],
+                qos: 1,
+                message_expiry_interval: None,
+                content_type: None,
+                stored_at_ms: i,
+            }))
+            .unwrap();
+    }
+    store.compact_now().unwrap();
+    drop(store);
+    let len = fs::metadata(dir.join("state.snap.bin")).unwrap().len();
+    assert!(len > wal::MAX_FRAME_PAYLOAD_LEN as u64);
+    let store = SegmentedDurableStorage::open_with_config(&dir, cfg).unwrap();
+    assert_eq!(store.stats().wal_ops_since_compact, 0);
+    let snapshot = store.load_snapshot().unwrap();
+    assert_eq!(snapshot.retained.len(), 4);
+    for i in 0..4 {
+        let payload = &snapshot.retained[&format!("large/{i}")].payload;
+        assert_eq!(payload.len(), 4 * 1024 * 1024);
+        assert!(payload.iter().all(|&byte| byte == 255));
+    }
+    drop(store);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+// Pause just this thread's compaction after a chunk has been written.
+thread_local! {
+    pub(super) static AFTER_SNAPSHOT_CHUNK: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[test]
+fn group_commits_during_snapshot_io_survive_install_and_rename_failure() {
+    use std::sync::mpsc;
+    for fail_install in [false, true] {
+        let dir = temp_dir("concurrent-post-cut");
+        let cfg = DurableStorageConfig {
+            group_commit_interval_ms: 1,
+            enable_background_compaction: false,
+            segment_max_bytes: 1024,
+            ..Default::default()
+        };
+        let store = SegmentedDurableStorage::open_with_config(&dir, cfg.clone()).unwrap();
+        let mut audit = StoredAuditEntry {
+            id: 1,
+            timestamp_ms: 1,
+            actor: "tester".into(),
+            action: "test".into(),
+            resource: "x".repeat(1024 * 1024),
+            result: "success".into(),
+            source_ip: None,
+            details: serde_json::json!({}),
+        };
+        store.append(&WalOp::AppendAudit(audit.clone())).unwrap();
+        audit.resource = "q".repeat(1024);
+        let before = store.stats();
+        // Non-idempotent WAL records reveal both lost and duplicate replay.
+        // On success, also force a post-cut rotation while the snapshot is paused.
+        let post_cut = if fail_install { 1 } else { 2 };
+        let target = dir.join("state.snap.bin");
+        if fail_install {
+            fs::create_dir(&target).unwrap();
+        }
+        let (started, writing) = mpsc::channel();
+        let (resume, paused) = mpsc::channel();
+        let timeout = Duration::from_secs(15);
+        thread::scope(|scope| {
+            let store = &store;
+            let compactor = scope.spawn(move || {
+                AFTER_SNAPSHOT_CHUNK.set(Some(Box::new(move || {
+                    started.send(()).unwrap();
+                    paused.recv_timeout(timeout).unwrap();
+                })));
+                store.compact_now()
+            });
+            writing.recv_timeout(timeout).unwrap();
+            assert!(fs::metadata(dir.join("state.snap.bin.tmp")).unwrap().len() > 0);
+            for i in 0..post_cut {
+                audit.id = i + 2;
+                store.append(&WalOp::AppendAudit(audit.clone())).unwrap();
+            }
+            store
+                .append_stream_msg(stream_msg("during/compact"))
+                .unwrap();
+            resume.send(()).unwrap();
+            assert_eq!(compactor.join().unwrap().is_err(), fail_install);
+        });
+        let expected_ops = if fail_install {
+            fs::remove_dir(&target).unwrap();
+            before.wal_ops_since_compact + post_cut
+        } else {
+            post_cut
+        };
+        assert!(!dir.join("state.snap.bin.tmp").exists());
+        assert_eq!(store.stats().wal_ops_since_compact, expected_ops);
+        assert_eq!(
+            store.stats().wal_active_segment_id,
+            before.wal_active_segment_id + post_cut
+        );
+        assert_eq!(store.compaction_failures(), u64::from(fail_install));
+        drop(store);
+        let reopened = SegmentedDurableStorage::open_with_config(&dir, cfg).unwrap();
+        assert_eq!(reopened.stats().wal_ops_since_compact, expected_ops);
+        assert_eq!(
+            reopened
+                .replay_stream("during/compact", 0, 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        let snapshot = reopened.load_snapshot().unwrap();
+        let ids: Vec<_> = snapshot.audit_logs.iter().map(|entry| entry.id).collect();
+        assert_eq!(ids, (1..=post_cut + 1).collect::<Vec<_>>());
+        drop(reopened);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn failed_serialization_drops_tmp_and_rolls_back_empty_rotation() {
+    let dir = temp_dir("serialization-failure");
+    fs::create_dir_all(&dir).unwrap();
+    let writer = wal::recover_wal(&dir, "test-", 0, &mut 0, |_: u64| {}).unwrap();
+    let store = compaction::StoreWal::new(
+        &dir,
+        "test-",
+        "test.snap.bin",
+        writer,
+        SyncMode::OsBuffered,
+        0,
+        // A tuple key cannot be serialized as a JSON object key.
+        || vec![std::collections::BTreeMap::from([((1, 2), 3)])],
+    )
+    .unwrap();
+    store.append(&mut store.lock(), &11_u64, 1024).unwrap();
+    assert_eq!(
+        store.compact().unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert!(!dir.join("test.snap.bin.tmp").exists());
+    assert_eq!(wal::discover_segments(&dir, "test-").unwrap().len(), 1);
+    assert_eq!(store.lock().active.segment_id, 1);
+    assert!(store.lock().closed_segment_ids.is_empty());
+    store.append(&mut store.lock(), &12_u64, 1024).unwrap();
+    drop(store);
+    let mut ops = Vec::new();
+    wal::recover_wal(&dir, "test-", 0, &mut 0, |op: u64| ops.push(op)).unwrap();
+    assert_eq!(ops, [11, 12]);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn failed_snapshot_rename_restores_the_active_wal() {
+    let dir = temp_dir("rename-failure");
+    let store = SegmentedDurableStorage::open(&dir).unwrap();
+    populate_enterprise_state(&store);
+    let before = store.stats();
+    let segments = wal::discover_segments(&dir, "wal-").unwrap();
+    let target = dir.join("state.snap.bin");
+    fs::create_dir(&target).unwrap();
+    assert!(store.compact_now().is_err());
+    assert_eq!(store.compaction_failures(), 1);
+    assert!(!dir.join("state.snap.bin.tmp").exists());
+    assert_eq!(wal::discover_segments(&dir, "wal-").unwrap(), segments);
+    assert_eq!(
+        store.stats().wal_ops_since_compact,
+        before.wal_ops_since_compact
+    );
+    assert_eq!(
+        store.stats().wal_active_segment_id,
+        before.wal_active_segment_id
+    );
+    fs::remove_dir(target).unwrap();
+    store
+        .append(&WalOp::DelRetained("sensors/0/temp".into()))
+        .unwrap();
+    drop(store);
+    let store = SegmentedDurableStorage::open(&dir).unwrap();
+    let snap = store.load_snapshot().unwrap();
+    assert_eq!(snap.audit_logs.len(), 1);
+    assert_eq!(snap.retained.len(), 9);
+    store.compact_now().unwrap();
+    let active = store.stats().wal_active_segment_id;
+    store.compact_now().unwrap();
+    assert_eq!(store.stats().wal_active_segment_id, active);
+    drop(store);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn failed_override_leaves_snapshot_and_wal_unchanged() {
     let dir = temp_dir("failed-override");
     let store = SegmentedDurableStorage::open(&dir).unwrap();
@@ -829,6 +1172,13 @@ fn failed_override_leaves_snapshot_and_wal_unchanged() {
     assert_eq!(store.load_snapshot().unwrap().retained.len(), 10);
     assert_eq!(wal::discover_segments(&dir, "wal-").unwrap().len(), 1);
     fs::remove_dir(dir.join("state.snap.bin.tmp")).unwrap();
+    fs::create_dir(dir.join("state.snap.bin")).unwrap();
+    assert!(store.import_backup_json(&empty).is_err());
+    assert!(!dir.join("state.snap.bin.tmp").exists());
+    assert_eq!(store.compaction_failures(), 2);
+    assert_eq!(store.load_snapshot().unwrap().retained.len(), 10);
+    assert_eq!(wal::discover_segments(&dir, "wal-").unwrap().len(), 1);
+    fs::remove_dir(dir.join("state.snap.bin")).unwrap();
     store.compact_now().unwrap();
     drop(store);
     fs::write(dir.join("state.snap.bin"), b"bad").unwrap();

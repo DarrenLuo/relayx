@@ -256,6 +256,11 @@ impl DurableTimerStore {
         }
     }
 
+    /// Number of failed automatic and manual compactions since opening this store.
+    pub fn compaction_failures(&self) -> u64 {
+        self.wal.compaction_failures()
+    }
+
     /// Atomically snapshot pending timers into `timer.snap.bin` and remove obsolete WAL segments.
     pub fn compact(&self) -> io::Result<()> {
         self.wal.compact()
@@ -321,7 +326,10 @@ mod tests {
             .schedule(sample_timer(3, 20_000, "scheduled"))
             .unwrap();
         store.compact().unwrap();
+        let segments = discover_segments(&dir, TIMER_SEG_PREFIX).unwrap();
         store.compact().unwrap();
+        assert_eq!(discover_segments(&dir, TIMER_SEG_PREFIX).unwrap(), segments);
+        assert_eq!(store.compaction_failures(), 0);
         drop(store);
         fs::write(dir.join(TIMER_SNAP_FILE), b"bad").unwrap();
         assert_eq!(
