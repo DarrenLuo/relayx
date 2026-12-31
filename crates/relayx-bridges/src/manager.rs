@@ -66,6 +66,12 @@ fn worker_runtime() -> Result<&'static tokio::runtime::Runtime, BridgeError> {
 }
 
 impl ManagedBridge {
+    fn matches(&self, topic: &str) -> bool {
+        self.spec.enable
+            && !self.is_source_only
+            && self.spec.topics.iter().any(|f| topic_matches(topic, f))
+    }
+
     fn wait_stopped(&self, grace: Duration) {
         if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
             self.done.lock().recv_timeout(grace)
@@ -311,11 +317,7 @@ impl BridgeManager {
         self.pause(old, &mut admitting);
         drop(admitting);
         old.wait_stopped(STOP_GRACE);
-        Ok(HybridBuffer::replace(
-            &old.buffer,
-            spec.buffer.clone(),
-            prepared,
-        ))
+        HybridBuffer::replace(&old.buffer, spec.buffer.clone(), prepared)
     }
 
     fn open_buffer(&self, spec: &mut BridgeSpec) -> Result<HybridBuffer, BridgeError> {
@@ -403,22 +405,23 @@ impl BridgeManager {
         enqueue_into_bridge(&bridge, msg)
     }
 
-    /// Topic-matched local publish dispatch into all enabled egress bridges matching `msg.topic`.
+    /// Whether any active egress bridge subscribes to this topic.
+    pub fn has_matching_bridge(&self, topic: &str) -> bool {
+        self.has_active_bridges()
+            && self
+                .bridges
+                .iter()
+                .any(|entry| entry.value().matches(topic))
+    }
+
+    /// Topic-matched local publish dispatch into all enabled egress bridges matching msg.topic.
     pub fn on_publish(&self, msg: &BridgeMessage) {
         if !self.has_active_bridges() {
             return;
         }
         for entry in self.bridges.iter() {
             let bridge = entry.value();
-            if !bridge.spec.enable || bridge.is_source_only || bridge.spec.topics.is_empty() {
-                continue;
-            }
-            if bridge
-                .spec
-                .topics
-                .iter()
-                .any(|f| topic_matches(&msg.topic, f))
-            {
+            if bridge.matches(&msg.topic) {
                 let _ = enqueue_into_bridge(bridge, msg.clone());
             }
         }

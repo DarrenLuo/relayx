@@ -3,7 +3,7 @@
 //! - **AWS DynamoDB** (`PutItem` / `BatchWriteItem` / `DescribeTable`, [`DynamoDbSink`])
 
 use super::{build_http_client, sigv4_sign_api_request, SigV4ApiRequest};
-use crate::template::render_message_template;
+use crate::template::MessageRenderCtx;
 use crate::types::{
     now_ms, read_http_error_body, BridgeError, BridgeHealth, BridgeMessage, Connector, Sink,
 };
@@ -40,6 +40,13 @@ fn parse_response(bytes: &[u8], target: &str) -> Result<Value, BridgeError> {
     Ok(response)
 }
 const KINESIS_MAX_BATCH: usize = 500;
+const KINESIS_MAX_RECORD_BYTES: usize = 1024 * 1024;
+const KINESIS_MAX_BATCH_BYTES: usize = 5 * 1024 * 1024;
+
+struct KinesisRecord {
+    position: (usize, String),
+    json: String,
+}
 const DYNAMO_MAX_BATCH: usize = 25;
 
 fn default_timeout_ms() -> u64 {
@@ -226,22 +233,34 @@ impl Connector for KinesisSink {
 }
 
 impl KinesisSink {
-    fn record(&self, msg: &BridgeMessage) -> Value {
-        let rendered = render_message_template(&self.config.partition_key_template, msg);
+    fn record(&self, msg: &BridgeMessage) -> Result<String, BridgeError> {
+        let rendered = MessageRenderCtx::new(msg).render(&self.config.partition_key_template);
         let pk = if rendered.trim().is_empty() {
             &msg.topic
         } else {
             &rendered
         };
-        json!({ "Data": BASE64.encode(&msg.payload), "PartitionKey": pk })
+        if msg.payload.len() + pk.len() > KINESIS_MAX_RECORD_BYTES {
+            return Err(BridgeError::Serialization(
+                "Kinesis record exceeds 1 MiB".into(),
+            ));
+        }
+        Ok(json!({"Data":BASE64.encode(&msg.payload),"PartitionKey":pk}).to_string())
     }
 
-    async fn put_records(&self, records: &[Value]) -> Result<Vec<bool>, BridgeError> {
-        let body = json!({
-            "StreamName": self.config.stream_name.trim(),
-            "Records": records
-        })
-        .to_string();
+    async fn put_records(
+        &self,
+        prefix: &str,
+        records: &[KinesisRecord],
+    ) -> Result<Vec<bool>, BridgeError> {
+        let mut body = String::from(prefix);
+        for (i, record) in records.iter().enumerate() {
+            if i > 0 {
+                body.push(',');
+            }
+            body.push_str(&record.json);
+        }
+        body.push_str("]}");
         let resp = self
             .send_signed_rpc("Kinesis_20131202.PutRecords", body.as_bytes())
             .await?;
@@ -251,25 +270,45 @@ impl KinesisSink {
                 BridgeError::Protocol("Kinesis PutRecords invalid FailedRecordCount".into())
             })?,
         };
-        if failed == 0 {
-            return Ok(vec![true; records.len()]);
-        }
         let results = resp["Records"]
             .as_array()
             .filter(|r| r.len() == records.len() && r.iter().all(Value::is_object))
             .ok_or_else(|| {
                 BridgeError::Protocol("Kinesis PutRecords invalid Records array".into())
             })?;
-        let accepted: Vec<bool> = results
-            .iter()
-            .map(|r| r.get("ErrorCode").is_none())
-            .collect();
+        let accepted: Vec<bool> = results.iter().map(|r| r["ErrorCode"].is_null()).collect();
         if accepted.iter().filter(|ok| !**ok).count() as u64 != failed {
             return Err(BridgeError::Protocol(
                 "Kinesis FailedRecordCount and ErrorCode count disagree".into(),
             ));
         }
         Ok(accepted)
+    }
+
+    async fn send_chunk(
+        &self,
+        prefix: &str,
+        pending: &mut Vec<KinesisRecord>,
+        accepted: &mut HashSet<(usize, String)>,
+    ) -> Result<(), BridgeError> {
+        let mut attempt = 0;
+        while !pending.is_empty() {
+            let outcomes = self.put_records(prefix, pending).await?;
+            let mut failed = Vec::new();
+            for (record, ok) in pending.drain(..).zip(outcomes) {
+                if ok {
+                    accepted.insert(record.position);
+                } else {
+                    failed.push(record);
+                }
+            }
+            *pending = failed;
+            if !pending.is_empty() {
+                retry_partial("Kinesis PutRecords", attempt, pending.len()).await?;
+                attempt += 1;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -281,35 +320,36 @@ impl Sink for KinesisSink {
         }
         let mut accepted = self.accepted.lock().await;
         accepted.retain(|(i, id)| batch.get(*i).is_some_and(|m| m.id == *id));
-        for (index, chunk) in batch.chunks(KINESIS_MAX_BATCH).enumerate() {
-            let mut pending: Vec<_> = chunk
-                .iter()
-                .enumerate()
-                .map(|(i, msg)| (index * KINESIS_MAX_BATCH + i, msg.id.clone()))
-                .filter(|key| !accepted.contains(key))
-                .collect();
-            let mut attempt = 0;
-            while !pending.is_empty() {
-                let records: Vec<_> = pending
-                    .iter()
-                    .map(|(i, _)| self.record(&batch[*i]))
-                    .collect();
-                let result = self.put_records(&records).await?;
-                let mut failed = Vec::new();
-                for (key, ok) in pending.into_iter().zip(result) {
-                    if ok {
-                        accepted.insert(key);
-                    } else {
-                        failed.push(key);
-                    }
-                }
-                pending = failed;
-                if !pending.is_empty() {
-                    retry_partial("Kinesis PutRecords", attempt, pending.len()).await?;
-                    attempt += 1;
-                }
+        let prefix = format!(
+            r#"{{"StreamName":{},"Records":["#,
+            json!(self.config.stream_name.trim())
+        );
+        let empty_size = prefix.len() + 2;
+        let mut size = empty_size;
+        let mut pending = Vec::new();
+        for (i, msg) in batch.iter().enumerate() {
+            let position = (i, msg.id.clone());
+            if accepted.contains(&position) {
+                continue;
             }
+            let json = self.record(msg)?;
+            if empty_size + json.len() > KINESIS_MAX_BATCH_BYTES {
+                return Err(BridgeError::Serialization(
+                    "Kinesis record exceeds 5 MiB request limit".into(),
+                ));
+            }
+            if pending.len() == KINESIS_MAX_BATCH
+                || size + usize::from(!pending.is_empty()) + json.len() > KINESIS_MAX_BATCH_BYTES
+            {
+                self.send_chunk(&prefix, &mut pending, &mut accepted)
+                    .await?;
+                size = empty_size;
+            }
+            size += usize::from(!pending.is_empty()) + json.len();
+            pending.push(KinesisRecord { position, json });
         }
+        self.send_chunk(&prefix, &mut pending, &mut accepted)
+            .await?;
         accepted.clear();
         Ok(())
     }
@@ -460,21 +500,20 @@ impl DynamoDbSink {
         if !msg.client_id.is_empty() {
             item.insert("client_id".into(), json!({ "S": msg.client_id }));
         }
-        match serde_json::from_slice::<Value>(&msg.payload) {
-            Ok(Value::Object(map)) => {
+        let ctx = MessageRenderCtx::new(msg);
+        match ctx.payload() {
+            Value::Object(map) => {
                 for (k, v) in map {
-                    item.entry(k).or_insert_with(|| json_to_dynamodb_attr(&v));
+                    item.entry(k.clone())
+                        .or_insert_with(|| json_to_dynamodb_attr(v));
                 }
             }
-            Ok(other) => {
-                item.insert("payload".into(), json_to_dynamodb_attr(&other));
-            }
-            Err(_) => {
-                item.insert("payload".into(), json!({ "S": msg.payload_utf8_lossy() }));
+            other => {
+                item.insert("payload".into(), json_to_dynamodb_attr(other));
             }
         }
         // Keys have precedence over metadata and payload fields.
-        let pk_val = render_message_template(&self.config.partition_key_template, msg);
+        let pk_val = ctx.render(&self.config.partition_key_template);
         item.insert(
             self.config.partition_key_attr.clone(),
             json!({ "S": pk_val }),
@@ -485,10 +524,7 @@ impl DynamoDbSink {
                 .sort_key_template
                 .as_deref()
                 .unwrap_or("${timestamp}");
-            item.insert(
-                sk_attr.clone(),
-                json!({ "S": render_message_template(tpl, msg) }),
-            );
+            item.insert(sk_attr.clone(), json!({ "S": ctx.render(tpl) }));
         }
         Value::Object(item)
     }

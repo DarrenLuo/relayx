@@ -161,11 +161,16 @@ impl ConnectorPluginRegistry {
             .await
         {
             Ok(outcome) => {
-                if outcome.failed == 0 {
-                    let mut guard = entry.info.write();
-                    guard.healthy = true;
-                    guard.last_error = None;
-                }
+                let mut guard = entry.info.write();
+                guard.healthy = outcome.failed == 0 && outcome.accepted == batch.len() as u64;
+                guard.last_error = (!guard.healthy).then(|| {
+                    format!(
+                        "plugin accepted {} of {}, failed {}",
+                        outcome.accepted,
+                        batch.len(),
+                        outcome.failed
+                    )
+                });
                 Ok(outcome)
             }
             Err(err) => {

@@ -2,7 +2,7 @@
 
 use super::{build_http_client, validate_http_endpoint};
 use crate::auth_tls::install_rustls_ring_provider;
-use crate::template::render_message_template;
+use crate::template::MessageRenderCtx;
 use crate::types::{
     read_http_error_body, BridgeError, BridgeHealth, BridgeMessage, Connector, Sink,
 };
@@ -258,6 +258,7 @@ impl RocketMqSink {
     }
 
     fn grpc_message(&self, msg: &BridgeMessage) -> RocketMqMessage {
+        let ctx = MessageRenderCtx::new(msg);
         let mut user_properties = HashMap::new();
         user_properties.insert("mqtt_topic".into(), msg.topic.clone());
         if !msg.client_id.is_empty() {
@@ -267,13 +268,13 @@ impl RocketMqSink {
             .config
             .tag_template
             .as_deref()
-            .map(|t| render_message_template(t, msg))
+            .map(|t| ctx.render(t))
             .filter(|s| !s.trim().is_empty());
         let keys = self
             .config
             .key_template
             .as_deref()
-            .map(|t| render_message_template(t, msg))
+            .map(|t| ctx.render(t))
             .filter(|s| !s.trim().is_empty())
             .into_iter()
             .collect();
@@ -329,11 +330,12 @@ impl RocketMqSink {
         let messages: Vec<Value> = batch
             .iter()
             .map(|msg| {
+                let ctx = MessageRenderCtx::new(msg);
                 json!({
                     "topic": self.config.topic.trim(),
                     "namespace": self.config.namespace,
-                    "tag": self.config.tag_template.as_deref().map(|t| render_message_template(t, msg)),
-                    "keys": self.config.key_template.as_deref().map(|t| vec![render_message_template(t, msg)]).unwrap_or_default(),
+                    "tag": self.config.tag_template.as_deref().map(|t| ctx.render(t)),
+                    "keys": self.config.key_template.as_deref().map(|t| vec![ctx.render(t)]).unwrap_or_default(),
                     "body": BASE64.encode(&msg.payload),
                     "properties": {
                         "mqtt_topic": msg.topic,

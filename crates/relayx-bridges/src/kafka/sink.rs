@@ -4,17 +4,15 @@ use super::crc32c;
 use super::transport::{open_kafka_stream, KafkaConnParams, KafkaStream};
 use super::wire::{
     decode_metadata_response_v1, decode_produce_response_v3, encode_api_versions_request_v0,
-    encode_metadata_request_v1, encode_produce_request_v3, encode_record_batch_v2_with_compression,
-    is_retriable_leader_error,
+    encode_metadata_request_v1, encode_produce_request_v3_bytes, encode_record_batch_v2_bytes,
+    is_retriable_leader_error, TopicBytes,
 };
-use super::{
-    KafkaClusterMetadata, KafkaProducePartitionResult, KafkaRecord, KafkaSinkConfig,
-    TopicProduceBatch,
-};
+use super::{KafkaClusterMetadata, KafkaProducePartitionResult, KafkaRecord, KafkaSinkConfig};
 use crate::auth_tls::build_tls_connector;
-use crate::template::render_message_template;
+use crate::template::MessageRenderCtx;
 use crate::types::{BridgeError, BridgeHealth, BridgeMessage, Connector, Sink};
 use async_trait::async_trait;
+use bytes::Bytes;
 use dashmap::DashMap;
 use parking_lot::{Mutex, RwLock};
 use std::collections::{HashMap, HashSet};
@@ -30,7 +28,7 @@ struct MetadataCache {
     updated_at: Option<Instant>,
 }
 
-type BrokerTopicBatches = HashMap<String, HashMap<String, Vec<(i32, Vec<u8>)>>>;
+type BrokerTopicBatches = HashMap<String, HashMap<String, Vec<(i32, Bytes)>>>;
 
 struct AttemptOutcome {
     retry_keys: HashSet<(String, i32)>,
@@ -273,16 +271,16 @@ impl KafkaSink {
     async fn produce_to_broker(
         &self,
         addr: &str,
-        topic_batches: &[TopicProduceBatch<'_>],
+        topic_batches: &[TopicBytes<'_>],
     ) -> Result<Vec<KafkaProducePartitionResult>, BridgeError> {
         let cid = self.next_corr_id();
-        let frame = encode_produce_request_v3(
+        let frame = encode_produce_request_v3_bytes(
             cid,
             &self.config.client_id,
             self.config.acks,
             self.config.timeout_ms,
             topic_batches,
-        );
+        )?;
         let timeout = Duration::from_millis((self.config.timeout_ms.max(200)) as u64);
         let mut stream = self.acquire_for(addr).await?;
 
@@ -321,15 +319,16 @@ impl KafkaSink {
         let mut topics_seen = HashSet::new();
         let mut prepared = Vec::with_capacity(batch.len());
         for msg in batch {
-            let topic = render_message_template(&self.config.topic, msg);
+            let ctx = MessageRenderCtx::new(msg);
+            let topic = ctx.render(&self.config.topic);
             topics_seen.insert(topic.clone());
             let key = self
                 .config
                 .key_template
                 .as_deref()
-                .map(|tpl| render_message_template(tpl, msg).into_bytes());
+                .map(|tpl| ctx.render(tpl).into_bytes());
             let value = match &self.config.value_template {
-                Some(tpl) => render_message_template(tpl, msg).into_bytes(),
+                Some(tpl) => ctx.render(tpl).into_bytes(),
                 None => msg.payload.clone(),
             };
             let headers = msg
@@ -352,19 +351,17 @@ impl KafkaSink {
 
     fn group_by_leader_broker(
         &self,
-        pending: &HashMap<(String, i32), Vec<KafkaRecord>>,
+        pending: &HashMap<(String, i32), Bytes>,
     ) -> BrokerTopicBatches {
         let mut by_broker: BrokerTopicBatches = HashMap::new();
         for ((topic, part), recs) in pending {
             let leader = self.resolve_leader_addr(topic, *part);
-            let batch_bytes =
-                encode_record_batch_v2_with_compression(recs, self.config.compression);
             by_broker
                 .entry(leader)
                 .or_default()
                 .entry(topic.clone())
                 .or_default()
-                .push((*part, batch_bytes));
+                .push((*part, recs.clone()));
         }
         by_broker
     }
@@ -379,9 +376,7 @@ impl KafkaSink {
         let mut fatal_err: Option<BridgeError> = None;
 
         for (broker_addr, topic_map) in by_broker {
-            type OwnedTopicBatches = Vec<(String, Vec<(i32, Vec<u8>)>)>;
-            let owned_topics: OwnedTopicBatches = topic_map.into_iter().collect();
-            let ref_topics: Vec<TopicProduceBatch<'_>> = owned_topics
+            let ref_topics: Vec<TopicBytes<'_>> = topic_map
                 .iter()
                 .map(|(t, p)| (t.as_str(), p.as_slice()))
                 .collect();
@@ -404,7 +399,7 @@ impl KafkaSink {
                     }
                 }
                 Err(e @ (BridgeError::Connection(_) | BridgeError::Io(_))) if can_retry_io => {
-                    for (t, parts) in &owned_topics {
+                    for (t, parts) in &topic_map {
                         for (p, _) in parts {
                             retry_keys.insert((t.clone(), *p));
                         }
@@ -510,6 +505,14 @@ impl Sink for KafkaSink {
                 .or_default()
                 .push(rec);
         }
+
+        let mut pending_partitions: HashMap<_, _> = pending_partitions
+            .into_iter()
+            .map(|(key, records)| {
+                encode_record_batch_v2_bytes(records, self.config.compression)
+                    .map(|bytes| (key, bytes))
+            })
+            .collect::<Result<_, _>>()?;
 
         let max_attempts = self
             .config
