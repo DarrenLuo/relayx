@@ -52,7 +52,13 @@ pub async fn serve_mgmt(
     addr: &str,
     shutdown_rx: watch::Receiver<bool>,
 ) -> io::Result<SocketAddr> {
-    serve_mgmt_with_config(broker, MgmtAuthConfig::default(), addr, shutdown_rx).await
+    serve_mgmt_with_config(
+        broker,
+        MgmtAuthConfig::from_env_checked()?,
+        addr,
+        shutdown_rx,
+    )
+    .await
 }
 
 /// Serve the Management API with explicit `MgmtAuthConfig` (e.g. enforcing JWT / scoped API Key auth).
@@ -74,6 +80,15 @@ pub async fn serve_mgmt_with_state(
 ) -> io::Result<SocketAddr> {
     let listener = TcpListener::bind(addr).await?;
     let local_addr = listener.local_addr()?;
+    if !local_addr.ip().is_loopback() && !state.auth.is_enforced() {
+        if std::env::var("RELAYX_ALLOW_INSECURE_MGMT").as_deref() != Ok("1") {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("Refusing unauthenticated management access on {local_addr}. Bind to loopback, set RELAYX_DASHBOARD_AUTH=1, or explicitly set RELAYX_ALLOW_INSECURE_MGMT=1 for development."),
+            ));
+        }
+        tracing::warn!(%local_addr, "Unauthenticated management access enabled for development");
+    }
     let state_shutdown = Arc::clone(&state);
     let state_hist = Arc::clone(&state);
     let mut hist_shutdown_rx = shutdown_rx.clone();

@@ -3,7 +3,7 @@ use relayx_gateway::{
     CoapConfig, ExProtoConfig, Gbt32960Config, Jt808Config, LwM2mConfig, MqttSnConfig,
     NatsGatewayConfig, OcppConfig, QuicConfig, StompConfig,
 };
-use relayx_mgmt::serve_mgmt;
+use relayx_mgmt::{serve_mgmt_with_config, MgmtAuthConfig};
 use std::sync::Arc;
 use tokio::sync::watch;
 
@@ -18,8 +18,9 @@ pub(crate) async fn start_listeners_and_gateways(
     }
 
     // 2. Start EMQX v5 Management REST API + Prometheus if configured
-    if let Some(mgmt_addr) = broker.config.stats_addr.clone() {
-        serve_mgmt(Arc::clone(broker), &mgmt_addr, shutdown_rx.clone()).await?;
+    if let Some(mgmt_addr) = &broker.config.stats_addr {
+        let auth = MgmtAuthConfig::from_env_checked()?;
+        serve_mgmt_with_config(Arc::clone(broker), auth, mgmt_addr, shutdown_rx.clone()).await?;
     }
 
     // 3. Start default plain MQTT TCP listener via dynamic ListenerManager

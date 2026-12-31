@@ -1,12 +1,15 @@
 //! Three-Layer EMQX v5 Data Integration Resource API:
 //! Connectors (`/api/v5/connectors`), Outbound Actions (`/api/v5/actions`), and Inbound Sources (`/api/v5/sources`).
 
-use crate::api::{api_error, paginated_json, percent_decode, run_lifecycle, PaginationQuery};
+use crate::api::{
+    api_error, encrypt_config, paginated_json, percent_decode, run_lifecycle, PaginationQuery,
+};
 use crate::state::MgmtState;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
+use relayx_bridges::connector::{redact_url, SECRET_MASK};
 use relayx_bridges::{
     ActionConfig, BridgeError, ConnectorConfig, ConnectorKind, ConnectorView, OAuth2Config,
     SourceConfig,
@@ -15,19 +18,6 @@ use relayx_security::SecretVault;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
-
-const CONNECTOR_SECRET_FIELDS: &[&str] = &[
-    "password",
-    "secret",
-    "secret_key",
-    "secret_access_key",
-    "api_key",
-    "token",
-    "access_token",
-    "client_secret",
-    "bearer_token",
-    "sasl_password",
-];
 
 /// Query parameters for `DELETE /api/v5/connectors/{name}`.
 #[derive(Debug, Default, Deserialize)]
@@ -46,12 +36,12 @@ pub struct UpdateConnectorReq {
     /// Optional enable/disable flag.
     #[serde(default)]
     pub enabled: Option<bool>,
-    /// Optional replacement protocol config JSON.
+    /// Partial protocol config. Omitted fields and masked credentials are preserved.
     #[serde(default)]
     pub config: Option<Value>,
-    /// Optional replacement OAuth 2.0 `client_credentials` configuration.
+    /// Partial OAuth 2.0 configuration, validated after merging with stored credentials.
     #[serde(default)]
-    pub oauth2: Option<OAuth2Config>,
+    pub oauth2: Option<Value>,
     /// Optional updated description.
     #[serde(default)]
     pub description: Option<String>,
@@ -102,27 +92,17 @@ fn connector_view_json(view: &ConnectorView) -> Value {
     val
 }
 
-fn encrypt_connector_secrets(
+async fn encrypt_connector_secrets(
     vault: &SecretVault,
     cfg: &mut ConnectorConfig,
 ) -> Result<(), (StatusCode, Json<Value>)> {
-    if !vault.is_enabled() {
-        return Ok(());
-    }
     let aad_prefix = format!("connector:{}", cfg.name);
-    vault
-        .encrypt_json_fields(&mut cfg.config, CONNECTOR_SECRET_FIELDS, &aad_prefix)
-        .map_err(|e| {
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "VAULT_ERROR",
-                format!("Failed to encrypt connector secrets: {e}"),
-            )
-        })?;
+    encrypt_config(vault, &aad_prefix, &mut cfg.config).await?;
     if let Some(ref mut oauth2) = cfg.oauth2 {
         let aad = format!("{aad_prefix}:oauth2:client_secret");
         oauth2.client_secret = vault
-            .encrypt_if_needed(&oauth2.client_secret, &aad)
+            .encrypt_if_needed_async(&oauth2.client_secret, &aad)
+            .await
             .map_err(|e| {
                 api_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -174,7 +154,7 @@ pub async fn create_connector(
     State(state): State<Arc<MgmtState>>,
     Json(mut cfg): Json<ConnectorConfig>,
 ) -> impl IntoResponse {
-    if let Err(err) = encrypt_connector_secrets(&state.broker.security.vault, &mut cfg) {
+    if let Err(err) = encrypt_connector_secrets(&state.broker.security.vault, &mut cfg).await {
         return err;
     }
     let name = cfg.name.clone();
@@ -209,6 +189,27 @@ pub async fn get_connector(
     }
 }
 
+// Match the array indices used in vault AAD. A view echoed back unchanged
+// must not overwrite a credential or replace its URL with the sanitized one.
+fn apply_connector_patch(stored: &mut Value, patch: Value) {
+    match (stored, patch) {
+        (_, Value::String(s)) if s == SECRET_MASK => {}
+        (Value::String(old), Value::String(s)) if s == redact_url(old) => {}
+        (Value::Object(old), Value::Object(fields)) => {
+            for (key, value) in fields {
+                apply_connector_patch(old.entry(key).or_insert(Value::Null), value);
+            }
+        }
+        (Value::Array(old), Value::Array(items)) => {
+            old.resize(items.len(), Value::Null);
+            for (item, value) in old.iter_mut().zip(items) {
+                apply_connector_patch(item, value);
+            }
+        }
+        (old, value) => *old = value,
+    }
+}
+
 /// Update an existing connector (`PUT /api/v5/connectors/{name}`).
 pub async fn update_connector(
     State(state): State<Arc<MgmtState>>,
@@ -217,7 +218,7 @@ pub async fn update_connector(
 ) -> impl IntoResponse {
     let name = percent_decode(&name);
     let resources = state.broker.bridges.resources();
-    let Some(existing) = resources.get_connector(&name) else {
+    let Some(mut existing) = resources.get_connector_raw(&name) else {
         return api_error(
             StatusCode::NOT_FOUND,
             "NOT_FOUND",
@@ -252,15 +253,30 @@ pub async fn update_connector(
         }
     }
 
+    if let Some(config) = req.config {
+        apply_connector_patch(&mut existing.config, config);
+    }
+    if let Some(patch) = req.oauth2 {
+        let mut oauth2 = json!(existing.oauth2);
+        apply_connector_patch(&mut oauth2, patch);
+        existing.oauth2 = match serde_json::from_value::<OAuth2Config>(oauth2) {
+            Ok(cfg) => Some(cfg),
+            Err(e) => {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "BAD_REQUEST",
+                    format!("Invalid OAuth2 config: {e}"),
+                )
+            }
+        };
+    }
     let mut next = ConnectorConfig {
-        name: name.clone(),
         kind: req.kind.unwrap_or(existing.kind),
         enabled: req.enabled.unwrap_or(existing.enabled),
-        config: req.config.unwrap_or(existing.config),
-        oauth2: req.oauth2,
         description: req.description.unwrap_or(existing.description),
+        ..existing
     };
-    if let Err(err) = encrypt_connector_secrets(&state.broker.security.vault, &mut next) {
+    if let Err(err) = encrypt_connector_secrets(&state.broker.security.vault, &mut next).await {
         return err;
     }
     let target = name.clone();

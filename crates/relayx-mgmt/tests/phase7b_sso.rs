@@ -21,7 +21,9 @@ use ldap3::asn1::{
 };
 use relayx_common::time::now_epoch_secs;
 use relayx_core::{Broker, BrokerConfig};
-use relayx_mgmt::{serve_mgmt_with_config, MgmtAuthConfig};
+use relayx_mgmt::{
+    serve_mgmt_with_config, MgmtAuthConfig, SamlError, SamlSsoConfig, SamlSsoManager,
+};
 use reqwest::Client;
 use ring::rand::SystemRandom;
 use ring::signature::{KeyPair, RsaKeyPair, RSA_PKCS1_SHA256};
@@ -148,6 +150,58 @@ fn build_signed_saml_response(
     role_val: &str,
     not_on_or_after_secs: u64,
 ) -> String {
+    let xml = build_unsigned_saml_response(
+        in_response_to,
+        acs_url,
+        audience,
+        name_id,
+        role_val,
+        not_on_or_after_secs,
+    );
+    let signature = saml_signature(kp, "_assert_test_01", extract_assertion_slice(&xml));
+    xml.replacen("</saml:Issuer>", &format!("</saml:Issuer>{signature}"), 1)
+}
+
+fn saml_signature(kp: &RsaKeyPair, id: &str, target: &str) -> String {
+    let digest_b64 = BASE64_STD.encode(Sha256::digest(target.as_bytes()));
+    let signed_info = format!(
+        concat!(
+            r#"<ds:SignedInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#">"#,
+            r#"<ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"></ds:CanonicalizationMethod>"#,
+            r#"<ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"></ds:SignatureMethod>"#,
+            r##"<ds:Reference URI="#{aid}">"##,
+            r#"<ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"></ds:DigestMethod>"#,
+            r#"<ds:DigestValue>{dig}</ds:DigestValue>"#,
+            r#"</ds:Reference></ds:SignedInfo>"#,
+        ),
+        aid = id,
+        dig = digest_b64,
+    );
+
+    let rng = SystemRandom::new();
+    let mut sig_bytes = vec![0u8; kp.public().modulus_len()];
+    kp.sign(
+        &RSA_PKCS1_SHA256,
+        &rng,
+        signed_info.as_bytes(),
+        &mut sig_bytes,
+    )
+    .unwrap();
+    let sig_b64 = BASE64_STD.encode(&sig_bytes);
+
+    format!(
+        r#"<ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#">{signed_info}<ds:SignatureValue>{sig_b64}</ds:SignatureValue></ds:Signature>"#
+    )
+}
+
+fn build_unsigned_saml_response(
+    in_response_to: &str,
+    acs_url: &str,
+    audience: &str,
+    name_id: &str,
+    role_val: &str,
+    not_on_or_after_secs: u64,
+) -> String {
     let now = now_epoch_secs();
     let assertion_id = "_assert_test_01";
     let not_before = iso_utc(now.saturating_sub(30));
@@ -180,49 +234,146 @@ fn build_signed_saml_response(
         role = role_val,
     );
 
-    let digest_b64 = BASE64_STD.encode(Sha256::digest(unsigned_assertion.as_bytes()));
-    let signed_info = format!(
-        concat!(
-            r#"<ds:SignedInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#">"#,
-            r#"<ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"></ds:CanonicalizationMethod>"#,
-            r#"<ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"></ds:SignatureMethod>"#,
-            r##"<ds:Reference URI="#{aid}">"##,
-            r#"<ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"></ds:DigestMethod>"#,
-            r#"<ds:DigestValue>{dig}</ds:DigestValue>"#,
-            r#"</ds:Reference></ds:SignedInfo>"#,
-        ),
-        aid = assertion_id,
-        dig = digest_b64,
-    );
-
-    let rng = SystemRandom::new();
-    let mut sig_bytes = vec![0u8; kp.public().modulus_len()];
-    kp.sign(
-        &RSA_PKCS1_SHA256,
-        &rng,
-        signed_info.as_bytes(),
-        &mut sig_bytes,
-    )
-    .unwrap();
-    let sig_b64 = BASE64_STD.encode(&sig_bytes);
-
-    let sig_block = format!(
-        r#"<ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#">{signed_info}<ds:SignatureValue>{sig_b64}</ds:SignatureValue></ds:Signature>"#
-    );
-    let signed_assertion =
-        unsigned_assertion.replacen("</saml:Issuer>", &format!("</saml:Issuer>{sig_block}"), 1);
-
     format!(
         concat!(
             r#"<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" Destination="{acs}" ID="_resp_01" InResponseTo="{irt}" IssueInstant="{inst}" Version="2.0">"#,
-            r#"<samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></samlp:Status>"#,
+            r#"<samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"></samlp:StatusCode></samlp:Status>"#,
             r#"{assertion}</samlp:Response>"#,
         ),
         acs = acs_url,
         irt = in_response_to,
         inst = instant,
-        assertion = signed_assertion,
+        assertion = unsigned_assertion,
     )
+}
+
+fn sign_response(kp: &RsaKeyPair, xml: &str) -> String {
+    let signature = saml_signature(kp, "_resp_01", xml);
+    xml.replacen("<samlp:Status>", &format!("{signature}<samlp:Status>"), 1)
+}
+
+#[test]
+fn saml_requires_a_trusted_signature_even_when_assertion_signing_is_disabled() {
+    let kp = load_idp_rsa_keypair();
+    let mut cfg = SamlSsoConfig {
+        enabled: true,
+        idp_sso_url: "https://idp.example.com/sso".into(),
+        want_assertions_signed: false,
+        ..Default::default()
+    };
+    assert!(cfg.validate().is_err());
+    cfg.idp_cert_pem = Some("invalid".into());
+    assert!(cfg.validate().is_err());
+    cfg.idp_cert_pem = Some(build_idp_cert_pem(&kp));
+    cfg.clock_skew_secs = u64::MAX;
+    assert!(cfg.validate().is_err());
+    cfg.clock_skew_secs = 60;
+    let manager = SamlSsoManager::new(cfg.clone());
+    let unsigned = |id: &str| {
+        build_unsigned_saml_response(
+            id,
+            &cfg.acs_url,
+            &cfg.entity_id,
+            "bob",
+            "viewer",
+            now_epoch_secs() + 300,
+        )
+    };
+    let login = manager.start_login().unwrap();
+    let xml = unsigned(&login.request_id);
+    assert!(matches!(
+        manager.verify_acs_response(&BASE64_STD.encode(xml), &login.relay_state),
+        Err(SamlError::SignatureVerificationFailed(_))
+    ));
+    let login = manager.start_login().unwrap();
+    let xml = build_signed_saml_response(
+        &kp,
+        &login.request_id,
+        &cfg.acs_url,
+        &cfg.entity_id,
+        "bob",
+        "viewer",
+        now_epoch_secs() + 300,
+    );
+    assert!(matches!(
+        manager.verify_acs_response(&BASE64_STD.encode(xml), &login.relay_state),
+        Err(SamlError::SignatureVerificationFailed(_))
+    ));
+    for want_assertions_signed in [false, true] {
+        manager
+            .update_config(SamlSsoConfig {
+                want_assertions_signed,
+                ..cfg.clone()
+            })
+            .unwrap();
+        let login = manager.start_login().unwrap();
+        let signed = sign_response(&kp, &unsigned(&login.request_id));
+        let identity = manager
+            .verify_acs_response(&BASE64_STD.encode(signed), &login.relay_state)
+            .unwrap();
+        assert_eq!(identity.name_id, "bob");
+    }
+}
+
+#[test]
+fn signed_saml_response_requires_bound_destination_subject_audience_expiry_and_issuer() {
+    let kp = load_idp_rsa_keypair();
+    let cfg = SamlSsoConfig {
+        enabled: true,
+        idp_entity_id: Some("https://idp.example.com".into()),
+        idp_sso_url: "https://idp.example.com/sso".into(),
+        idp_cert_pem: Some(build_idp_cert_pem(&kp)),
+        clock_skew_secs: 0,
+        ..Default::default()
+    };
+    let manager = SamlSsoManager::new(cfg.clone());
+    let now = now_epoch_secs();
+    let acs = &cfg.acs_url;
+    let aud = &cfg.entity_id;
+    let expiry = format!(r#" NotOnOrAfter="{}""#, iso_utc(now + 300));
+    let recipient = format!(r#" Recipient="{acs}""#);
+    let destination = format!(r#" Destination="{acs}""#);
+    let expired_subject = format!(r#" NotOnOrAfter="{}"{recipient}"#, iso_utc(now - 1));
+    let audience = format!("<saml:Audience>{aud}</saml:Audience>");
+    for (field, replacement, error) in [
+        (destination.as_str(), "", "Destination"),
+        (
+            &destination,
+            r#" Destination="https://wrong""#,
+            "Destination",
+        ),
+        (&recipient, "", "Recipient"),
+        (&recipient, r#" Recipient="https://wrong""#, "Recipient"),
+        (&recipient, &expired_subject, "expired"),
+        (&audience, "", "Audience"),
+        (
+            &audience,
+            "<saml:Audience>wrong</saml:Audience>",
+            "Audience",
+        ),
+        (&expiry, "", "NotOnOrAfter"),
+        (
+            &expiry,
+            &format!(r#" NotOnOrAfter="{}""#, iso_utc(now)),
+            "expired",
+        ),
+        ("https://idp.example.com", "https://wrong", "Issuer"),
+    ] {
+        let login = manager.start_login().unwrap();
+        let xml =
+            build_unsigned_saml_response(&login.request_id, acs, aud, "bob", "viewer", now + 300);
+        let changed = xml.replacen(field, replacement, 1);
+        assert_ne!(xml, changed);
+        // Sign each altered document so failure tests the binding, not digest integrity.
+        let signed = sign_response(&kp, &changed);
+        let err = manager
+            .verify_acs_response(&BASE64_STD.encode(signed), &login.relay_state)
+            .unwrap_err();
+        assert!(
+            matches!(&err, SamlError::InvalidResponse(msg) if msg.contains(error)),
+            "{field}: {err}"
+        );
+    }
 }
 
 async fn start_enforced_mgmt() -> (String, Client, String, watch::Sender<bool>) {

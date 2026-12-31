@@ -9,7 +9,7 @@ use crate::cloud::{
     IoTdbSink, IoTdbSinkConfig, KinesisSink, KinesisSinkConfig, PulsarSink, PulsarSinkConfig,
     RocketMqSink, RocketMqSinkConfig,
 };
-use crate::elasticsearch::{ElasticsearchSink, ElasticsearchSinkConfig};
+use crate::elasticsearch::EsAuth;
 use crate::kafka::{KafkaSink, KafkaSinkConfig, KafkaSourceConfig};
 use crate::mongo_sink::{MongoSink, MongoSinkConfig};
 use crate::mqtt::{MqttBridge, MqttBridgeConfig};
@@ -21,12 +21,7 @@ use crate::plugin_grpc::{
 };
 use crate::rabbitmq::{RabbitMqSink, RabbitMqSinkConfig, RabbitMqSourceConfig};
 use crate::redis::{RedisSink, RedisSinkConfig};
-use crate::s3::{S3Sink, S3SinkConfig};
-use crate::tdengine::{TdengineSink, TdengineSinkConfig};
-use crate::tsdb::{
-    ClickHouseSink, ClickHouseSinkConfig, InfluxDbSink, InfluxDbSinkConfig, TimescaleDbSinkConfig,
-    TimescaleMode,
-};
+use crate::tsdb::{TimescaleDbSinkConfig, TimescaleMode};
 use crate::types::{BridgeConfig, BridgeError, BridgeHealth, Connector};
 use serde_json::{json, Map, Value};
 use std::sync::Arc;
@@ -228,7 +223,7 @@ async fn execute_kind_probe(
         | ConnectorKind::InfluxDb
         | ConnectorKind::Tdengine
         | ConnectorKind::Elasticsearch
-        | ConnectorKind::S3 => probe_http_connector(name, kind, config, auth_header).await,
+        | ConnectorKind::S3 => probe_http_connector(kind, config, auth_header).await,
     }
 }
 
@@ -452,23 +447,17 @@ async fn probe_mqtt(name: &str, cfg: &Value) -> Result<String, String> {
 }
 
 async fn probe_http_connector(
-    name: &str,
     kind: ConnectorKind,
     cfg: &Value,
     auth_header: Option<&str>,
 ) -> Result<String, String> {
-    if auth_header.is_none() {
-        if let Some(health) = try_native_http_health_check(name, kind, cfg).await {
-            return health_to_probe(health, "HTTP endpoint probe succeeded");
-        }
-    }
     let url = cfg
         .get("url")
         .or_else(|| cfg.get("endpoint"))
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
         .ok_or_else(|| format!("{} connector requires a valid 'url' or 'endpoint'", kind))?;
+    relayx_common::url::validate_http_url(url)
+        .map_err(|e| format!("invalid {kind} probe URL: {e}"))?;
     let timeout_ms = cfg
         .get("timeout_ms")
         .and_then(Value::as_u64)
@@ -477,18 +466,36 @@ async fn probe_http_connector(
     install_rustls_ring_provider();
     let client = reqwest::Client::builder()
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_millis(timeout_ms))
         .build()
         .map_err(|e| format!("failed to build HTTP probe client: {e}"))?;
-    let mut req = client.get(url);
-    if let Some(auth) = auth_header {
-        req = req.header("Authorization", auth);
-    }
+    // Keep protocol-specific probes on this client as well. Sink clients have
+    // their own redirect policy and may forward credentials on a redirect.
+    let native =
+        auth_header.is_none() && cfg.get("url").is_none() && kind != ConnectorKind::Webhook;
+    let req = if let Some(auth) = auth_header {
+        client.get(url).header("Authorization", auth)
+    } else if native {
+        native_health_request(&client, kind, url, cfg)?
+    } else {
+        client.get(url)
+    };
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("HTTP probe to '{}' failed: {e}", url))?;
+        .map_err(|e| format!("HTTP probe failed: {}", e.without_url()))?;
     let code = resp.status();
+    if code.is_redirection() {
+        return Err(format!("HTTP probe refused redirect ({code})"));
+    }
+    if native {
+        return if code.is_success() || kind == ConnectorKind::S3 {
+            Ok("HTTP endpoint probe succeeded".into())
+        } else {
+            Err(format!("HTTP {code}"))
+        };
+    }
     if code == reqwest::StatusCode::UNAUTHORIZED || code == reqwest::StatusCode::FORBIDDEN {
         return Err(format!("HTTP endpoint rejected authorization ({})", code));
     }
@@ -498,46 +505,41 @@ async fn probe_http_connector(
     Ok(format!("HTTP endpoint reachable (status {})", code))
 }
 
-async fn try_native_http_health_check(
-    name: &str,
+fn native_health_request(
+    client: &reqwest::Client,
     kind: ConnectorKind,
+    endpoint: &str,
     cfg: &Value,
-) -> Option<BridgeHealth> {
-    match kind {
-        ConnectorKind::ClickHouse => {
-            let patched = with_defaults(
-                cfg,
-                &[("database", json!("default")), ("table", json!("_"))],
-            );
-            let parsed: ClickHouseSinkConfig = serde_json::from_value(patched).ok()?;
-            let sink = ClickHouseSink::new(name, parsed).ok()?;
-            Some(sink.health_check().await)
-        }
-        ConnectorKind::InfluxDb => {
-            let patched = with_defaults(cfg, &[("measurement", json!("_probe"))]);
-            let parsed: InfluxDbSinkConfig = serde_json::from_value(patched).ok()?;
-            let sink = InfluxDbSink::new(name, parsed).ok()?;
-            Some(sink.health_check().await)
-        }
+) -> Result<reqwest::RequestBuilder, String> {
+    let base = endpoint.trim_end_matches('/');
+    let request = match kind {
+        ConnectorKind::ClickHouse => client.get(format!("{base}/ping")),
+        ConnectorKind::InfluxDb => client.get(format!("{base}/health")),
+        ConnectorKind::S3 => client.head(endpoint),
         ConnectorKind::Tdengine => {
-            let patched = with_defaults(cfg, &[("database", json!("_probe"))]);
-            let parsed: TdengineSinkConfig = serde_json::from_value(patched).ok()?;
-            let sink = TdengineSink::new(name, parsed).ok()?;
-            Some(sink.health_check().await)
+            let req = client.get(format!("{base}/-/ping"));
+            match cfg["username"].as_str() {
+                Some(user) => req.basic_auth(user, cfg["password"].as_str()),
+                None => req,
+            }
         }
         ConnectorKind::Elasticsearch => {
-            let patched = with_defaults(cfg, &[("index", json!("_probe"))]);
-            let parsed: ElasticsearchSinkConfig = serde_json::from_value(patched).ok()?;
-            let sink = ElasticsearchSink::new(name, parsed).ok()?;
-            Some(sink.health_check().await)
+            let req = client.get(format!("{base}/_cluster/health"));
+            let Some(auth) = cfg.get("auth") else {
+                return Ok(req);
+            };
+            match serde_json::from_value::<EsAuth>(auth.clone()).map_err(|e| e.to_string())? {
+                EsAuth::None => req,
+                EsAuth::Basic { username, password } => req.basic_auth(username, Some(password)),
+                EsAuth::ApiKey { api_key } => {
+                    req.header("Authorization", format!("ApiKey {api_key}"))
+                }
+                EsAuth::Bearer { token } => req.bearer_auth(token),
+            }
         }
-        ConnectorKind::S3 => {
-            let parsed: S3SinkConfig = serde_json::from_value(cfg.clone()).ok()?;
-            let sink = S3Sink::new(name, parsed).ok()?;
-            Some(sink.health_check().await)
-        }
-        _ => None,
-    }
+        _ => unreachable!("only native HTTP probes have health endpoints"),
+    };
+    Ok(request)
 }
 
 fn compile_postgres_bridge_config(merged: Value) -> Result<BridgeConfig, BridgeError> {

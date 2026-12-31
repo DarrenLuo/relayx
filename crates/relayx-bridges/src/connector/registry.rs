@@ -232,6 +232,11 @@ impl ResourceRegistry {
         Ok(self.connectors.remove(name).is_some())
     }
 
+    /// Snapshot the stored configuration for updates. Contains credentials and must never be served.
+    pub fn get_connector_raw(&self, name: &str) -> Option<ConnectorConfig> {
+        self.connectors.get(name).map(|entry| entry.config.clone())
+    }
+
     /// Retrieve a single connector view by `name`.
     pub fn get_connector(&self, name: &str) -> Option<ConnectorView> {
         self.connectors
@@ -346,7 +351,7 @@ impl ResourceRegistry {
             enabled: cfg.enabled,
             status,
             status_reason,
-            config: cfg.config.clone(),
+            config: super::redacted_config(&cfg.config),
             oauth2: cfg.oauth2.as_ref().map(OAuth2View::from),
             oauth2_configured: cfg.oauth2.is_some(),
             description: cfg.description.clone(),

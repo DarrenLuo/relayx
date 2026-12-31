@@ -7,7 +7,6 @@ use crate::rbac::{RbacRole, RbacRule};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::Ordering;
 use subtle::ConstantTimeEq;
 
 #[derive(Debug, Clone)]
@@ -120,11 +119,10 @@ impl MgmtAuthManager {
         }
 
         let role = ApiKeyRole::from_rbac_role(&rbac_role);
-        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         let now = now_ms();
-        let app_id = generate_hex_token("ak", &name, seq, now, 16);
-        let secret_key = generate_hex_token("sk", &name, seq.wrapping_mul(31), now, 32);
-        let salt = format!("ak-{}-{}", seq, now);
+        let app_id = format!("ak_{}", generate_hex_token::<8>());
+        let secret_key = format!("sk_{}", generate_hex_token::<16>());
+        let salt = generate_hex_token::<16>();
         let secret_hash = sha256_salted(&secret_key, &salt);
 
         let rec = ApiKeyRecord {

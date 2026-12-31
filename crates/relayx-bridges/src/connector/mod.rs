@@ -23,6 +23,89 @@ fn default_true() -> bool {
     true
 }
 
+/// Placeholder used by management views for credentials stored in plaintext.
+pub const SECRET_MASK: &str = "******";
+
+/// Credential names shared by connector and authentication chain configuration.
+pub fn is_secret_field(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().replace('-', "_").as_str(),
+        "password"
+            | "passwd"
+            | "secret"
+            | "secret_key"
+            | "secret_access_key"
+            | "access_key_secret"
+            | "api_key"
+            | "x_api_key"
+            | "api_secret"
+            | "private_key"
+            | "private_key_pem"
+            | "passphrase"
+            | "token"
+            | "access_token"
+            | "refresh_token"
+            | "auth_token"
+            | "session_token"
+            | "client_secret"
+            | "bearer_token"
+            | "bind_password"
+            | "sasl_password"
+            | "sas_key"
+            | "authorization"
+            | "proxy_authorization"
+            | "cookie"
+    )
+}
+
+/// Strip credentials and query strings before displaying endpoint URLs.
+pub fn redact_url(value: &str) -> String {
+    if !value.contains("://") || !value.contains(['@', '?', '#']) {
+        return value.to_owned();
+    }
+    let Ok(mut url) = reqwest::Url::parse(value) else {
+        return SECRET_MASK.to_owned();
+    };
+    if url.set_password(None).is_err() || url.set_username("").is_err() {
+        return SECRET_MASK.to_owned();
+    }
+    url.set_query(None);
+    url.set_fragment(None);
+    url.into()
+}
+
+/// Build a read-only view without changing stored credentials or sealed vault values.
+pub fn redacted_config(config: &Value) -> Value {
+    fn redact(value: &Value, sensitive: bool) -> Value {
+        match value {
+            Value::String(s)
+                if s.starts_with("enc:v1:")
+                    || s.starts_with("enc:vault:v1:")
+                    || s.starts_with("enc:awskms:v1:") =>
+            {
+                value.clone()
+            }
+            Value::Object(fields) => Value::Object(
+                fields
+                    .iter()
+                    .map(|(key, v)| (key.clone(), redact(v, sensitive || is_secret_field(key))))
+                    .collect(),
+            ),
+            Value::Array(items) => match items.as_slice() {
+                // Webhook headers are serialized as [name, value] pairs.
+                [Value::String(key), v] if is_secret_field(key) => {
+                    Value::Array(vec![Value::String(key.clone()), redact(v, true)])
+                }
+                _ => Value::Array(items.iter().map(|v| redact(v, sensitive)).collect()),
+            },
+            _ if sensitive => Value::String(SECRET_MASK.to_owned()),
+            Value::String(s) => Value::String(redact_url(s)),
+            _ => value.clone(),
+        }
+    }
+    redact(config, false)
+}
+
 /// Supported external resource connector types in the three-layer resource model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -326,7 +409,7 @@ pub struct ConnectorView {
     pub status: ConnectorStatus,
     /// Optional status diagnostic detail.
     pub status_reason: Option<String>,
-    /// Stored connection configuration JSON.
+    /// Connection configuration with plaintext credentials and URL secrets removed.
     pub config: Value,
     /// Redacted OAuth 2.0 configuration view (never exposes `client_secret`).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -419,4 +502,23 @@ pub struct ProbeResult {
     pub latency_ms: u64,
     /// Human-readable diagnostic or success summary.
     pub message: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn header_pairs_hide_plaintext_and_keep_sealed_values() {
+        let config = json!({"headers":[
+            ["Authorization", "Bearer sensitive"],
+            ["X-API-Key", "enc:v1:sealed"],
+            ["Content-Type", "application/json"]
+        ]});
+        let view = redacted_config(&config);
+        assert_eq!(view["headers"][0][1], SECRET_MASK);
+        assert_eq!(view["headers"][1], config["headers"][1]);
+        assert_eq!(view["headers"][2], config["headers"][2]);
+    }
 }

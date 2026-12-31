@@ -4,17 +4,19 @@
 //! 3. Three-Layer Connectors / Actions / Sources + Live Probe + SecretVault encryption
 //! 4. Durable MQTT Queues (`$q/`) & MQTT Streams (`$s/`) + Historical Replay + Group Offsets.
 
-use axum::routing::get;
-use axum::Router;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use base64::{engine::general_purpose::STANDARD, Engine};
 use bytes::BytesMut;
 use clap::Parser;
 use relayx_core::{Broker, BrokerConfig};
 use relayx_ctl::cli::Cli;
-use relayx_mgmt::serve_mgmt;
+use relayx_mgmt::{serve_mgmt, serve_mgmt_with_state, MgmtAuthConfig, MgmtState, RbacRole};
 use relayx_proto::{
     decode_packet, encode_packet, ConnectPacket, DecodeOptions, MqttStr, Packet, ProtocolVersion,
     ReasonCode,
 };
+use relayx_security::{KmsConfig, KmsProvider};
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -38,6 +40,252 @@ async fn start_test_mgmt() -> (Arc<Broker>, String, Client, watch::Sender<bool>)
         Client::new(),
         shutdown_tx,
     )
+}
+
+#[tokio::test]
+async fn viewer_gets_redacted_chain_and_connector_configs_without_changing_storage() {
+    let broker = Broker::new(BrokerConfig::default());
+    let state = MgmtState::new(
+        Arc::clone(&broker),
+        MgmtAuthConfig {
+            enforce_auth: true,
+            ..Default::default()
+        },
+    );
+    let admin = state
+        .auth
+        .mint_sso_token("manager", RbacRole::Administrator)
+        .unwrap();
+    let viewer = state
+        .auth
+        .mint_sso_token("reader", RbacRole::Viewer)
+        .unwrap();
+    let (_tx, rx) = watch::channel(false);
+    let addr = serve_mgmt_with_state(state, "127.0.0.1:0", rx)
+        .await
+        .unwrap();
+    let http = Client::new();
+    let config = json!({
+        "url": "https://user:sensitive@example.com/api?token=sensitive",
+        "password": "sensitive",
+        "nested": [{"Authorization":"sensitive", "PrIvAtE_KeY": "sensitive", "sas_key":"sensitive"}],
+        "secret": "enc:v1:sealed", "api_key": "enc:vault:v1:sealed", "token":"enc:awskms:v1:sealed"
+    });
+    for (path, mut body) in [
+        ("authentication", json!({"id":"sample", "backend":"http"})),
+        (
+            "authorization/sources",
+            json!({"id":"sample", "type":"http"}),
+        ),
+        ("connectors", json!({"name":"sample", "kind":"webhook"})),
+    ] {
+        body["config"] = config.clone();
+        let url = format!("http://{addr}/api/v5/{path}");
+        let created = http
+            .post(&url)
+            .bearer_auth(&admin)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(created.status(), 201);
+        assert!(!created.text().await.unwrap().contains("sensitive"));
+        let list = http.get(&url).bearer_auth(&viewer).send().await.unwrap();
+        assert_eq!(list.status(), 200);
+        assert!(!list.text().await.unwrap().contains("sensitive"));
+        let item: Value = http
+            .get(format!("{url}/sample"))
+            .bearer_auth(&viewer)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let view = &item["config"];
+        assert_eq!(view["password"], "******");
+        assert_eq!(view["url"], "https://example.com/api");
+        assert_eq!(view["nested"][0]["Authorization"], "******");
+        assert!(!view.to_string().contains("sensitive"));
+        for key in ["secret", "token", "api_key"] {
+            assert_eq!(view[key], config[key]);
+        }
+    }
+    assert_eq!(
+        broker
+            .security
+            .authn_chain
+            .get("sample")
+            .unwrap()
+            .source
+            .config,
+        config
+    );
+    assert_eq!(
+        broker
+            .security
+            .authz_chain
+            .get("sample")
+            .unwrap()
+            .source
+            .config,
+        config
+    );
+    assert_eq!(
+        broker
+            .bridges
+            .resources()
+            .get_connector_raw("sample")
+            .unwrap()
+            .config,
+        config
+    );
+}
+
+#[tokio::test]
+async fn connector_partial_put_preserves_masked_omitted_and_oauth2_secrets() {
+    let (broker, base, http, _tx) = start_test_mgmt().await;
+    let url = format!("{base}/api/v5/connectors");
+    let config = json!({
+        "url": "http://user:pwd@127.0.0.1/test?sig=hidden", "password":"original",
+        "nested":[{"api_key":"key", "secret":"omitted"}]
+    });
+    let oauth2 = json!({
+        "token_url":"http://127.0.0.1/token?sig=hidden", "client_id":"test",
+        "client_secret":"credential", "extra_params":[["param","hidden"]]
+    });
+    let created: Value = http
+        .post(&url)
+        .json(&json!({"name":"partial", "kind":"webhook", "config":config, "oauth2":oauth2}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!created.to_string().contains("hidden"));
+    let url = format!("{url}/partial");
+    for patch in [
+        json!({"config":{"password":"******","nested":[{"api_key":"******"}],"timeout_ms":250}}),
+        json!({"description":"updated","config":{"url":created["config"]["url"]},"oauth2":created["oauth2"]}),
+        json!({"oauth2":{"client_secret":"******"}}),
+    ] {
+        let updated = http.put(&url).json(&patch).send().await.unwrap();
+        assert_eq!(updated.status(), 200);
+        let raw = broker
+            .bridges
+            .resources()
+            .get_connector_raw("partial")
+            .unwrap();
+        assert_eq!(raw.config["timeout_ms"], 250);
+        for key in ["password", "nested", "url"] {
+            assert_eq!(raw.config[key], config[key]);
+        }
+        let stored = raw.oauth2.unwrap();
+        assert_eq!(stored.client_secret, "credential");
+        assert_eq!(stored.token_url, oauth2["token_url"]);
+        assert_eq!(stored.extra_params[0].1, "hidden");
+    }
+}
+
+#[tokio::test]
+async fn external_vault_seals_chain_and_connector_secrets_and_fails_closed() {
+    let (broker, base, http, _tx) = start_test_mgmt().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let app = Router::new().route(
+        "/v1/transit/encrypt/relayx",
+        post(move |Json(body): Json<Value>| async move {
+            let bytes = STANDARD
+                .decode(body["plaintext"].as_str().unwrap())
+                .unwrap();
+            let envelope: Value = serde_json::from_slice(&bytes).unwrap();
+            tx.send(envelope["aad"].as_str().unwrap().to_owned())
+                .unwrap();
+            Json(json!({"data":{"ciphertext":"vault:v1:test"}}))
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let vault = &broker.security.vault;
+    let kms = KmsConfig {
+        provider: KmsProvider::Vault,
+        vault_addr: Some(format!("http://{addr}")),
+        vault_key_name: Some("relayx".into()),
+        vault_token: Some("test".into()),
+        ..Default::default()
+    };
+    vault.configure_kms(kms.clone()).unwrap();
+    for (path, mut body, prefix) in [
+        (
+            "authentication",
+            json!({"id":"kms", "backend":"http"}),
+            "authn",
+        ),
+        (
+            "authorization/sources",
+            json!({"id":"kms", "type":"http"}),
+            "authz",
+        ),
+        (
+            "connectors",
+            json!({"name":"kms", "kind":"webhook",
+                "oauth2":{"token_url":"http://127.0.0.1/token","client_id":"test","client_secret":"oauth"}
+            }),
+            "connector",
+        ),
+    ] {
+        body["config"] = json!({"nested":[{"Password":"sensitive"}]});
+        let created = http
+            .post(format!("{base}/api/v5/{path}"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(created.status(), 201);
+        let response: Value = created.json().await.unwrap();
+        assert!(response["config"]["nested"][0]["Password"]
+            .as_str()
+            .unwrap()
+            .starts_with("enc:vault:v1:"));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            format!("{prefix}:kms:nested[0].Password")
+        );
+    }
+    assert_eq!(rx.try_recv().unwrap(), "connector:kms:oauth2:client_secret");
+    let connector = broker.bridges.resources().get_connector_raw("kms").unwrap();
+    assert!(connector
+        .oauth2
+        .unwrap()
+        .client_secret
+        .starts_with("enc:vault:v1:"));
+    vault
+        .configure_kms(KmsConfig {
+            vault_key_name: Some("unavailable".into()),
+            ..kms
+        })
+        .unwrap();
+    for path in ["authentication", "authorization/sources", "connectors"] {
+        let url = format!("{base}/api/v5/{path}/kms");
+        let failed = http
+            .put(&url)
+            .json(&json!({"config":{"password":"new"}}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(failed.status(), 500);
+        let view = get_json(&http, &url).await;
+        assert!(view["config"]["nested"][0]["Password"]
+            .as_str()
+            .unwrap()
+            .starts_with("enc:vault:v1:"));
+    }
+    server.abort();
 }
 
 async fn mqtt_connect_ok(addr: &str, client_id: &str) -> bool {

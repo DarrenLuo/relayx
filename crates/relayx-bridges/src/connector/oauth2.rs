@@ -3,6 +3,7 @@
 //! Provides single-flight token acquisition, in-memory caching, proactive refresh margin before
 //! `expires_in`, optional scopes/audience/extra form parameters, and bounded HTTP response reads.
 
+use super::redact_url;
 use crate::auth_tls::install_rustls_ring_provider;
 use crate::types::{now_ms, read_http_error_body, BridgeError};
 use serde::{Deserialize, Serialize};
@@ -53,16 +54,17 @@ pub struct OAuth2Config {
 
 impl fmt::Debug for OAuth2Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let view = OAuth2View::from(self);
         f.debug_struct("OAuth2Config")
-            .field("token_url", &self.token_url)
-            .field("client_id", &self.client_id)
+            .field("token_url", &view.token_url)
+            .field("client_id", &view.client_id)
             .field("client_secret", &"[REDACTED]")
-            .field("scopes", &self.scopes)
-            .field("audience", &self.audience)
+            .field("scopes", &view.scopes)
+            .field("audience", &view.audience)
             .field("refresh_margin_secs", &self.refresh_margin_secs)
             .field("timeout_ms", &self.timeout_ms)
             .field("use_basic_auth", &self.use_basic_auth)
-            .field("extra_params", &self.extra_params)
+            .field("extra_params", &"[REDACTED]")
             .finish()
     }
 }
@@ -70,12 +72,8 @@ impl fmt::Debug for OAuth2Config {
 impl OAuth2Config {
     /// Validate required fields and endpoint URL scheme.
     pub fn validate(&self) -> Result<(), BridgeError> {
-        let url = self.token_url.trim();
-        if !(url.starts_with("http://") || url.starts_with("https://")) {
-            return Err(BridgeError::Config(
-                "OAuth2 token_url must start with http:// or https://".into(),
-            ));
-        }
+        relayx_common::url::validate_http_url(&self.token_url)
+            .map_err(|e| BridgeError::Config(format!("invalid OAuth2 token_url: {e}")))?;
         if self.client_id.trim().is_empty() {
             return Err(BridgeError::Config(
                 "OAuth2 client_id cannot be empty".into(),
@@ -110,10 +108,10 @@ pub struct OAuth2View {
 impl From<&OAuth2Config> for OAuth2View {
     fn from(cfg: &OAuth2Config) -> Self {
         Self {
-            token_url: cfg.token_url.clone(),
-            client_id: cfg.client_id.clone(),
-            scopes: cfg.scopes.clone(),
-            audience: cfg.audience.clone(),
+            token_url: redact_url(&cfg.token_url),
+            client_id: redact_url(&cfg.client_id),
+            scopes: cfg.scopes.iter().map(|scope| redact_url(scope)).collect(),
+            audience: cfg.audience.as_deref().map(redact_url),
             refresh_margin_secs: cfg.refresh_margin_secs,
             use_basic_auth: cfg.use_basic_auth,
         }
@@ -178,6 +176,7 @@ impl OAuth2TokenProvider {
         let timeout = Duration::from_millis(config.timeout_ms.max(200));
         let http = reqwest::Client::builder()
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(timeout)
             .build()
             .map_err(|e| BridgeError::Config(format!("failed to build OAuth2 HTTP client: {e}")))?;
@@ -283,7 +282,7 @@ impl OAuth2TokenProvider {
 
         let mut req = self
             .http
-            .post(self.config.token_url.trim())
+            .post(&self.config.token_url)
             .header("Accept", "application/json")
             .form(&form);
         if self.config.use_basic_auth {
@@ -294,7 +293,7 @@ impl OAuth2TokenProvider {
             if e.is_timeout() {
                 BridgeError::Timeout
             } else {
-                BridgeError::Connection(format!("OAuth2 token request failed: {e}"))
+                BridgeError::Connection(format!("OAuth2 token request failed: {}", e.without_url()))
             }
         })?;
 

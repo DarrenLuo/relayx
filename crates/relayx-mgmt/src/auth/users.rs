@@ -1,6 +1,8 @@
 //! Dashboard user records, salted password verification, and HS256 JWT issuance/validation.
 
-use super::{now_ms, now_secs, sha256_salted, ApiKeyRole, AuthPrincipal, MgmtAuthManager};
+use super::{
+    generate_hex_token, now_secs, sha256_salted, ApiKeyRole, AuthPrincipal, MgmtAuthManager,
+};
 use crate::rbac::{RbacRole, RbacRule};
 use axum::http::StatusCode;
 use relayx_common::jwt::{parse_jwt_numeric_date, sign_hs256, verify_hs_jwt, JwtAlg};
@@ -33,8 +35,7 @@ pub struct DashboardUserView {
 impl MgmtAuthManager {
     /// Create or replace a Dashboard user with a fresh salted SHA-256 password hash.
     pub fn upsert_dashboard_user(&self, username: &str, password: &str, role: &str, desc: &str) {
-        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
-        let salt = format!("dash-{}-{:x}", seq, now_ms());
+        let salt = generate_hex_token::<16>();
         let hash = sha256_salted(password, &salt);
         let next_ver = self
             .dashboard_users
@@ -98,8 +99,7 @@ impl MgmtAuthManager {
                 "old_pwd does not match current password".to_string(),
             ));
         }
-        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
-        let new_salt = format!("dash-{}-{:x}", seq, now_ms());
+        let new_salt = generate_hex_token::<16>();
         entry.password_hash = sha256_salted(new_pwd, &new_salt);
         entry.salt = new_salt;
         entry.password_version = entry.password_version.wrapping_add(1);
@@ -131,8 +131,10 @@ impl MgmtAuthManager {
             self.revoked_tokens.retain(|_, exp| *exp > now);
         }
         if self.revoked_tokens.len() >= 10_000 {
-            if let Some(first_key) = self.revoked_tokens.iter().next().map(|e| e.key().clone()) {
-                self.revoked_tokens.remove(&first_key);
+            // Drop the iterator's shard read lock before removing from that same shard.
+            let victim = self.revoked_tokens.iter().next().map(|e| e.key().clone());
+            if let Some(victim) = victim {
+                self.revoked_tokens.remove(&victim);
             }
         }
         let exp = now + self.token_ttl_secs.load(Ordering::Relaxed);
@@ -221,4 +223,33 @@ struct SessionClaims {
     api_key_id: Option<String>,
     #[serde(default)]
     permissions: Vec<RbacRule>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::MgmtAuthConfig;
+    use std::time::Duration;
+
+    #[test]
+    fn logout_evicts_at_capacity_without_locking_its_own_shard() {
+        let auth = MgmtAuthManager::new(MgmtAuthConfig::default());
+        let token = auth.mint_sso_token("viewer", RbacRole::Viewer).unwrap();
+        for i in 0..10_000 {
+            auth.revoked_tokens.insert(i.to_string(), u64::MAX);
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            auth.logout(&token);
+            tx.send((
+                auth.revoked_tokens.len(),
+                auth.revoked_tokens.contains_key(&token),
+            ))
+            .unwrap();
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            (10_000, true)
+        );
+    }
 }

@@ -224,6 +224,60 @@ fn oauth2_cfg(addr: SocketAddr, secret: &str, margin: u64, basic: bool) -> OAuth
 }
 
 #[tokio::test]
+async fn oauth2_and_http_probes_validate_urls_and_refuse_redirects() {
+    use relayx_bridges::connector::probe::probe_connector_live;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut cfg = oauth2_cfg(addr, "sensitive", 60, false);
+    cfg.token_url = format!("http://user:password@{addr}/token?key=private");
+    let debug = format!("{cfg:?}");
+    for value in ["sensitive", "password", "private", "acme"] {
+        assert!(!debug.contains(value));
+    }
+    for invalid in ["https:///no-host", "http://127.0.0.1/unsafe path"] {
+        cfg.token_url = invalid.into();
+        assert!(cfg.validate().is_err());
+        let probe = probe_connector_live(
+            "test",
+            ConnectorKind::Webhook,
+            &json!({"url":invalid}),
+            None,
+        )
+        .await;
+        assert!(!probe.ok);
+        assert!(probe.message.contains("probe URL"));
+    }
+    let redirect = tokio::spawn(async move {
+        for code in [
+            "307 Temporary Redirect",
+            "308 Permanent Redirect",
+            "307 Temporary Redirect",
+        ] {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            read_http_request(&mut stream).await.unwrap();
+            let status = format!("{code}\r\nLocation: http://{addr}/other");
+            write_http_response(&mut stream, &status, "").await;
+        }
+    });
+    cfg.token_url = format!("http://{addr}/token");
+    let provider = OAuth2TokenProvider::new(cfg).unwrap();
+    assert!(matches!(
+        provider.get_token().await,
+        Err(BridgeError::Http { status: 307, .. })
+    ));
+    let config = json!({"url":format!("http://{addr}/probe")});
+    let probe = probe_connector_live("test", ConnectorKind::Webhook, &config, None).await;
+    assert!(!probe.ok);
+    assert!(probe.message.contains("308"));
+    let config = json!({"endpoint":format!("http://{addr}")});
+    let native = probe_connector_live("test", ConnectorKind::ClickHouse, &config, None).await;
+    assert!(!native.ok);
+    assert!(native.message.contains("307"));
+    redirect.await.unwrap();
+}
+
+#[tokio::test]
 async fn test_oauth2_token_provider_caching_refresh_basic_and_errors() {
     let (addr, hits, log) = spawn_mock_oauth2_server(3_600, "bad-secret").await;
     let cfg = oauth2_cfg(addr, "super-secret-value", 60, false);

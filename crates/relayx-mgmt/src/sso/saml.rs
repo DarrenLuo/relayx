@@ -8,7 +8,7 @@
 //! - Verifies ACS responses (`POST /api/v5/sso/saml/acs`): consumes `RelayState` once, validates
 //!   `StatusCode`, `InResponseTo`, `Destination`, `Conditions` (`NotBefore`/`NotOnOrAfter` with
 //!   `clock_skew_secs`), `Audience`, and cryptographic XMLDSig `ds:Signature` (`x509-parser` +
-//!   `ring`) when required, then maps `NameID` + `role_attribute` to [`RbacRole`].
+//!   `ring`), then maps `NameID` + `role_attribute` to [`RbacRole`].
 
 use super::saml_sig::{parse_idp_cert_pem, verify_xml_signature, IdpPublicKey};
 use super::saml_xml::{
@@ -22,18 +22,17 @@ use dashmap::DashMap;
 use flate2::write::DeflateEncoder;
 use flate2::Compression;
 use parking_lot::RwLock;
-use relayx_common::time::{now_epoch_ms, now_epoch_secs};
+use relayx_common::time::now_epoch_secs;
 use relayx_common::url::{percent_encode_segment, validate_http_url};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::Write;
-use std::sync::atomic::{AtomicU64, Ordering};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 
 const SAML_STATUS_SUCCESS: &str = "urn:oasis:names:tc:SAML:2.0:status:Success";
 const DEFAULT_CLOCK_SKEW_SECS: u64 = 60;
+const MAX_CLOCK_SKEW_SECS: u64 = 300;
 const DEFAULT_STATE_TTL_SECS: u64 = 300;
 const DEFAULT_MAX_PENDING_STATES: usize = 4096;
 const MAX_SAML_RESPONSE_BYTES: usize = 512 * 1024;
@@ -68,6 +67,9 @@ pub struct SamlSsoConfig {
     pub entity_id: String,
     /// Identity Provider HTTP-Redirect SSO endpoint URL.
     pub idp_sso_url: String,
+    /// Expected signed issuer when an IdP entity ID is configured.
+    #[serde(default)]
+    pub idp_entity_id: Option<String>,
     /// Assertion Consumer Service URL receiving IdP POST responses.
     pub acs_url: String,
     /// PEM-encoded X.509 certificate of the Identity Provider used to verify `ds:Signature`.
@@ -78,9 +80,9 @@ pub struct SamlSsoConfig {
     pub default_role: String,
     /// Optional IdP role/group value -> RelayX RBAC role name mapping table.
     pub role_mapping: BTreeMap<String, String>,
-    /// Require a valid cryptographic `ds:Signature` verified against `idp_cert_pem` (default `true`).
+    /// Accept an assertion signature or a covering response signature. False requires the response signature.
     pub want_assertions_signed: bool,
-    /// Allowed clock skew in seconds when checking `NotBefore` / `NotOnOrAfter` (default `60`).
+    /// Allowed clock skew in seconds (default 60, maximum 300).
     pub clock_skew_secs: u64,
     /// Single-use `RelayState` lifetime in seconds (default `300`).
     pub state_ttl_secs: u64,
@@ -94,6 +96,7 @@ impl Default for SamlSsoConfig {
             enabled: false,
             entity_id: "https://relayx.local/saml/metadata".to_string(),
             idp_sso_url: String::new(),
+            idp_entity_id: None,
             acs_url: "http://127.0.0.1:18083/api/v5/sso/saml/acs".to_string(),
             idp_cert_pem: None,
             role_attribute: "role".to_string(),
@@ -116,6 +119,8 @@ pub struct SamlSsoConfigView {
     pub entity_id: String,
     /// Identity Provider HTTP-Redirect SSO endpoint URL.
     pub idp_sso_url: String,
+    /// Expected signed issuer, if configured.
+    pub idp_entity_id: Option<String>,
     /// Assertion Consumer Service URL.
     pub acs_url: String,
     /// Whether an IdP X.509 signing certificate is configured.
@@ -128,7 +133,7 @@ pub struct SamlSsoConfigView {
     pub default_role: String,
     /// Optional IdP role/group -> RelayX RBAC role mapping table.
     pub role_mapping: BTreeMap<String, String>,
-    /// Whether signed assertions/responses are required.
+    /// Whether a signed assertion is sufficient in place of a signed response.
     pub want_assertions_signed: bool,
     /// Allowed clock skew in seconds.
     pub clock_skew_secs: u64,
@@ -186,24 +191,15 @@ struct PendingSamlState {
 /// Thread-safe Enterprise SAML 2.0 SP manager with bounded CSRF state store & XMLDSig verifier.
 pub struct SamlSsoManager {
     config: RwLock<SamlSsoConfig>,
-    idp_key: RwLock<Option<IdpPublicKey>>,
     pending_states: DashMap<String, PendingSamlState>,
-    seq: AtomicU64,
 }
 
 impl SamlSsoManager {
     /// Create a new [`SamlSsoManager`] initialized with `cfg`.
     pub fn new(cfg: SamlSsoConfig) -> Self {
-        let idp_key = cfg
-            .idp_cert_pem
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .and_then(|pem| parse_idp_cert_pem(pem).ok());
         Self {
             config: RwLock::new(cfg),
-            idp_key: RwLock::new(idp_key),
             pending_states: DashMap::new(),
-            seq: AtomicU64::new(1),
         }
     }
 
@@ -215,11 +211,12 @@ impl SamlSsoManager {
     /// Return a redacted configuration snapshot safe for API responses.
     pub fn config_view(&self) -> SamlSsoConfigView {
         let cfg = self.config.read().clone();
-        let key_subject = self.idp_key.read().as_ref().map(|k| k.subject.clone());
+        let key_subject = cfg.signing_key().ok().map(|key| key.subject);
         SamlSsoConfigView {
             enabled: cfg.enabled,
             entity_id: cfg.entity_id,
             idp_sso_url: cfg.idp_sso_url,
+            idp_entity_id: cfg.idp_entity_id,
             acs_url: cfg.acs_url,
             has_idp_cert: key_subject.is_some(),
             idp_cert_subject: key_subject,
@@ -264,20 +261,8 @@ impl SamlSsoManager {
             cfg.max_pending_states = DEFAULT_MAX_PENDING_STATES;
         }
 
-        let parsed_key = match cfg.idp_cert_pem.as_deref() {
-            Some(pem) => Some(parse_idp_cert_pem(pem)?),
-            None => None,
-        };
-
-        if cfg.enabled {
-            validate_enabled_config(&cfg, parsed_key.is_some())?;
-        } else if !cfg.idp_sso_url.trim().is_empty() {
-            validate_http_url(&cfg.idp_sso_url)
-                .map_err(|e| SamlError::Misconfigured(format!("invalid idp_sso_url: {e}")))?;
-        }
-
+        cfg.validate()?;
         *self.config.write() = cfg;
-        *self.idp_key.write() = parsed_key;
         self.pending_states.clear();
         Ok(self.config_view())
     }
@@ -303,14 +288,13 @@ impl SamlSsoManager {
         if !cfg.enabled {
             return Err(SamlError::Disabled);
         }
-        let has_cert = self.idp_key.read().is_some();
-        validate_enabled_config(&cfg, has_cert)?;
+        cfg.validate()?;
 
         let now = now_epoch_secs();
         self.evict_expired(now, cfg.max_pending_states);
 
-        let request_id = format!("_rx_{}", self.next_random_hex());
-        let relay_state = self.next_random_hex();
+        let request_id = format!("_rx_{}", crate::auth::generate_hex_token::<24>());
+        let relay_state = crate::auth::generate_hex_token::<24>();
         let issue_instant = format_iso8601_utc(now);
 
         let xml = build_authn_request_xml(
@@ -361,7 +345,6 @@ impl SamlSsoManager {
         if !cfg.enabled {
             return Err(SamlError::Disabled);
         }
-        let idp_key = self.idp_key.read().clone();
         let now = now_epoch_secs();
 
         // Single-use RelayState consumption prevents CSRF and assertion replay.
@@ -375,34 +358,26 @@ impl SamlSsoManager {
 
         let xml = decode_saml_response_xml(saml_response_b64)?;
         let parsed = parse_saml_response(&xml)?;
-        validate_parsed_response(&parsed, &cfg, &pending.request_id, now)?;
-
-        if cfg.want_assertions_signed || (parsed.has_signature && idp_key.is_some()) {
-            let key = idp_key.as_ref().ok_or_else(|| {
-                SamlError::Misconfigured(
-                    "idp_cert_pem is required to verify signed SAML assertions".into(),
-                )
-            })?;
-            let sig = parsed.signature.as_ref().ok_or_else(|| {
-                SamlError::SignatureVerificationFailed(
-                    "missing required ds:Signature on SAML response/assertion".into(),
-                )
-            })?;
-            let target_id = match sig.target {
-                SignatureTarget::Response => parsed.response_id.as_deref().ok_or_else(|| {
-                    SamlError::SignatureVerificationFailed(
-                        "Response-level ds:Signature requires root Response ID attribute".into(),
-                    )
-                })?,
-                SignatureTarget::Assertion => parsed.assertion_id.as_deref().ok_or_else(|| {
-                    SamlError::SignatureVerificationFailed(
-                        "Assertion-level ds:Signature requires top-level Assertion ID attribute"
-                            .into(),
-                    )
-                })?,
-            };
-            verify_xml_signature(&xml, sig, target_id, key)?;
+        let key = cfg.signing_key()?;
+        let sig = parsed.signature.as_ref().ok_or_else(|| {
+            SamlError::SignatureVerificationFailed("missing required ds:Signature".into())
+        })?;
+        let target_id = match sig.target {
+            SignatureTarget::Response => parsed.response_id.as_deref(),
+            SignatureTarget::Assertion if cfg.want_assertions_signed => {
+                parsed.assertion_id.as_deref()
+            }
+            SignatureTarget::Assertion => {
+                return Err(SamlError::SignatureVerificationFailed(
+                    "a signed SAML Response is required".into(),
+                ))
+            }
         }
+        .ok_or_else(|| {
+            SamlError::SignatureVerificationFailed("signed SAML element requires an ID".into())
+        })?;
+        verify_xml_signature(&xml, sig, target_id, &key)?;
+        validate_parsed_response(&parsed, &cfg, &pending.request_id, now)?;
 
         extract_saml_identity(&parsed, &cfg)
     }
@@ -423,36 +398,40 @@ impl SamlSsoManager {
             }
         }
     }
-
-    fn next_random_hex(&self) -> String {
-        let mut raw = [0u8; 24];
-        if getrandom::getrandom(&mut raw).is_err() {
-            let seq = self.seq.fetch_add(1, Ordering::Relaxed);
-            let ts = now_epoch_ms();
-            let mut hasher = Sha256::new();
-            hasher.update(seq.to_le_bytes());
-            hasher.update(ts.to_le_bytes());
-            let digest = hasher.finalize();
-            raw.copy_from_slice(&digest[..24]);
-        }
-        hex::encode(raw)
-    }
 }
 
-fn validate_enabled_config(cfg: &SamlSsoConfig, has_cert: bool) -> Result<(), SamlError> {
-    if cfg.entity_id.trim().is_empty() {
-        return Err(SamlError::Misconfigured("entity_id is required".into()));
+impl SamlSsoConfig {
+    fn signing_key(&self) -> Result<IdpPublicKey, SamlError> {
+        let pem = self.idp_cert_pem.as_deref().ok_or_else(|| {
+            SamlError::Misconfigured("idp_cert_pem is required for SAML SSO".into())
+        })?;
+        parse_idp_cert_pem(pem)
     }
-    validate_http_url(&cfg.idp_sso_url)
-        .map_err(|e| SamlError::Misconfigured(format!("invalid idp_sso_url: {e}")))?;
-    validate_http_url(&cfg.acs_url)
-        .map_err(|e| SamlError::Misconfigured(format!("invalid acs_url: {e}")))?;
-    if cfg.want_assertions_signed && !has_cert {
-        return Err(SamlError::Misconfigured(
-            "idp_cert_pem is required when want_assertions_signed is true".into(),
-        ));
+
+    /// Validate both the requested signature policy and its IdP trust anchor.
+    pub fn validate(&self) -> Result<(), SamlError> {
+        if self.enabled || self.idp_cert_pem.is_some() {
+            self.signing_key()?;
+        }
+        if self.enabled || !self.idp_sso_url.trim().is_empty() {
+            validate_http_url(&self.idp_sso_url)
+                .map_err(|e| SamlError::Misconfigured(format!("invalid idp_sso_url: {e}")))?;
+        }
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.entity_id.trim().is_empty() {
+            return Err(SamlError::Misconfigured("entity_id is required".into()));
+        }
+        if self.clock_skew_secs > MAX_CLOCK_SKEW_SECS {
+            return Err(SamlError::Misconfigured(format!(
+                "clock_skew_secs must not exceed {MAX_CLOCK_SKEW_SECS}"
+            )));
+        }
+        validate_http_url(&self.acs_url)
+            .map_err(|e| SamlError::Misconfigured(format!("invalid acs_url: {e}")))?;
+        Ok(())
     }
-    Ok(())
 }
 
 fn deflate_and_encode_b64url(xml: &[u8]) -> Result<String, SamlError> {
@@ -501,36 +480,61 @@ fn validate_parsed_response(
 
     validate_in_response_to(parsed, expected_req_id)?;
 
-    if let Some(dest) = parsed.destination.as_deref() {
-        if dest.trim() != cfg.acs_url.trim() {
+    if parsed.destination.as_deref() != Some(cfg.acs_url.as_str()) {
+        return Err(SamlError::InvalidResponse(
+            "missing or mismatched SAML Destination".into(),
+        ));
+    }
+    if parsed.recipient.as_deref() != Some(cfg.acs_url.as_str()) {
+        return Err(SamlError::InvalidResponse(
+            "missing or mismatched SubjectConfirmationData Recipient".into(),
+        ));
+    }
+    if let Some(expected) = cfg.idp_entity_id.as_deref() {
+        if parsed.issuer.as_deref() != Some(expected)
+            || parsed
+                .response_issuer
+                .as_deref()
+                .is_some_and(|issuer| issuer != expected)
+        {
             return Err(SamlError::InvalidResponse(
-                "SAML Destination does not match configured acs_url".into(),
+                "missing or mismatched SAML Issuer".into(),
             ));
         }
     }
-
-    if let Some(not_before) = parsed.not_before {
-        if now_secs.saturating_add(cfg.clock_skew_secs) < not_before {
-            return Err(SamlError::InvalidResponse(
-                "SAML assertion is not yet valid (NotBefore)".into(),
-            ));
-        }
-    }
-    if let Some(not_on_or_after) = parsed.not_on_or_after {
-        if now_secs > not_on_or_after.saturating_add(cfg.clock_skew_secs) {
-            return Err(SamlError::InvalidResponse(
-                "SAML assertion has expired (NotOnOrAfter)".into(),
-            ));
-        }
-    }
-
-    let expected_aud = cfg.entity_id.trim();
-    if !expected_aud.is_empty()
-        && !parsed.audiences.is_empty()
-        && !parsed.audiences.iter().any(|a| a.trim() == expected_aud)
+    if parsed.audiences.is_empty()
+        || parsed
+            .audiences
+            .iter()
+            .any(|group| !group.contains(&cfg.entity_id))
     {
         return Err(SamlError::InvalidResponse(
             "SAML AudienceRestriction does not match SP entity_id".into(),
+        ));
+    }
+    validate_assertion_times(parsed, cfg.clock_skew_secs, now_secs)
+}
+
+fn validate_assertion_times(
+    parsed: &ParsedSamlResponse,
+    skew: u64,
+    now: u64,
+) -> Result<(), SamlError> {
+    if parsed
+        .not_before
+        .is_some_and(|start| now.saturating_add(skew) < start)
+    {
+        return Err(SamlError::InvalidResponse(
+            "SAML assertion is not yet valid (NotBefore)".into(),
+        ));
+    }
+    let expires = parsed
+        .not_on_or_after
+        .ok_or_else(|| SamlError::InvalidResponse("Conditions requires NotOnOrAfter".into()))?;
+    let expired = |deadline: u64| now >= deadline.saturating_add(skew);
+    if expired(expires) || parsed.subject_not_on_or_after.is_some_and(expired) {
+        return Err(SamlError::InvalidResponse(
+            "SAML assertion has expired (NotOnOrAfter)".into(),
         ));
     }
     Ok(())

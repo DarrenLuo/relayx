@@ -36,6 +36,20 @@ fn test_broker_config() -> BrokerConfig {
     }
 }
 
+#[tokio::test]
+async fn non_loopback_management_requires_authentication() {
+    let (_tx, rx) = watch::channel(false);
+    let config = MgmtAuthConfig {
+        enforce_auth: false,
+        ..Default::default()
+    };
+    let err = serve_mgmt_with_config(Broker::new(test_broker_config()), config, "0.0.0.0:0", rx)
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    assert!(err.to_string().contains("RELAYX_DASHBOARD_AUTH=1"));
+}
+
 async fn get_json(http: &Client, url: &str) -> Value {
     http.get(url).send().await.unwrap().json().await.unwrap()
 }

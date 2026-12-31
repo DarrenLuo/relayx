@@ -423,13 +423,7 @@ fn extract_unique_element_by_local_name<'a>(
 }
 
 fn strip_enveloped_signature(xml: &str) -> Result<String, SamlError> {
-    let sig_slice = match extract_unique_element_by_local_name(xml, "Signature") {
-        Ok(s) => s,
-        Err(SamlError::SignatureVerificationFailed(msg)) if msg.starts_with("missing ") => {
-            return Ok(xml.to_string());
-        }
-        Err(err) => return Err(err),
-    };
+    let sig_slice = extract_unique_element_by_local_name(xml, "Signature")?;
     let base = xml.as_ptr() as usize;
     let start = (sig_slice.as_ptr() as usize).saturating_sub(base);
     let end = start + sig_slice.len();

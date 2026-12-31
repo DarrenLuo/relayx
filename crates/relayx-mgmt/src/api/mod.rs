@@ -26,6 +26,49 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+// Vault matching is exact. Use the original spelling for both lookup and AAD.
+async fn encrypt_config(
+    vault: &relayx_security::SecretVault,
+    aad_prefix: &str,
+    config: &mut Value,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    fn collect_names(value: &Value, names: &mut std::collections::HashSet<String>) {
+        match value {
+            Value::Object(fields) => {
+                for (key, child) in fields {
+                    if relayx_bridges::connector::is_secret_field(key) {
+                        names.insert(key.clone());
+                    }
+                    collect_names(child, names);
+                }
+            }
+            Value::Array(items) => {
+                for child in items {
+                    collect_names(child, names);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !vault.is_enabled() {
+        return Ok(());
+    }
+    let mut names = std::collections::HashSet::new();
+    collect_names(config, &mut names);
+    let fields: Vec<_> = names.iter().map(String::as_str).collect();
+    vault
+        .encrypt_json_fields_async(config, &fields, aad_prefix)
+        .await
+        .map_err(|e| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "VAULT_ERROR",
+                format!("Failed to encrypt secret fields: {e}"),
+            )
+        })
+}
+
 fn session_response(headers: &HeaderMap, token: &str, body: impl Serialize) -> Response {
     (
         [(header::CACHE_CONTROL, "no-store")],

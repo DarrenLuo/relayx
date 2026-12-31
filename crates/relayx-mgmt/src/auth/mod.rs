@@ -24,8 +24,8 @@ use dashmap::DashMap;
 use relayx_common::time::{now_epoch_ms, now_epoch_secs};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 use users::DashboardUserRecord;
 
 /// Coarse role tag assigned to a Dashboard API Key or JWT principal.
@@ -123,8 +123,29 @@ pub struct MgmtAuthConfig {
 
 impl Default for MgmtAuthConfig {
     fn default() -> Self {
-        let enforce = env_with_fallback("RELAYX_DASHBOARD_AUTH", "RUST_EMQX_DASHBOARD_AUTH")
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        Self::from_env()
+    }
+}
+
+impl MgmtAuthConfig {
+    /// Load dashboard settings, enforcing authentication on configuration errors.
+    pub fn from_env() -> Self {
+        Self::from_env_checked().unwrap_or_else(|err| {
+            tracing::error!("{err}. Enforcing dashboard authentication");
+            Self::with_env_credentials(true)
+        })
+    }
+
+    /// Load dashboard settings for startup, rejecting invalid authentication switches.
+    pub fn from_env_checked() -> io::Result<Self> {
+        let value = std::env::var_os("RELAYX_DASHBOARD_AUTH")
+            .or_else(|| std::env::var_os("RUST_EMQX_DASHBOARD_AUTH"))
+            .unwrap_or_default();
+        let enforce = parse_dashboard_auth(&value.to_string_lossy())?;
+        Ok(Self::with_env_credentials(enforce))
+    }
+
+    fn with_env_credentials(enforce_auth: bool) -> Self {
         let admin_username = env_with_fallback("RELAYX_DASHBOARD_USER", "RUST_EMQX_DASHBOARD_USER")
             .unwrap_or_else(|| "admin".to_string());
         let admin_password =
@@ -134,14 +155,25 @@ impl Default for MgmtAuthConfig {
             "RELAYX_DASHBOARD_JWT_SECRET",
             "RUST_EMQX_DASHBOARD_JWT_SECRET",
         )
-        .unwrap_or_else(|| "relayx-dashboard-jwt-secret-v5".to_string());
+        .unwrap_or_else(generate_hex_token::<32>);
         Self {
-            enforce_auth: enforce,
+            enforce_auth,
             admin_username,
             admin_password,
             jwt_secret,
             token_ttl_secs: 86_400,
         }
+    }
+}
+
+fn parse_dashboard_auth(value: &str) -> io::Result<bool> {
+    match value.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" => Ok(true),
+        "0" | "false" | "no" | "" => Ok(false),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "RELAYX_DASHBOARD_AUTH must be 1, true, yes, 0, false, no or empty",
+        )),
     }
 }
 
@@ -205,31 +237,10 @@ pub(super) fn sha256_salted(secret: &str, salt: &str) -> String {
     hex::encode(h.finalize())
 }
 
-pub(super) fn generate_hex_token(
-    prefix: &str,
-    name: &str,
-    seq: u64,
-    ts: u64,
-    hex_len: usize,
-) -> String {
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
-    let r1 = RandomState::new().build_hasher().finish();
-    let r2 = RandomState::new().build_hasher().finish();
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .subsec_nanos();
-    let mut h = Sha256::new();
-    h.update(prefix.as_bytes());
-    h.update(name.as_bytes());
-    h.update(seq.to_le_bytes());
-    h.update(ts.to_le_bytes());
-    h.update(nanos.to_le_bytes());
-    h.update(r1.to_le_bytes());
-    h.update(r2.to_le_bytes());
-    let digest = hex::encode(h.finalize());
-    format!("{}_{}", prefix, &digest[..hex_len.min(digest.len())])
+pub(super) fn generate_hex_token<const N: usize>() -> String {
+    let mut bytes = [0; N];
+    getrandom::getrandom(&mut bytes).expect("OS randomness unavailable for dashboard credentials");
+    hex::encode(bytes)
 }
 
 /// Current Unix timestamp in whole seconds.
@@ -240,4 +251,20 @@ pub fn now_secs() -> u64 {
 /// Current Unix timestamp in milliseconds.
 pub fn now_ms() -> u64 {
     now_epoch_ms()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dashboard_auth_rejects_typos() {
+        for value in ["1", "TrUe", "YES"] {
+            assert!(parse_dashboard_auth(value).unwrap());
+        }
+        for value in ["0", "FALSE", "No", ""] {
+            assert!(!parse_dashboard_auth(value).unwrap());
+        }
+        assert!(parse_dashboard_auth("ture").is_err());
+    }
 }

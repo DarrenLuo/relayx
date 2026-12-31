@@ -246,7 +246,7 @@ impl Args {
         let mut config = match self.config.as_deref() {
             Some(path) => BrokerConfig::from_toml_file(path)?,
             None => BrokerConfig {
-                stats_addr: Some("0.0.0.0:18083".to_string()),
+                stats_addr: Some("127.0.0.1:18083".to_string()),
                 ..BrokerConfig::default()
             },
         };

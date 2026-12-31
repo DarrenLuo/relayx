@@ -42,13 +42,15 @@ pub(super) struct ParsedSamlResponse {
     pub destination: Option<String>,
     pub status_code: Option<String>,
     pub issuer: Option<String>,
+    pub response_issuer: Option<String>,
     pub name_id: Option<String>,
     pub subject_in_response_to: Option<String>,
+    pub recipient: Option<String>,
+    pub subject_not_on_or_after: Option<u64>,
     pub not_before: Option<u64>,
     pub not_on_or_after: Option<u64>,
-    pub audiences: Vec<String>,
+    pub audiences: Vec<Vec<String>>,
     pub attributes: BTreeMap<String, Vec<String>>,
-    pub has_signature: bool,
     pub signature: Option<ParsedXmlSignature>,
 }
 
@@ -82,6 +84,8 @@ struct ParseState {
     text_stack: Vec<String>,
     seen_ids: HashSet<String>,
     seen_root: bool,
+    seen_confirmation: bool,
+    seen_conditions: bool,
     assertion_count: usize,
     sig_count: usize,
     signed_info_count: usize,
@@ -245,6 +249,9 @@ pub(super) fn parse_saml_response(xml: &str) -> Result<ParsedSamlResponse, SamlE
         }
     }
 
+    if !st.path.is_empty() {
+        return Err(SamlError::InvalidResponse("incomplete SAML XML".into()));
+    }
     if !st.seen_root {
         return Err(SamlError::InvalidResponse(
             "missing root samlp:Response element".into(),
@@ -257,6 +264,15 @@ pub(super) fn parse_saml_response(xml: &str) -> Result<ParsedSamlResponse, SamlE
         )));
     }
 
+    // An unsigned response cannot supply the issuer of a signed assertion.
+    if out.issuer.is_none()
+        && out
+            .signature
+            .as_ref()
+            .is_some_and(|s| s.target == SignatureTarget::Response)
+    {
+        out.issuer.clone_from(&out.response_issuer);
+    }
     Ok(out)
 }
 
@@ -290,6 +306,11 @@ fn handle_element_open(
     st: &mut ParseState,
     out: &mut ParsedSamlResponse,
 ) -> Result<(), SamlError> {
+    for attr in e.attributes() {
+        attr.map_err(|err| SamlError::InvalidResponse(format!("bad XML attribute: {err}")))?
+            .unescape_value()
+            .map_err(|err| SamlError::InvalidResponse(format!("bad XML value: {err}")))?;
+    }
     if let Some(id_val) = attr_value(e, "ID") {
         if !st.seen_ids.insert(id_val.clone()) {
             return Err(SamlError::SignatureVerificationFailed(format!(
@@ -360,15 +381,14 @@ fn handle_signature_open(
     }
     st.sig_count = 1;
     st.in_sig = true;
-    out.has_signature = true;
     out.signature = Some(ParsedXmlSignature::new(target));
     Ok(())
 }
 
 fn handle_signed_info_open(st: &mut ParseState) -> Result<(), SamlError> {
-    if !st.in_sig {
+    if st.path.last().map(String::as_str) != Some("Signature") {
         return Err(SamlError::SignatureVerificationFailed(
-            "ds:SignedInfo outside ds:Signature is forbidden".into(),
+            "ds:SignedInfo must be a child of ds:Signature".into(),
         ));
     }
     if st.signed_info_count >= 1 {
@@ -386,6 +406,18 @@ fn handle_sig_child_open(
     st: &mut ParseState,
     out: &mut ParsedSamlResponse,
 ) -> Result<(), SamlError> {
+    let parent = st.path.last().map(String::as_str);
+    let expected = match local {
+        "SignatureMethod" | "Reference" => "SignedInfo",
+        "DigestMethod" | "DigestValue" => "Reference",
+        "SignatureValue" => "Signature",
+        _ => return Ok(()),
+    };
+    if parent != Some(expected) {
+        return Err(SamlError::SignatureVerificationFailed(format!(
+            "ds:{local} must be a child of ds:{expected}"
+        )));
+    }
     match local {
         "SignatureMethod" => {
             if let (Some(sig), Some(alg)) = (out.signature.as_mut(), attr_value(e, "Algorithm")) {
@@ -429,11 +461,27 @@ fn handle_saml_content_open(
                 &["Response", "Assertion", "Subject", "SubjectConfirmation"],
             ) =>
         {
-            if let Some(irt) = attr_value(e, "InResponseTo") {
-                out.subject_in_response_to = Some(irt);
+            if st.seen_confirmation {
+                return Err(SamlError::InvalidResponse(
+                    "ambiguous SubjectConfirmationData".into(),
+                ));
             }
+            st.seen_confirmation = true;
+            out.subject_in_response_to = attr_value(e, "InResponseTo");
+            out.recipient = attr_value(e, "Recipient");
+            out.subject_not_on_or_after = attr_value(e, "NotOnOrAfter")
+                .as_deref()
+                .map(parse_iso8601_utc)
+                .transpose()?;
+        }
+        "AudienceRestriction" if path_eq(&st.path, &["Response", "Assertion", "Conditions"]) => {
+            out.audiences.push(Vec::new());
         }
         "Conditions" if path_eq(&st.path, &["Response", "Assertion"]) => {
+            if st.seen_conditions {
+                return Err(SamlError::InvalidResponse("duplicate Conditions".into()));
+            }
+            st.seen_conditions = true;
             if let Some(nb) = attr_value(e, "NotBefore") {
                 out.not_before = Some(parse_iso8601_utc(&nb)?);
             }
@@ -464,11 +512,17 @@ fn handle_text(st: &ParseState, text: &str, out: &mut ParsedSamlResponse) -> Res
         return Ok(());
     }
 
-    if path_eq(&st.path, &["Response", "Issuer"])
-        || path_eq(&st.path, &["Response", "Assertion", "Issuer"])
-    {
-        if out.issuer.is_none() {
-            out.issuer = Some(text.to_string());
+    if path_eq(&st.path, &["Response", "Issuer"]) {
+        if out.response_issuer.replace(text.to_owned()).is_some() {
+            return Err(SamlError::InvalidResponse(
+                "duplicate Response Issuer".into(),
+            ));
+        }
+    } else if path_eq(&st.path, &["Response", "Assertion", "Issuer"]) {
+        if out.issuer.replace(text.to_owned()).is_some() {
+            return Err(SamlError::InvalidResponse(
+                "duplicate Assertion Issuer".into(),
+            ));
         }
     } else if path_eq(&st.path, &["Response", "Assertion", "Subject", "NameID"]) {
         if out.name_id.is_some() {
@@ -487,7 +541,10 @@ fn handle_text(st: &ParseState, text: &str, out: &mut ParsedSamlResponse) -> Res
             "Audience",
         ],
     ) {
-        out.audiences.push(text.to_string());
+        out.audiences
+            .last_mut()
+            .expect("AudienceRestriction opened")
+            .push(text.to_string());
     } else if path_eq(
         &st.path,
         &[
@@ -529,11 +586,18 @@ pub(super) fn parse_iso8601_utc(input: &str) -> Result<u64, SamlError> {
     let core = s.strip_suffix('Z').ok_or_else(|| {
         SamlError::InvalidResponse(format!("SAML timestamp '{s}' must be UTC (ending in Z)"))
     })?;
-    let main = core.split('.').next().unwrap_or(core);
+    let main = if let Some((main, fraction)) = core.split_once('.') {
+        if fraction.is_empty() || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(bad_ts(s));
+        }
+        main
+    } else {
+        core
+    };
     let (date_part, time_part) = main.split_once('T').ok_or_else(|| bad_ts(s))?;
     let d: Vec<&str> = date_part.split('-').collect();
     let t: Vec<&str> = time_part.split(':').collect();
-    if d.len() != 3 || t.len() != 3 {
+    if d.len() != 3 || t.len() != 3 || d[0].len() != 4 {
         return Err(bad_ts(s));
     }
     let year: i64 = d[0].parse().map_err(|_| bad_ts(s))?;
@@ -546,7 +610,7 @@ pub(super) fn parse_iso8601_utc(input: &str) -> Result<u64, SamlError> {
         return Err(bad_ts(s));
     }
     let days = days_from_civil(year, month, day);
-    if days < 0 {
+    if days < 0 || civil_from_days(days) != (year, month, day) {
         return Err(bad_ts(s));
     }
     Ok((days as u64) * 86_400 + hour * 3600 + min * 60 + sec)
@@ -593,7 +657,7 @@ pub(super) fn local_name(raw: &[u8]) -> String {
 pub(super) fn attr_value(e: &BytesStart<'_>, target: &str) -> Option<String> {
     for attr in e.attributes().flatten() {
         let key = String::from_utf8_lossy(attr.key.as_ref());
-        if key == target || key.ends_with(&format!(":{target}")) {
+        if key == target {
             if let Ok(val) = attr.unescape_value() {
                 return Some(val.into_owned());
             }

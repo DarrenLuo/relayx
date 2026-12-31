@@ -1,29 +1,20 @@
 //! Ordered AuthN & AuthZ Multi-Source Chains and Bulk CSV Credential Import
 //! (`/api/v5/authentication`, `/api/v5/authorization/sources`, `/api/v5/authentication/users/import_csv`).
 
-use crate::api::{api_error, paginated_json, percent_decode, PaginationQuery};
+use crate::api::{api_error, encrypt_config, paginated_json, percent_decode, PaginationQuery};
 use crate::state::MgmtState;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
+use relayx_bridges::connector::redacted_config;
 use relayx_security::{
-    AuthnSource, AuthnSourceView, AuthzSource, AuthzSourceView, ChainError, Position, SecretVault,
+    AuthnSource, AuthnSourceView, AuthzSource, AuthzSourceView, ChainError, Position,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
-
-const CHAIN_SECRET_FIELDS: &[&str] = &[
-    "password",
-    "secret",
-    "client_secret",
-    "bind_password",
-    "token",
-    "api_key",
-    "secret_key",
-];
 
 fn default_true() -> bool {
     true
@@ -98,7 +89,7 @@ fn authn_view_json(view: &AuthnSourceView) -> Value {
         "type": view.source.backend,
         "enable": view.source.enable,
         "enabled": view.source.enable,
-        "config": view.source.config,
+        "config": redacted_config(&view.source.config),
         "position": view.position,
         "metrics": view.metrics,
     })
@@ -112,29 +103,10 @@ fn authz_view_json(view: &AuthzSourceView) -> Value {
         "backend": view.source.kind,
         "enable": view.source.enable,
         "enabled": view.source.enable,
-        "config": view.source.config,
+        "config": redacted_config(&view.source.config),
         "position": view.position,
         "metrics": view.metrics,
     })
-}
-
-fn encrypt_chain_config(
-    vault: &SecretVault,
-    aad_prefix: &str,
-    config: &mut Value,
-) -> Result<(), (StatusCode, Json<Value>)> {
-    if vault.is_enabled() {
-        vault
-            .encrypt_json_fields(config, CHAIN_SECRET_FIELDS, aad_prefix)
-            .map_err(|e| {
-                api_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "VAULT_ERROR",
-                    format!("Failed to encrypt secret fields: {e}"),
-                )
-            })?;
-    }
-    Ok(())
 }
 
 fn map_chain_error(err: ChainError) -> (StatusCode, Json<Value>) {
@@ -187,11 +159,13 @@ pub async fn create_authn_source(
     let id = req.id.trim().to_string();
     let backend = req.backend.trim().to_string();
     let mechanism = infer_authn_mechanism(req.mechanism, &backend);
-    if let Err(err) = encrypt_chain_config(
+    if let Err(err) = encrypt_config(
         &state.broker.security.vault,
         &format!("authn:{id}"),
         &mut req.config,
-    ) {
+    )
+    .await
+    {
         return err;
     }
     let source = AuthnSource {
@@ -235,7 +209,7 @@ pub async fn update_authn_source(
     let id = percent_decode(&id);
     if let Some(ref mut cfg) = req.config {
         if let Err(err) =
-            encrypt_chain_config(&state.broker.security.vault, &format!("authn:{id}"), cfg)
+            encrypt_config(&state.broker.security.vault, &format!("authn:{id}"), cfg).await
         {
             return err;
         }
@@ -392,11 +366,13 @@ pub async fn create_authz_source(
 ) -> impl IntoResponse {
     let id = req.id.trim().to_string();
     let kind = req.kind.trim().to_string();
-    if let Err(err) = encrypt_chain_config(
+    if let Err(err) = encrypt_config(
         &state.broker.security.vault,
         &format!("authz:{id}"),
         &mut req.config,
-    ) {
+    )
+    .await
+    {
         return err;
     }
     let source = AuthzSource {
@@ -439,7 +415,7 @@ pub async fn update_authz_source(
     let id = percent_decode(&id);
     if let Some(ref mut cfg) = req.config {
         if let Err(err) =
-            encrypt_chain_config(&state.broker.security.vault, &format!("authz:{id}"), cfg)
+            encrypt_config(&state.broker.security.vault, &format!("authz:{id}"), cfg).await
         {
             return err;
         }
