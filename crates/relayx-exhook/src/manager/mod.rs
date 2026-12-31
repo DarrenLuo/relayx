@@ -12,7 +12,8 @@ use self::views::{parse_hook_specs, server_to_view};
 use crate::types::*;
 use async_trait::async_trait;
 use dashmap::DashMap;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
+use relayx_common::circuit_breaker::CircuitBreaker;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use thiserror::Error;
@@ -53,6 +54,7 @@ pub trait HookCallback: Send + Sync + 'static {
     async fn on_hook(&self, hook: HookPoint, req: &HookRequest) -> HookOutcome;
 }
 
+#[derive(Clone)]
 struct ParsedRemoteHook {
     hook: HookPoint,
     topics: Vec<String>,
@@ -74,32 +76,75 @@ struct LocalHookEntry {
     metrics: Arc<AtomicMetrics>,
 }
 
+#[derive(Clone)]
+struct ServerGeneration {
+    config: ExHookServerConfig,
+    transport: RemoteTransport,
+    hooks: Vec<ParsedRemoteHook>,
+}
+
+impl ServerGeneration {
+    fn new(config: ExHookServerConfig) -> Result<Self, ExHookError> {
+        let transport = build_transport(&config)?;
+        let hooks = parse_hook_specs(&config.hooks)?;
+        Ok(Self {
+            config,
+            transport,
+            hooks,
+        })
+    }
+}
+
 struct RemoteServerEntry {
-    config: RwLock<ExHookServerConfig>,
-    transport: RwLock<RemoteTransport>,
-    priority: AtomicI32,
+    generation: RwLock<Arc<ServerGeneration>>,
     seq: u64,
-    enable: AtomicBool,
+    connected: AtomicBool,
     status: RwLock<String>,
-    hooks: RwLock<Vec<ParsedRemoteHook>>,
     metrics: Arc<AtomicMetrics>,
     breaker: ServerBreaker,
 }
 
+impl RemoteServerEntry {
+    fn set_status(&self, status: String) {
+        let mut current = self.status.write();
+        self.connected
+            .store(status == "connected", Ordering::Release);
+        *current = status;
+    }
+
+    fn record_status(&self, generation: &Arc<ServerGeneration>, status: String) {
+        let current = self.generation.read();
+        if Arc::ptr_eq(&current, generation) {
+            self.set_status(status);
+        }
+    }
+}
+
+struct RemoteTarget {
+    server: Arc<RemoteServerEntry>,
+    generation: Arc<ServerGeneration>,
+    breaker: Arc<CircuitBreaker>,
+    index: usize,
+}
+
 enum ResolvedTarget {
     Local(Arc<LocalHookEntry>),
-    Remote {
-        server: Arc<RemoteServerEntry>,
-        hook_metrics: Arc<AtomicMetrics>,
-        hook_timeout_ms: Option<u64>,
-        topics: Vec<String>,
-    },
+    Remote(RemoteTarget),
 }
 
 struct ChainItem {
     priority: i32,
     seq: u64,
     target: ResolvedTarget,
+}
+
+// Publish the chain slot and its hook bits in the same atomic store. Writers
+// only prepare the inactive slot, so a reader never needs to wait for a writer.
+const SLOT_BIT: u32 = 1 << 31;
+
+struct HookSnapshot {
+    node: String,
+    chains: [Arc<[ChainItem]>; HookPoint::COUNT],
 }
 
 /// Central EMQX Hook & ExHook Extension Manager.
@@ -109,6 +154,8 @@ struct ChainItem {
 pub struct ExHookManager {
     /// Bitmask of `HookPoint`s that currently have at least one enabled local or remote hook.
     active_mask: AtomicU32,
+    snapshots: [RwLock<Option<HookSnapshot>>; 2],
+    mutation: Mutex<()>,
     node_name: RwLock<String>,
     local_hooks: RwLock<Vec<Arc<LocalHookEntry>>>,
     servers: DashMap<String, Arc<RemoteServerEntry>>,
@@ -126,6 +173,8 @@ impl ExHookManager {
     pub fn new(node_name: impl Into<String>) -> Self {
         Self {
             active_mask: AtomicU32::new(0),
+            snapshots: Default::default(),
+            mutation: Mutex::new(()),
             node_name: RwLock::new(node_name.into()),
             local_hooks: RwLock::new(Vec::new()),
             servers: DashMap::new(),
@@ -135,7 +184,9 @@ impl ExHookManager {
 
     /// Update the advertised EMQX node name stamped onto outgoing hook metadata.
     pub fn set_node_name(&self, node: impl Into<String>) {
+        let _mutation = self.mutation.lock();
         *self.node_name.write() = node.into();
+        self.publish_chains();
     }
 
     /// Ultra-fast O(1) atomic check (~1ns) for hot broker paths (`publish`, `connect`, etc.).
@@ -147,28 +198,57 @@ impl ExHookManager {
     /// Returns true if any hook (local or external) is currently enabled.
     #[inline]
     pub fn has_any_hooks(&self) -> bool {
-        self.active_mask.load(Ordering::Acquire) != 0
+        self.active_mask.load(Ordering::Acquire) & !SLOT_BIT != 0
     }
 
-    fn recompute_active_mask(&self) {
-        let mut mask = 0u32;
-        {
-            let locals = self.local_hooks.read();
-            for entry in locals.iter() {
-                if entry.enable.load(Ordering::Acquire) {
-                    mask |= entry.hook.bit();
-                }
+    // The caller serializes the mutation and this rebuild under mutation.
+    fn publish_chains(&self) {
+        let mut chains: [Vec<ChainItem>; HookPoint::COUNT] = Default::default();
+        for local in self.local_hooks.read().iter() {
+            if local.enable.load(Ordering::Relaxed) {
+                chains[local.hook.index()].push(ChainItem {
+                    priority: local.priority.load(Ordering::Relaxed),
+                    seq: local.seq,
+                    target: ResolvedTarget::Local(Arc::clone(local)),
+                });
             }
         }
-        for srv in self.servers.iter() {
-            if srv.enable.load(Ordering::Acquire) {
-                let hooks = srv.hooks.read();
-                for h in hooks.iter() {
-                    mask |= h.hook.bit();
-                }
+        for server in self.servers.iter() {
+            let generation = server.generation.read();
+            if !generation.config.enable {
+                continue;
+            }
+            for (index, spec) in generation.hooks.iter().enumerate() {
+                chains[spec.hook.index()].push(ChainItem {
+                    priority: generation.config.priority,
+                    seq: server.seq,
+                    target: ResolvedTarget::Remote(RemoteTarget {
+                        server: Arc::clone(server.value()),
+                        generation: Arc::clone(&generation),
+                        breaker: server.breaker.current(),
+                        index,
+                    }),
+                });
             }
         }
+
+        let slot = (self.active_mask.load(Ordering::Relaxed) ^ SLOT_BIT) & SLOT_BIT;
+        let mut mask = slot;
+        for hook in HookPoint::ALL {
+            let chain = &mut chains[hook.index()];
+            if !chain.is_empty() {
+                mask |= hook.bit();
+                chain.sort_by_key(|item| (std::cmp::Reverse(item.priority), item.seq));
+            }
+        }
+        let snapshot = HookSnapshot {
+            node: self.node_name.read().clone(),
+            chains: chains.map(Arc::from),
+        };
+        let index = usize::from(slot != 0);
+        *self.snapshots[index].write() = Some(snapshot);
         self.active_mask.store(mask, Ordering::Release);
+        self.snapshots[1 - index].write().take();
     }
 
     // -----------------------------------------------------------------------
@@ -186,8 +266,9 @@ impl ExHookManager {
     ) -> String {
         let entry = self.local_hook_entry(owner.into(), (hook, priority, topics, callback));
         let id = entry.id.clone();
+        let _mutation = self.mutation.lock();
         self.local_hooks.write().push(entry);
-        self.recompute_active_mask();
+        self.publish_chains();
         id
     }
 
@@ -213,16 +294,18 @@ impl ExHookManager {
             .into_iter()
             .map(|spec| self.local_hook_entry(owner.to_owned(), spec))
             .collect();
+        let _mutation = self.mutation.lock();
         {
             let mut locals = self.local_hooks.write();
             locals.retain(|entry| entry.owner != owner);
             locals.extend(replacements);
         }
-        self.recompute_active_mask();
+        self.publish_chains();
     }
 
     /// Remove a local hook by its registration ID.
     pub fn remove_local_hook(&self, id: &str) -> bool {
+        let _mutation = self.mutation.lock();
         let removed = {
             let mut locals = self.local_hooks.write();
             let before = locals.len();
@@ -230,13 +313,14 @@ impl ExHookManager {
             locals.len() != before
         };
         if removed {
-            self.recompute_active_mask();
+            self.publish_chains();
         }
         removed
     }
 
     /// Enable or disable a local hook by its registration ID.
     pub fn set_local_hook_enabled(&self, id: &str, enable: bool) -> bool {
+        let _mutation = self.mutation.lock();
         let found = {
             let locals = self.local_hooks.read();
             if let Some(h) = locals.iter().find(|h| h.id == id) {
@@ -247,13 +331,14 @@ impl ExHookManager {
             }
         };
         if found {
-            self.recompute_active_mask();
+            self.publish_chains();
         }
         found
     }
 
     /// Remove all local hooks owned by `owner`.
     pub fn remove_local_hooks_by_owner(&self, owner: &str) -> usize {
+        let _mutation = self.mutation.lock();
         let removed = {
             let mut locals = self.local_hooks.write();
             let before = locals.len();
@@ -261,7 +346,7 @@ impl ExHookManager {
             before - locals.len()
         };
         if removed > 0 {
-            self.recompute_active_mask();
+            self.publish_chains();
         }
         removed
     }
@@ -270,182 +355,105 @@ impl ExHookManager {
     // External ExHook Server Management (`emqx_exhook`)
     // -----------------------------------------------------------------------
 
-    /// Register an external ExHook server.
-    /// If `config.hooks` is empty and `config.enable` is true, automatically invokes `OnProviderLoaded`
-    /// on the remote server to discover its subscribed hook points and topic filters.
-    pub async fn register_server(
-        &self,
-        mut config: ExHookServerConfig,
-    ) -> Result<ExHookServerView, ExHookError> {
-        if config.name.trim().is_empty() {
+    fn check_server_name(&self, name: &str) -> Result<(), ExHookError> {
+        if name.trim().is_empty() {
             return Err(ExHookError::InvalidHook(
                 "server name cannot be empty".into(),
             ));
         }
-        if self.servers.contains_key(&config.name) {
-            return Err(ExHookError::AlreadyExists(config.name));
+        if self.servers.contains_key(name) {
+            return Err(ExHookError::AlreadyExists(name.to_owned()));
         }
-
-        let server_transport = build_transport(&config)?;
-        let mut status = if config.enable {
-            "connected".to_string()
-        } else {
-            "stopped".to_string()
-        };
-
-        if config.enable && config.hooks.is_empty() {
-            match self.call_provider_loaded(&server_transport, &config).await {
-                Ok(loaded) => {
-                    config.hooks = loaded.hooks;
-                    status = "connected".to_string();
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        server = %config.name,
-                        error = %e,
-                        "ExHook OnProviderLoaded failed; registering server in error state"
-                    );
-                    status = format!("error: {}", e);
-                }
-            }
-        }
-
-        let parsed_hooks = parse_hook_specs(&config.hooks)?;
-        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
-        let enable = config.enable;
-        let priority = config.priority;
-        let name = config.name.clone();
-
-        let failure_threshold = config.failure_threshold;
-        let reset_timeout_ms = config.reset_timeout_ms;
-
-        let entry = Arc::new(RemoteServerEntry {
-            config: RwLock::new(config),
-            transport: RwLock::new(server_transport),
-            priority: AtomicI32::new(priority),
-            seq,
-            enable: AtomicBool::new(enable),
-            status: RwLock::new(status),
-            hooks: RwLock::new(parsed_hooks),
-            metrics: Arc::new(AtomicMetrics::default()),
-            breaker: ServerBreaker::new(failure_threshold, reset_timeout_ms),
-        });
-
-        match self.servers.entry(name) {
-            dashmap::mapref::entry::Entry::Occupied(e) => {
-                return Err(ExHookError::AlreadyExists(e.key().clone()));
-            }
-            dashmap::mapref::entry::Entry::Vacant(v) => {
-                v.insert(Arc::clone(&entry));
-            }
-        }
-        self.recompute_active_mask();
-        Ok(server_to_view(&entry))
+        Ok(())
     }
 
-    /// Synchronously register a server with explicitly configured hooks (no remote discovery call).
+    async fn discover(&self, generation: &mut ServerGeneration) -> Result<(), ExHookError> {
+        let cfg = &mut generation.config;
+        if cfg.enable && cfg.hooks.is_empty() {
+            let loaded = self
+                .call_provider_loaded(&generation.transport, cfg)
+                .await?;
+            generation.hooks = parse_hook_specs(&loaded.hooks)?;
+            cfg.hooks = loaded.hooks;
+        }
+        Ok(())
+    }
+
+    /// Register an external server, discovering missing hook specs before publication.
+    pub async fn register_server(
+        &self,
+        config: ExHookServerConfig,
+    ) -> Result<ExHookServerView, ExHookError> {
+        self.check_server_name(&config.name)?;
+        let mut generation = ServerGeneration::new(config)?;
+        self.discover(&mut generation).await?;
+        self.install_server(generation)
+    }
+
+    /// Synchronously register a server with explicitly configured hooks (no discovery).
     pub fn register_server_sync(
         &self,
         config: ExHookServerConfig,
     ) -> Result<ExHookServerView, ExHookError> {
-        if config.name.trim().is_empty() {
-            return Err(ExHookError::InvalidHook(
-                "server name cannot be empty".into(),
-            ));
-        }
-        if self.servers.contains_key(&config.name) {
-            return Err(ExHookError::AlreadyExists(config.name));
-        }
-        let server_transport = build_transport(&config)?;
-        let parsed_hooks = parse_hook_specs(&config.hooks)?;
-        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
-        let enable = config.enable;
-        let priority = config.priority;
-        let status = if enable { "connected" } else { "stopped" }.to_string();
-        let name = config.name.clone();
+        self.install_server(ServerGeneration::new(config)?)
+    }
 
-        let failure_threshold = config.failure_threshold;
-        let reset_timeout_ms = config.reset_timeout_ms;
-
+    fn install_server(
+        &self,
+        generation: ServerGeneration,
+    ) -> Result<ExHookServerView, ExHookError> {
+        let cfg = &generation.config;
+        let name = cfg.name.clone();
         let entry = Arc::new(RemoteServerEntry {
-            config: RwLock::new(config),
-            transport: RwLock::new(server_transport),
-            priority: AtomicI32::new(priority),
-            seq,
-            enable: AtomicBool::new(enable),
-            status: RwLock::new(status),
-            hooks: RwLock::new(parsed_hooks),
-            metrics: Arc::new(AtomicMetrics::default()),
-            breaker: ServerBreaker::new(failure_threshold, reset_timeout_ms),
+            seq: self.next_seq.fetch_add(1, Ordering::Relaxed),
+            connected: AtomicBool::new(cfg.enable),
+            status: RwLock::new(if cfg.enable { "connected" } else { "stopped" }.into()),
+            metrics: Arc::default(),
+            breaker: ServerBreaker::new(cfg.failure_threshold, cfg.reset_timeout_ms),
+            generation: RwLock::new(Arc::new(generation)),
         });
 
-        match self.servers.entry(name) {
-            dashmap::mapref::entry::Entry::Occupied(e) => {
-                return Err(ExHookError::AlreadyExists(e.key().clone()));
-            }
-            dashmap::mapref::entry::Entry::Vacant(v) => {
-                v.insert(Arc::clone(&entry));
-            }
-        }
-        self.recompute_active_mask();
+        let _mutation = self.mutation.lock();
+        self.check_server_name(&name)?;
+        self.servers.insert(name, Arc::clone(&entry));
+        self.publish_chains();
         Ok(server_to_view(&entry))
     }
 
-    /// Update an existing external ExHook server configuration.
+    fn server(&self, name: &str) -> Result<Arc<RemoteServerEntry>, ExHookError> {
+        self.servers
+            .get(name)
+            .map(|e| Arc::clone(e.value()))
+            .ok_or_else(|| ExHookError::NotFound(name.to_owned()))
+    }
+
+    /// Update a server only after the new transport and all hook specs are ready.
     pub async fn update_server(
         &self,
         name: &str,
         mut config: ExHookServerConfig,
     ) -> Result<ExHookServerView, ExHookError> {
-        let Some(entry) = self.servers.get(name).map(|e| Arc::clone(e.value())) else {
-            return Err(ExHookError::NotFound(name.to_string()));
-        };
-        config.name = name.to_string();
-
-        let server_transport = build_transport(&config)?;
-        let mut new_status = if config.enable {
-            "connected".to_string()
-        } else {
-            "stopped".to_string()
-        };
-
-        if config.enable && config.hooks.is_empty() {
-            match self.call_provider_loaded(&server_transport, &config).await {
-                Ok(loaded) => {
-                    config.hooks = loaded.hooks;
-                }
-                Err(e) => {
-                    new_status = format!("error: {}", e);
-                }
-            }
-        }
-
-        let parsed_hooks = parse_hook_specs(&config.hooks)?;
-        let failure_threshold = config.failure_threshold;
-        let reset_timeout_ms = config.reset_timeout_ms;
-        entry.priority.store(config.priority, Ordering::Release);
-        entry.enable.store(config.enable, Ordering::Release);
-        *entry.transport.write() = server_transport;
-        *entry.config.write() = config;
-        *entry.hooks.write() = parsed_hooks;
-        *entry.status.write() = new_status;
-        entry
-            .breaker
-            .reconfigure(failure_threshold, reset_timeout_ms);
-        self.recompute_active_mask();
-        Ok(server_to_view(&entry))
+        let entry = self.server(name)?;
+        let previous = Arc::clone(&entry.generation.read());
+        config.name = name.to_owned();
+        let mut updated = ServerGeneration::new(config)?;
+        self.discover(&mut updated).await?;
+        self.replace_generation(&entry, &previous, updated).await
     }
 
-    /// Unregister an external ExHook server (sending best-effort `OnProviderUnloaded`).
+    /// Unregister an external server and send best-effort OnProviderUnloaded.
     pub async fn unregister_server(&self, name: &str) -> Result<(), ExHookError> {
-        let Some((_, entry)) = self.servers.remove(name) else {
-            return Err(ExHookError::NotFound(name.to_string()));
+        let generation = {
+            let _mutation = self.mutation.lock();
+            let Some((_, entry)) = self.servers.remove(name) else {
+                return Err(ExHookError::NotFound(name.to_owned()));
+            };
+            self.publish_chains();
+            let generation = Arc::clone(&entry.generation.read());
+            generation
         };
-        self.recompute_active_mask();
-        let cfg = entry.config.read().clone();
-        let transport = entry.transport.read().clone();
-        if entry.enable.load(Ordering::Acquire) {
-            let _ = self.call_provider_unloaded(&transport, &cfg).await;
+        if generation.config.enable {
+            self.unload(&generation).await;
         }
         Ok(())
     }
@@ -456,88 +464,104 @@ impl ExHookManager {
         name: &str,
         enable: bool,
     ) -> Result<ExHookServerView, ExHookError> {
-        let Some(entry) = self.servers.get(name).map(|e| Arc::clone(e.value())) else {
-            return Err(ExHookError::NotFound(name.to_string()));
-        };
-        let transport = entry.transport.read().clone();
-        let cfg = entry.config.read().clone();
-        if enable && entry.hooks.read().is_empty() {
-            let discovered = self
-                .call_provider_loaded(&transport, &cfg)
-                .await
-                .and_then(|loaded| {
-                    let parsed = parse_hook_specs(&loaded.hooks)?;
-                    Ok((loaded.hooks, parsed))
-                });
-            match discovered {
-                Ok((specs, parsed)) => {
-                    *entry.hooks.write() = parsed;
-                    entry.config.write().hooks = specs;
-                }
-                Err(e) => {
-                    entry.enable.store(false, Ordering::Release);
-                    entry.config.write().enable = false;
-                    *entry.status.write() = format!("error: {e}");
-                    self.recompute_active_mask();
-                    return Err(e);
-                }
-            }
+        let entry = self.server(name)?;
+        let previous = Arc::clone(&entry.generation.read());
+        let mut updated = (*previous).clone();
+        updated.config.enable = enable;
+        if let Err(err) = self.discover(&mut updated).await {
+            let _mutation = self.mutation.lock();
+            self.verify_current(&entry, &previous)?;
+            entry.set_status(format!("error: {err}"));
+            return Err(err);
         }
-        entry.config.write().enable = enable;
-        entry.enable.store(enable, Ordering::Release);
-        *entry.status.write() = if enable { "connected" } else { "stopped" }.to_string();
-        self.recompute_active_mask();
-        if !enable && cfg.enable {
-            if let Err(e) = self.call_provider_unloaded(&transport, &cfg).await {
-                tracing::warn!(server = name, error = %e, "ExHook OnProviderUnloaded failed");
-            }
-        }
-        Ok(server_to_view(&entry))
+        self.replace_generation(&entry, &previous, updated).await
     }
 
-    /// Reorder server priority (`"front"`, `"rear"`, `"before:<target>"`, `"after:<target>"`).
+    fn verify_current(
+        &self,
+        entry: &Arc<RemoteServerEntry>,
+        previous: &Arc<ServerGeneration>,
+    ) -> Result<(), ExHookError> {
+        let name = &previous.config.name;
+        if !Arc::ptr_eq(&self.server(name)?, entry) {
+            return Err(ExHookError::NotFound(name.clone()));
+        }
+        if !Arc::ptr_eq(&entry.generation.read(), previous) {
+            return Err(ExHookError::InvalidHook(format!(
+                "server '{name}' changed during update"
+            )));
+        }
+        Ok(())
+    }
+
+    async fn replace_generation(
+        &self,
+        entry: &Arc<RemoteServerEntry>,
+        previous: &Arc<ServerGeneration>,
+        updated: ServerGeneration,
+    ) -> Result<ExHookServerView, ExHookError> {
+        let enabled = updated.config.enable;
+        let view = {
+            let _mutation = self.mutation.lock();
+            self.verify_current(entry, previous)?;
+            {
+                let mut current = entry.generation.write();
+                let cfg = &updated.config;
+                entry
+                    .breaker
+                    .reconfigure(cfg.failure_threshold, cfg.reset_timeout_ms);
+                entry.set_status(if enabled { "connected" } else { "stopped" }.into());
+                *current = Arc::new(updated);
+            }
+            self.publish_chains();
+            server_to_view(entry)
+        };
+        if previous.config.enable && !enabled {
+            self.unload(previous).await;
+        }
+        Ok(view)
+    }
+
+    async fn unload(&self, generation: &ServerGeneration) {
+        if let Err(err) = self
+            .call_provider_unloaded(&generation.transport, &generation.config)
+            .await
+        {
+            tracing::warn!(server = %generation.config.name, error = %err, "ExHook OnProviderUnloaded failed");
+        }
+    }
+
+    /// Reorder server priority ("front", "rear", "before:<target>", "after:<target>").
     pub fn move_server(&self, name: &str, position: &str) -> Result<ExHookServerView, ExHookError> {
-        let Some(target) = self.servers.get(name).map(|e| Arc::clone(e.value())) else {
-            return Err(ExHookError::NotFound(name.to_string()));
-        };
-
-        let mut all: Vec<Arc<RemoteServerEntry>> =
-            self.servers.iter().map(|e| Arc::clone(e.value())).collect();
-        all.sort_by(|a, b| {
-            b.priority
-                .load(Ordering::Acquire)
-                .cmp(&a.priority.load(Ordering::Acquire))
-                .then_with(|| a.seq.cmp(&b.seq))
-        });
-
+        let _mutation = self.mutation.lock();
+        let target = self.server(name)?;
+        let priorities = self
+            .servers
+            .iter()
+            .map(|srv| srv.generation.read().config.priority);
         let new_prio = match position {
-            "front" => all
-                .first()
-                .map(|s| s.priority.load(Ordering::Acquire).saturating_add(10))
-                .unwrap_or(10),
-            "rear" => all
-                .last()
-                .map(|s| s.priority.load(Ordering::Acquire).saturating_sub(10))
-                .unwrap_or(-10),
-            p if p.starts_with("before:") => {
-                let other_name = p.strip_prefix("before:").unwrap_or("");
-                let Some(other) = self.servers.get(other_name) else {
-                    return Err(ExHookError::NotFound(other_name.to_string()));
-                };
-                other.priority.load(Ordering::Acquire).saturating_add(1)
-            }
-            p if p.starts_with("after:") => {
-                let other_name = p.strip_prefix("after:").unwrap_or("");
-                let Some(other) = self.servers.get(other_name) else {
-                    return Err(ExHookError::NotFound(other_name.to_string()));
-                };
-                other.priority.load(Ordering::Acquire).saturating_sub(1)
-            }
-            other => return Err(ExHookError::InvalidPosition(other.to_string())),
+            "front" => priorities.max().unwrap().saturating_add(10),
+            "rear" => priorities.min().unwrap().saturating_sub(10),
+            p if p.starts_with("before:") => self
+                .server(&p[7..])?
+                .generation
+                .read()
+                .config
+                .priority
+                .saturating_add(1),
+            p if p.starts_with("after:") => self
+                .server(&p[6..])?
+                .generation
+                .read()
+                .config
+                .priority
+                .saturating_sub(1),
+            other => return Err(ExHookError::InvalidPosition(other.to_owned())),
         };
-
-        target.priority.store(new_prio, Ordering::Release);
-        target.config.write().priority = new_prio;
+        Arc::make_mut(&mut target.generation.write())
+            .config
+            .priority = new_prio;
+        self.publish_chains();
         Ok(server_to_view(&target))
     }
 }

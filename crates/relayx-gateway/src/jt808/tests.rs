@@ -222,3 +222,158 @@ async fn failed_uplink_reports_failure_to_vehicle() {
     assert_eq!(stats.errors.load(Ordering::Relaxed), 4);
     assert_eq!(stats.messages_in.load(Ordering::Relaxed), 0);
 }
+
+async fn test_gateway(
+    max_connections: usize,
+    idle_timeout_secs: u64,
+) -> (
+    SocketAddr,
+    Arc<InMemoryBridge>,
+    Arc<GatewayStats>,
+    watch::Sender<bool>,
+) {
+    let bridge = InMemoryBridge::new();
+    let stats = Arc::new(GatewayStats::default());
+    let (shutdown, rx) = watch::channel(false);
+    let (addr, _) = start_jt808_gateway(
+        Jt808Config {
+            listen_addr: "127.0.0.1:0".into(),
+            max_connections,
+            idle_timeout_secs,
+            ..Default::default()
+        },
+        BridgeHandle::from_arc(bridge.clone()),
+        stats.clone(),
+        Arc::default(),
+        rx,
+    )
+    .await
+    .unwrap();
+    (addr, bridge, stats, shutdown)
+}
+
+async fn register_vehicle(addr: SocketAddr) -> TcpStream {
+    let mut sock = TcpStream::connect(addr).await.unwrap();
+    let frame = sample_registration_frame("013800138000", 1);
+    sock.write_all(&encode_frame(&frame).unwrap())
+        .await
+        .unwrap();
+    let reply = read_next_jt808(&mut sock, &mut BytesMut::new()).await;
+    assert_eq!(reply.msg_id, msg_id::TERMINAL_REGISTER_RESP);
+    assert_eq!(reply.body[2], 0);
+    sock
+}
+
+#[tokio::test]
+async fn connection_limit_includes_pending_registrations() {
+    let (addr, _, stats, _shutdown) = test_gateway(1, 300).await;
+    let _first = TcpStream::connect(addr).await.unwrap();
+    let mut second = TcpStream::connect(addr).await.unwrap();
+    let read = timeout(Duration::from_secs(2), second.read_u8())
+        .await
+        .unwrap();
+    assert!(read.is_err());
+    assert_eq!(stats.errors.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn cross_phone_frame_fails_and_closes_without_publication() {
+    let (addr, bridge, stats, _shutdown) = test_gateway(0, 300).await;
+    let mut sock = register_vehicle(addr).await;
+    let (tx, mut rx) = mpsc::channel(1);
+    bridge
+        .subscribe("jt808/+/up/#", QoS::AtMostOnce, "fleet", tx)
+        .unwrap();
+    let spoof = sample_location_frame("013800138001", 2);
+    sock.write_all(&encode_frame(&spoof).unwrap())
+        .await
+        .unwrap();
+    let response = read_next_jt808(&mut sock, &mut BytesMut::new()).await;
+    assert_eq!(response.msg_id, msg_id::PLATFORM_GENERAL_RESP);
+    assert_eq!(response.body[4], 1);
+    assert!(timeout(Duration::from_secs(2), sock.read_u8())
+        .await
+        .unwrap()
+        .is_err());
+    assert_eq!(stats.errors.load(Ordering::Relaxed), 1);
+    assert_eq!(stats.messages_in.load(Ordering::Relaxed), 1);
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn stale_disconnect_preserves_reconnected_vehicle() {
+    let (addr, bridge, _, _shutdown) = test_gateway(0, 300).await;
+    let mut old = register_vehicle(addr).await;
+    let mut current = register_vehicle(addr).await;
+    old.shutdown().await.unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(2), old.read(&mut [0]))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        bridge.clients.get("jt808_013800138000").unwrap().peer_addr,
+        current.local_addr().unwrap()
+    );
+    bridge
+        .publish(
+            "jt808/013800138000/dn/8300",
+            Bytes::from_static(b"live"),
+            QoS::AtMostOnce,
+            false,
+            "fleet",
+        )
+        .unwrap();
+    let downlink = read_next_jt808(&mut current, &mut BytesMut::new()).await;
+    assert_eq!(&downlink.body[..], b"live");
+}
+
+#[tokio::test]
+async fn downlinks_do_not_extend_jt808_uplink_deadline() {
+    let (addr, bridge, _, _shutdown) = test_gateway(0, 1).await;
+    let sock = register_vehicle(addr).await;
+    crate::stomp::tests::assert_downlinks_do_not_extend_idle(
+        sock,
+        &bridge,
+        "jt808/013800138000/dn/8300",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn bad_checksum_closes_the_vehicle_connection() {
+    let (addr, bridge, stats, _shutdown) = test_gateway(0, 300).await;
+    let mut sock = register_vehicle(addr).await;
+    let mut wire = encode_frame(&sample_location_frame("013800138000", 2))
+        .unwrap()
+        .to_vec();
+    wire[2] ^= 1;
+    sock.write_all(&wire).await.unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(2), sock.read(&mut [0]))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    assert_eq!(stats.errors.load(Ordering::Relaxed), 1);
+    assert_eq!(bridge.client_count(), 0);
+}
+
+#[tokio::test]
+async fn partial_registration_does_not_extend_initial_deadline() {
+    let (addr, _, stats, _shutdown) = test_gateway(1, 1).await;
+    let mut sock = TcpStream::connect(addr).await.unwrap();
+    let wire = encode_frame(&sample_registration_frame("013800138000", 1)).unwrap();
+    for byte in &wire[..4] {
+        sock.write_u8(*byte).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let read = timeout(Duration::from_millis(700), sock.read_u8())
+        .await
+        .unwrap();
+    assert!(read.is_err());
+    assert_eq!(stats.connections_total.load(Ordering::Relaxed), 0);
+}

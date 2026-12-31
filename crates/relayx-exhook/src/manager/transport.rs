@@ -16,6 +16,8 @@ pub(super) enum RemoteTransport {
 }
 
 pub(super) fn build_transport(cfg: &ExHookServerConfig) -> Result<RemoteTransport, ExHookError> {
+    relayx_common::url::validate_http_url(&cfg.url)
+        .map_err(|err| ExHookError::RemoteRpc(format!("invalid server URL: {err}")))?;
     match cfg.protocol {
         ExHookProtocol::HttpJson => Ok(RemoteTransport::Http(build_http_client(cfg.tls.as_ref())?)),
         ExHookProtocol::GrpcCompat => {
@@ -40,7 +42,7 @@ impl ExHookManager {
         cfg: &ExHookServerConfig,
     ) -> Result<LoadedResponse, ExHookError> {
         let meta = self.build_request_meta();
-        let timeout_ms = cfg.request_timeout_ms.max(1);
+        let timeout_ms = cfg.request_timeout_ms;
         match transport {
             RemoteTransport::Grpc(grpc) => grpc.call_provider_loaded(&meta, timeout_ms).await,
             RemoteTransport::Http(client) => {
@@ -67,7 +69,7 @@ impl ExHookManager {
         cfg: &ExHookServerConfig,
     ) -> Result<(), ExHookError> {
         let meta = self.build_request_meta();
-        let timeout_ms = cfg.request_timeout_ms.max(1);
+        let timeout_ms = cfg.request_timeout_ms;
         match transport {
             RemoteTransport::Grpc(grpc) => grpc.call_provider_unloaded(&meta, timeout_ms).await,
             RemoteTransport::Http(client) => {
@@ -120,7 +122,8 @@ async fn send_http_json_bytes<T: serde::Serialize + ?Sized>(
     http_url: &str,
     payload: &T,
 ) -> Result<Vec<u8>, ExHookError> {
-    let timeout = Duration::from_millis(timeout_ms.max(1));
+    let timeout_ms = timeout_ms.clamp(1, 300_000);
+    let timeout = Duration::from_millis(timeout_ms);
     let json_bytes = serde_json::to_vec(payload)
         .map_err(|e| ExHookError::RemoteRpc(format!("serialize request failed: {}", e)))?;
 
@@ -188,7 +191,9 @@ fn parse_pem_root_certs(
 
 fn build_http_client(tls: Option<&ExHookTlsConfig>) -> Result<reqwest::Client, ExHookError> {
     let _ = std::sync::Arc::unwrap_or_clone(relayx_common::tls::ring_provider()).install_default();
-    let mut builder = reqwest::Client::builder().pool_max_idle_per_host(16);
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .pool_max_idle_per_host(16);
     if let Some(t) = tls {
         if t.enable {
             if let Some(ref pem) = t.ca_cert_pem {

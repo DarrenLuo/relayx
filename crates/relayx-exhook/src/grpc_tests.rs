@@ -378,3 +378,34 @@ async fn test_tonic_grpc_exhook_timeout_records_timeout_metric() {
     assert_eq!(metrics.failed, 1);
     h_slow.abort();
 }
+
+#[tokio::test]
+async fn disabling_by_update_unloads_the_previous_grpc_provider() {
+    let (url, unloaded, server) = spawn_tonic_exhook_server(":updated", 0).await;
+    let mgr = ExHookManager::default();
+    mgr.register_server(ExHookServerConfig {
+        name: "live".into(),
+        url,
+        protocol: ExHookProtocol::GrpcCompat,
+        request_timeout_ms: u64::MAX,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert!(mgr.has_hook(HookPoint::MessagePublish));
+    let updated = mgr
+        .update_server(
+            "live",
+            ExHookServerConfig {
+                enable: false,
+                url: "http://127.0.0.1:1".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.status, "stopped");
+    assert_eq!(unloaded.load(Ordering::SeqCst), 1);
+    assert!(!mgr.has_any_hooks());
+    server.abort();
+}

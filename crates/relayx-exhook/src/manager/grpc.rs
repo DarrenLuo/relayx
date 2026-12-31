@@ -435,7 +435,8 @@ impl ExHookGrpcClient {
         Req: Message + 'static,
         Resp: Message + Default + 'static,
     {
-        let timeout = Duration::from_millis(timeout_ms.max(1));
+        let timeout_ms = timeout_ms.clamp(1, 300_000);
+        let timeout = Duration::from_millis(timeout_ms);
         let path = PathAndQuery::try_from(method_path)
             .map_err(|e| ExHookError::RemoteRpc(format!("invalid gRPC method path: {}", e)))?;
         let mut req = tonic::Request::new(payload);

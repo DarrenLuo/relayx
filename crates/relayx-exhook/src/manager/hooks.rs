@@ -1,7 +1,7 @@
 //! Priority-ordered hook chain execution engine and typed broker convenience wrappers.
 
-use super::breaker::{map_circuit_state, AtomicMetrics};
-use super::{ChainItem, ExHookError, ExHookManager, RemoteServerEntry, ResolvedTarget};
+use super::breaker::map_circuit_state;
+use super::{ChainItem, ExHookError, ExHookManager, RemoteTarget, ResolvedTarget, SLOT_BIT};
 use crate::topic::topic_matches_filter;
 use crate::types::{
     CircuitState, FailedAction, HookAuthzAction, HookClientInfo, HookConnInfo, HookExecutionResult,
@@ -13,82 +13,55 @@ use std::sync::Arc;
 use std::time::Instant;
 
 impl ExHookManager {
-    /// Snapshot matching local and remote hooks in descending priority order (never holds locks across `.await`).
-    fn snapshot_chain(&self, hook: HookPoint) -> Vec<ChainItem> {
-        let mut chain: Vec<ChainItem> = Vec::new();
-        {
-            let locals = self.local_hooks.read();
-            for h in locals.iter() {
-                if h.hook == hook && h.enable.load(Ordering::Acquire) {
-                    chain.push(ChainItem {
-                        priority: h.priority.load(Ordering::Acquire),
-                        seq: h.seq,
-                        target: ResolvedTarget::Local(Arc::clone(h)),
-                    });
-                }
+    fn snapshot_chain(&self, hook: HookPoint, req: &mut HookRequest) -> Option<Arc<[ChainItem]>> {
+        loop {
+            let mask = self.active_mask.load(Ordering::Acquire);
+            if mask & hook.bit() == 0 {
+                return None;
             }
-        }
-        for srv in self.servers.iter() {
-            if !srv.enable.load(Ordering::Acquire) {
+            let index = usize::from(mask & SLOT_BIT != 0);
+            // A failed try_read or a changed slot means a publication overtook us.
+            let Some(slot) = self.snapshots[index].try_read() else {
+                continue;
+            };
+            if self.active_mask.load(Ordering::Acquire) != mask {
                 continue;
             }
-            let matching_specs: Vec<(Vec<String>, Option<u64>, Arc<AtomicMetrics>)> = {
-                let hooks = srv.hooks.read();
-                hooks
-                    .iter()
-                    .filter(|h| h.hook == hook)
-                    .map(|h| {
-                        (
-                            h.topics.clone(),
-                            h.request_timeout_ms,
-                            Arc::clone(&h.metrics),
-                        )
-                    })
-                    .collect()
-            };
-            let prio = srv.priority.load(Ordering::Acquire);
-            let seq = srv.seq;
-            for (topics, hook_timeout_ms, hook_metrics) in matching_specs {
-                chain.push(ChainItem {
-                    priority: prio,
-                    seq,
-                    target: ResolvedTarget::Remote {
-                        server: Arc::clone(srv.value()),
-                        hook_metrics,
-                        hook_timeout_ms,
-                        topics,
-                    },
-                });
+            let snapshot = slot.as_ref().unwrap();
+            if req.meta.node.is_empty() {
+                req.meta.node.clone_from(&snapshot.node);
             }
+            return Some(Arc::clone(&snapshot.chains[hook.index()]));
         }
-        chain.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.seq.cmp(&b.seq)));
-        chain
     }
 
     async fn execute_remote_target(
         &self,
-        server: &RemoteServerEntry,
-        hook_metrics: &AtomicMetrics,
-        hook_timeout_ms: Option<u64>,
+        target: &RemoteTarget,
         hook: HookPoint,
         req: &mut HookRequest,
         dropped: &mut bool,
     ) -> bool {
-        let cfg = server.config.read().clone();
-        let transport = server.transport.read().clone();
-
-        let breaker = server.breaker.current();
+        let RemoteTarget {
+            server,
+            generation,
+            breaker,
+            index,
+        } = target;
+        let cfg = &generation.config;
+        let spec = &generation.hooks[*index];
+        let hook_metrics = &spec.metrics;
         let Some(probe_guard) = breaker.try_acquire() else {
             server.metrics.record_circuit_rejected();
             hook_metrics.record_circuit_rejected();
-            *server.status.write() = "circuit_open".to_string();
+            server.record_status(generation, "circuit_open".into());
             return apply_failed_action(cfg.failed_action, hook, req, dropped);
         };
 
-        let effective_timeout_ms = hook_timeout_ms.unwrap_or(cfg.request_timeout_ms).max(1);
+        let effective_timeout_ms = spec.request_timeout_ms.unwrap_or(cfg.request_timeout_ms);
         let t0 = Instant::now();
         match self
-            .invoke_remote_hook(&transport, &cfg, effective_timeout_ms, hook, req)
+            .invoke_remote_hook(&generation.transport, cfg, effective_timeout_ms, hook, req)
             .await
         {
             Ok(outcome) => {
@@ -96,7 +69,9 @@ impl ExHookManager {
                 probe_guard.record_success();
                 server.metrics.record_success(us);
                 hook_metrics.record_success(us);
-                *server.status.write() = "connected".to_string();
+                if !server.connected.load(Ordering::Acquire) {
+                    server.record_status(generation, "connected".into());
+                }
                 apply_outcome(outcome, req, dropped)
             }
             Err(e) => {
@@ -107,11 +82,12 @@ impl ExHookManager {
                 let new_circuit = map_circuit_state(breaker.state());
                 server.metrics.record_failure(us, is_timeout, &err_str);
                 hook_metrics.record_failure(us, is_timeout, &err_str);
-                *server.status.write() = if new_circuit == CircuitState::Open {
+                let status = if new_circuit == CircuitState::Open {
                     "circuit_open".to_string()
                 } else {
                     format!("error: {}", err_str)
                 };
+                server.record_status(generation, status);
                 tracing::warn!(
                     server = %cfg.name,
                     hook = %hook,
@@ -127,7 +103,7 @@ impl ExHookManager {
 
     /// Execute all enabled local & remote hooks registered for `hook` in descending priority order.
     pub async fn run_hook(&self, hook: HookPoint, mut req: HookRequest) -> HookExecutionResult {
-        if !self.has_hook(hook) {
+        let Some(chain) = self.snapshot_chain(hook, &mut req) else {
             return HookExecutionResult {
                 stopped: false,
                 dropped: false,
@@ -136,11 +112,8 @@ impl ExHookManager {
                 props: req.props,
                 executed_count: 0,
             };
-        }
+        };
 
-        if req.meta.node.is_empty() {
-            req.meta.node = self.node_name.read().clone();
-        }
         if req.meta.version.is_empty() {
             req.meta.version = env!("CARGO_PKG_VERSION").to_string();
         }
@@ -149,13 +122,12 @@ impl ExHookManager {
         }
         req.hook = hook.as_str().to_string();
 
-        let chain = self.snapshot_chain(hook);
         let mut stopped = false;
         let mut dropped = false;
         let mut executed_count = 0usize;
 
-        for item in chain {
-            match item.target {
+        for item in chain.iter() {
+            match &item.target {
                 ResolvedTarget::Local(local) => {
                     if !topics_match_request(hook, &local.topics, &req) {
                         continue;
@@ -171,25 +143,14 @@ impl ExHookManager {
                         break;
                     }
                 }
-                ResolvedTarget::Remote {
-                    server,
-                    hook_metrics,
-                    hook_timeout_ms,
-                    topics,
-                } => {
-                    if !topics_match_request(hook, &topics, &req) {
+                ResolvedTarget::Remote(target) => {
+                    let spec = &target.generation.hooks[target.index];
+                    if !topics_match_request(hook, &spec.topics, &req) {
                         continue;
                     }
                     executed_count += 1;
                     if self
-                        .execute_remote_target(
-                            &server,
-                            &hook_metrics,
-                            hook_timeout_ms,
-                            hook,
-                            &mut req,
-                            &mut dropped,
-                        )
+                        .execute_remote_target(target, hook, &mut req, &mut dropped)
                         .await
                     {
                         stopped = true;
