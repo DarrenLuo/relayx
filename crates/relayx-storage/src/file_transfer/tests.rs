@@ -37,13 +37,23 @@ fn test_out_of_order_chunk_assembly_and_sha256_promotion() {
 
     // Write chunks intentionally out of order
     let split = payload.len() / 2;
-    mgr.write_chunk("fw_release_2026.bin", split as u64, &payload[split..])
-        .expect("chunk 2");
-    mgr.write_chunk("fw_release_2026.bin", 0, &payload[..split])
-        .expect("chunk 1");
+    mgr.write_chunk_for_client(
+        "fw_release_2026.bin",
+        split as u64,
+        &payload[split..],
+        Some("edge-gw-1"),
+    )
+    .expect("chunk 2");
+    mgr.write_chunk_for_client(
+        "fw_release_2026.bin",
+        0,
+        &payload[..split],
+        Some("edge-gw-1"),
+    )
+    .expect("chunk 1");
 
     let info = mgr
-        .finalize("fw_release_2026.bin", None, None)
+        .finalize_for_client("fw_release_2026.bin", None, None, Some("edge-gw-1"))
         .expect("finalize");
     assert_eq!(info.size_bytes, payload.len() as u64);
     assert_eq!(info.sha256_hex, expected_sha);
@@ -354,4 +364,137 @@ fn stale_reaper_candidate_cannot_remove_reinitialized_upload() {
     mgr.write_chunk("same", 0, b"second").unwrap();
     mgr.finalize("same", Some(6), None).unwrap();
     let _ = fs::remove_dir_all(root);
+}
+
+fn manager(tag: &str) -> FileTransferManager {
+    FileTransferManager::new(FileTransferConfig {
+        enabled: true,
+        root_dir: temp_transfer_dir(tag),
+        ..Default::default()
+    })
+    .unwrap()
+}
+
+#[test]
+fn startup_removes_only_stale_staging_and_sidecar_files() {
+    let root = temp_transfer_dir("startup");
+    for name in ["staging", "completed"] {
+        let dir = root.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("old.1.meta.json.tmp"), b"stale").unwrap();
+        fs::write(dir.join("keep.part"), b"data").unwrap();
+    }
+    fs::write(root.join("completed/keep.part.meta.json"), b"{}").unwrap();
+    FileTransferManager::new(FileTransferConfig {
+        enabled: true,
+        root_dir: root.clone(),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(staging_file_count(&root), 0);
+    assert!(!root.join("completed/old.1.meta.json.tmp").exists());
+    assert!(root.join("completed/keep.part").exists());
+    assert!(root.join("completed/keep.part.meta.json").exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn mismatched_and_absent_owners_cannot_modify_transfers() {
+    let mgr = manager("owners");
+    for (owner, caller) in [(Some("a"), None), (Some("a"), Some("b")), (None, Some("a"))] {
+        mgr.init(
+            "file",
+            FileTransferMeta {
+                client_id: owner.map(str::to_owned),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            mgr.write_chunk_for_client("file", 0, b"x", caller),
+            Err(FileTransferError::WrongOwner)
+        ));
+        assert!(matches!(
+            mgr.finalize_for_client("file", None, None, caller),
+            Err(FileTransferError::WrongOwner)
+        ));
+        mgr.finalize_for_client("file", Some(0), None, owner)
+            .unwrap();
+    }
+    fs::remove_dir_all(&mgr.config.root_dir).unwrap();
+}
+
+#[test]
+fn disjoint_range_and_overwrite_limits_are_enforced_before_io() {
+    let mgr = FileTransferManager::new(FileTransferConfig {
+        enabled: true,
+        root_dir: temp_transfer_dir("fragments"),
+        max_file_size_bytes: 10_000,
+        ..Default::default()
+    })
+    .unwrap();
+    mgr.init("data", Default::default()).unwrap();
+    for i in 0..assembly::MAX_DISJOINT_RANGES {
+        mgr.write_chunk("data", 2 * i as u64, b"x").unwrap();
+    }
+    assert!(matches!(
+        mgr.write_chunk("data", 9000, b"x"),
+        Err(FileTransferError::TooFragmented)
+    ));
+    mgr.write_chunk("data", 0, &[0; 10_000]).unwrap();
+    mgr.write_chunk("data", 0, &[0; 5904]).unwrap();
+    assert!(matches!(
+        mgr.write_chunk("data", 0, b"x"),
+        Err(FileTransferError::WriteLimitExceeded)
+    ));
+    let info = mgr.finalize("data", None, None).unwrap();
+    assert_eq!(fs::read(info.path).unwrap(), vec![0; 10_000]);
+    fs::remove_dir_all(&mgr.config.root_dir).unwrap();
+}
+
+#[test]
+fn sidecar_failure_restores_previous_data_without_reporting_success() {
+    let mgr = manager("sidecar");
+    let dest = mgr.completed_path("data").unwrap();
+    fs::write(&dest, b"previous").unwrap();
+    fs::create_dir(mgr.completed_dir.join("data.meta.json")).unwrap();
+    mgr.set_completed_hook(Arc::new(|_| panic!("unexpected completion")));
+    mgr.init("data", Default::default()).unwrap();
+    mgr.write_chunk("data", 0, b"next").unwrap();
+    assert!(matches!(
+        mgr.finalize("data", None, None),
+        Err(FileTransferError::Io(_))
+    ));
+    assert_eq!(fs::read(dest).unwrap(), b"previous");
+    assert_eq!(mgr.status_snapshot().completed_files, 0);
+    assert_eq!(mgr.status_snapshot().failed_transfers, 1);
+    assert_eq!(staging_file_count(&mgr.config.root_dir), 0);
+    fs::remove_dir_all(&mgr.config.root_dir).unwrap();
+}
+
+#[test]
+fn concurrent_finalizers_publish_matching_data_and_metadata() {
+    let mgr = Arc::new(manager("race"));
+    mgr.init("file", Default::default()).unwrap();
+    mgr.write_chunk("file", 0, &[1; 65536]).unwrap();
+    let other = Arc::clone(&mgr);
+    let task = std::thread::spawn(move || other.finalize("file", Some(65536), None).unwrap());
+    while mgr.active.contains_key("file") {
+        if task.is_finished() {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    mgr.init("file", Default::default()).unwrap();
+    mgr.write_chunk("file", 0, b"second").unwrap();
+    let info = mgr.finalize("file", Some(6), None).unwrap();
+    task.join().unwrap();
+    let stored: CompletedFileInfo =
+        serde_json::from_slice(&fs::read(mgr.completed_dir.join("file.meta.json")).unwrap())
+            .unwrap();
+    assert_eq!(stored, info);
+    assert_eq!(fs::read(info.path).unwrap(), b"second");
+    assert_eq!(mgr.status_snapshot().completed_files, 2);
+    assert!(mgr.finalizers.is_empty());
+    fs::remove_dir_all(&mgr.config.root_dir).unwrap();
 }

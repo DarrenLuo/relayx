@@ -170,6 +170,7 @@ async fn finish_connection(
 ) {
     broker.metrics.on_disconnect();
     broker.emit_client_disconnected(
+        hs.conn_id,
         &hs.sec_ctx.client_id,
         hs.sec_ctx.username.as_deref(),
         &hs.sec_ctx.peer_ip,

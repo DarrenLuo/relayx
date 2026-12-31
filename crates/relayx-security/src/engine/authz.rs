@@ -1,7 +1,10 @@
 //! Synchronous and asynchronous MQTT topic authorization (`PUBLISH` / `SUBSCRIBE`)
 //! combining LRU cache, JWT ACLs, static ACLs, PostgreSQL, MySQL, LDAP, and HTTP Webhook.
 
-use super::{http_decision, AclAction, ClientSecurityCtx, HttpDecision, SecurityEngine};
+use super::{
+    http_decision, AclAction, ClientJwtPolicy, ClientSecurityCtx, HttpDecision,
+    PendingClientSecurityState, SecurityEngine,
+};
 use crate::{
     expand_client_placeholders, extract_plugin_id_and_config, AuthzSource, SourceDecision,
     AUTHZ_SRC_BUILTIN, AUTHZ_SRC_HTTP, AUTHZ_SRC_JWT, AUTHZ_SRC_LDAP, AUTHZ_SRC_MONGODB,
@@ -136,26 +139,12 @@ impl SecurityEngine {
     ) -> bool {
         let session = self.session_generations.get(&ctx.client_id).map(|g| *g);
         let cert_cn = self.cert_cn(&ctx.client_id);
-        let mut allowed = self.config.acl_nomatch_allow;
-        for entry in self
-            .authz_chain
-            .snapshot()
-            .iter()
-            .filter(|e| e.source.enable)
-        {
-            let decision = self
-                .evaluate_source(&entry.source, ctx, action, topic, cert_cn.as_deref())
-                .await;
-            let Ok(decision) = decision else {
-                entry.metrics.record(SourceDecision::Failed);
-                return self.record_acl_result(false);
-            };
-            entry.metrics.record(source_decision(decision));
-            if let Some(result) = decision {
-                allowed = result;
-                break;
-            }
-        }
+        let Ok(allowed) = self
+            .evaluate_chain(ctx, action, topic, cert_cn.as_deref(), None)
+            .await
+        else {
+            return self.record_acl_result(false);
+        };
         let current = self.session_generations.get(&ctx.client_id);
         if current.as_deref().copied() == session {
             self.authz_cache.put_with_generation(
@@ -167,6 +156,58 @@ impl SecurityEngine {
             );
         }
         self.record_acl_result(allowed)
+    }
+
+    /// Authorize a CONNECT Will against a candidate, bypassing the installed client's cache.
+    pub async fn authorize_staged(
+        &self,
+        ctx: &ClientSecurityCtx,
+        action: AclAction,
+        topic: &str,
+        pending: &PendingClientSecurityState,
+    ) -> bool {
+        if ctx.is_superuser {
+            return true;
+        }
+        let cert_cn = pending
+            .cert_identity
+            .as_ref()
+            .and_then(|cert| cert.common_name.as_deref());
+        let allowed = self
+            .evaluate_chain(ctx, action, topic, cert_cn, Some(pending))
+            .await;
+        self.record_acl_result(allowed == Ok(true))
+    }
+
+    async fn evaluate_chain(
+        &self,
+        ctx: &ClientSecurityCtx,
+        action: AclAction,
+        topic: &str,
+        cert_cn: Option<&str>,
+        pending: Option<&PendingClientSecurityState>,
+    ) -> Result<bool, ()> {
+        let mut allowed = self.config.acl_nomatch_allow;
+        for entry in self
+            .authz_chain
+            .snapshot()
+            .iter()
+            .filter(|e| e.source.enable)
+        {
+            let decision = self
+                .evaluate_source(&entry.source, ctx, action, topic, cert_cn, pending)
+                .await;
+            let Ok(decision) = decision else {
+                entry.metrics.record(SourceDecision::Failed);
+                return Err(());
+            };
+            entry.metrics.record(source_decision(decision));
+            if let Some(result) = decision {
+                allowed = result;
+                break;
+            }
+        }
+        Ok(allowed)
     }
 
     fn record_acl_result(&self, allowed: bool) -> bool {
@@ -193,7 +234,13 @@ impl SecurityEngine {
     ) -> Option<bool> {
         match id {
             AUTHZ_SRC_JWT if self.jwt_acl_count.load(Ordering::Acquire) > 0 => {
-                self.evaluate_jwt_acl(ctx, action, topic, cert_cn)
+                Self::evaluate_jwt_acl(
+                    self.jwt_acls.get(&ctx.client_id)?.value(),
+                    ctx,
+                    action,
+                    topic,
+                    cert_cn,
+                )
             }
             AUTHZ_SRC_BUILTIN if self.has_acl_rules.load(Ordering::Acquire) => {
                 self.evaluate_static_acl(ctx, action, topic, cert_cn)
@@ -209,7 +256,15 @@ impl SecurityEngine {
         action: AclAction,
         topic: &str,
         cert_cn: Option<&str>,
+        pending: Option<&PendingClientSecurityState>,
     ) -> Result<Option<bool>, ()> {
+        if src.id == AUTHZ_SRC_JWT {
+            if let Some(state) = pending {
+                return Ok(state.jwt_policy.as_ref().and_then(|policy| {
+                    Self::evaluate_jwt_acl(policy, ctx, action, topic, cert_cn)
+                }));
+            }
+        }
         let username = ctx.username.as_deref();
         let result = match src.id.as_str() {
             AUTHZ_SRC_JWT | AUTHZ_SRC_BUILTIN => {
@@ -312,13 +367,12 @@ impl SecurityEngine {
     }
 
     fn evaluate_jwt_acl(
-        &self,
+        policy: &ClientJwtPolicy,
         ctx: &ClientSecurityCtx,
         action: AclAction,
         topic: &str,
         cert_cn: Option<&str>,
     ) -> Option<bool> {
-        let policy = self.jwt_acls.get(&ctx.client_id)?;
         for rule in &policy.rules {
             if !action_matches(&rule.action, action) {
                 continue;

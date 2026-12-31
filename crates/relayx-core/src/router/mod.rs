@@ -105,6 +105,8 @@ impl DeliverySubIds {
 /// Outbound delivery item pushed into a subscriber session's mpsc channel.
 #[derive(Debug, Clone)]
 pub struct Delivery {
+    /// Only a broker-issued lease may settle a queue message.
+    pub(crate) queue_lease: Option<Box<(String, u64)>>,
     /// Shared immutable message payload and metadata.
     pub msg: Arc<Message>,
     /// Effective negotiated QoS (`min(publish_qos, subscription_qos)`).
@@ -189,6 +191,7 @@ impl SharedGroup {
         for offset in 0..len {
             let entry = &self.subs.entries[(start + offset) % len];
             let delivery = Delivery {
+                queue_lease: None,
                 msg: Arc::clone(msg),
                 qos: msg.qos.min_qos(entry.opts.qos),
                 retain: entry.opts.retain_as_published && msg.retain,
@@ -475,6 +478,7 @@ impl Router {
                     continue;
                 }
                 let delivery = Delivery {
+                    queue_lease: None,
                     msg: Arc::clone(msg),
                     qos: msg.qos.min_qos(entry.opts.qos),
                     retain: entry.opts.retain_as_published && msg.retain,
@@ -593,6 +597,7 @@ where
     let mut dropped = 0;
     for (_, matched) in items {
         let delivery = Delivery {
+            queue_lease: None,
             msg: Arc::clone(msg),
             qos: msg.qos.min_qos(matched.qos),
             retain: matched.retain_as_published && msg.retain,
@@ -711,6 +716,31 @@ mod tests {
                 1
             );
         }
+    }
+
+    #[test]
+    fn deep_trie_dispatch_remove_and_drop_are_iterative() {
+        let router = Router::new();
+        let (tx, _rx) = mpsc::channel(8);
+        let filter = format!("{}#", "a/+/".repeat(5000));
+        let shared = format!("$share/group/{filter}");
+        assert!(!relayx_proto::is_valid_topic_filter(&filter));
+        assert!(!relayx_proto::is_valid_topic_name(&"a/b/".repeat(5000)));
+        for raw in [&filter, &shared] {
+            assert!(router.subscribe(
+                &MqttStr::from(raw.as_str()),
+                1,
+                SubOptions::default(),
+                tx.clone()
+            ));
+        }
+        let msg = mk_msg(&"a/b/".repeat(5000), b"1", QoS::AtMostOnce);
+        assert_eq!(router.dispatch(&msg).delivered, 2);
+        assert!(router.unsubscribe(&filter, 1));
+        assert_eq!(router.dispatch(&msg).delivered, 1);
+        assert!(router.unsubscribe(&shared, 1));
+        assert_eq!(router.dispatch(&msg).delivered, 0);
+        router.subscribe(&MqttStr::from(filter), 1, SubOptions::default(), tx);
     }
 
     #[test]

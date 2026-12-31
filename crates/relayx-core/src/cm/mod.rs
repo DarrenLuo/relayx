@@ -15,7 +15,7 @@ use crate::router::SessionId;
 use crate::session::Session;
 use ahash::RandomState;
 use dashmap::{DashMap, DashSet};
-use relayx_proto::{MqttStr, WillMessage};
+use relayx_proto::{MqttStr, ReasonCode, WillMessage};
 use relayx_storage::WalOp;
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -94,6 +94,8 @@ pub(super) struct ParkedSession {
 pub struct OpenSessionRequest {
     /// MQTT client identifier.
     pub client_id: MqttStr,
+    /// Whether the incoming principal can take over another user's session.
+    pub is_superuser: bool,
     /// Whether to discard any existing persistent session state.
     pub clean_start: bool,
     /// Negotiated MQTT 5.0 session expiry interval in seconds.
@@ -320,10 +322,8 @@ impl ConnectionManager {
         &self,
         req: OpenSessionRequest,
         broker: &Arc<Broker>,
-    ) -> OpenSessionResult {
-        self.open_reserved_session(req, broker, None)
-            .await
-            .expect("only generated identifiers can conflict with a reservation")
+    ) -> Result<OpenSessionResult, ReasonCode> {
+        self.open_reserved_session(req, broker, None).await
     }
 
     pub(crate) async fn open_reserved_session(
@@ -331,15 +331,16 @@ impl ConnectionManager {
         req: OpenSessionRequest,
         broker: &Arc<Broker>,
         reservation: Option<AutoIdReservation<'_>>,
-    ) -> Option<OpenSessionResult> {
+    ) -> Result<OpenSessionResult, ReasonCode> {
         let mut guard = self.lock_client(req.client_id.as_str()).await;
         // A named client can register during authentication. Never take it
         // over or substitute a different ID after authorizing this one.
         if let Some(auto) = &reservation {
             if auto.id != req.client_id || self.id_in_use(broker, &req.client_id) {
-                return None;
+                return Err(ReasonCode::ClientIdentifierNotValid);
             }
         }
+        self.check_session_owner(&req, broker)?;
 
         let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
         let (control_tx, control_rx) = mpsc::channel(4);
@@ -373,6 +374,8 @@ impl ConnectionManager {
         let imported = !req.clean_start && taken_session.is_none() && remote_transfer.is_some();
         let (mut session, session_present) =
             self.resolve_opened_session(&req, taken_session, remote_transfer, broker);
+        session.owner_username = req.client_meta.username.clone();
+        session.will_superuser = req.is_superuser;
         session.expires_at_ms = None;
         if let Some(ds) = &broker.durable_sessions {
             if session.session_expiry_interval > 0 || session_present {
@@ -398,7 +401,7 @@ impl ConnectionManager {
             }
         }
         drop(guard);
-        Some(OpenSessionResult {
+        Ok(OpenSessionResult {
             conn_id,
             session,
             session_present,
@@ -684,9 +687,11 @@ impl ConnectionManager {
             None
         };
         let next = parked.will_at_ms.or(deadline);
+        let superuser = parked.session.will_superuser;
+        let owner = parked.session.owner_username.clone();
         drop(parked);
         if let Some(will) = will {
-            publish_will_msg(broker, id, will);
+            publish_will_msg(broker, id, key.as_str(), owner.as_deref(), superuser, will);
         }
         if deadline.is_some_and(|at| at <= now) {
             let (_, parked) = self.parked.remove(key)?;
@@ -736,7 +741,14 @@ impl ConnectionManager {
 
 fn publish_pending_will(session: &mut Session, broker: &Broker) {
     if let Some(will) = session.will.take() {
-        publish_will_msg(broker, session.id, will);
+        publish_will_msg(
+            broker,
+            session.id,
+            session.client_id.as_str(),
+            session.owner_username.as_deref(),
+            session.will_superuser,
+            will,
+        );
     }
 }
 
@@ -760,6 +772,7 @@ mod tests {
     fn request(id: &str) -> OpenSessionRequest {
         OpenSessionRequest {
             client_id: id.into(),
+            is_superuser: false,
             clean_start: true,
             session_expiry_interval: 0,
             max_inflight: 1,
@@ -782,6 +795,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn owner_survives_durable_restart_and_anonymous_state_requires_clean_start() {
+        let root = std::env::temp_dir().join(format!(
+            "relayx-owner-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let cfg = crate::BrokerConfig {
+            data_dir: Some(root.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let connect = |id: &str, username: Option<&str>, clean_start| {
+            let mut req = request(id);
+            req.client_meta.username = username.map(str::to_owned);
+            req.clean_start = clean_start;
+            req.session_expiry_interval = 600;
+            req
+        };
+        {
+            let broker = Broker::try_new(cfg.clone()).unwrap();
+            for (id, user) in [("owned", Some("alice")), ("anon", None)] {
+                let open = broker
+                    .cm
+                    .open_session(connect(id, user, true), &broker)
+                    .await
+                    .unwrap();
+                broker
+                    .cm
+                    .close_session(open.conn_id, open.session, false, &broker)
+                    .await;
+            }
+        }
+        {
+            let broker = Broker::try_new(cfg).unwrap();
+            let cm = &broker.cm;
+            for (id, user, clean) in [
+                ("owned", None, true),
+                ("owned", Some("bob"), false),
+                ("anon", Some("alice"), false),
+            ] {
+                let result = cm.open_session(connect(id, user, clean), &broker).await;
+                assert!(matches!(result, Err(ReasonCode::NotAuthorized)));
+            }
+            let mut admin = connect("owned", Some("root"), false);
+            admin.is_superuser = true;
+            let resumed = cm.open_session(admin, &broker).await.unwrap();
+            assert!(resumed.session_present);
+            assert_eq!(resumed.session.owner_username.as_deref(), Some("root"));
+            let fresh = cm
+                .open_session(connect("anon", Some("alice"), true), &broker)
+                .await
+                .unwrap();
+            assert!(!fresh.session_present);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn auto_reservation_releases_on_drop_and_never_overwrites_a_named_racer() {
         let broker = Broker::new(Default::default());
         let cm = &broker.cm;
@@ -792,11 +862,11 @@ mod tests {
         drop(reservation);
         let reservation = cm.reserve_auto_id(&broker, id);
         assert_eq!(reservation.id, id);
-        let named = cm.open_session(request(id), &broker).await;
+        let named = cm.open_session(request(id), &broker).await.unwrap();
         let auto = cm
             .open_reserved_session(request(id), &broker, Some(reservation))
             .await;
-        assert!(auto.is_none());
+        assert!(matches!(auto, Err(ReasonCode::ClientIdentifierNotValid)));
         assert_eq!(cm.active.get(id).unwrap().conn_id, named.conn_id);
         assert!(cm.pending_auto_ids.is_empty());
         assert_ne!(cm.reserve_auto_id(&broker, id).id, id);
@@ -833,11 +903,11 @@ mod tests {
                     session.subscriptions.insert(filter, opts);
                 }
             };
-            let mut old = cm.open_session(request(cid), &broker).await;
+            let mut old = cm.open_session(request(cid), &broker).await.unwrap();
             subscribe(&mut old.session);
             let (_, conn) = cm.active.remove(cid).unwrap();
             let mut current = if reconnect {
-                let mut new = cm.open_session(request(cid), &broker).await;
+                let mut new = cm.open_session(request(cid), &broker).await.unwrap();
                 subscribe(&mut new.session);
                 Some(new)
             } else {

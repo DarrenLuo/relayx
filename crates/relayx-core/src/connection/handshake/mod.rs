@@ -17,7 +17,9 @@ use relayx_proto::{
     CodecError, ConnAckPacket, ConnAckProperties, ConnectPacket, DecodeOptions, MqttStr, Packet,
     ProtocolVersion, QoS, ReasonCode, WillMessage,
 };
-use relayx_security::{AclAction, ClientRateLimiter, ClientSecurityCtx, MountpointEngine};
+use relayx_security::{
+    AclAction, ClientRateLimiter, ClientSecurityCtx, MountpointEngine, PendingClientSecurityState,
+};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -33,6 +35,7 @@ pub(super) struct EnhancedAuthResult {
     pub username: Option<MqttStr>,
     pub is_superuser: bool,
     pub final_data: Option<Bytes>,
+    pub jwt_policy: Option<relayx_security::ClientJwtPolicy>,
 }
 
 pub(super) struct HandshakeInput {
@@ -130,6 +133,7 @@ pub(super) async fn setup_handshake(
     .await;
 
     let AuthenticatedClient {
+        pending,
         is_superuser,
         username: resolved_username,
         auth_method: conn_auth_method,
@@ -139,7 +143,7 @@ pub(super) async fn setup_handshake(
         AuthParams {
             connect_pkt: &input.connect_pkt,
             client_id: &input.client_id,
-            enhanced_auth: input.enhanced_auth,
+            enhanced_auth: input.enhanced_auth.take(),
             peer_cert_der: input.peer_cert_der.as_deref(),
             peer_ip: &peer_ip,
             peer_port: input.peer.port(),
@@ -151,38 +155,29 @@ pub(super) async fn setup_handshake(
     let sec_ctx = ClientSecurityCtx {
         client_id: input.client_id.as_str().to_string(),
         username: resolved_username,
-        peer_ip: peer_ip.clone(),
+        peer_ip,
         is_superuser,
     };
 
-    let resolved_namespace = resolve_client_namespace(broker, &sec_ctx, version)?;
-    let mp = broker.security.resolve_mountpoint(
-        &sec_ctx.client_id,
-        sec_ctx.username.as_deref(),
-        &sec_ctx.peer_ip,
-    );
+    let client_meta = client_info(broker, &input, &sec_ctx);
+    let (resolved_namespace, mp) = resolve_client_namespace(broker, &sec_ctx, &pending, version)?;
     let limits = compute_session_limits(broker, &input.connect_pkt);
-    let will =
-        validate_and_mount_will(broker, &sec_ctx, &mp, input.connect_pkt.will, version).await?;
-
-    let client_meta = ClientInfoView {
-        clientid: input.client_id.as_str().to_string(),
-        username: sec_ctx.username.clone(),
-        node: broker.cluster.config.node_id.clone(),
-        ip_address: peer_ip,
-        proto_ver: version as u8,
-        clean_start: input.connect_pkt.clean_start,
-        keepalive: input.connect_pkt.keep_alive,
-        transport: input.transport,
-        connected: true,
-        connected_at: now_epoch_ms(),
-    };
+    let will = validate_and_mount_will(
+        broker,
+        &sec_ctx,
+        &pending,
+        &mp,
+        input.connect_pkt.will,
+        version,
+    )
+    .await?;
 
     let open = broker
         .cm
         .open_reserved_session(
             OpenSessionRequest {
                 client_id: input.client_id,
+                is_superuser,
                 clean_start: input.connect_pkt.clean_start,
                 session_expiry_interval: limits.session_expiry_interval,
                 max_inflight: limits.client_receive_max,
@@ -195,10 +190,13 @@ pub(super) async fn setup_handshake(
             reservation,
         )
         .await
-        .ok_or((version, ReasonCode::ClientIdentifierNotValid))?;
+        .map_err(|reason| (version, reason))?;
 
     let open = acquire_namespace_quota(broker, open, resolved_namespace, version).await?;
 
+    broker
+        .security
+        .commit_client_security_state(&sec_ctx.client_id, open.conn_id, pending);
     Ok(finalize_handshake_session(
         broker,
         open,
@@ -218,6 +216,25 @@ pub(super) async fn setup_handshake(
         write_buf,
     )
     .await)
+}
+
+fn client_info(
+    broker: &Broker,
+    input: &HandshakeInput,
+    sec_ctx: &ClientSecurityCtx,
+) -> ClientInfoView {
+    ClientInfoView {
+        clientid: input.client_id.as_str().to_string(),
+        username: sec_ctx.username.clone(),
+        node: broker.cluster.config.node_id.clone(),
+        ip_address: sec_ctx.peer_ip.clone(),
+        proto_ver: input.connect_pkt.protocol_version as u8,
+        clean_start: input.connect_pkt.clean_start,
+        keepalive: input.connect_pkt.keep_alive,
+        transport: input.transport,
+        connected: true,
+        connected_at: now_epoch_ms(),
+    }
 }
 
 struct HandshakeFinalizeCtx {
@@ -381,15 +398,15 @@ async fn notify_exhook_connect(
 fn resolve_client_namespace(
     broker: &Broker,
     sec_ctx: &ClientSecurityCtx,
+    pending: &PendingClientSecurityState,
     version: ProtocolVersion,
-) -> Result<Option<String>, HandshakeErr> {
-    if !broker.security.namespaces.has_namespaces() {
-        return Ok(None);
-    }
-    let ns = broker.security.resolve_client_namespace(
+) -> Result<(Option<String>, String), HandshakeErr> {
+    let cert = pending.cert_identity.as_ref();
+    let ns = broker.security.namespaces.resolve_tenant(
         None,
-        &sec_ctx.client_id,
         sec_ctx.username.as_deref(),
+        &sec_ctx.client_id,
+        cert,
     );
     if let Some(ref ns_name) = ns {
         if sec_ctx.username.is_none()
@@ -398,12 +415,33 @@ fn resolve_client_namespace(
             return Err((version, ReasonCode::NotAuthorized));
         }
     }
-    Ok(ns)
+    let mp = ns
+        .as_deref()
+        .and_then(|name| broker.security.namespaces.mountpoint_for(name))
+        .or_else(|| {
+            broker
+                .security
+                .config
+                .mountpoint
+                .as_deref()
+                .map(|template| {
+                    MountpointEngine::resolve_prefix(
+                        template,
+                        &sec_ctx.client_id,
+                        sec_ctx.username.as_deref(),
+                        &sec_ctx.peer_ip,
+                        cert.and_then(|c| c.common_name.as_deref()),
+                    )
+                })
+        })
+        .unwrap_or_default();
+    Ok((ns, mp))
 }
 
 async fn validate_and_mount_will(
     broker: &Broker,
     sec_ctx: &ClientSecurityCtx,
+    pending: &PendingClientSecurityState,
     mp: &str,
     raw_will: Option<Box<WillMessage>>,
     version: ProtocolVersion,
@@ -414,13 +452,15 @@ async fn validate_and_mount_will(
     if !is_valid_topic_name(will_msg.topic.as_str()) {
         return Err((version, ReasonCode::TopicNameInvalid));
     }
-    if !mp.is_empty() {
-        will_msg.topic = MqttStr::from(MountpointEngine::mount(mp, will_msg.topic.as_str()));
-    }
+    will_msg.topic =
+        super::dispatch::prepare_publish_topic(broker, sec_ctx, mp, will_msg.topic, true)
+            .map_err(|rc| (version, rc))?;
+    let target = super::dispatch::authorization_topic(&will_msg.topic);
     if !broker
         .security
-        .authorize_async(sec_ctx, AclAction::Publish, will_msg.topic.as_str())
+        .authorize_staged(sec_ctx, AclAction::Publish, target, pending)
         .await
+        || super::dispatch::exhook_publish_decision(broker, sec_ctx, target).await == Some(false)
     {
         return Err((version, ReasonCode::NotAuthorized));
     }

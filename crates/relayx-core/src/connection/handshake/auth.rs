@@ -5,7 +5,7 @@ use crate::broker::Broker;
 use bytes::Bytes;
 use relayx_exhook::{HookClientInfo, HookPoint};
 use relayx_proto::{ConnectPacket, MqttStr, ProtocolVersion, ReasonCode};
-use relayx_security::{AuthRequest, AuthResult, X509CertIdentity};
+use relayx_security::{AuthRequest, AuthResult, PendingClientSecurityState, X509CertIdentity};
 
 pub(super) struct AuthParams<'a> {
     pub connect_pkt: &'a ConnectPacket,
@@ -18,6 +18,7 @@ pub(super) struct AuthParams<'a> {
 }
 
 pub(super) struct AuthenticatedClient {
+    pub pending: PendingClientSecurityState,
     pub is_superuser: bool,
     pub username: Option<String>,
     pub auth_method: Option<MqttStr>,
@@ -30,9 +31,12 @@ pub(super) async fn authenticate_client(
 ) -> Result<AuthenticatedClient, HandshakeErr> {
     let version = params.connect_pkt.protocol_version;
     if let Some(ea) = params.enhanced_auth {
-        check_peer_cert_revocation(broker, params.peer_cert_der, version).await?;
-        sync_peer_cert_identity(broker, params.client_id.as_str(), params.peer_cert_der);
+        let cert_identity = checked_peer_cert(broker, params.peer_cert_der, version).await?;
         return Ok(AuthenticatedClient {
+            pending: PendingClientSecurityState {
+                cert_identity,
+                jwt_policy: ea.jwt_policy,
+            },
             is_superuser: ea.is_superuser,
             username: ea.username.map(|u| u.as_str().to_string()).or_else(|| {
                 params
@@ -47,17 +51,22 @@ pub(super) async fn authenticate_client(
     }
 
     let exhook_auth = run_exhook_auth(broker, &params).await;
-    let is_super = match exhook_auth {
+    let (is_super, pending) = match exhook_auth {
         Some(true) => {
-            check_peer_cert_revocation(broker, params.peer_cert_der, version).await?;
-            sync_peer_cert_identity(broker, params.client_id.as_str(), params.peer_cert_der);
-            false
+            let cert_identity = checked_peer_cert(broker, params.peer_cert_der, version).await?;
+            (
+                false,
+                PendingClientSecurityState {
+                    cert_identity,
+                    jwt_policy: None,
+                },
+            )
         }
         Some(false) => return Err((version, ReasonCode::BadUserNameOrPassword)),
         None => {
             let auth_res = broker
                 .security
-                .authenticate_with_cert(
+                .authenticate_staged(
                     &AuthRequest {
                         client_id: params.client_id.as_str(),
                         username: params.connect_pkt.username.as_deref(),
@@ -67,8 +76,8 @@ pub(super) async fn authenticate_client(
                     params.peer_cert_der,
                 )
                 .await;
-            match auth_res {
-                AuthResult::Allow { is_superuser } => is_superuser,
+            match auth_res.result {
+                AuthResult::Allow { is_superuser } => (is_superuser, auth_res.pending),
                 AuthResult::Banned => return Err((version, ReasonCode::Banned)),
                 AuthResult::Deny => return Err((version, ReasonCode::BadUserNameOrPassword)),
             }
@@ -77,6 +86,7 @@ pub(super) async fn authenticate_client(
 
     Ok(AuthenticatedClient {
         is_superuser: is_super,
+        pending,
         username: params
             .connect_pkt
             .username
@@ -115,39 +125,23 @@ async fn run_exhook_auth(broker: &Broker, params: &AuthParams<'_>) -> Option<boo
     broker.exhook.on_client_authenticate(ci).await
 }
 
-async fn check_peer_cert_revocation(
+async fn checked_peer_cert(
     broker: &Broker,
     peer_cert_der: Option<&[u8]>,
     version: ProtocolVersion,
-) -> Result<(), HandshakeErr> {
-    if broker.security.revocation.is_enabled() {
-        if let Some(der) = peer_cert_der {
-            let status = broker.security.revocation.check_peer_cert_der(der).await;
-            if !broker.security.revocation.is_permitted(status) {
-                return Err((version, ReasonCode::NotAuthorized));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn sync_peer_cert_identity(broker: &Broker, client_id: &str, peer_cert_der: Option<&[u8]>) {
-    if let Some(der) = peer_cert_der {
-        if broker
-            .security
-            .register_client_cert_der(client_id, der)
-            .is_ok()
-        {
-            return;
-        }
-    }
-    if broker
-        .security
-        .get_client_cert_identity(client_id)
-        .is_some()
+) -> Result<Option<X509CertIdentity>, HandshakeErr> {
+    let Some(der) = peer_cert_der else {
+        return Ok(None);
+    };
+    let revocation = &broker.security.revocation;
+    if revocation.ocsp.is_enabled()
+        && !revocation.is_permitted(revocation.check_peer_cert_der(der).await)
     {
-        broker
-            .security
-            .set_client_cert_identity(client_id, X509CertIdentity::default());
+        return Err((version, ReasonCode::NotAuthorized));
     }
+    broker
+        .security
+        .parse_and_check_peer_cert(der)
+        .map(Some)
+        .map_err(|_| (version, ReasonCode::NotAuthorized))
 }

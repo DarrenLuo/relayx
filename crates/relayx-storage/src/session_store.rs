@@ -58,6 +58,9 @@ pub struct SessionSpillMessage {
     /// All identifiers when overlapping subscriptions match.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sub_ids: Vec<u32>,
+    /// Trusted queue receipt, independent of MQTT user properties.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_lease: Option<(String, u64)>,
     /// Forwarded MQTT 5 properties, excluding connection-local fields.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub properties: Option<StoredPublishProperties>,
@@ -101,6 +104,9 @@ pub struct StoredInflightPacket {
     /// All identifiers when overlapping subscriptions match.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sub_ids: Vec<u32>,
+    /// Trusted queue receipt, independent of MQTT user properties.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_lease: Option<(String, u64)>,
     /// Forwarded MQTT 5 properties, excluding connection-local fields.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub properties: Option<StoredPublishProperties>,
@@ -114,6 +120,9 @@ pub struct StoredInflightPacket {
 /// Durable metadata and cursor state for a single persistent MQTT client session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientSessionMeta {
+    /// Authenticated principal bound to this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_username: Option<String>,
     /// MQTT client identifier.
     pub client_id: String,
     /// MQTT 5.0 Session Expiry Interval in seconds.
@@ -247,7 +256,26 @@ impl DurableSessionStore {
         expires_at_ms: Option<u64>,
         subscriptions: Vec<StoredSub>,
     ) -> io::Result<()> {
+        self.upsert_session_meta_with_owner(
+            client_id,
+            session_expiry_interval,
+            expires_at_ms,
+            subscriptions,
+            None,
+        )
+    }
+
+    /// Persist metadata and the authenticated session owner together.
+    pub fn upsert_session_meta_with_owner(
+        &self,
+        client_id: &str,
+        session_expiry_interval: u32,
+        expires_at_ms: Option<u64>,
+        subscriptions: Vec<StoredSub>,
+        owner_username: Option<String>,
+    ) -> io::Result<()> {
         self.append_op(SessionWalOp::UpsertMeta {
+            owner_username,
             client_id: client_id.to_string(),
             session_expiry_interval,
             expires_at_ms,

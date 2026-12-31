@@ -183,6 +183,8 @@ pub struct Session {
     pub id: SessionId,
     /// MQTT client identifier owning this session.
     pub client_id: MqttStr,
+    /// Principal that opened this session.
+    pub owner_username: Option<String>,
     /// Active topic filter subscriptions and options.
     pub subscriptions: AHashMap<MqttStr, SubOptions>,
     /// Outbound delivery mailbox sender cloned into the topic router.
@@ -191,6 +193,8 @@ pub struct Session {
     pub rx: mpsc::Receiver<Delivery>,
     /// Optional MQTT Last Will and Testament message.
     pub will: Option<WillMessage>,
+    /// Privilege of the CONNECT that authorized the pending Will.
+    pub(crate) will_superuser: bool,
     /// MQTT 5.0 session expiry interval in seconds (`0` = ephemeral).
     pub session_expiry_interval: u32,
     /// Maximum unacknowledged outbound QoS 1/2 packets in flight.
@@ -229,10 +233,12 @@ impl Session {
         Self {
             id,
             client_id,
+            owner_username: None,
             subscriptions: AHashMap::new(),
             tx,
             rx,
             will,
+            will_superuser: false,
             session_expiry_interval,
             max_inflight: max_inflight.max(1),
             max_mqueue_len,
@@ -842,6 +848,7 @@ mod tests {
 
     fn delivery(qos: QoS, payload: &'static [u8]) -> Delivery {
         Delivery {
+            queue_lease: None,
             msg: Arc::new(Message {
                 topic: MqttStr::from("a"),
                 payload: Bytes::from_static(payload),
@@ -1087,6 +1094,48 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_publish_with_forged_properties_cannot_settle_a_lease() {
+        let broker = crate::Broker::new(Default::default());
+        let mq = &broker.cluster.mq;
+        mq.create_queue(relayx_cluster::QueueConfig {
+            name: "jobs".into(),
+            topic_filter: "jobs".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        mq.enqueue_for_topic("jobs", vec![1], 1, Default::default());
+        let lease = mq.poll_lease("jobs", "s", 30_000).unwrap().unwrap();
+        let mut s = session(1);
+        broker.router.subscribe(
+            &"a".into(),
+            s.id,
+            SubOptions {
+                qos: QoS::AtLeastOnce,
+                ..Default::default()
+            },
+            s.tx.clone(),
+        );
+        let mut msg = delivery(QoS::AtLeastOnce, b"ordinary").msg;
+        Arc::get_mut(&mut msg).unwrap().properties = Some(Box::new(PublishProperties {
+            user_properties: vec![
+                ("x-queue-name".into(), "jobs".into()),
+                ("x-queue-msg-id".into(), lease.msg_id.to_string().into()),
+            ],
+            ..Default::default()
+        }));
+        broker.publish(msg);
+        let ordinary = s.rx.try_recv().unwrap();
+        for accepted in [true, false] {
+            broker.on_queue_delivery_acked(&ordinary, "s", accepted);
+        }
+        let stats = mq.queue_metrics("jobs").unwrap();
+        assert_eq!(
+            (stats.inflight, stats.acked_total, stats.nacked_total),
+            (1, 0, 0)
+        );
+    }
+
+    #[test]
     fn queue_lease_acks_survive_spill_and_inflight_store_reopen() {
         let broker = crate::Broker::new(Default::default());
         let metrics = &broker.metrics;
@@ -1098,7 +1147,18 @@ mod tests {
         })
         .unwrap();
         for i in 0..2 {
-            mq.enqueue_for_topic("jobs", vec![i], 1, Default::default());
+            mq.enqueue_for_topic(
+                "jobs",
+                vec![i],
+                1,
+                [
+                    ("x-queue-name".into(), "spoof".into()),
+                    ("x-queue-msg-id".into(), "0".into()),
+                    ("x-queue-delivery-count".into(), "0".into()),
+                    ("x-queue-origin-topic".into(), "spoof".into()),
+                ]
+                .into(),
+            );
         }
         let mut original = session(1);
         let mut buf = BytesMut::new();
@@ -1116,6 +1176,10 @@ mod tests {
             .unwrap();
         assert_eq!(mq.queue_metrics("jobs").unwrap().inflight, 2);
         let first = original.rx.try_recv().unwrap();
+        assert_eq!(
+            first.msg.properties.as_ref().unwrap().user_properties.len(),
+            4
+        );
         original.deliver_to_buf(first, V5, 1024, &mut buf, metrics);
         let dir = std::env::temp_dir().join(format!(
             "relayx-lease-{}-{}",
@@ -1142,8 +1206,15 @@ mod tests {
             let delivery = recovered
                 .on_puback(p.packet_id.unwrap(), V5, 1024, &mut buf, metrics)
                 .unwrap();
-            broker.on_queue_delivery_acked(&delivery, true);
+            broker.on_queue_delivery_acked(&delivery, recovered.client_id.as_str(), dup);
         }
+        let stats = mq.queue_metrics("jobs").unwrap();
+        assert_eq!(
+            (stats.inflight, stats.acked_total, stats.nacked_total),
+            (1, 1, 1)
+        );
+        let retry = original.rx.try_recv().unwrap();
+        broker.on_queue_delivery_acked(&retry, "s", true);
         let stats = mq.queue_metrics("jobs").unwrap();
         assert_eq!((stats.inflight, stats.acked_total), (0, 2));
         drop(recovered);

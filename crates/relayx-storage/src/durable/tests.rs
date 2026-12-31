@@ -40,6 +40,7 @@ fn populate_enterprise_state(store: &SegmentedDurableStorage) {
             retain: false,
             publish_at_ms: 9000,
             created_at_ms: 1000,
+            username: None,
             from_client_id: Some("cli-1".into()),
         }),
         WalOp::PutAlarm(StoredAlarm {

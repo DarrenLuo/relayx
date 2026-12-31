@@ -79,11 +79,13 @@ impl Broker {
         msg: Arc<Message>,
         client_id: &str,
         username: Option<&str>,
+        is_superuser: bool,
     ) -> Result<DispatchResult, ReasonCode> {
         self.publish_with_options_checked(
             msg,
             Some(client_id),
             username,
+            is_superuser,
             PublishOrigin::Local,
             RuleEvalPolicy::Evaluate,
         )
@@ -103,7 +105,14 @@ impl Broker {
         origin: PublishOrigin,
         rule_eval: RuleEvalPolicy,
     ) -> DispatchResult {
-        match self.publish_with_options_checked(msg, client_id, username, origin, rule_eval) {
+        match self.publish_with_options_checked(
+            msg,
+            client_id,
+            username,
+            client_id.is_none(),
+            origin,
+            rule_eval,
+        ) {
             Ok(res) => res,
             Err(_rc) => {
                 self.spawn_kick_client(client_id);
@@ -121,15 +130,20 @@ impl Broker {
         msg: Arc<Message>,
         client_id: Option<&str>,
         username: Option<&str>,
+        allow_delayed_system: bool,
         origin: PublishOrigin,
         rule_eval: RuleEvalPolicy,
     ) -> Result<DispatchResult, ReasonCode> {
         let is_local = origin == PublishOrigin::Local;
 
         if is_local && msg.topic.as_bytes().first() == Some(&b'$') {
-            if let Some(res) =
-                self.try_intercept_special_topic(&msg, client_id, username, rule_eval)
-            {
+            if let Some(res) = self.try_intercept_special_topic(
+                &msg,
+                client_id,
+                username,
+                allow_delayed_system,
+                rule_eval,
+            ) {
                 return Ok(res);
             }
         }
@@ -209,9 +223,12 @@ impl Broker {
         msg: &Message,
         client_id: Option<&str>,
         username: Option<&str>,
+        allow_delayed_system: bool,
         rule_eval: RuleEvalPolicy,
     ) -> Option<DispatchResult> {
-        if let Some(res) = self.try_intercept_delayed(msg, client_id, username, rule_eval) {
+        if let Some(res) =
+            self.try_intercept_delayed(msg, client_id, username, allow_delayed_system, rule_eval)
+        {
             return Some(res);
         }
         if self.file_transfer.is_enabled() && msg.topic.as_str().starts_with("$file/") {
@@ -410,9 +427,18 @@ impl Broker {
         msg: &Message,
         client_id: Option<&str>,
         username: Option<&str>,
+        allow_delayed_system: bool,
         rule_eval: RuleEvalPolicy,
     ) -> Option<DispatchResult> {
         let (delay_secs, target_topic) = parse_delayed_topic(msg.topic.as_str())?;
+        if !allow_delayed_system
+            && (target_topic.starts_with("$SYS/") || target_topic.starts_with("$file/"))
+        {
+            return Some(DispatchResult {
+                delivered: 0,
+                dropped: 1,
+            });
+        }
         if delay_secs == 0 {
             let unwrapped = Arc::new(Message {
                 topic: MqttStr::from(target_topic),
@@ -441,6 +467,7 @@ impl Broker {
             qos: msg.qos,
             retain: msg.retain,
             from_clientid: cid.clone(),
+            username: username.map(str::to_owned),
             delay_secs,
             properties: msg.properties.clone(),
         }) {

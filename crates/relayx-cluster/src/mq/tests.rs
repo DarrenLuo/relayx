@@ -22,6 +22,27 @@ fn test_queue_cfg(name: &str, filter: &str) -> QueueConfig {
 }
 
 #[test]
+fn lease_settlement_requires_current_consumer() {
+    let mq = MessageQueueManager::new();
+    mq.create_queue(test_queue_cfg("jobs", "jobs")).unwrap();
+    mq.enqueue_for_topic("jobs", vec![1], 1, BTreeMap::new());
+    let id = mq.poll_lease("jobs", "a", 10000).unwrap().unwrap().msg_id;
+    assert!(!mq.ack_for_consumer("jobs", id, "b").unwrap());
+    assert!(matches!(
+        mq.nack_for_consumer("jobs", id, "b").unwrap(),
+        NackOutcome::NotFound
+    ));
+    assert_eq!(mq.queue_metrics("jobs").unwrap().inflight, 1);
+    assert!(matches!(
+        mq.nack_for_consumer("jobs", id, "a").unwrap(),
+        NackOutcome::Requeued { retries: 1, .. }
+    ));
+    mq.poll_lease("jobs", "b", 10000).unwrap().unwrap();
+    assert!(!mq.ack_for_consumer("jobs", id, "a").unwrap());
+    assert!(mq.ack_for_consumer("jobs", id, "b").unwrap());
+}
+
+#[test]
 fn test_mq_crud_validation_and_topic_matching() {
     let mq = MessageQueueManager::new();
     assert!(!mq.has_queues());

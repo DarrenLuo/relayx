@@ -18,5 +18,6 @@ pub use properties::*;
 pub use topic::{
     is_valid_topic_filter, is_valid_topic_name, parse_delayed_topic, parse_exclusive_filter,
     parse_shared_filter, topic_has_wildcard, topic_matches, ParsedFilter, MAX_DELAY_INTERVAL_SECS,
+    MAX_TOPIC_LEVELS,
 };
 pub use types::*;

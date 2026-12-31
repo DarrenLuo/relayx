@@ -4,12 +4,14 @@
 use relayx_common::time::now_epoch_ms;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
+pub(super) const MAX_DISJOINT_RANGES: usize = 4096;
 const MAX_FILE_ID_LEN: usize = 128;
 const SHA256_STREAM_BUF_BYTES: usize = 64 * 1024;
 
@@ -46,6 +48,12 @@ pub enum FileTransferError {
         /// Configured maximum file size in bytes.
         max_bytes: u64,
     },
+    /// Upload would exceed the disjoint fragment limit.
+    #[error("too many disjoint upload fragments")]
+    TooFragmented,
+    /// Repeated writes exceeded twice the maximum file size.
+    #[error("cumulative file transfer write limit exceeded")]
+    WriteLimitExceeded,
     /// Assembled file size did not match expected size on `finalize`.
     #[error("file size mismatch: expected {expected} bytes, got {actual} bytes")]
     SizeMismatch {
@@ -125,6 +133,8 @@ pub fn validate_file_id(file_id: &str) -> Result<(), FileTransferError> {
         || file_id.starts_with('.')
         || file_id.ends_with('.')
         || file_id.contains("..")
+        || file_id.to_ascii_lowercase().ends_with(".meta.json")
+        || file_id.to_ascii_lowercase().ends_with(".meta.json.tmp")
     {
         return Err(FileTransferError::InvalidFileId(file_id.to_string()));
     }
@@ -186,7 +196,8 @@ pub(crate) struct ActiveTransfer {
     pub(crate) meta: FileTransferMeta,
     pub(crate) last_activity_ms: u64,
     pub(crate) max_offset_written: u64,
-    ranges: Vec<(u64, u64)>,
+    ranges: BTreeMap<u64, u64>,
+    bytes_written: u64,
 }
 
 impl ActiveTransfer {
@@ -196,9 +207,7 @@ impl ActiveTransfer {
         now_ms: u64,
     ) -> Result<Self, FileTransferError> {
         let file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .read(true)
+            .create_new(true)
             .write(true)
             .open(&staging_path)?;
         Ok(Self {
@@ -207,15 +216,14 @@ impl ActiveTransfer {
             meta,
             last_activity_ms: now_ms,
             max_offset_written: 0,
-            ranges: Vec::new(),
+            ranges: BTreeMap::new(),
+            bytes_written: 0,
         })
     }
 
     pub(crate) fn check_owner(&self, caller: Option<&str>) -> Result<(), FileTransferError> {
-        if let (Some(owner), Some(client)) = (self.meta.client_id.as_deref(), caller) {
-            if owner != client {
-                return Err(FileTransferError::WrongOwner);
-            }
+        if self.meta.client_id.as_deref() != caller {
+            return Err(FileTransferError::WrongOwner);
         }
         Ok(())
     }
@@ -225,21 +233,21 @@ impl ActiveTransfer {
         if size == 0 {
             return self.ranges.is_empty();
         }
-        self.ranges == [(0, size)]
+        self.ranges.len() == 1 && self.ranges.get(&0) == Some(&size)
     }
 
     fn record_range(&mut self, mut start: u64, mut end: u64) {
-        let first = self.ranges.partition_point(|&(_, right)| right < start);
-        let mut last = first;
-        while let Some(&(left, right)) = self.ranges.get(last) {
-            if left > end {
-                break;
+        if let Some((&left, &right)) = self.ranges.range(..=start).next_back() {
+            if right >= start {
+                start = left;
+                end = end.max(right);
             }
-            start = start.min(left);
-            end = end.max(right);
-            last += 1;
         }
-        self.ranges.splice(first..last, [(start, end)]);
+        while let Some((&left, &right)) = self.ranges.range(start..=end).next() {
+            self.ranges.remove(&left);
+            end = end.max(right);
+        }
+        self.ranges.insert(start, end);
     }
 
     pub(crate) fn is_expired(&self, now_ms: u64, ttl_ms: u64) -> bool {
@@ -274,11 +282,27 @@ impl ActiveTransfer {
                 max_bytes: max_file_size_bytes,
             });
         }
+        if data.len() as u64 > max_file_size_bytes.saturating_mul(2) - self.bytes_written {
+            return Err(FileTransferError::WriteLimitExceeded);
+        }
+        // The last range starting at or before end is the only one we need to
+        // inspect to tell whether this write would add another fragment.
+        if !data.is_empty()
+            && self.ranges.len() == MAX_DISJOINT_RANGES
+            && self
+                .ranges
+                .range(..=end)
+                .next_back()
+                .is_none_or(|(_, &right)| right < offset)
+        {
+            return Err(FileTransferError::TooFragmented);
+        }
         let file = self
             .file
             .as_mut()
             .ok_or_else(|| FileTransferError::Io(std::io::Error::other("staging file closed")))?;
         file.seek(SeekFrom::Start(offset))?;
+        self.bytes_written += data.len() as u64;
         file.write_all(data)?;
         self.last_activity_ms = now_epoch_ms();
         if !data.is_empty() {
@@ -291,7 +315,7 @@ impl ActiveTransfer {
     /// Sync and drop the open OS file handle (required on Windows before rename or delete).
     pub(crate) fn close_and_sync(&mut self) -> Result<(), FileTransferError> {
         if let Some(file) = self.file.take() {
-            file.sync_data()?;
+            file.sync_all()?;
         }
         Ok(())
     }
@@ -299,7 +323,9 @@ impl ActiveTransfer {
     /// Drop the OS file handle without syncing and remove the staging file best-effort.
     pub(crate) fn drop_and_delete(&mut self) {
         self.file = None;
-        let _ = fs::remove_file(&self.staging_path);
+        if let Err(err) = remove_if_present(&self.staging_path) {
+            tracing::warn!(path = %self.staging_path.display(), %err, "Failed to remove staging file");
+        }
     }
 }
 
@@ -327,22 +353,60 @@ pub(crate) fn promote_staging_file(
     meta_path: &Path,
     info: &CompletedFileInfo,
 ) -> Result<(), FileTransferError> {
-    if completed_path.exists() {
-        let _ = fs::remove_file(completed_path);
+    let tmp_meta = staging_path.with_extension("meta.json.tmp");
+    let json = serde_json::to_vec_pretty(info).map_err(std::io::Error::other)?;
+    let mut sidecar = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_meta)?;
+    let result = (|| {
+        sidecar.write_all(&json)?;
+        sidecar.sync_all()?;
+        drop(sidecar);
+        replace_pair(staging_path, completed_path, &tmp_meta, meta_path)
+    })();
+    if result.is_err() {
+        remove_if_present(&tmp_meta)?;
     }
-    fs::rename(staging_path, completed_path)?;
+    result.map_err(Into::into)
+}
 
-    let tmp_meta = meta_path.with_extension("json.tmp");
-    if let Ok(json) = serde_json::to_vec_pretty(info) {
-        if let Ok(mut f) = File::create(&tmp_meta) {
-            if f.write_all(&json).is_ok() && f.sync_data().is_ok() {
-                drop(f);
-                if meta_path.exists() {
-                    let _ = fs::remove_file(meta_path);
-                }
-                let _ = fs::rename(&tmp_meta, meta_path);
-            }
+fn remove_if_present(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+// Keep a link to the old data until both renames succeed. A failed metadata
+// replacement must not leave a new blob paired with the previous sidecar.
+fn replace_pair(staged: &Path, data: &Path, tmp_meta: &Path, meta: &Path) -> std::io::Result<()> {
+    let previous = staged.with_extension("previous.part");
+    let replacing = data.try_exists()?;
+    if replacing {
+        fs::hard_link(data, &previous)?;
+    }
+    if let Err(err) = fs::rename(staged, data) {
+        if replacing {
+            fs::remove_file(previous)?;
         }
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(tmp_meta, meta) {
+        if replacing {
+            fs::rename(previous, data)?;
+        } else {
+            fs::remove_file(data)?;
+        }
+        return Err(err);
+    }
+    if replacing {
+        fs::remove_file(previous)?;
+    }
+    #[cfg(unix)]
+    {
+        File::open(data.parent().unwrap())?.sync_all()?;
+        File::open(staged.parent().unwrap())?.sync_all()?;
     }
     Ok(())
 }

@@ -315,11 +315,39 @@ impl MessageQueueManager {
 
     /// Acknowledge processing of leased message `msg_id`, advancing the durable DS pruning watermark.
     pub fn ack(&self, queue: &str, msg_id: u64) -> Result<bool, ClusterError> {
+        self.ack_inner(queue, msg_id, None)
+    }
+
+    /// Settle only a lease currently held by this consumer.
+    pub fn ack_for_consumer(
+        &self,
+        queue: &str,
+        msg_id: u64,
+        consumer_id: &str,
+    ) -> Result<bool, ClusterError> {
+        self.ack_inner(queue, msg_id, Some(consumer_id))
+    }
+
+    fn ack_inner(
+        &self,
+        queue: &str,
+        msg_id: u64,
+        consumer_id: Option<&str>,
+    ) -> Result<bool, ClusterError> {
         let (acked, watermark_update) = {
             let mut guard = self.state.write();
             let Some(bucket) = guard.queues.get_mut(queue) else {
                 return Err(ClusterError::QueueNotFound(queue.to_string()));
             };
+            if let Some(id) = consumer_id {
+                if bucket
+                    .inflight
+                    .get(&msg_id)
+                    .is_some_and(|active| active.lease.consumer_id != id)
+                {
+                    return Ok(false);
+                }
+            }
             let Some(active) = bucket.inflight.remove(&msg_id) else {
                 return Ok(false);
             };
@@ -340,11 +368,39 @@ impl MessageQueueManager {
     /// Negatively acknowledge `msg_id`: requeues up to `max_retries`, then routes to `dlq_topic`
     /// and increments `dlq_count`.
     pub fn nack(&self, queue: &str, msg_id: u64) -> Result<NackOutcome, ClusterError> {
+        self.nack_inner(queue, msg_id, None)
+    }
+
+    /// Settle only a lease currently held by this consumer.
+    pub fn nack_for_consumer(
+        &self,
+        queue: &str,
+        msg_id: u64,
+        consumer_id: &str,
+    ) -> Result<NackOutcome, ClusterError> {
+        self.nack_inner(queue, msg_id, Some(consumer_id))
+    }
+
+    fn nack_inner(
+        &self,
+        queue: &str,
+        msg_id: u64,
+        consumer_id: Option<&str>,
+    ) -> Result<NackOutcome, ClusterError> {
         let (outcome, dlq_event, watermark_update) = {
             let mut guard = self.state.write();
             let Some(bucket) = guard.queues.get_mut(queue) else {
                 return Err(ClusterError::QueueNotFound(queue.to_string()));
             };
+            if let Some(id) = consumer_id {
+                if bucket
+                    .inflight
+                    .get(&msg_id)
+                    .is_some_and(|active| active.lease.consumer_id != id)
+                {
+                    return Ok(NackOutcome::NotFound);
+                }
+            }
             let Some(active) = bucket.inflight.remove(&msg_id) else {
                 return Ok(NackOutcome::NotInflight { msg_id });
             };
