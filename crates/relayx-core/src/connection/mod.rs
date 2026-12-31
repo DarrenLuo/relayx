@@ -14,12 +14,9 @@ mod handshake;
 mod runner;
 
 // Adapt the shared loop's transport once for TCP, TLS and WebSocket. Only
-// successful full writes can settle QoS 0 stream replay; try_write can return
-// Ok on WouldBlock while bytes are still pending.
+// complete MQTT frames settle QoS 0 replay, even across partial TCP writes.
 mod loop_runner {
-    pub(super) use super::runner::{
-        flush_after_read, ConnTransport, IoReady, LoopState, ReadOutcome,
-    };
+    pub(super) use super::runner::{ConnTransport, IoReady, LoopState, ReadOutcome};
     use super::{
         backpressure::FlushOutcome, control::LoopExit, io, runner, Broker, BytesMut,
         HandshakeSession, Pin,
@@ -31,6 +28,16 @@ mod loop_runner {
     struct ReceiptTransport<T> {
         inner: T,
         receipts: StreamReceipts,
+        conn_bytes_flushed: u64,
+    }
+
+    impl<T> ReceiptTransport<T> {
+        fn record_write(&mut self, written: usize) {
+            if written > 0 {
+                self.conn_bytes_flushed += written as u64;
+                self.receipts.flushed_up_to(self.conn_bytes_flushed);
+            }
+        }
     }
 
     impl<T: ConnTransport> ConnTransport for ReceiptTransport<T> {
@@ -50,10 +57,9 @@ mod loop_runner {
             buf: &mut BytesMut,
             metrics: &BrokerMetrics,
         ) -> Option<io::Result<()>> {
+            let before = buf.len();
             let result = self.inner.try_flush_sync(buf, metrics)?;
-            if result.is_ok() && buf.is_empty() {
-                self.receipts.flushed();
-            }
+            self.record_write(before - buf.len());
             Some(result)
         }
 
@@ -63,10 +69,9 @@ mod loop_runner {
             metrics: &'a BrokerMetrics,
         ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
             Box::pin(async move {
+                let before = buf.len();
                 self.inner.flush_blocking(buf, metrics).await?;
-                if buf.is_empty() {
-                    self.receipts.flushed();
-                }
+                self.record_write(before - buf.len());
                 Ok(())
             })
         }
@@ -79,9 +84,10 @@ mod loop_runner {
             max: usize,
         ) -> Pin<Box<dyn Future<Output = FlushOutcome> + Send + 'a>> {
             Box::pin(async move {
+                let before = buf.len();
                 let result = self.inner.flush_outbound(buf, session, metrics, max).await;
-                if matches!(result, FlushOutcome::Ok) && buf.is_empty() {
-                    self.receipts.flushed();
+                if matches!(result, FlushOutcome::Ok) {
+                    self.record_write(before - buf.len());
                 }
                 result
             })
@@ -109,6 +115,7 @@ mod loop_runner {
         let transport = ReceiptTransport {
             inner,
             receipts: hs.session.stream_receipts.clone(),
+            conn_bytes_flushed: 0,
         };
         let exit = runner::run_connection_loop(broker, transport, hs, read_buf, write_buf).await;
         hs.session.stream_receipts.discard_unflushed();

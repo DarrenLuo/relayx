@@ -168,7 +168,6 @@ impl GatewayBridge for Broker {
                 }
                 self.unsubscribe_client(&cid, &f, state.session_id);
             }
-            self.exclusive.release_all_for_client(client_id);
         }
     }
 

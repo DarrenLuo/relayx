@@ -55,6 +55,16 @@ pub struct BrokerConfig {
     pub graceful_shutdown_timeout_secs: u64,
     /// Maximum MQTT 5.0 Topic Alias supported by server.
     pub topic_alias_maximum: u16,
+    /// Maximum retained topics. Zero disables the limit.
+    pub max_retained_messages: usize,
+    /// Maximum retained payload bytes. Zero disables the limit.
+    pub max_retained_bytes: usize,
+    /// Period between retained expiry sweeps. Zero disables the sweeper.
+    pub retainer_expiry_sweep_interval_secs: u64,
+    /// Write stall timeout in seconds. Zero disables the timeout.
+    pub write_timeout_secs: u64,
+    /// Concurrent detached ExHook notifications. Zero disables notifications.
+    pub exhook_notify_concurrency: usize,
     /// Keep-alive timeout multiplier (MQTT spec: 1.5x).
     pub keepalive_multiplier: f64,
     /// Inflight QoS 1/2 retransmission interval in seconds.
@@ -299,7 +309,12 @@ impl Default for BrokerConfig {
             mqueue_store_qos0: true,
             force_shutdown: ForceShutdownConfig::default(),
             graceful_shutdown_timeout_secs: 30,
-            topic_alias_maximum: 65535,
+            topic_alias_maximum: 1024,
+            max_retained_messages: 100_000,
+            max_retained_bytes: 256 * 1024 * 1024,
+            retainer_expiry_sweep_interval_secs: 30,
+            write_timeout_secs: 15,
+            exhook_notify_concurrency: 1024,
             keepalive_multiplier: 1.5,
             retry_interval_secs: 30,
             handshake_timeout_secs: 15,

@@ -274,6 +274,7 @@ async fn tcp_handshake(
         Ok(Ok(pkt)) => pkt,
         Ok(Err(CodecError::UnsupportedProtocolVersion)) => {
             send_connack_reject(
+                broker,
                 stream,
                 ProtocolVersion::V311,
                 ReasonCode::UnsupportedProtocolVersion,
@@ -287,7 +288,7 @@ async fn tcp_handshake(
     let (client_id, assigned_client_id) = match resolve_client_id(&connect_pkt) {
         Ok(ids) => ids,
         Err((ver, rc)) => {
-            send_connack_reject(stream, ver, rc).await;
+            send_connack_reject(broker, stream, ver, rc).await;
             return None;
         }
     };
@@ -305,7 +306,7 @@ async fn tcp_handshake(
     {
         Ok(ea) => ea,
         Err((ver, rc)) => {
-            send_connack_reject(stream, ver, rc).await;
+            send_connack_reject(broker, stream, ver, rc).await;
             return None;
         }
     };
@@ -327,7 +328,7 @@ async fn tcp_handshake(
     {
         Ok(h) => Some(h),
         Err((ver, rc)) => {
-            send_connack_reject(stream, ver, rc).await;
+            send_connack_reject(broker, stream, ver, rc).await;
             None
         }
     }

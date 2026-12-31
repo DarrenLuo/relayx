@@ -172,6 +172,10 @@ impl Drop for ClusterClaim<'_> {
 pub struct ConnectionManager {
     pub(super) active: DashMap<MqttStr, ActiveConn, RandomState>,
     pub(super) parked: DashMap<MqttStr, ParkedSession, RandomState>,
+    parked_by_id: DashMap<SessionId, MqttStr, RandomState>,
+    dirty_parked: DashSet<MqttStr, RandomState>,
+    dirty_parked_count: AtomicUsize,
+    spill_stripes: Vec<parking_lot::Mutex<()>>,
     pending_auto_ids: DashSet<MqttStr, RandomState>,
     cluster_claims: DashMap<MqttStr, Arc<Notify>, RandomState>,
     stripes: Vec<Mutex<()>>,
@@ -198,6 +202,12 @@ impl ConnectionManager {
         Self {
             active: DashMap::with_hasher(RandomState::new()),
             parked: DashMap::with_hasher(RandomState::new()),
+            parked_by_id: DashMap::with_hasher(RandomState::new()),
+            dirty_parked: DashSet::with_hasher(RandomState::new()),
+            dirty_parked_count: AtomicUsize::new(0),
+            spill_stripes: (0..NUM_STRIPES)
+                .map(|_| parking_lot::Mutex::new(()))
+                .collect(),
             pending_auto_ids: DashSet::with_hasher(RandomState::new()),
             cluster_claims: DashMap::with_hasher(RandomState::new()),
             stripes,
@@ -213,6 +223,19 @@ impl ConnectionManager {
     pub(super) fn stripe_for(&self, client_id: &str) -> &Mutex<()> {
         let idx = (self.stripe_hasher.hash_one(client_id) as usize) % NUM_STRIPES;
         &self.stripes[idx]
+    }
+
+    // Lock order: client stripe, spill stripe, parked shard. Release before publishing a Will.
+    fn spill_stripe_for(&self, client_id: &str) -> &parking_lot::Mutex<()> {
+        &self.spill_stripes[self.stripe_hasher.hash_one(client_id) as usize % NUM_STRIPES]
+    }
+
+    fn remove_parked(&self, key: &MqttStr) -> Option<ParkedSession> {
+        let _spill = self.spill_stripe_for(key).lock();
+        let (_, parked) = self.parked.remove(key)?;
+        self.parked_by_id.remove(&parked.session.id);
+        self.clear_dirty_if(key, || true);
+        Some(parked)
     }
 
     async fn lock_client(&self, client_id: &str) -> MutexGuard<'_, ()> {
@@ -630,6 +653,7 @@ impl ConnectionManager {
         }
         let (tx, rx) = oneshot::channel();
         let first = will_at_ms.or(expires_at_ms);
+        let spill = self.spill_stripe_for(&key).lock();
         self.parked.insert(
             key.clone(),
             ParkedSession {
@@ -639,10 +663,20 @@ impl ConnectionManager {
                 expiry_cancel: first.map(|_| tx),
             },
         );
+        self.parked_by_id.insert(id, key.clone());
         broker
             .metrics
             .sessions_persistent
-            .fetch_add(1, Ordering::Relaxed);
+            .fetch_add(1, Ordering::Release);
+        // Cover deliveries racing the transition from active to parked, including a failed checkpoint.
+        let pending = broker.durable_sessions.is_some() && {
+            let parked = self.parked.get(&key).unwrap();
+            parked.session.mqueue_len() != 0 || parked.session.mailbox_len() != 0
+        };
+        drop(spill);
+        if pending {
+            self.mark_parked_dirty_if_present(id);
+        }
         let (Some(mut at), Some(weak), Ok(handle)) = (
             first,
             broker.self_weak.get().cloned(),
@@ -694,7 +728,7 @@ impl ConnectionManager {
             publish_will_msg(broker, id, key.as_str(), owner.as_deref(), superuser, will);
         }
         if deadline.is_some_and(|at| at <= now) {
-            let (_, parked) = self.parked.remove(key)?;
+            let parked = self.remove_parked(key)?;
             broker
                 .metrics
                 .sessions_persistent

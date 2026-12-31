@@ -303,15 +303,18 @@ pub(super) fn decode_auth_properties(
     Ok(Some(props))
 }
 
-pub(super) fn publish_props_len(p: &PublishProperties) -> usize {
+pub(super) fn publish_props_len(
+    p: &PublishProperties,
+    overrides: super::PublishPropertyOverrides<'_>,
+) -> usize {
     let mut n = 0;
     if p.payload_format_indicator.is_some() {
         n += 2;
     }
-    if p.message_expiry_interval.is_some() {
+    if overrides.message_expiry_interval.is_some() {
         n += 5;
     }
-    if p.topic_alias.is_some() {
+    if overrides.topic_alias.is_some() {
         n += 3;
     }
     if let Some(rt) = &p.response_topic {
@@ -323,7 +326,7 @@ pub(super) fn publish_props_len(p: &PublishProperties) -> usize {
     for (k, v) in &p.user_properties {
         n += 5 + k.len() + v.len();
     }
-    for &sid in &p.subscription_identifiers {
+    for &sid in overrides.subscription_identifiers {
         n += 1 + varint_len(sid as usize);
     }
     if let Some(ct) = &p.content_type {
@@ -332,7 +335,11 @@ pub(super) fn publish_props_len(p: &PublishProperties) -> usize {
     n
 }
 
-pub(super) fn write_publish_props(p: &PublishProperties, dst: &mut BytesMut) {
+pub(super) fn write_publish_props(
+    p: &PublishProperties,
+    overrides: super::PublishPropertyOverrides<'_>,
+    dst: &mut BytesMut,
+) {
     put_opt_u8(
         dst,
         PropertyId::PayloadFormatIndicator,
@@ -341,9 +348,9 @@ pub(super) fn write_publish_props(p: &PublishProperties, dst: &mut BytesMut) {
     put_opt_u32(
         dst,
         PropertyId::MessageExpiryInterval,
-        p.message_expiry_interval,
+        overrides.message_expiry_interval,
     );
-    put_opt_u16(dst, PropertyId::TopicAlias, p.topic_alias);
+    put_opt_u16(dst, PropertyId::TopicAlias, overrides.topic_alias);
     put_opt_str(dst, PropertyId::ResponseTopic, p.response_topic.as_deref());
     put_opt_bytes(
         dst,
@@ -351,7 +358,7 @@ pub(super) fn write_publish_props(p: &PublishProperties, dst: &mut BytesMut) {
         p.correlation_data.as_deref(),
     );
     put_user_props(dst, &p.user_properties);
-    for &sid in &p.subscription_identifiers {
+    for &sid in overrides.subscription_identifiers {
         dst.put_u8(PropertyId::SubscriptionIdentifier as u8);
         write_varint(sid as usize, dst);
     }

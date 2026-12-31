@@ -120,7 +120,7 @@ impl ConnectionManager {
         clean_start: bool,
         broker: &Broker,
     ) -> Option<Session> {
-        if let Some((_, mut parked)) = self.parked.remove(client_id) {
+        if let Some(mut parked) = self.remove_parked(client_id) {
             broker
                 .metrics
                 .sessions_persistent
@@ -417,17 +417,16 @@ pub fn destroy_session_routes(session: &Session, broker: &Broker) {
         .exhook
         .has_hook(relayx_exhook::HookPoint::SessionTerminated)
     {
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let exhook = Arc::clone(&broker.exhook);
+        broker.spawn_exhook_notification(|exhook| {
             let ci = relayx_exhook::HookClientInfo {
                 node: broker.cluster.config.node_id.clone(),
                 clientid: session.client_id.as_str().to_string(),
                 ..Default::default()
             };
-            handle.spawn(async move {
+            async move {
                 exhook.on_session_terminated(ci, "terminated").await;
-            });
-        }
+            }
+        });
     }
     if broker.cluster.config.enabled {
         for filter in &filters {
@@ -442,7 +441,7 @@ fn destroy_session_id_routes(session: &Session, broker: &Broker) {
     destroy_session_routes_raw(session, &broker.router, &broker.metrics);
     for filter in session.subscriptions.keys() {
         if let Some(queue) = relayx_cluster::parse_queue_topic(filter.as_str()) {
-            broker.remove_session_queue_consumer(queue, session.id);
+            broker.remove_session_queue_consumer(queue, &session.client_id, session.id);
         }
     }
 }

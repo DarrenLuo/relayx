@@ -7,7 +7,7 @@
 use super::{Broker, PublishOrigin, RuleEvalPolicy};
 use crate::router::{Delivery, DeliverySubIds, DispatchResult, Message, SessionId};
 use crate::session::{SessionDelivery, StreamOffset};
-use ahash::RandomState;
+use ahash::{AHashMap, RandomState};
 use bytes::Bytes;
 use dashmap::{DashMap, DashSet};
 use relayx_cluster::{
@@ -38,15 +38,16 @@ const PROP_STREAM_ORIGIN_TOPIC: &str = "x-stream-origin-topic";
 
 #[derive(Clone)]
 struct QueueConsumerEntry {
-    client_id: MqttStr,
     session_id: SessionId,
     opts: SubOptions,
     tx: mpsc::Sender<Delivery>,
 }
 
+type QueueConsumers = AHashMap<MqttStr, QueueConsumerEntry>;
+
 /// Active `$q/{name}` MQTT consumer registry owned by [`Broker`].
 pub(super) struct MqStreamBridge {
-    queue_consumers: DashMap<String, Vec<QueueConsumerEntry>, RandomState>,
+    queue_consumers: DashMap<String, QueueConsumers, RandomState>,
     dispatch_scheduled: DashSet<String, RandomState>,
 }
 
@@ -72,55 +73,49 @@ impl MqStreamBridge {
         opts: SubOptions,
         tx: mpsc::Sender<Delivery>,
     ) -> bool {
-        let mut list = self.queue_consumers.entry(queue.to_string()).or_default();
-        if let Some(existing) = list.iter_mut().find(|c| c.session_id == session_id) {
-            existing.opts = opts;
-            existing.tx = tx;
-            false
-        } else {
-            list.push(QueueConsumerEntry {
-                client_id: client_id.clone(),
-                session_id,
-                opts,
-                tx,
-            });
-            true
-        }
+        self.queue_consumers
+            .entry(queue.to_owned())
+            .or_default()
+            .insert(
+                client_id.to_compact(),
+                QueueConsumerEntry {
+                    session_id,
+                    opts,
+                    tx,
+                },
+            )
+            .is_none()
     }
 
-    pub(super) fn remove_queue_consumer(&self, queue: &str, session_id: SessionId) -> bool {
+    pub(super) fn remove_queue_consumer(
+        &self,
+        queue: &str,
+        client_id: &str,
+        session_id: SessionId,
+    ) -> bool {
         let mut removed = false;
-        let mut empty = false;
-        if let Some(mut list) = self.queue_consumers.get_mut(queue) {
-            let before = list.len();
-            list.retain(|c| c.session_id != session_id);
-            removed = list.len() < before;
-            empty = list.is_empty();
-        }
-        if empty {
-            self.queue_consumers
-                .remove_if(queue, |_, list| list.is_empty());
-        }
+        self.queue_consumers.remove_if_mut(queue, |_, consumers| {
+            // A closed sender can belong to an earlier generation of this client.
+            if consumers
+                .get(client_id)
+                .is_some_and(|entry| entry.session_id == session_id)
+            {
+                consumers.remove(client_id);
+                removed = true;
+            }
+            consumers.is_empty()
+        });
         removed
     }
 
-    pub(super) fn remove_client_consumers(&self, client_id: &str) {
-        let mut empty_queues = Vec::new();
-        for mut entry in self.queue_consumers.iter_mut() {
-            entry
-                .value_mut()
-                .retain(|c| c.client_id.as_str() != client_id);
-            if entry.value().is_empty() {
-                empty_queues.push(entry.key().clone());
-            }
-        }
-        for q in empty_queues {
-            self.queue_consumers
-                .remove_if(&q, |_, list| list.is_empty());
-        }
+    pub(super) fn remove_client_from_queue(&self, queue: &str, client_id: &str) {
+        self.queue_consumers.remove_if_mut(queue, |_, consumers| {
+            consumers.remove(client_id);
+            consumers.is_empty()
+        });
     }
 
-    fn snapshot_consumers(&self, queue: &str) -> Vec<QueueConsumerEntry> {
+    fn snapshot_consumers(&self, queue: &str) -> QueueConsumers {
         self.queue_consumers
             .get(queue)
             .map(|v| v.value().clone())
@@ -285,24 +280,18 @@ impl Broker {
         if consumers.is_empty() {
             return;
         }
-        let candidates: Vec<String> = consumers
-            .iter()
-            .map(|c| c.client_id.as_str().to_string())
-            .collect();
+        let candidates: Vec<String> = consumers.keys().map(|id| id.as_str().to_string()).collect();
 
         let mq = &self.cluster.mq;
         for _ in 0..MAX_DISPATCH_BURST {
             let Ok(Some(consumer_id)) = mq.select_consumer(queue, &candidates) else {
                 return;
             };
-            let target = consumers
-                .iter()
-                .find(|c| c.client_id.as_str() == consumer_id)
-                .expect("selected consumer belongs to the snapshot");
+            let target = &consumers[consumer_id.as_str()];
             // Avoid charging a negative acknowledgement against the message's retry
             // budget when this consumer is already known to be saturated.
             if target.tx.capacity() == 0 || target.tx.is_closed() {
-                self.schedule_queue_dispatch(queue, Some(target));
+                self.schedule_queue_dispatch(queue, Some((consumer_id, target)));
                 return;
             }
             let Ok(Some(lease)) = mq.poll_lease(queue, &consumer_id, DEFAULT_QUEUE_LEASE_MS) else {
@@ -312,19 +301,25 @@ impl Broker {
             let granted_qos = delivery.qos;
             match target.tx.try_send(delivery) {
                 Ok(()) => {
+                    if let Some(store) = &self.durable_sessions {
+                        if self.metrics.sessions_persistent.load(Ordering::Acquire) > 0 {
+                            self.cm.mark_parked_dirty_if_present(target.session_id);
+                            self.cm.spill_dirty_parked_deliveries(store, &self.metrics);
+                        }
+                    }
                     if granted_qos == QoS::AtMostOnce {
                         let _ = mq.ack_for_consumer(queue, lease.msg_id, &consumer_id);
                     }
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => {
-                    self.remove_session_queue_consumer(queue, target.session_id);
+                    self.remove_session_queue_consumer(queue, &consumer_id, target.session_id);
                     let _ = mq.nack_for_consumer(queue, lease.msg_id, &consumer_id);
                     self.schedule_queue_dispatch(queue, None);
                     return;
                 }
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     let _ = mq.nack_for_consumer(queue, lease.msg_id, &consumer_id);
-                    self.schedule_queue_dispatch(queue, Some(target));
+                    self.schedule_queue_dispatch(queue, Some((consumer_id, target)));
                     return;
                 }
             }
@@ -332,34 +327,42 @@ impl Broker {
         self.schedule_queue_dispatch(queue, None);
     }
 
-    pub(crate) fn remove_session_queue_consumer(&self, queue: &str, session_id: SessionId) {
-        if self.mq_streams.remove_queue_consumer(queue, session_id) {
+    pub(crate) fn remove_session_queue_consumer(
+        &self,
+        queue: &str,
+        client_id: &str,
+        session_id: SessionId,
+    ) {
+        if self
+            .mq_streams
+            .remove_queue_consumer(queue, client_id, session_id)
+        {
             self.metrics
                 .subscriptions_active
                 .fetch_sub(1, Ordering::Relaxed);
         }
     }
 
-    fn schedule_queue_dispatch(&self, queue: &str, blocked: Option<&QueueConsumerEntry>) {
+    fn schedule_queue_dispatch(&self, queue: &str, blocked: Option<(String, &QueueConsumerEntry)>) {
         if !self.mq_streams.dispatch_scheduled.insert(queue.to_owned()) {
             return;
         }
         let broker = self.self_weak.get().expect("broker initialized").clone();
         let queue = queue.to_owned();
-        let wait = blocked.map(|target| (target.session_id, target.tx.clone()));
+        let wait = blocked.map(|(cid, target)| (cid, target.session_id, target.tx.clone()));
         tokio::spawn(async move {
             let mut closed = None;
-            if let Some((id, tx)) = wait {
+            if let Some((cid, id, tx)) = wait {
                 match tx.reserve().await {
                     Ok(permit) => drop(permit),
-                    Err(_) => closed = Some(id),
+                    Err(_) => closed = Some((cid, id)),
                 }
             } else {
                 tokio::task::yield_now().await;
             }
             if let Some(broker) = broker.upgrade() {
-                if let Some(id) = closed {
-                    broker.remove_session_queue_consumer(&queue, id);
+                if let Some((cid, id)) = closed {
+                    broker.remove_session_queue_consumer(&queue, &cid, id);
                 }
                 broker.mq_streams.dispatch_scheduled.remove(&queue);
                 broker.dispatch_queue_leases(&queue);
@@ -392,17 +395,18 @@ impl Broker {
         }
     }
 
-    /// Build initial replay deliveries for a client subscribing to `$s/{stream}`.
+    /// Snapshot the upper offset so live messages never enter subsequent pages of replay
+    /// history for a client subscribing to `$s/{stream}`.
     #[cold]
-    pub(crate) fn collect_stream_replay_deliveries(
+    pub(crate) fn stream_replay(
         &self,
         stream: &str,
         opts: SubOptions,
         sub_props: Option<&SubscribeProperties>,
-    ) -> Vec<SessionDelivery> {
+    ) -> Option<StreamReplay> {
         let parsed = parse_stream_sub_options(sub_props);
         if parsed.live_only {
-            return Vec::new();
+            return None;
         }
         let cursor = match parsed.explicit_cursor {
             Some(c) => c,
@@ -414,24 +418,19 @@ impl Broker {
                 None => ReplayCursor::Earliest,
             },
         };
-        let Ok(records) = self.cluster.streams.replay(stream, cursor, parsed.limit) else {
-            return Vec::new();
-        };
-        records
-            .into_iter()
-            .map(|rec| {
-                let replay = parsed.group.as_ref().map(|group| {
-                    Box::new(StreamOffset {
-                        group: (stream.to_owned(), group.clone()),
-                        offset: rec.offset,
-                    })
-                });
-                SessionDelivery {
-                    delivery: stream_record_to_delivery(stream, rec, opts),
-                    replay,
-                }
-            })
-            .collect()
+        let end = self.cluster.streams.latest_offset(stream).ok()?;
+        if end == 0 {
+            return None;
+        }
+        Some(StreamReplay {
+            stream: stream.to_owned(),
+            group: parsed.group,
+            opts,
+            next: cursor,
+            end,
+            remaining: parsed.limit,
+            page: Vec::new().into_iter(),
+        })
     }
 
     fn dispatch_stream_live(&self, stream: &str, offset: u64, orig: &Message) {
@@ -462,7 +461,7 @@ impl Broker {
             })),
             created_at: orig.created_at,
         });
-        self.router.dispatch_local_regular(&live_msg);
+        self.with_parked_spill(|notify| self.router.dispatch_local_regular_with(&live_msg, notify));
     }
 }
 
@@ -569,6 +568,55 @@ fn stream_record_to_delivery(stream: &str, rec: StreamRecord, opts: SubOptions) 
         retain: false,
         sub_ids: DeliverySubIds::from_option(opts.sub_id),
         msg,
+    }
+}
+
+pub(crate) struct StreamReplay {
+    stream: String,
+    group: Option<String>,
+    pub(crate) opts: SubOptions,
+    next: ReplayCursor,
+    end: u64,
+    remaining: usize,
+    page: std::vec::IntoIter<StreamRecord>,
+}
+
+impl StreamReplay {
+    pub(crate) fn next_delivery(&mut self, broker: &Broker) -> Option<SessionDelivery> {
+        if self.page.len() == 0 && self.remaining > 0 {
+            let limit = self.remaining.min(64);
+            let records = broker
+                .cluster
+                .streams
+                .replay(&self.stream, self.next, limit)
+                .ok()?;
+            let last = records.last()?.offset;
+            self.next = ReplayCursor::Offset(last.saturating_add(1));
+            self.remaining = if last >= self.end || records.len() < limit {
+                0
+            } else {
+                self.remaining - records.len()
+            };
+            self.page = records.into_iter();
+        }
+        let rec = self.page.next()?;
+        if rec.offset > self.end {
+            return None;
+        }
+        let replay = self.group.as_ref().map(|group| {
+            Box::new(StreamOffset {
+                group: (self.stream.clone(), group.clone()),
+                offset: rec.offset,
+            })
+        });
+        Some(SessionDelivery {
+            delivery: stream_record_to_delivery(&self.stream, rec, self.opts),
+            replay,
+        })
+    }
+
+    pub(crate) fn is_done(&self) -> bool {
+        self.remaining == 0 && self.page.len() == 0
     }
 }
 

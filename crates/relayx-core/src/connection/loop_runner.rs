@@ -5,24 +5,29 @@
 //! Cold-path control handlers are boxed and [`HandshakeSession`] is borrowed by reference so the
 //! per-connection TCP coroutine stays `<= 2,048 B`.
 
-use super::backpressure::{BackpressureLimits, FlushOutcome};
-use super::control::{handle_control_signal, handle_tick, LoopExit};
+use super::backpressure::{
+    with_write_timeout, BackpressureLimits, FlushOutcome, DISCONNECT_FLUSH_TIMEOUT,
+};
+use super::control::{control_exit, encode_and_flush_disconnect, handle_control_signal, LoopExit};
 use super::dispatch::{
     handle_auth_step_to_buf, handle_publish_async_to_buf, handle_subscribe_async_to_buf,
-    observe_outbound_delivery, process_read_buffer, LoopControl,
+    observe_outbound_delivery, process_read_buffer, pump_replays, LoopControl, PendingReplay,
 };
 use super::handshake::HandshakeSession;
 use super::MAX_OUTBOUND_BATCH;
 use crate::broker::Broker;
+use crate::cm::ControlSignal;
 use crate::metrics::BrokerMetrics;
 use crate::session::Session;
 use ahash::AHashMap;
 use bytes::BytesMut;
 use relayx_proto::MqttStr;
+use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
 
 /// Outcome of reading a batch or frame from an MQTT transport.
 pub(super) enum ReadOutcome {
@@ -98,14 +103,8 @@ pub(super) trait ConnTransport: Send {
 enum OutboundSyncStep {
     Done,
     NeedsAsyncFlush(u64),
+    KeepAliveTimeout,
     Close,
-}
-
-enum DrainStep {
-    Ok,
-    Close,
-    AsyncFlush,
-    Cold(Box<LoopControl>),
 }
 
 pub(super) struct LoopState {
@@ -115,7 +114,9 @@ pub(super) struct LoopState {
     pub(super) disconnect_reason: &'static str,
     pub(super) write_buf_msgs: u64,
     pub(super) bp: BackpressureLimits,
-    pub(super) bp_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    bp_deadline: Option<Instant>,
+    write_stalled_since: Option<Instant>,
+    pub(super) pending_replays: VecDeque<PendingReplay>,
 }
 
 /// Drive the unified MQTT steady-state connection loop after a successful handshake.
@@ -126,17 +127,8 @@ pub(super) async fn run_connection_loop<T: ConnTransport>(
     read_buf: &mut BytesMut,
     write_buf: &mut BytesMut,
 ) -> LoopExit {
-    let mut state = LoopState {
-        inbound_topic_aliases: AHashMap::new(),
-        last_recv: Instant::now(),
-        normal_disconnect: false,
-        disconnect_reason: "closed",
-        write_buf_msgs: 0,
-        bp: BackpressureLimits::from_config(&broker.config.force_shutdown),
-        bp_sleep: None,
-    };
-
-    if !Box::pin(flush_initial_and_prefetched(
+    let mut state = LoopState::new(broker);
+    if let Err(exit) = Box::pin(flush_initial_and_prefetched(
         broker,
         &mut transport,
         hs,
@@ -146,67 +138,213 @@ pub(super) async fn run_connection_loop<T: ConnTransport>(
     ))
     .await
     {
-        return close_exit(&state);
+        return exit;
     }
 
-    let retry_interval = Duration::from_secs(broker.config.retry_interval_secs);
-    let mut tick_interval = tokio::time::interval(Duration::from_secs(1));
-    tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let retry_interval = Duration::from_secs(broker.config.retry_interval_secs.max(1));
+    let sleep = tokio::time::sleep(Duration::ZERO);
+    tokio::pin!(sleep);
+    let mut armed_deadline = None;
 
     loop {
         let want_write = T::SUPPORTS_ASYNC_WRITABLE && !write_buf.is_empty();
-        let can_pull_outbound =
-            !T::SUPPORTS_ASYNC_WRITABLE || write_buf.len() < state.bp.write_high_water;
-        update_bp_timer::<T>(&mut state, can_pull_outbound);
-
-        tokio::select! {
-            io_ev = transport.next_io_event(want_write, read_buf, &broker.metrics) => {
-                if !drive_io_ready(broker, &mut transport, hs, read_buf, write_buf, &mut state, io_ev).await {
-                    break;
-                }
+        let can_pull = write_buf.len() < state.bp.write_high_water;
+        let drain = hs.session.has_drainable_work();
+        let replay = state
+            .pending_replays
+            .front()
+            .is_some_and(|p| p.can_send(&hs.session));
+        let deadline = state.next_deadline(broker, hs, retry_interval, can_pull);
+        if let Some(next) = deadline {
+            if armed_deadline.is_none_or(|old| next < old) {
+                sleep.as_mut().reset(next.into());
+                armed_deadline = Some(next);
             }
+        }
 
-            maybe_delivery = hs.session.rx.recv(), if can_pull_outbound => {
-                let Some(first) = maybe_delivery else { break; };
-                match encode_and_try_flush_outbound(broker, &mut transport, hs, write_buf, &mut state, first) {
-                    OutboundSyncStep::Done => {}
-                    OutboundSyncStep::Close => break,
-                    OutboundSyncStep::NeedsAsyncFlush(cnt) => {
-                        if !Box::pin(flush_outbound_async(broker, &mut transport, hs, write_buf, &mut state, cnt)).await {
-                            break;
-                        }
-                    }
+        let step = tokio::select! {
+            event = transport.next_io_event(want_write, read_buf, &broker.metrics) => {
+                if let Err(exit) = drive_io_ready(broker, &mut transport, hs, read_buf, write_buf, &mut state, event).await {
+                    return exit;
                 }
+                continue;
             }
-
-            _ = poll_bp_sleep(&mut state.bp_sleep), if state.bp_sleep.is_some() => {
-                state.bp_sleep = None;
-                if check_stalled_backpressure(broker, &mut transport, hs, write_buf, &mut state) {
-                    break;
-                }
-            }
-
             Some(sig) = hs.control_rx.recv() => {
-                return Box::pin(handle_control_signal(
+                return Box::pin(handle_control_signal(broker, &mut transport, hs.version, write_buf, sig)).await;
+            }
+            _ = &mut sleep, if armed_deadline.is_some() => {
+                armed_deadline = None;
+                handle_deadline_sync(broker, &mut transport, hs, write_buf, &mut state, retry_interval)
+            }
+            _ = std::future::ready(()), if can_pull && (drain || replay) => {
+                tokio::task::yield_now().await;
+                hs.session.drain_mqueue(hs.version, hs.client_max_packet_size, write_buf, &broker.metrics);
+                let count = pump_replays(broker, hs, &mut state.pending_replays, write_buf);
+                state.write_buf_msgs += count;
+                try_flush_outbound(broker, &mut transport, hs, write_buf, &mut state, count)
+            }
+            delivery = hs.session.rx.recv(), if can_pull && !drain && state.pending_replays.is_empty() => {
+                let Some(first) = delivery else { break };
+                encode_and_try_flush_outbound(broker, &mut transport, hs, write_buf, &mut state, first)
+            }
+        };
+        match step {
+            OutboundSyncStep::Done => {}
+            OutboundSyncStep::Close => break,
+            OutboundSyncStep::KeepAliveTimeout => {
+                if hs.version.is_v5() {
+                    Box::pin(encode_and_flush_disconnect(
+                        broker,
+                        &mut transport,
+                        hs.version,
+                        relayx_proto::ReasonCode::KeepAliveTimeout,
+                        None,
+                        write_buf,
+                    ))
+                    .await;
+                }
+                break;
+            }
+            OutboundSyncStep::NeedsAsyncFlush(cnt) => {
+                if let Err(exit) = Box::pin(flush_outbound_async(
                     broker,
                     &mut transport,
-                    hs.version,
+                    hs,
                     write_buf,
-                    sig,
+                    &mut state,
+                    cnt,
                 ))
-                .await;
-            }
-
-            // MQTT 5 still needs ticks for delayed queue drains, even without live retransmission.
-            _ = tick_interval.tick(), if hs.keep_alive_timeout.is_some() || hs.session.has_inflight() => {
-                if !Box::pin(handle_tick(broker, &mut transport, hs, write_buf, &mut state, retry_interval)).await {
-                    break;
+                .await
+                {
+                    return exit;
                 }
             }
         }
     }
-
     close_exit(&state)
+}
+
+impl LoopState {
+    fn new(broker: &Broker) -> Self {
+        Self {
+            inbound_topic_aliases: AHashMap::new(),
+            last_recv: Instant::now(),
+            normal_disconnect: false,
+            disconnect_reason: "closed",
+            write_buf_msgs: 0,
+            bp: BackpressureLimits::from_config(&broker.config.force_shutdown),
+            bp_deadline: None,
+            write_stalled_since: None,
+            pending_replays: VecDeque::new(),
+        }
+    }
+
+    fn write_deadline(&self, timeout_secs: u64) -> Option<Instant> {
+        if timeout_secs == 0 {
+            return None;
+        }
+        self.write_stalled_since?
+            .checked_add(Duration::from_secs(timeout_secs))
+    }
+
+    fn next_deadline(
+        &mut self,
+        broker: &Broker,
+        hs: &HandshakeSession,
+        retry: Duration,
+        can_pull: bool,
+    ) -> Option<Instant> {
+        if self.bp.fs_enabled && !can_pull {
+            self.bp_deadline
+                .get_or_insert_with(|| Instant::now() + Duration::from_millis(50));
+        } else {
+            self.bp_deadline = None;
+        }
+        let session = if can_pull {
+            hs.session.next_timer_deadline(hs.version, retry)
+        } else {
+            None
+        };
+        [
+            self.bp_deadline,
+            self.write_deadline(broker.config.write_timeout_secs),
+            hs.keep_alive_timeout
+                .and_then(|ka| self.last_recv.checked_add(ka)),
+            session,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    #[inline]
+    fn try_flush_sync<T: ConnTransport>(
+        &mut self,
+        transport: &mut T,
+        buf: &mut BytesMut,
+        metrics: &BrokerMetrics,
+    ) -> Option<io::Result<()>> {
+        let before = buf.len();
+        let result = transport.try_flush_sync(buf, metrics)?;
+        self.record_tcp_progress(before, buf.len());
+        Some(result)
+    }
+
+    fn record_tcp_progress(&mut self, before: usize, remaining: usize) {
+        if remaining == 0 {
+            self.write_stalled_since = None;
+            self.write_buf_msgs = 0;
+        } else if self.write_stalled_since.is_none() || remaining < before {
+            self.write_stalled_since = Some(Instant::now());
+        }
+    }
+}
+
+fn handle_deadline_sync<T: ConnTransport>(
+    broker: &Broker,
+    transport: &mut T,
+    hs: &mut HandshakeSession,
+    write_buf: &mut BytesMut,
+    state: &mut LoopState,
+    retry_interval: Duration,
+) -> OutboundSyncStep {
+    let now = Instant::now();
+    if state
+        .write_deadline(broker.config.write_timeout_secs)
+        .is_some_and(|at| at <= now)
+    {
+        state.disconnect_reason = "write_timeout";
+        return OutboundSyncStep::Close;
+    }
+    if hs
+        .keep_alive_timeout
+        .is_some_and(|ka| now.duration_since(state.last_recv) >= ka)
+    {
+        state.disconnect_reason = "keepalive_timeout";
+        return OutboundSyncStep::KeepAliveTimeout;
+    }
+    if state.bp_deadline.is_some_and(|at| at <= now) {
+        state.bp_deadline = None;
+        if check_stalled_backpressure(broker, transport, hs, write_buf, state) {
+            return OutboundSyncStep::Close;
+        }
+    }
+    if write_buf.len() < state.bp.write_high_water
+        && hs
+            .session
+            .next_timer_deadline(hs.version, retry_interval)
+            .is_some_and(|at| at <= now)
+    {
+        hs.session.retry_expired(
+            retry_interval,
+            hs.version,
+            hs.client_max_packet_size,
+            write_buf,
+            &broker.metrics,
+        );
+        return try_flush_outbound(broker, transport, hs, write_buf, state, 0);
+    }
+    OutboundSyncStep::Done
 }
 
 #[inline]
@@ -214,6 +352,19 @@ fn close_exit(state: &LoopState) -> LoopExit {
     LoopExit::Close {
         normal_disconnect: state.normal_disconnect,
         reason: state.disconnect_reason,
+    }
+}
+
+async fn interruptible_write<F: Future>(
+    timeout_secs: u64,
+    control: &mut mpsc::Receiver<ControlSignal>,
+    write: F,
+) -> Result<F::Output, LoopExit> {
+    tokio::select! {
+        biased;
+        Some(sig) = control.recv() => Err(control_exit(sig)),
+        result = with_write_timeout(timeout_secs, write) =>
+            result.map_err(|_| LoopExit::Close { normal_disconnect: false, reason: "write_timeout" }),
     }
 }
 
@@ -225,28 +376,12 @@ async fn flush_initial_and_prefetched<T: ConnTransport>(
     read_buf: &mut BytesMut,
     write_buf: &mut BytesMut,
     state: &mut LoopState,
-) -> bool {
-    let flushed = match transport.try_flush_sync(write_buf, &broker.metrics) {
-        Some(res) => res.is_ok(),
-        None => transport
-            .flush_blocking(write_buf, &broker.metrics)
-            .await
-            .is_ok(),
-    };
-    if !flushed {
-        return false;
+) -> Result<(), LoopExit> {
+    flush_after_read(broker, transport, hs, write_buf, state).await?;
+    if !read_buf.is_empty() {
+        drain_reads(broker, transport, hs, read_buf, write_buf, state).await?;
     }
-    if read_buf.is_empty() {
-        return true;
-    }
-    match drain_read_buf_sync(broker, transport, hs, read_buf, write_buf, state) {
-        DrainStep::Ok => true,
-        DrainStep::Close => false,
-        DrainStep::AsyncFlush => flush_after_read(broker, transport, write_buf).await,
-        DrainStep::Cold(ctrl) => {
-            drain_cold_read_loop(broker, transport, hs, read_buf, write_buf, state, *ctrl).await
-        }
-    }
+    Ok(())
 }
 
 #[inline]
@@ -257,10 +392,14 @@ async fn drive_io_ready<T: ConnTransport>(
     read_buf: &mut BytesMut,
     write_buf: &mut BytesMut,
     state: &mut LoopState,
-    io_ev: IoReady,
-) -> bool {
-    match io_ev {
-        IoReady::Writable => handle_writable_ready(broker, transport, write_buf, state),
+    event: IoReady,
+) -> Result<(), LoopExit> {
+    match event {
+        IoReady::Writable => {
+            if let Some(Err(_)) = state.try_flush_sync(transport, write_buf, &broker.metrics) {
+                return Err(close_exit(state));
+            }
+        }
         IoReady::Read(ReadOutcome::Data {
             bytes,
             hit_batch_limit,
@@ -268,39 +407,19 @@ async fn drive_io_ready<T: ConnTransport>(
         }) => {
             if bytes > 0 {
                 state.last_recv = Instant::now();
-                match drain_read_buf_sync(broker, transport, hs, read_buf, write_buf, state) {
-                    DrainStep::Ok => {}
-                    DrainStep::Close => return false,
-                    DrainStep::AsyncFlush => {
-                        if !Box::pin(flush_after_read(broker, transport, write_buf)).await {
-                            return false;
-                        }
-                    }
-                    DrainStep::Cold(ctrl) => {
-                        if !Box::pin(drain_cold_read_loop(
-                            broker, transport, hs, read_buf, write_buf, state, *ctrl,
-                        ))
-                        .await
-                        {
-                            return false;
-                        }
-                    }
-                }
+                drain_reads(broker, transport, hs, read_buf, write_buf, state).await?;
             }
             if eof {
-                return false;
+                return Err(close_exit(state));
             }
             if hit_batch_limit {
                 tokio::task::yield_now().await;
             }
-            true
         }
-        IoReady::Read(ReadOutcome::KeepAliveActivity) => {
-            state.last_recv = Instant::now();
-            true
-        }
-        IoReady::Read(ReadOutcome::Closed) => false,
+        IoReady::Read(ReadOutcome::KeepAliveActivity) => state.last_recv = Instant::now(),
+        IoReady::Read(ReadOutcome::Closed) => return Err(close_exit(state)),
     }
+    Ok(())
 }
 
 #[cold]
@@ -311,61 +430,27 @@ async fn flush_outbound_async<T: ConnTransport>(
     write_buf: &mut BytesMut,
     state: &mut LoopState,
     cnt: u64,
-) -> bool {
-    match transport
-        .flush_outbound(
+) -> Result<(), LoopExit> {
+    let outcome = interruptible_write(
+        broker.config.write_timeout_secs,
+        &mut hs.control_rx,
+        transport.flush_outbound(
             write_buf,
             &hs.session,
             &broker.metrics,
             state.bp.fs_max_mailbox,
-        )
-        .await
-    {
-        FlushOutcome::Ok => true,
-        FlushOutcome::IoErr => false,
+        ),
+    )
+    .await?;
+    match outcome {
+        FlushOutcome::Ok => Ok(()),
+        FlushOutcome::IoErr => Err(close_exit(state)),
         FlushOutcome::ForceShutdown => {
             transport.force_shutdown(broker, hs, write_buf, cnt, true);
             state.normal_disconnect = false;
             state.disconnect_reason = "force_shutdown";
-            false
+            Err(close_exit(state))
         }
-    }
-}
-
-#[inline]
-fn update_bp_timer<T: ConnTransport>(state: &mut LoopState, can_pull_outbound: bool) {
-    if T::SUPPORTS_ASYNC_WRITABLE && state.bp.fs_enabled {
-        if !can_pull_outbound {
-            if state.bp_sleep.is_none() {
-                state.bp_sleep = Some(Box::pin(tokio::time::sleep(Duration::from_millis(50))));
-            }
-        } else if state.bp_sleep.is_some() {
-            state.bp_sleep = None;
-        }
-    }
-}
-
-#[inline]
-fn handle_writable_ready<T: ConnTransport>(
-    broker: &Broker,
-    transport: &mut T,
-    write_buf: &mut BytesMut,
-    state: &mut LoopState,
-) -> bool {
-    if let Some(flush_res) = transport.try_flush_sync(write_buf, &broker.metrics) {
-        if flush_res.is_err() {
-            return false;
-        }
-    }
-    if write_buf.is_empty() {
-        state.write_buf_msgs = 0;
-    }
-    true
-}
-
-async fn poll_bp_sleep(bp_sleep: &mut Option<Pin<Box<tokio::time::Sleep>>>) {
-    if let Some(s) = bp_sleep.as_mut() {
-        s.as_mut().await;
     }
 }
 
@@ -389,152 +474,93 @@ fn check_stalled_backpressure<T: ConnTransport>(
     false
 }
 
-/// Fast-path synchronous read buffer drain: zero `.await` and zero heap allocations on TCP
-/// `Continue` frames; only cold async control paths or async-only transports return non-`Ok`.
 #[inline]
-fn drain_read_buf_sync<T: ConnTransport>(
+async fn drain_reads<T: ConnTransport>(
     broker: &Broker,
     transport: &mut T,
     hs: &mut HandshakeSession,
     read_buf: &mut BytesMut,
     write_buf: &mut BytesMut,
     state: &mut LoopState,
-) -> DrainStep {
-    match process_read_buffer(
-        broker,
-        hs,
-        read_buf,
-        write_buf,
-        &mut state.inbound_topic_aliases,
-        &mut state.normal_disconnect,
-        &mut state.disconnect_reason,
-    ) {
-        LoopControl::Continue => {
-            if write_buf.is_empty() {
-                return DrainStep::Ok;
-            }
-            match transport.try_flush_sync(write_buf, &broker.metrics) {
-                Some(Ok(())) => DrainStep::Ok,
-                Some(Err(_)) => DrainStep::Close,
-                None => DrainStep::AsyncFlush,
-            }
+) -> Result<(), LoopExit> {
+    loop {
+        let ctrl = process_read_buffer(broker, hs, read_buf, write_buf, state);
+        if matches!(ctrl, LoopControl::Continue) {
+            return flush_after_read(broker, transport, hs, write_buf, state).await;
         }
-        other => DrainStep::Cold(Box::new(other)),
+        Box::pin(handle_cold_read(
+            broker, transport, hs, write_buf, state, ctrl,
+        ))
+        .await?;
+        if read_buf.is_empty() {
+            return Ok(());
+        }
     }
 }
 
 #[cold]
-async fn drain_cold_read_loop<T: ConnTransport>(
+async fn handle_cold_read<T: ConnTransport>(
     broker: &Broker,
     transport: &mut T,
     hs: &mut HandshakeSession,
-    read_buf: &mut BytesMut,
     write_buf: &mut BytesMut,
     state: &mut LoopState,
-    mut ctrl: LoopControl,
-) -> bool {
-    loop {
-        match ctrl {
-            LoopControl::Continue => {
-                return flush_after_read(broker, transport, write_buf).await;
-            }
-            LoopControl::Close => {
-                let _ = transport.flush_blocking(write_buf, &broker.metrics).await;
-                return false;
-            }
-            LoopControl::Auth(auth_pkt) => {
-                let ok = handle_auth_step_to_buf(broker, hs, auth_pkt, write_buf).await;
-                if !finish_cold_step(
-                    broker,
-                    transport,
-                    write_buf,
-                    ok,
-                    "auth_failed",
-                    &mut state.disconnect_reason,
-                )
-                .await
-                {
-                    return false;
-                }
-            }
-            LoopControl::PublishAsync(pub_pkt) => {
-                let ok = handle_publish_async_to_buf(broker, hs, pub_pkt, write_buf).await;
-                if !finish_cold_step(
-                    broker,
-                    transport,
-                    write_buf,
-                    ok,
-                    "protocol_error",
-                    &mut state.disconnect_reason,
-                )
-                .await
-                {
-                    return false;
-                }
-            }
-            LoopControl::SubscribeAsync(sub_pkt) => {
-                let ok = handle_subscribe_async_to_buf(broker, hs, sub_pkt, write_buf).await;
-                if !finish_cold_step(
-                    broker,
-                    transport,
-                    write_buf,
-                    ok,
-                    "protocol_error",
-                    &mut state.disconnect_reason,
-                )
-                .await
-                {
-                    return false;
-                }
-            }
-        }
-        if read_buf.is_empty() {
-            return true;
-        }
-        ctrl = process_read_buffer(
-            broker,
-            hs,
-            read_buf,
-            write_buf,
-            &mut state.inbound_topic_aliases,
-            &mut state.normal_disconnect,
-            &mut state.disconnect_reason,
-        );
-    }
-}
-
-async fn finish_cold_step<T: ConnTransport>(
-    broker: &Broker,
-    transport: &mut T,
-    write_buf: &mut BytesMut,
-    ok: bool,
-    fail_reason: &'static str,
-    disconnect_reason: &mut &'static str,
-) -> bool {
+    ctrl: LoopControl,
+) -> Result<(), LoopExit> {
+    let (ok, reason) = match ctrl {
+        LoopControl::Continue => unreachable!(),
+        LoopControl::Close => (false, state.disconnect_reason),
+        LoopControl::Auth(pkt) => (
+            handle_auth_step_to_buf(broker, hs, pkt, write_buf).await,
+            "auth_failed",
+        ),
+        LoopControl::PublishAsync(pkt) => (
+            handle_publish_async_to_buf(broker, hs, pkt, write_buf).await,
+            "protocol_error",
+        ),
+        LoopControl::SubscribeAsync(pkt) => (
+            handle_subscribe_async_to_buf(broker, hs, pkt, write_buf, &mut state.pending_replays)
+                .await,
+            "protocol_error",
+        ),
+    };
     if !ok {
-        let _ = transport.flush_blocking(write_buf, &broker.metrics).await;
-        *disconnect_reason = fail_reason;
-        return false;
+        state.disconnect_reason = reason;
+        let write = transport.flush_blocking(write_buf, &broker.metrics);
+        let _ = interruptible_write(
+            broker.config.write_timeout_secs,
+            &mut hs.control_rx,
+            tokio::time::timeout(DISCONNECT_FLUSH_TIMEOUT, write),
+        )
+        .await?;
+        return Err(close_exit(state));
     }
-    flush_after_read(broker, transport, write_buf).await
+    flush_after_read(broker, transport, hs, write_buf, state).await
 }
 
-pub(super) async fn flush_after_read<T: ConnTransport>(
+#[inline]
+async fn flush_after_read<T: ConnTransport>(
     broker: &Broker,
     transport: &mut T,
+    hs: &mut HandshakeSession,
     write_buf: &mut BytesMut,
-) -> bool {
+    state: &mut LoopState,
+) -> Result<(), LoopExit> {
     if write_buf.is_empty() {
-        return true;
+        return Ok(());
     }
-    if let Some(res) = transport.try_flush_sync(write_buf, &broker.metrics) {
-        res.is_ok()
-    } else {
-        transport
-            .flush_blocking(write_buf, &broker.metrics)
-            .await
-            .is_ok()
-    }
+    let result = match state.try_flush_sync(transport, write_buf, &broker.metrics) {
+        Some(res) => res,
+        None => {
+            Box::pin(interruptible_write(
+                broker.config.write_timeout_secs,
+                &mut hs.control_rx,
+                transport.flush_blocking(write_buf, &broker.metrics),
+            ))
+            .await?
+        }
+    };
+    result.map_err(|_| close_exit(state))
 }
 
 #[inline]
@@ -584,13 +610,26 @@ fn encode_and_try_flush_outbound<T: ConnTransport>(
         }
     }
 
-    if let Some(flush_res) = transport.try_flush_sync(write_buf, &broker.metrics) {
+    try_flush_outbound(broker, transport, hs, write_buf, state, batch_cnt)
+}
+
+#[inline]
+fn try_flush_outbound<T: ConnTransport>(
+    broker: &Broker,
+    transport: &mut T,
+    hs: &mut HandshakeSession,
+    write_buf: &mut BytesMut,
+    state: &mut LoopState,
+    batch_cnt: u64,
+) -> OutboundSyncStep {
+    if write_buf.is_empty() {
+        return OutboundSyncStep::Done;
+    }
+    if let Some(flush_res) = state.try_flush_sync(transport, write_buf, &broker.metrics) {
         if flush_res.is_err() {
             return OutboundSyncStep::Close;
         }
-        if write_buf.is_empty() {
-            state.write_buf_msgs = 0;
-        } else if state.bp.fs_max_heap > 0 && write_buf.len() >= state.bp.fs_max_heap {
+        if state.bp.fs_max_heap > 0 && write_buf.len() >= state.bp.fs_max_heap {
             transport.force_shutdown(broker, hs, write_buf, state.write_buf_msgs, true);
             state.normal_disconnect = false;
             state.disconnect_reason = "force_shutdown";
@@ -607,4 +646,73 @@ fn encode_and_try_flush_outbound<T: ConnTransport>(
     }
     state.write_buf_msgs = 0;
     OutboundSyncStep::NeedsAsyncFlush(batch_cnt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::SinkExt;
+    use tokio::io::AsyncReadExt;
+    use tokio::sync::oneshot;
+    use tokio_tungstenite::{
+        tungstenite::{protocol::Role, Message},
+        WebSocketStream,
+    };
+
+    #[test]
+    fn tcp_stall_deadline_moves_only_on_progress() {
+        let broker = Broker::new(Default::default());
+        let mut state = LoopState::new(&broker);
+        state.record_tcp_progress(100, 100);
+        assert!(state.write_deadline(15).is_some());
+        assert_eq!(state.write_deadline(0), None);
+        let old = Instant::now() - Duration::from_secs(20);
+        state.write_stalled_since = Some(old);
+        state.record_tcp_progress(120, 120);
+        assert_eq!(
+            state.write_deadline(15),
+            Some(old + Duration::from_secs(15))
+        );
+        state.record_tcp_progress(120, 90);
+        assert!(state.write_deadline(15).unwrap() > Instant::now());
+        state.record_tcp_progress(90, 0);
+        assert_eq!(state.write_deadline(15), None);
+    }
+
+    #[tokio::test]
+    async fn stalled_async_write_times_out() {
+        let (_tx, mut rx) = mpsc::channel(1);
+        let result = interruptible_write(1, &mut rx, std::future::pending::<()>()).await;
+        assert!(matches!(
+            result,
+            Err(LoopExit::Close {
+                reason: "write_timeout",
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn interrupted_ws_frame_hands_off_without_writing_disconnect() {
+        let (mut peer, stream) = tokio::io::duplex(1);
+        let mut ws = WebSocketStream::from_raw_socket(stream, Role::Server, None).await;
+        let (tx, mut rx) = mpsc::channel(1);
+        let (reply, _result) = oneshot::channel();
+        let write = interruptible_write(0, &mut rx, ws.send(Message::Binary(vec![1; 100].into())));
+        let takeover = async {
+            assert_eq!(peer.read_u8().await.unwrap(), 0x82);
+            tx.send(ControlSignal::Takeover {
+                clean_start: false,
+                reply,
+            })
+            .await
+            .unwrap();
+        };
+        let (exit, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(write, takeover)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(exit, Err(LoopExit::Takeover { .. })));
+    }
 }

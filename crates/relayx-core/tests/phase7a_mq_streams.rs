@@ -528,3 +528,57 @@ async fn qos0_queue_continues_after_burst_and_when_mailbox_capacity_returns() {
         assert_eq!(stats.acked_total, 300);
     }
 }
+
+#[tokio::test]
+async fn stream_replay_reads_pages_only_as_receive_quota_returns() {
+    let tb = start_broker().await;
+    let streams = &tb.broker.cluster.streams;
+    streams
+        .create_stream(StreamConfig {
+            name: "pages".into(),
+            topic_filter: "page".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let window = tb.broker.config.max_inflight;
+    let count = window + 5;
+    for i in 1..=count {
+        streams.append_for_topic("page", i.to_be_bytes().to_vec(), 1);
+    }
+    let mut c = Client::connect(tb.addr, "paged-replay").await;
+    assert_eq!(
+        c.subscribe(1, "$s/pages", Some(replay_group("readers")))
+            .await,
+        ReasonCode::GrantedQoS1
+    );
+    let mut ids = Vec::new();
+    for i in 1..=window {
+        let Some(Packet::Publish(packet)) = c.recv(Duration::from_secs(2)).await else {
+            panic!("missing record {i}")
+        };
+        assert_eq!(packet.payload.as_ref(), i.to_be_bytes());
+        ids.push(packet.packet_id.unwrap());
+    }
+    c.send(Packet::PingReq).await;
+    assert!(matches!(
+        c.recv(Duration::from_secs(2)).await,
+        Some(Packet::PingResp)
+    ));
+    assert_eq!(
+        streams.stream_metrics("pages").unwrap().replayed_total,
+        u64::from(window)
+    );
+    for (i, id) in (window + 1..=count).zip(ids) {
+        c.send(Packet::PubAck(PubAckPacket {
+            packet_id: id,
+            reason_code: ReasonCode::Success,
+            properties: None,
+        }))
+        .await;
+        let Some(Packet::Publish(packet)) = c.recv(Duration::from_secs(2)).await else {
+            panic!("missing record {i}")
+        };
+        assert_eq!(packet.payload.as_ref(), i.to_be_bytes());
+    }
+    assert_eq!(tb.broker.metrics.snapshot().messages_mqueue_dropped, 0);
+}

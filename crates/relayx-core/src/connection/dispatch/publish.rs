@@ -358,7 +358,7 @@ pub(super) fn resolve_publish_topic(
             if !is_valid_topic_name(pkt.topic.as_str()) {
                 return Err(ReasonCode::TopicNameInvalid);
             }
-            inbound_topic_aliases.insert(alias, pkt.topic.clone());
+            inbound_topic_aliases.insert(alias, pkt.topic.to_compact());
             pkt.topic.clone()
         }
     } else {

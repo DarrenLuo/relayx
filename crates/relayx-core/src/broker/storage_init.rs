@@ -194,7 +194,7 @@ fn hydrate_legacy_wal(broker: &Arc<Broker>, storage: &dyn StorageBackend) -> std
     let snap = storage.load_snapshot()?;
     for (topic, r) in snap.retained {
         if let Some(msg) = Retainer::hydrate_stored(r, now_epoch_ms()) {
-            broker.retainer.store(msg);
+            broker.store_retained_publish(&msg, None, false);
         } else {
             storage.append(&WalOp::DelRetained(topic))?;
         }

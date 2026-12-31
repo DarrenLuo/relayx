@@ -1,9 +1,10 @@
 //! Cold-path control signal (`Takeover`, `Kick`, `Evict`, `Shutdown`), loop exit handoff,
 //! and keepalive/retry tick handlers.
 
+use super::backpressure::DISCONNECT_FLUSH_TIMEOUT;
 use super::finish_connection;
 use super::handshake::HandshakeSession;
-use super::loop_runner::{flush_after_read, ConnTransport, LoopState};
+use super::loop_runner::ConnTransport;
 use crate::broker::Broker;
 use crate::cm::ControlSignal;
 use crate::session::Session;
@@ -13,7 +14,6 @@ use relayx_proto::{
     ReasonCode,
 };
 use std::sync::Arc;
-use std::time::Duration;
 use tokio::sync::oneshot;
 
 /// Reason the steady-state connection event loop terminated.
@@ -43,77 +43,45 @@ pub(super) async fn handle_control_signal<T: ConnTransport>(
     write_buf: &mut BytesMut,
     sig: ControlSignal,
 ) -> LoopExit {
-    let is_v5 = version.is_v5();
+    if version.is_v5() {
+        let mut props = None;
+        let reason = match &sig {
+            ControlSignal::Takeover { .. } => ReasonCode::SessionTakenOver,
+            ControlSignal::Kick { .. } => ReasonCode::AdministrativeAction,
+            ControlSignal::Evict {
+                redirect_addr: Some(addr),
+                ..
+            } => {
+                props = Some(Box::new(DisconnectProperties {
+                    server_reference: Some(MqttStr::from(addr.as_str())),
+                    ..Default::default()
+                }));
+                ReasonCode::ServerMoved
+            }
+            ControlSignal::Evict { .. } | ControlSignal::Shutdown => ReasonCode::ServerShuttingDown,
+        };
+        encode_and_flush_disconnect(broker, transport, version, reason, props, write_buf).await;
+    }
+    control_exit(sig)
+}
+
+// Also used when cancelling a TLS/WS write: the stream may end mid-frame,
+// so no more bytes may be sent on that connection.
+pub(super) fn control_exit(sig: ControlSignal) -> LoopExit {
     match sig {
-        ControlSignal::Takeover { reply, .. } => {
-            if is_v5 {
-                encode_and_flush_disconnect(
-                    broker,
-                    transport,
-                    version,
-                    ReasonCode::SessionTakenOver,
-                    None,
-                    write_buf,
-                )
-                .await;
-            }
-            LoopExit::Takeover { reply }
-        }
+        ControlSignal::Takeover { reply, .. } => LoopExit::Takeover { reply },
+        ControlSignal::Evict { reply, .. } => LoopExit::Evict { reply },
         ControlSignal::Kick { reply } => {
-            if is_v5 {
-                encode_and_flush_disconnect(
-                    broker,
-                    transport,
-                    version,
-                    ReasonCode::AdministrativeAction,
-                    None,
-                    write_buf,
-                )
-                .await;
-            }
             let _ = reply.send(true);
             LoopExit::Close {
                 normal_disconnect: false,
                 reason: "kicked",
             }
         }
-        ControlSignal::Evict {
-            redirect_addr,
-            reply,
-        } => {
-            if is_v5 {
-                let props = redirect_addr.map(|sr| {
-                    Box::new(DisconnectProperties {
-                        server_reference: Some(MqttStr::from(sr)),
-                        ..Default::default()
-                    })
-                });
-                let rc = if props.is_some() {
-                    ReasonCode::ServerMoved
-                } else {
-                    ReasonCode::ServerShuttingDown
-                };
-                encode_and_flush_disconnect(broker, transport, version, rc, props, write_buf).await;
-            }
-            LoopExit::Evict { reply }
-        }
-        ControlSignal::Shutdown => {
-            if is_v5 {
-                encode_and_flush_disconnect(
-                    broker,
-                    transport,
-                    version,
-                    ReasonCode::ServerShuttingDown,
-                    None,
-                    write_buf,
-                )
-                .await;
-            }
-            LoopExit::Close {
-                normal_disconnect: false,
-                reason: "server_shutting_down",
-            }
-        }
+        ControlSignal::Shutdown => LoopExit::Close {
+            normal_disconnect: false,
+            reason: "server_shutting_down",
+        },
     }
 }
 
@@ -151,46 +119,7 @@ pub(super) async fn finish_loop_exit(broker: &Arc<Broker>, hs: HandshakeSession,
     }
 }
 
-#[cold]
-pub(super) async fn handle_tick<T: ConnTransport>(
-    broker: &Broker,
-    transport: &mut T,
-    hs: &mut HandshakeSession,
-    write_buf: &mut BytesMut,
-    state: &mut LoopState,
-    retry_interval: Duration,
-) -> bool {
-    if let Some(ka) = hs.keep_alive_timeout {
-        if state.last_recv.elapsed() >= ka {
-            if hs.version.is_v5() {
-                encode_and_flush_disconnect(
-                    broker,
-                    transport,
-                    hs.version,
-                    ReasonCode::KeepAliveTimeout,
-                    None,
-                    write_buf,
-                )
-                .await;
-            }
-            state.disconnect_reason = "keepalive_timeout";
-            return false;
-        }
-    }
-    if hs.session.has_inflight() {
-        hs.session.retry_expired(
-            retry_interval,
-            hs.version,
-            hs.client_max_packet_size,
-            write_buf,
-            &broker.metrics,
-        );
-        return flush_after_read(broker, transport, write_buf).await;
-    }
-    true
-}
-
-async fn encode_and_flush_disconnect<T: ConnTransport>(
+pub(super) async fn encode_and_flush_disconnect<T: ConnTransport>(
     broker: &Broker,
     transport: &mut T,
     version: ProtocolVersion,
@@ -206,7 +135,11 @@ async fn encode_and_flush_disconnect<T: ConnTransport>(
         version,
         write_buf,
     );
-    let _ = transport.flush_blocking(write_buf, &broker.metrics).await;
+    let _ = tokio::time::timeout(
+        DISCONNECT_FLUSH_TIMEOUT,
+        transport.flush_blocking(write_buf, &broker.metrics),
+    )
+    .await;
 }
 
 fn emit_handoff_disconnect(

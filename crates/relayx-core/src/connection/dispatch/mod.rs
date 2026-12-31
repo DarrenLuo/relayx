@@ -3,11 +3,12 @@
 mod publish;
 mod subscribe;
 
+use super::loop_runner::LoopState;
 pub(super) use publish::{
     authorization_topic, exhook_publish_decision, handle_publish_async_to_buf,
     prepare_publish_topic,
 };
-pub(super) use subscribe::handle_subscribe_async_to_buf;
+pub(super) use subscribe::{handle_subscribe_async_to_buf, pump_replays, PendingReplay};
 
 use super::handshake::HandshakeSession;
 use super::SHRINK_THRESHOLD;
@@ -29,7 +30,6 @@ use relayx_proto::{
 };
 use relayx_security::{AclAction, ClientSecurityCtx, MountpointEngine};
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 use subscribe::{handle_subscribe_sync, handle_unsubscribe_sync};
 
 /// Control-flow signal returned by [`process_read_buffer`] to the connection event loop.
@@ -47,9 +47,7 @@ pub(super) fn process_read_buffer(
     hs: &mut HandshakeSession,
     read_buf: &mut BytesMut,
     write_buf: &mut BytesMut,
-    inbound_topic_aliases: &mut AHashMap<u16, MqttStr>,
-    normal_disconnect: &mut bool,
-    disconnect_reason: &mut &'static str,
+    state: &mut LoopState,
 ) -> LoopControl {
     let version = hs.version;
     let is_v5 = version.is_v5();
@@ -59,15 +57,7 @@ pub(super) fn process_read_buffer(
         match decode_packet(read_buf, hs.decode_opts) {
             Ok(Some(packet)) => {
                 packets_processed += 1;
-                let ctrl = dispatch_packet(
-                    broker,
-                    hs,
-                    packet,
-                    write_buf,
-                    inbound_topic_aliases,
-                    normal_disconnect,
-                    disconnect_reason,
-                );
+                let ctrl = dispatch_packet(broker, hs, packet, write_buf, state);
                 if !matches!(ctrl, LoopControl::Continue) {
                     broker
                         .metrics
@@ -108,14 +98,12 @@ fn dispatch_packet(
     hs: &mut HandshakeSession,
     packet: Packet,
     write_buf: &mut BytesMut,
-    inbound_topic_aliases: &mut AHashMap<u16, MqttStr>,
-    normal_disconnect: &mut bool,
-    disconnect_reason: &mut &'static str,
+    state: &mut LoopState,
 ) -> LoopControl {
     let version = hs.version;
     match packet {
         Packet::Publish(pkt) => {
-            dispatch_publish_packet(broker, hs, pkt, inbound_topic_aliases, write_buf)
+            dispatch_publish_packet(broker, hs, pkt, &mut state.inbound_topic_aliases, write_buf)
         }
         Packet::PubAck(ack) => {
             if let Some(acked) = hs.session.on_puback(
@@ -183,20 +171,20 @@ fn dispatch_packet(
             broker.metrics.packets_sent.fetch_add(1, Ordering::Relaxed);
             LoopControl::Continue
         }
-        Packet::Subscribe(sub) => dispatch_subscribe_packet(broker, hs, sub, write_buf),
+        Packet::Subscribe(sub) => dispatch_subscribe_packet(broker, hs, sub, write_buf, state),
         Packet::Unsubscribe(unsub) => {
             handle_unsubscribe_sync(broker, hs, unsub, write_buf);
             LoopControl::Continue
         }
         Packet::Disconnect(disc) => {
-            handle_disconnect(hs, disc, write_buf, normal_disconnect, disconnect_reason);
+            handle_disconnect(hs, disc, write_buf, state);
             LoopControl::Close
         }
         Packet::Connect(_) => {
             if version.is_v5() {
                 encode_disconnect(ReasonCode::ProtocolError, version, write_buf);
             }
-            *disconnect_reason = "protocol_error";
+            state.disconnect_reason = "protocol_error";
             LoopControl::Close
         }
         Packet::Auth(auth_pkt) => {
@@ -290,11 +278,12 @@ fn dispatch_subscribe_packet(
     hs: &mut HandshakeSession,
     sub: SubscribePacket,
     write_buf: &mut BytesMut,
+    state: &mut LoopState,
 ) -> LoopControl {
     if broker.exhook.has_hook(HookPoint::ClientAuthorize) || broker.security.has_async_authz() {
         return LoopControl::SubscribeAsync(sub);
     }
-    if !handle_subscribe_sync(broker, hs, sub, write_buf) {
+    if !handle_subscribe_sync(broker, hs, sub, write_buf, &mut state.pending_replays) {
         return LoopControl::Close;
     }
     LoopControl::Continue
@@ -328,8 +317,7 @@ fn handle_disconnect(
     hs: &mut HandshakeSession,
     disc: DisconnectPacket,
     write_buf: &mut BytesMut,
-    normal_disconnect: &mut bool,
-    disconnect_reason: &mut &'static str,
+    state: &mut LoopState,
 ) {
     if hs.version.is_v5() {
         if let Some(new_exp) = disc
@@ -344,8 +332,8 @@ fn handle_disconnect(
             }
         }
     }
-    *normal_disconnect = disc.reason_code.as_u8() == 0;
-    *disconnect_reason = if *normal_disconnect {
+    state.normal_disconnect = disc.reason_code.as_u8() == 0;
+    state.disconnect_reason = if state.normal_disconnect {
         "normal"
     } else {
         "disconnect_with_will"
@@ -436,8 +424,7 @@ pub(super) fn observe_outbound_delivery(
 
 #[cold]
 fn spawn_exhook_delivered(broker: &Broker, sec_ctx: &ClientSecurityCtx, delivery: &Delivery) {
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        let exhook = Arc::clone(&broker.exhook);
+    broker.spawn_exhook_notification(|exhook| {
         let ci = hook_client_info(broker, sec_ctx);
         let hm = HookMessage {
             node: broker.cluster.config.node_id.clone(),
@@ -448,10 +435,10 @@ fn spawn_exhook_delivered(broker: &Broker, sec_ctx: &ClientSecurityCtx, delivery
             timestamp: now_epoch_ms(),
             ..Default::default()
         };
-        handle.spawn(async move {
+        async move {
             exhook.on_message_delivered(ci, hm).await;
-        });
-    }
+        }
+    });
 }
 
 #[inline]
@@ -556,8 +543,7 @@ pub(super) fn hook_client_info(broker: &Broker, sec_ctx: &ClientSecurityCtx) -> 
 
 #[cold]
 fn spawn_exhook_acked(broker: &Broker, sec_ctx: &ClientSecurityCtx, packet_id: u16, qos: u8) {
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        let exhook = Arc::clone(&broker.exhook);
+    broker.spawn_exhook_notification(|exhook| {
         let ci = hook_client_info(broker, sec_ctx);
         let hm = HookMessage {
             node: broker.cluster.config.node_id.clone(),
@@ -566,8 +552,8 @@ fn spawn_exhook_acked(broker: &Broker, sec_ctx: &ClientSecurityCtx, packet_id: u
             timestamp: now_epoch_ms(),
             ..Default::default()
         };
-        handle.spawn(async move {
+        async move {
             exhook.on_message_acked(ci, hm).await;
-        });
-    }
+        }
+    });
 }
