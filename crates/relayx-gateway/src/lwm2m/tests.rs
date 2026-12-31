@@ -519,3 +519,95 @@ async fn cancel_observe_reuses_latest_token_and_retires_notification_correlation
         assert!(data.get("reqID").is_none());
     }
 }
+
+#[tokio::test]
+async fn batch_expiry_preserves_only_live_commands_and_observe_tokens() {
+    let bridge = InMemoryBridge::new();
+    let ctx = LwM2mGatewayCtx {
+        socket: Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()),
+        config: LwM2mConfig::default(),
+        bridge: BridgeHandle::from_arc(bridge.clone()),
+        stats: Arc::default(),
+        guard: UdpPeerGuard::new(Default::default()),
+        sessions_by_ep: Arc::default(),
+        ep_by_loc: Arc::default(),
+        ep_by_peer: Arc::default(),
+        pending_by_mid: Arc::default(),
+        pending_by_tok: Arc::default(),
+        active_observes: Arc::default(),
+        clients_registry: Arc::default(),
+        next_mid: Arc::default(),
+        next_tok: Arc::default(),
+    };
+    let mut devices = Vec::new();
+    for ep in ["old-a", "old-b", "live"] {
+        let device = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = device.local_addr().unwrap();
+        devices.push(device);
+        let pkt = CoapPacket {
+            msg_type: CoapType::Confirmable,
+            code: code::POST,
+            message_id: 7,
+            token: Bytes::new(),
+            options: vec![CoapOption {
+                number: opt::URI_QUERY,
+                value: Bytes::from(format!("ep={ep}")),
+            }],
+            payload: Bytes::new(),
+        };
+        ctx.handle_register(&pkt, peer, CoapType::Acknowledgement)
+            .await
+            .unwrap();
+        if ep != "live" {
+            ctx.sessions_by_ep.get_mut(ep).unwrap().last_seen -= Duration::from_secs(600);
+        }
+        for id in 1..=3 {
+            let cmd = PendingCommand {
+                ep: ep.to_owned(),
+                req_id: Value::Null,
+                msg_type: "read".into(),
+                path: "1".into(),
+                token: Bytes::from(id.to_string()),
+                is_observe: id == 3,
+                message_id: id,
+                created_at: if id == 1 {
+                    Instant::now()
+                } else {
+                    Instant::now() - Duration::from_secs(20)
+                },
+            };
+            if cmd.is_observe {
+                ctx.active_observes
+                    .insert(cmd.observe_key(), cmd.token.clone());
+            }
+            ctx.pending_by_mid.insert((peer, id), cmd.clone());
+            ctx.pending_by_tok.insert((peer, cmd.token.clone()), cmd);
+        }
+    }
+    ctx.reap_expired();
+    let live = devices[2].local_addr().unwrap();
+    assert_eq!(ctx.sessions_by_ep.len(), 1);
+    assert_eq!(ctx.ep_by_loc.len(), 1);
+    assert_eq!(ctx.ep_by_peer.len(), 1);
+    assert_eq!(*ctx.ep_by_peer.get(&live).unwrap(), "live");
+    assert_eq!(ctx.clients_registry.len(), 1);
+    assert_eq!(bridge.client_count(), 1);
+    assert_eq!(bridge.subscription_count(), 1);
+    assert_eq!(ctx.stats.snapshot().connections_active, 1);
+    assert_eq!(ctx.active_observes.len(), 1);
+    assert!(ctx
+        .active_observes
+        .contains_key(&("live".into(), "1".into())));
+    assert_eq!(ctx.pending_by_mid.len(), 1);
+    assert!(ctx.pending_by_mid.contains_key(&(live, 1)));
+    assert_eq!(ctx.pending_by_tok.len(), 2);
+    for token in ["1", "3"] {
+        assert!(ctx.pending_by_tok.contains_key(&(live, Bytes::from(token))));
+    }
+    ctx.shutdown_cleanup();
+    assert!(ctx.sessions_by_ep.is_empty() && ctx.ep_by_loc.is_empty() && ctx.ep_by_peer.is_empty());
+    assert!(ctx.pending_by_mid.is_empty() && ctx.pending_by_tok.is_empty());
+    assert!(ctx.active_observes.is_empty() && ctx.clients_registry.is_empty());
+    assert_eq!(bridge.client_count(), 0);
+    assert_eq!(bridge.subscription_count(), 0);
+}

@@ -7,6 +7,7 @@
 use super::wasm::MAX_ALLOWED_WASM_MEMORY_BYTES;
 use super::PluginError;
 use std::sync::OnceLock;
+use std::time::Duration;
 use wasmtime::{Config, Engine, InstanceAllocationStrategy, PoolingAllocationConfig};
 
 /// Default maximum concurrent core WebAssembly instances in the pooling allocator.
@@ -28,10 +29,17 @@ pub const DEFAULT_POOL_MAX_TABLES_PER_MODULE: u32 = 4;
 pub const DEFAULT_POOL_KEEP_RESIDENT_BYTES: usize = 256 * 1024;
 
 const DEFAULT_POOL_CORE_INSTANCE_BYTES: usize = 64 * 1024;
-const DEFAULT_POOL_TABLE_ELEMENTS: usize = 4_096;
+pub(super) const DEFAULT_POOL_TABLE_ELEMENTS: usize = 4_096;
 const DEFAULT_POOL_WARM_SLOTS: u32 = 32;
 const DEFAULT_POOL_TABLE_KEEP_RESIDENT_BYTES: usize = 16 * 1024;
 const DEFAULT_POOL_GUARD_BYTES: u64 = 64 * 1024;
+
+/// Interval between shared Wasmtime epoch ticks.
+pub const WASM_EPOCH_TICK_MS: u64 = 10;
+/// Default per-invocation execution timeout in milliseconds.
+pub const DEFAULT_WASM_TIMEOUT_MS: u64 = 100;
+/// Maximum permitted execution timeout in milliseconds.
+pub const MAX_ALLOWED_WASM_TIMEOUT_MS: u64 = 1_000;
 
 /// Process-wide shared Wasmtime engine paired with its active allocation mode.
 pub(super) struct SharedWasmEngine {
@@ -43,7 +51,18 @@ static SHARED_ENGINE: OnceLock<Result<SharedWasmEngine, String>> = OnceLock::new
 
 /// Return the shared Wasmtime engine, initializing pooling allocation with graceful fallback.
 pub(super) fn shared_wasm_engine() -> Result<&'static SharedWasmEngine, PluginError> {
-    let res = SHARED_ENGINE.get_or_init(|| init_engine_with_fallback(build_pooled_config()));
+    let res = SHARED_ENGINE.get_or_init(|| {
+        let shared = init_engine_with_fallback(build_pooled_config())?;
+        let engine = shared.engine.clone();
+        std::thread::Builder::new()
+            .name("relayx-wasm-epoch".into())
+            .spawn(move || loop {
+                std::thread::sleep(Duration::from_millis(WASM_EPOCH_TICK_MS));
+                engine.increment_epoch();
+            })
+            .map_err(|err| format!("failed to start Wasmtime epoch ticker: {err}"))?;
+        Ok(shared)
+    });
     res.as_ref()
         .map_err(|e| PluginError::InvalidManifest(format!("Wasmtime engine init failed: {}", e)))
 }
@@ -73,6 +92,7 @@ pub(super) fn build_pooled_config() -> Config {
 
     let mut cfg = Config::new();
     cfg.consume_fuel(true);
+    cfg.epoch_interruption(true);
     cfg.memory_reservation(MAX_ALLOWED_WASM_MEMORY_BYTES as u64);
     cfg.memory_reservation_for_growth(0);
     cfg.memory_guard_size(DEFAULT_POOL_GUARD_BYTES);
@@ -84,6 +104,7 @@ pub(super) fn build_pooled_config() -> Config {
 pub(super) fn build_on_demand_config() -> Config {
     let mut cfg = Config::new();
     cfg.consume_fuel(true);
+    cfg.epoch_interruption(true);
     cfg.allocation_strategy(InstanceAllocationStrategy::OnDemand);
     cfg
 }

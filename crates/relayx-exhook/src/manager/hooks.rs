@@ -39,7 +39,7 @@ impl ExHookManager {
         &self,
         target: &RemoteTarget,
         hook: HookPoint,
-        req: &mut HookRequest,
+        req: &mut Arc<HookRequest>,
         dropped: &mut bool,
     ) -> bool {
         let RemoteTarget {
@@ -122,6 +122,7 @@ impl ExHookManager {
         }
         req.hook = hook.as_str().to_string();
 
+        let mut req = Arc::new(req);
         let mut stopped = false;
         let mut dropped = false;
         let mut executed_count = 0usize;
@@ -133,7 +134,7 @@ impl ExHookManager {
                         continue;
                     }
                     let t0 = Instant::now();
-                    let outcome = local.callback.on_hook(hook, &req).await;
+                    let outcome = local.callback.on_hook_shared(hook, &req).await;
                     let us = t0.elapsed().as_micros() as u64;
                     local.metrics.record_success(us);
                     executed_count += 1;
@@ -160,6 +161,7 @@ impl ExHookManager {
             }
         }
 
+        let req = Arc::try_unwrap(req).unwrap_or_else(|shared| (*shared).clone());
         HookExecutionResult {
             stopped,
             dropped,
@@ -370,13 +372,13 @@ impl ExHookManager {
 fn apply_failed_action(
     action: FailedAction,
     hook: HookPoint,
-    req: &mut HookRequest,
+    req: &mut Arc<HookRequest>,
     dropped: &mut bool,
 ) -> bool {
     if action == FailedAction::Deny {
         match hook {
             HookPoint::ClientAuthenticate | HookPoint::ClientAuthorize => {
-                req.result = Some(false);
+                Arc::make_mut(req).result = Some(false);
                 return true;
             }
             HookPoint::MessagePublish => {
@@ -399,7 +401,7 @@ fn topics_match_request(hook: HookPoint, filters: &[String], req: &HookRequest) 
     filters.iter().any(|f| topic_matches_filter(topic, f))
 }
 
-fn apply_outcome(outcome: HookOutcome, req: &mut HookRequest, dropped: &mut bool) -> bool {
+fn apply_outcome(outcome: HookOutcome, req: &mut Arc<HookRequest>, dropped: &mut bool) -> bool {
     match outcome {
         HookOutcome::Ignore => false,
         HookOutcome::Continue { value } => {
@@ -413,12 +415,12 @@ fn apply_outcome(outcome: HookOutcome, req: &mut HookRequest, dropped: &mut bool
     }
 }
 
-fn apply_value(value: HookValue, req: &mut HookRequest, dropped: &mut bool) {
+fn apply_value(value: HookValue, req: &mut Arc<HookRequest>, dropped: &mut bool) {
     match value {
         HookValue::Empty => {}
-        HookValue::Bool(b) => req.result = Some(b),
-        HookValue::Message(m) => req.message = Some(m),
-        HookValue::Props(p) => req.props.extend(p),
+        HookValue::Bool(b) => Arc::make_mut(req).result = Some(b),
+        HookValue::Message(m) => Arc::make_mut(req).message = Some(m),
+        HookValue::Props(p) => Arc::make_mut(req).props.extend(p),
         HookValue::DropMessage => *dropped = true,
     }
 }

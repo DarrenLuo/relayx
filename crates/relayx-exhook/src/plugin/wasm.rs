@@ -10,7 +10,11 @@
 
 use super::sandbox::{EvalEffects, FuelExhausted};
 use super::wasm_host::{decode_i64, register_host_functions, WasmHostState, ALLOWED_ENV_IMPORTS};
-use super::wasm_pool::{shared_wasm_engine, DEFAULT_POOL_MAX_TABLES_PER_MODULE};
+use super::wasm_pool::{
+    shared_wasm_engine, DEFAULT_POOL_MAX_MEMORIES_PER_MODULE, DEFAULT_POOL_MAX_TABLES_PER_MODULE,
+    DEFAULT_POOL_TABLE_ELEMENTS, DEFAULT_WASM_TIMEOUT_MS, MAX_ALLOWED_WASM_TIMEOUT_MS,
+    WASM_EPOCH_TICK_MS,
+};
 use super::{compute_avg_exec_us, EmqxPlugin, PluginError, PluginManifest, PluginMetricsView};
 use crate::types::{HookOutcome, HookPoint, HookRequest};
 use async_trait::async_trait;
@@ -24,6 +28,13 @@ use std::time::Instant;
 use wasmtime::{Engine, InstancePre, Linker, Module, Store, StoreLimitsBuilder, Trap};
 
 pub use super::wasm_pool::wasm_pooling_enabled;
+
+/// Hard upper bound on Wasmtime fuel per invocation.
+pub const MAX_ALLOWED_WASM_FUEL: u64 = 10_000_000;
+
+fn default_wasm_timeout_ms() -> u64 {
+    DEFAULT_WASM_TIMEOUT_MS
+}
 
 /// Default per-invocation linear memory ceiling for WebAssembly plugins (4 MiB).
 pub const DEFAULT_MAX_WASM_MEMORY_BYTES: usize = 4 * 1024 * 1024;
@@ -60,6 +71,9 @@ pub struct WasmProgram {
     pub wasm_b64: Option<String>,
     /// Maximum linear memory permitted per invocation in bytes (default 4 MiB).
     pub max_memory_bytes: usize,
+    /// Wall-clock execution budget in milliseconds, enforced at epoch boundaries.
+    #[serde(default = "default_wasm_timeout_ms")]
+    pub max_execution_ms: u64,
     /// Maximum number of persistent KV keys permitted per plugin instance.
     pub max_state_keys: usize,
     /// Maximum byte length of values stored in KV state or user properties.
@@ -72,6 +86,7 @@ impl Default for WasmProgram {
             wat: None,
             wasm_b64: None,
             max_memory_bytes: DEFAULT_MAX_WASM_MEMORY_BYTES,
+            max_execution_ms: default_wasm_timeout_ms(),
             max_state_keys: DEFAULT_MAX_STATE_KEYS,
             max_value_bytes: DEFAULT_MAX_VALUE_BYTES,
         }
@@ -132,10 +147,23 @@ impl WasmProgram {
         ))
     }
 
+    pub(super) fn store_limits(&self) -> wasmtime::StoreLimits {
+        StoreLimitsBuilder::new()
+            .memory_size(self.max_memory_bytes)
+            .memories(DEFAULT_POOL_MAX_MEMORIES_PER_MODULE as usize)
+            .tables(DEFAULT_POOL_MAX_TABLES_PER_MODULE as usize)
+            .table_elements(DEFAULT_POOL_TABLE_ELEMENTS)
+            .instances(2)
+            .build()
+    }
+
     /// Validate resource caps and resolve the WebAssembly binary module bytes.
     pub fn resolve_wasm_bytes(&self, max_fuel: u64) -> Result<Vec<u8>, PluginError> {
-        if max_fuel == 0 {
-            return Err(PluginError::InvalidManifest("max_fuel must be > 0".into()));
+        super::validate_fuel(max_fuel)?;
+        if !(1..=MAX_ALLOWED_WASM_TIMEOUT_MS).contains(&self.max_execution_ms) {
+            return Err(PluginError::InvalidManifest(format!(
+                "max_execution_ms must be in 1..={MAX_ALLOWED_WASM_TIMEOUT_MS}"
+            )));
         }
         if self.max_memory_bytes == 0 || self.max_memory_bytes > MAX_ALLOWED_WASM_MEMORY_BYTES {
             return Err(PluginError::InvalidManifest(format!(
@@ -313,6 +341,15 @@ impl WasmPlugin {
         hook: HookPoint,
         req: &HookRequest,
     ) -> Result<WasmEvalReport, FuelExhausted> {
+        self.evaluate_shared(hook, Arc::new(req.clone()))
+    }
+
+    /// Evaluate a shared request without cloning the message or its payload.
+    pub fn evaluate_shared(
+        &self,
+        hook: HookPoint,
+        req: Arc<HookRequest>,
+    ) -> Result<WasmEvalReport, FuelExhausted> {
         let started = Instant::now();
         let result = self.run_wasm_invocation(hook, req);
         let elapsed_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
@@ -340,17 +377,12 @@ impl WasmPlugin {
     fn run_wasm_invocation(
         &self,
         hook: HookPoint,
-        req: &HookRequest,
+        req: Arc<HookRequest>,
     ) -> Result<WasmEvalReport, FuelExhausted> {
-        let limits = StoreLimitsBuilder::new()
-            .memory_size(self.program.max_memory_bytes)
-            .tables(DEFAULT_POOL_MAX_TABLES_PER_MODULE as usize)
-            .instances(2)
-            .build();
         let host_state = WasmHostState {
-            limits,
-            req: req.clone(),
-            effects: EvalEffects::from_request(req),
+            limits: self.program.store_limits(),
+            req,
+            effects: EvalEffects::default(),
             kv_state: Arc::clone(&self.kv_state),
             max_state_keys: self.program.max_state_keys,
             max_value_bytes: self.program.max_value_bytes,
@@ -359,7 +391,16 @@ impl WasmPlugin {
         let mut store = Store::new(&self.engine, host_state);
         store.limiter(|s| &mut s.limits);
         let limit = self.manifest.max_fuel;
-        let _ = store.set_fuel(limit);
+        store.set_fuel(limit).expect("fuel metering is enabled");
+        store.epoch_deadline_trap();
+        // One extra tick accounts for the phase of the shared ticker at entry.
+        store.set_epoch_deadline(
+            self.program
+                .max_execution_ms
+                .div_ceil(WASM_EPOCH_TICK_MS)
+                .max(1)
+                .saturating_add(1),
+        );
 
         let instance = match self.instance_pre.instantiate(&mut store) {
             Ok(inst) => inst,
@@ -384,7 +425,7 @@ impl WasmPlugin {
             Err(err) => return handle_wasm_error(err, &store, limit),
         };
 
-        let remaining = store.get_fuel().unwrap_or(0);
+        let remaining = store.get_fuel().expect("fuel metering is enabled");
         let fuel_consumed = limit.saturating_sub(remaining);
         let mut effects = store.into_data().effects;
         apply_return_code(ret_code, &mut effects);
@@ -404,7 +445,11 @@ impl EmqxPlugin for WasmPlugin {
     }
 
     async fn on_hook(&self, hook: HookPoint, req: &HookRequest) -> HookOutcome {
-        match self.evaluate(hook, req) {
+        self.on_hook_shared(hook, &Arc::new(req.clone())).await
+    }
+
+    async fn on_hook_shared(&self, hook: HookPoint, req: &Arc<HookRequest>) -> HookOutcome {
+        match self.evaluate_shared(hook, Arc::clone(req)) {
             Ok(report) => report.outcome,
             Err(exhausted) => {
                 tracing::warn!(
@@ -498,14 +543,17 @@ fn handle_wasm_error(
     store: &Store<WasmHostState>,
     limit: u64,
 ) -> Result<WasmEvalReport, FuelExhausted> {
-    if matches!(err.downcast_ref::<Trap>(), Some(Trap::OutOfFuel)) {
-        return Err(FuelExhausted {
-            consumed: limit,
-            limit,
-        });
+    match err.downcast_ref::<Trap>() {
+        Some(Trap::OutOfFuel) => {
+            return Err(FuelExhausted {
+                consumed: limit,
+                limit,
+            })
+        }
+        Some(Trap::Interrupt) => tracing::warn!("WebAssembly plugin execution timed out"),
+        _ => tracing::warn!(error = %err, "WebAssembly plugin trapped during execution"),
     }
-    let remaining = store.get_fuel().unwrap_or(0);
-    tracing::warn!(error = %err, "WebAssembly plugin trapped during execution; returning Ignore");
+    let remaining = store.get_fuel().expect("fuel metering is enabled");
     Ok(WasmEvalReport {
         outcome: HookOutcome::Ignore,
         fuel_consumed: limit.saturating_sub(remaining),

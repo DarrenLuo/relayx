@@ -25,13 +25,14 @@ pub use script::{MatchField, MatchOp, RuleCondition, SandboxRule, SandboxScript,
 pub use wasm::{
     wasm_pooling_enabled, VmEvalReport, VmPlugin, VmProgram, WasmEvalReport, WasmPlugin,
     WasmProgram, DEFAULT_MAX_STATE_KEYS, DEFAULT_MAX_VALUE_BYTES, DEFAULT_MAX_WASM_MEMORY_BYTES,
-    MAX_ALLOWED_STATE_KEYS, MAX_ALLOWED_VALUE_BYTES, MAX_ALLOWED_WASM_MEMORY_BYTES,
-    MAX_WASM_SOURCE_BYTES,
+    MAX_ALLOWED_STATE_KEYS, MAX_ALLOWED_VALUE_BYTES, MAX_ALLOWED_WASM_FUEL,
+    MAX_ALLOWED_WASM_MEMORY_BYTES, MAX_WASM_SOURCE_BYTES,
 };
 pub use wasm_pool::{
     DEFAULT_POOL_KEEP_RESIDENT_BYTES, DEFAULT_POOL_MAX_CORE_INSTANCES, DEFAULT_POOL_MAX_MEMORIES,
     DEFAULT_POOL_MAX_MEMORIES_PER_MODULE, DEFAULT_POOL_MAX_TABLES,
-    DEFAULT_POOL_MAX_TABLES_PER_MODULE,
+    DEFAULT_POOL_MAX_TABLES_PER_MODULE, DEFAULT_WASM_TIMEOUT_MS, MAX_ALLOWED_WASM_TIMEOUT_MS,
+    WASM_EPOCH_TICK_MS,
 };
 
 use crate::manager::{ExHookManager, HookCallback};
@@ -185,6 +186,11 @@ pub trait EmqxPlugin: Send + Sync + 'static {
     /// Execute hook logic for an intercepted EMQX lifecycle event.
     async fn on_hook(&self, hook: HookPoint, req: &HookRequest) -> HookOutcome;
 
+    /// Handle a shared request without copying its payload into an owned runtime.
+    async fn on_hook_shared(&self, hook: HookPoint, req: &Arc<HookRequest>) -> HookOutcome {
+        self.on_hook(hook, req.as_ref()).await
+    }
+
     /// Return current execution metrics for management APIs.
     fn metrics(&self) -> PluginMetricsView {
         PluginMetricsView::default()
@@ -200,6 +206,10 @@ struct PluginHookAdapter {
 impl HookCallback for PluginHookAdapter {
     async fn on_hook(&self, hook: HookPoint, req: &HookRequest) -> HookOutcome {
         self.plugin.on_hook(hook, req).await
+    }
+
+    async fn on_hook_shared(&self, hook: HookPoint, req: &Arc<HookRequest>) -> HookOutcome {
+        self.plugin.on_hook_shared(hook, req).await
     }
 }
 
@@ -552,10 +562,14 @@ fn validate_manifest(manifest: &PluginManifest) -> Result<(), PluginError> {
             "plugin version cannot be empty".into(),
         ));
     }
-    if manifest.max_fuel == 0 {
-        return Err(PluginError::InvalidManifest(
-            "plugin max_fuel must be > 0".into(),
-        ));
+    validate_fuel(manifest.max_fuel)
+}
+
+fn validate_fuel(max_fuel: u64) -> Result<(), PluginError> {
+    if !(1..=MAX_ALLOWED_WASM_FUEL).contains(&max_fuel) {
+        return Err(PluginError::InvalidManifest(format!(
+            "max_fuel must be in 1..={MAX_ALLOWED_WASM_FUEL}"
+        )));
     }
     Ok(())
 }

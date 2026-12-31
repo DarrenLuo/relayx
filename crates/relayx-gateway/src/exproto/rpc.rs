@@ -24,7 +24,7 @@ impl ExProtoRpcClient {
         let transport = match config.handler_protocol {
             ExProtoHandlerProtocol::HttpJson => {
                 let http = reqwest::Client::builder()
-                    .pool_max_idle_per_host(16)
+                    .pool_max_idle_per_host(config.udp_workers.clamp(16, 64))
                     .build()
                     .unwrap_or_default();
                 RpcTransport::Http(http)

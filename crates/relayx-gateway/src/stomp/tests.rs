@@ -572,3 +572,68 @@ async fn downlinks_do_not_extend_stomp_uplink_deadline() {
     );
     assert_downlinks_do_not_extend_idle(sock, &bridge, "idle").await;
 }
+
+#[test]
+fn incremental_decoder_trickle_and_pipeline() {
+    let mut decoder = StompDecoder::new(80);
+    let mut buf = BytesMut::new();
+    for wire in [
+        &b"\r\n\nSEND\r\ncontent-length:3\r\n\r\na\0b\0"[..],
+        b"\nSEND\r\ndestination:test\r\n\r\nabc\0",
+    ] {
+        for &byte in &wire[..wire.len() - 1] {
+            buf.put_u8(byte);
+            assert_eq!(decoder.decode(&mut buf).unwrap(), None);
+        }
+        assert_eq!(buf.len(), 3, "headers already consumed");
+        buf.put_slice(b"\0\nDISCONNECT\n\n\0");
+        let ptr = buf.as_ptr();
+        let frame = decoder.decode(&mut buf).unwrap().unwrap();
+        assert_eq!(frame.body.as_ptr(), ptr);
+        if frame.header("content-length").is_some() {
+            assert_eq!(&frame.body[..], b"a\0b");
+        } else {
+            assert_eq!(frame.header("destination"), Some("test"));
+            assert_eq!(&frame.body[..], b"abc");
+        }
+        assert_eq!(
+            decoder.decode(&mut buf).unwrap().unwrap().command,
+            "DISCONNECT"
+        );
+        assert!(buf.is_empty());
+    }
+}
+
+#[test]
+fn incremental_decoder_enforces_wire_budget() {
+    for wire in [
+        &b"SEND\nlong:incomplete"[..],
+        b"SEND\n\nabc",
+        b"SEND\n\nabc\0",
+        b"SEND\n\nabcde\0",
+    ] {
+        assert!(StompDecoder::new(9)
+            .decode(&mut BytesMut::from(wire))
+            .is_err());
+    }
+    let mut buf = BytesMut::from("SEND\ncontent-length:4\n\n");
+    assert!(StompDecoder::new(buf.len() + 4).decode(&mut buf).is_err());
+    buf.extend_from_slice(b"abcdX");
+    assert!(StompDecoder::new(80).decode(&mut buf).is_err());
+    let mut exact = BytesMut::from(&b"SEND\n\nab\0"[..]);
+    assert!(StompDecoder::new(9).decode(&mut exact).unwrap().is_some());
+}
+
+#[test]
+fn stateless_decoder_preserves_partial_frame_and_shares_body() {
+    let mut buf = BytesMut::from("\n\r\nSEND\ncontent-length:3\n\nabc");
+    let before = buf.clone();
+    assert_eq!(decode_frame(&mut buf, 64).unwrap(), None);
+    assert_eq!(buf, before);
+    buf.put_u8(0);
+    let ptr = buf[buf.len() - 4..].as_ptr();
+    assert_eq!(
+        decode_frame(&mut buf, 64).unwrap().unwrap().body.as_ptr(),
+        ptr
+    );
+}

@@ -12,7 +12,7 @@ mod ops;
 #[cfg(test)]
 mod tests;
 
-use crate::bridge::{BridgeHandle, GatewayClientInfo, GatewayError};
+use crate::bridge::{BridgeHandle, GatewayBridge, GatewayClientInfo, GatewayError};
 use crate::coap::{code, decode_packet, encode_packet, CoapPacket, CoapType};
 use crate::manager::GatewayStats;
 use crate::udp_guard::{UdpGuardConfig, UdpPeerGuard};
@@ -20,6 +20,7 @@ use bytes::Bytes;
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -368,62 +369,59 @@ impl LwM2mGatewayCtx {
         self.publish_uplink_response(cmd, pkt)
     }
 
-    pub(super) fn cleanup_endpoint(&self, ep: &str) {
-        if let Some((_, sess)) = self.sessions_by_ep.remove(ep) {
-            sess.downlink_task.abort();
-            self.ep_by_loc.remove(&sess.location);
-            self.ep_by_peer.remove(&sess.peer_addr);
-            self.clients_registry.remove(ep);
+    fn remove_session_entry(&self, ep: &str, br: Option<&Arc<dyn GatewayBridge>>) -> bool {
+        let Some((_, sess)) = self.sessions_by_ep.remove(ep) else {
+            return false;
+        };
+        sess.downlink_task.abort();
+        self.ep_by_loc.remove(&sess.location);
+        self.ep_by_peer.remove(&sess.peer_addr);
+        self.clients_registry.remove(ep);
+        if let Some(br) = br {
+            let dn_filter = format!("{}{}/dn/#", self.config.mountpoint, ep);
+            if let Err(err) = br.unsubscribe(&dn_filter, ep) {
+                tracing::warn!(%err, ep, "LwM2M unsubscribe failed");
+            }
+            br.unregister_client(ep);
+        }
+        self.stats.on_disconnect();
+        true
+    }
 
+    pub(super) fn cleanup_endpoint(&self, ep: &str) {
+        if self.remove_session_entry(ep, self.bridge.upgrade().ok().as_ref()) {
             self.active_observes
                 .retain(|(endpoint, _), _| endpoint != ep);
             self.pending_by_mid.retain(|_, cmd| cmd.ep != ep);
             self.pending_by_tok.retain(|_, cmd| cmd.ep != ep);
-
-            if let Ok(br) = self.bridge.upgrade() {
-                let dn_filter = format!("{}{}/dn/#", self.config.mountpoint, ep);
-                let _ = br.unsubscribe(&dn_filter, ep);
-                br.unregister_client(ep);
-            }
-            self.stats.on_disconnect();
         }
     }
 
     fn reap_expired(&self) {
         let now = Instant::now();
-        let expired_eps: Vec<String> = self
+        let expired_eps: HashSet<String> = self
             .sessions_by_ep
             .iter()
-            .filter_map(|e| {
-                let s = e.value();
-                (now.duration_since(s.last_seen) > Duration::from_secs(s.lifetime_secs))
-                    .then(|| e.key().clone())
-            })
+            .filter(|s| now.duration_since(s.last_seen) > Duration::from_secs(s.lifetime_secs))
+            .map(|s| s.key().clone())
             .collect();
-        for ep in expired_eps {
-            self.cleanup_endpoint(&ep);
+        if !expired_eps.is_empty() {
+            let bridge = self.bridge.upgrade().ok();
+            // Downlink writers pin their session while inserting into the indexes.
+            for ep in &expired_eps {
+                self.remove_session_entry(ep, bridge.as_ref());
+            }
+            self.active_observes
+                .retain(|(ep, _), _| !expired_eps.contains(ep));
         }
-
         let ack_ttl = Duration::from_millis(self.config.ack_timeout_ms.max(500));
-        let stale_mids: Vec<(SocketAddr, u16)> = self
-            .pending_by_mid
-            .iter()
-            .filter(|e| now.duration_since(e.value().created_at) > ack_ttl)
-            .map(|e| *e.key())
-            .collect();
-        for k in stale_mids {
-            self.pending_by_mid.remove(&k);
-        }
-        let stale_toks: Vec<(SocketAddr, Bytes)> = self
-            .pending_by_tok
-            .iter()
-            .filter(|e| !e.value().is_observe && now.duration_since(e.value().created_at) > ack_ttl)
-            .map(|e| e.key().clone())
-            .collect();
-        for k in stale_toks {
-            self.pending_by_tok.remove(&k);
-        }
-
+        self.pending_by_mid.retain(|_, cmd| {
+            !expired_eps.contains(&cmd.ep) && now.duration_since(cmd.created_at) <= ack_ttl
+        });
+        self.pending_by_tok.retain(|_, cmd| {
+            !expired_eps.contains(&cmd.ep)
+                && (cmd.is_observe || now.duration_since(cmd.created_at) <= ack_ttl)
+        });
         self.guard.reap_idle_buckets();
     }
 
@@ -431,11 +429,15 @@ impl LwM2mGatewayCtx {
         let all_eps: Vec<String> = self
             .sessions_by_ep
             .iter()
-            .map(|e| e.key().clone())
+            .map(|s| s.key().clone())
             .collect();
+        let bridge = self.bridge.upgrade().ok();
         for ep in all_eps {
-            self.cleanup_endpoint(&ep);
+            self.remove_session_entry(&ep, bridge.as_ref());
         }
+        self.active_observes.clear();
+        self.pending_by_mid.clear();
+        self.pending_by_tok.clear();
     }
 
     pub(super) async fn send(

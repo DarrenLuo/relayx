@@ -410,7 +410,211 @@ fn test_wasm_pooling_graceful_fallback_to_on_demand() {
     .unwrap();
     let mut store = wasmtime::Store::new(&shared.engine, ());
     store.set_fuel(1_000).unwrap();
+    store.set_epoch_deadline(1);
     let inst = wasmtime::Instance::new(&mut store, &module, &[]).unwrap();
     let f = inst.get_typed_func::<(), i32>(&mut store, "ok").unwrap();
     assert_eq!(f.call(&mut store, ()).unwrap(), 7);
+}
+
+#[test]
+fn wasm_manifest_rejects_excessive_fuel_and_invalid_timeouts() {
+    let mut program: WasmProgram = serde_json::from_str(r#"{"wat":"(module)"}"#).unwrap();
+    assert_eq!(program.max_execution_ms, DEFAULT_WASM_TIMEOUT_MS);
+    for fuel in [0, MAX_ALLOWED_WASM_FUEL + 1] {
+        assert!(program.resolve_wasm_bytes(fuel).is_err());
+        let manifest = wasm_manifest("fuel", vec![HookPoint::MessagePublish], fuel);
+        assert!(validate_manifest(&manifest).is_err());
+    }
+    for timeout in [0, MAX_ALLOWED_WASM_TIMEOUT_MS + 1] {
+        program.max_execution_ms = timeout;
+        assert!(program.resolve_wasm_bytes(1000).is_err());
+    }
+    program.max_execution_ms = MAX_ALLOWED_WASM_TIMEOUT_MS;
+    program.resolve_wasm_bytes(MAX_ALLOWED_WASM_FUEL).unwrap();
+}
+
+#[test]
+fn on_demand_store_enforces_memory_and_table_limits() {
+    let engine = wasmtime::Engine::new(&wasm_pool::build_on_demand_config()).unwrap();
+    for (source, permitted) in [
+        ("(module (memory 1) (table 4096 funcref))", true),
+        ("(module (memory 1) (memory 1))", false),
+        ("(module (table 4097 funcref))", false),
+        ("(module (table 1 funcref) (table 1 funcref) (table 1 funcref) (table 1 funcref) (table 1 funcref))", false),
+    ] {
+        let module = wasmtime::Module::new(&engine, source).unwrap();
+        let mut store = wasmtime::Store::new(&engine, WasmProgram::default().store_limits());
+        store.limiter(|limits| limits);
+        store.set_epoch_deadline(1);
+        store.set_fuel(1000).unwrap();
+        let instance = wasmtime::Instance::new(&mut store, &module, &[]);
+        assert_eq!(instance.is_ok(), permitted, "{source}");
+    }
+}
+
+#[test]
+fn shared_epoch_ticker_interrupts_guest_and_reports_timeout() {
+    let engine = &wasm_pool::shared_wasm_engine().unwrap().engine;
+    let module =
+        wasmtime::Module::new(engine, r#"(module (func (export "spin") (loop br 0)))"#).unwrap();
+    let mut store = wasmtime::Store::new(engine, ());
+    // A finite fallback prevents a broken ticker from hanging this test.
+    store.set_fuel(1_000_000_000).unwrap();
+    store.set_epoch_deadline(2);
+    let instance = wasmtime::Instance::new(&mut store, &module, &[]).unwrap();
+    let spin = instance
+        .get_typed_func::<(), ()>(&mut store, "spin")
+        .unwrap();
+    let error = spin.call(&mut store, ()).unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<wasmtime::Trap>(),
+        Some(wasmtime::Trap::Interrupt)
+    ));
+
+    // Host calls keep the guest busy long enough for the epoch to win over fuel.
+    let mut program = WasmProgram::from_wat(
+        r#"(module
+        (import "env" "kv_incr" (func $inc (param i32 i32 i64) (result i64)))
+        (memory (export "memory") 1)
+        (data (i32.const 0) "n")
+        (func (export "on_hook")
+          (loop (drop (call $inc (i32.const 0) (i32.const 1) (i64.const 1))) br 0)))"#,
+    );
+    program.max_execution_ms = 1;
+    let hook = HookPoint::MessagePublish;
+    let plugin = WasmPlugin::new(
+        wasm_manifest("timeout", vec![hook], MAX_ALLOWED_WASM_FUEL),
+        program,
+    )
+    .unwrap();
+    let report = plugin.evaluate(hook, &HookRequest::for_hook(hook)).unwrap();
+    assert!(report.trapped && matches!(report.outcome, HookOutcome::Ignore));
+    assert!(report.fuel_consumed < MAX_ALLOWED_WASM_FUEL);
+    assert_eq!(plugin.metrics().fuel_exhausted, 0);
+    assert_eq!(plugin.metrics().errors, 1);
+}
+
+#[tokio::test]
+async fn read_only_script_and_wasm_share_the_original_payload() {
+    let hook = HookPoint::MessagePublish;
+    let hooks = Arc::new(ExHookManager::default());
+    let manager = PluginManager::new(hooks.clone());
+    let script = SandboxScript {
+        rules: vec![SandboxRule {
+            name: "inspect".into(),
+            hooks: vec![],
+            conditions: vec![RuleCondition {
+                field: MatchField::Payload,
+                op: MatchOp::PayloadLenGt(1000),
+            }],
+            actions: vec![],
+            stop_on_match: false,
+        }],
+        max_fuel: None,
+    };
+    manager
+        .install_script(wasm_manifest("reader", vec![hook], 1000), script)
+        .unwrap();
+    manager.start("reader").unwrap();
+    let source = r#"(module
+        (import "env" "get_payload" (func $payload (param i32 i32) (result i32)))
+        (import "env" "get_header" (func $header (param i32 i32 i32 i32) (result i32)))
+        (import "env" "get_client_id" (func $client (param i32 i32) (result i32)))
+        (import "env" "get_username" (func $user (param i32 i32) (result i32)))
+        (import "env" "get_peerhost" (func $peer (param i32 i32) (result i32)))
+        (memory (export "memory") 1)
+        (data (i32.const 0) "key")
+        (func $check (param $len i32) (param $byte i32)
+          (if (i32.ne (local.get $len) (i32.const 1)) (then unreachable))
+          (if (i32.ne (i32.load8_u (i32.const 16)) (local.get $byte)) (then unreachable)))
+        (func (export "on_hook")
+          (call $check (call $payload (i32.const 16) (i32.const 1)) (i32.const 255))
+          (call $check (call $client (i32.const 16) (i32.const 1)) (i32.const 65))
+          (call $check (call $user (i32.const 16) (i32.const 1)) (i32.const 66))
+          (call $check (call $peer (i32.const 16) (i32.const 1)) (i32.const 67))
+          (call $check (call $header (i32.const 0) (i32.const 3) (i32.const 16) (i32.const 1)) (i32.const 68))
+          (if (i32.ne (call $payload (i32.const 65536) (i32.const 1)) (i32.const -1)) (then unreachable))))"#;
+    manager
+        .install_wasm_source(wasm_manifest("wasm-reader", vec![hook], 20_000), source)
+        .unwrap();
+    manager.start("wasm-reader").unwrap();
+    let mut request = HookRequest::for_hook(hook);
+    request.clientinfo = Some(crate::HookClientInfo {
+        clientid: "A".into(),
+        username: "B".into(),
+        peerhost: "C".into(),
+        ..Default::default()
+    });
+    request.message = Some(HookMessage {
+        payload: vec![255; 1024 * 1024],
+        headers: [("key".to_string(), "D".to_string())].into(),
+        ..Default::default()
+    });
+    let original = request.message.as_ref().unwrap().payload.as_ptr();
+    let mut effects = sandbox::EvalEffects::default();
+    effects.rewrite_topic(&request, "#".into());
+    assert_eq!(
+        effects.current_msg(&request).unwrap().payload.as_ptr(),
+        original
+    );
+    assert!(matches!(effects.into_outcome(), HookOutcome::Ignore));
+    let result = hooks.run_hook(hook, request).await;
+    assert_eq!(result.executed_count, 2);
+    assert_eq!(result.message.unwrap().payload.as_ptr(), original);
+    for name in ["reader", "wasm-reader"] {
+        let metrics = manager.get(name).unwrap().metrics;
+        assert_eq!(metrics.executions, 1);
+        assert_eq!(metrics.errors, 0);
+    }
+}
+
+#[tokio::test]
+async fn wasm_mutations_read_back_overrides_and_preserve_metadata() {
+    let hook = HookPoint::MessagePublish;
+    let hooks = Arc::new(ExHookManager::default());
+    let manager = PluginManager::new(hooks.clone());
+    let source = r#"(module
+        (import "env" "set_payload" (func $set (param i32 i32) (result i32)))
+        (import "env" "get_payload" (func $read (param i32 i32) (result i32)))
+        (import "env" "rewrite_topic" (func $topic (param i32 i32) (result i32)))
+        (import "env" "add_prop" (func $prop (param i32 i32 i32 i32) (result i32)))
+        (import "env" "kv_set" (func $put (param i32 i32 i32 i32) (result i32)))
+        (import "env" "kv_get" (func $get (param i32 i32 i32 i32) (result i32)))
+        (memory (export "memory") 1)
+        (data (i32.const 0) "newkey")
+        (func (export "on_hook")
+            (drop (call $set (i32.const 0) (i32.const 3)))
+            (drop (call $read (i32.const 16) (i32.const 3)))
+            (drop (call $topic (i32.const 16) (i32.const 3)))
+            (drop (call $put (i32.const 3) (i32.const 3) (i32.const 16) (i32.const 3)))
+            (drop (call $get (i32.const 3) (i32.const 3) (i32.const 32) (i32.const 3)))
+            (drop (call $prop (i32.const 3) (i32.const 3) (i32.const 32) (i32.const 3)))))"#;
+    manager
+        .install_wasm_source(wasm_manifest("mutate", vec![hook], 10_000), source)
+        .unwrap();
+    manager.start("mutate").unwrap();
+    let mut request = HookRequest::for_hook(hook);
+    request.message = Some(HookMessage {
+        node: "node".into(),
+        id: "id".into(),
+        qos: 2,
+        from: "source".into(),
+        topic: "old".into(),
+        payload: vec![7; 128 * 1024],
+        retain: true,
+        timestamp: 123,
+        headers: [("old".into(), "preserved".into())].into(),
+    });
+    let message = hooks.run_hook(hook, request).await.message.unwrap();
+    assert_eq!(message.payload, b"new");
+    assert_eq!(message.topic, "new");
+    assert_eq!(message.headers["key"], "new");
+    assert_eq!(message.headers["old"], "preserved");
+    assert_eq!(message.node, "node");
+    assert_eq!(message.id, "id");
+    assert_eq!(message.from, "source");
+    assert_eq!(
+        (message.qos, message.retain, message.timestamp),
+        (2, true, 123)
+    );
 }

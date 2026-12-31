@@ -4,7 +4,7 @@ use super::{
     send_packet, MqttSnFlags, MqttSnGatewayCtx, MqttSnPacket, MqttSnQoS, MqttSnSession, ReturnCode,
     TopicIdType, TopicSelector, MQTTSN_PROTOCOL_ID,
 };
-use crate::bridge::{now_epoch_ms, GatewayClientInfo, GatewayError, GatewayMessage};
+use crate::bridge::{now_epoch_ms, GatewayBridge, GatewayClientInfo, GatewayError, GatewayMessage};
 use bytes::Bytes;
 use relayx_proto::QoS;
 use std::collections::HashMap;
@@ -315,43 +315,32 @@ impl MqttSnGatewayCtx {
                     .await;
             }
         }
-        let resolved: Option<(String, String)> = match flags.topic_id_type {
-            TopicIdType::Short => {
-                let bytes = topic_id.to_be_bytes();
-                let topic = std::str::from_utf8(&bytes).ok().map(str::to_string);
-                topic.zip(self.resolve_publish_client_id(peer, flags.qos))
-            }
-            TopicIdType::Predefined => {
-                let topic = self.config.predefined_topics.get(&topic_id).cloned();
-                topic.zip(self.resolve_publish_client_id(peer, flags.qos))
-            }
-            TopicIdType::Normal => self.sessions.get_mut(&peer).and_then(|mut s| {
-                s.last_seen = Instant::now();
-                s.id_to_topic
-                    .get(&topic_id)
-                    .cloned()
-                    .map(|t| (t, s.client_id.clone()))
-            }),
+        let topic = match flags.topic_id_type {
+            TopicIdType::Short => std::str::from_utf8(&topic_id.to_be_bytes())
+                .ok()
+                .map(str::to_owned),
+            TopicIdType::Predefined => self.config.predefined_topics.get(&topic_id).cloned(),
+            TopicIdType::Normal => self
+                .sessions
+                .get(&peer)
+                .and_then(|s| s.id_to_topic.get(&topic_id).cloned()),
         };
-
-        let rc = match resolved {
-            Some((topic, client_id)) if relayx_proto::is_valid_topic_name(&topic) => {
+        let rc = match topic.filter(|name| relayx_proto::is_valid_topic_name(name)) {
+            Some(topic) => {
                 let br = self.bridge.upgrade()?;
-                match br.publish(
-                    &topic,
-                    data,
-                    flags.qos.to_mqtt_qos(),
-                    flags.retain,
-                    &client_id,
-                ) {
-                    Ok(()) => {
+                match self.resolve_publish_client_id(peer, flags.qos, br.as_ref())? {
+                    Some(cid)
+                        if br
+                            .publish(&topic, data, flags.qos.to_mqtt_qos(), flags.retain, &cid)
+                            .is_ok() =>
+                    {
                         self.stats.messages_in.fetch_add(1, Ordering::Relaxed);
                         ReturnCode::Accepted
                     }
-                    Err(_) => ReturnCode::RejectedInvalidTopicId,
+                    _ => ReturnCode::RejectedInvalidTopicId,
                 }
             }
-            _ => ReturnCode::RejectedInvalidTopicId,
+            None => ReturnCode::RejectedInvalidTopicId,
         };
 
         match flags.qos {
@@ -383,15 +372,24 @@ impl MqttSnGatewayCtx {
         }
     }
 
-    fn resolve_publish_client_id(&self, peer: SocketAddr, qos: MqttSnQoS) -> Option<String> {
+    fn resolve_publish_client_id(
+        &self,
+        peer: SocketAddr,
+        qos: MqttSnQoS,
+        br: &dyn GatewayBridge,
+    ) -> Result<Option<String>, GatewayError> {
         if let Some(mut s) = self.sessions.get_mut(&peer) {
             s.last_seen = Instant::now();
-            Some(s.client_id.clone())
-        } else if qos == MqttSnQoS::QoSNeg1 && self.config.enable_qos3 {
-            Some(format!("mqttsn_qos3_{}", peer))
-        } else {
-            None
+            return Ok(Some(s.client_id.clone()));
         }
+        if qos == MqttSnQoS::QoSNeg1 && self.config.enable_qos3 {
+            let cid = format!("mqttsn_qos3_{peer}");
+            if !br.authenticate(&cid, None, None, peer) {
+                return Err(GatewayError::AuthFailed(cid));
+            }
+            return Ok(Some(cid));
+        }
+        Ok(None)
     }
 
     async fn handle_subscribe(
