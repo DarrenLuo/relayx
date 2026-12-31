@@ -161,6 +161,8 @@ pub struct QueueLease {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum NackOutcome {
+    /// The lease does not belong to the requesting consumer.
+    NotFound,
     /// Message was returned to the queue for redelivery (`retries <= max_retries`).
     Requeued {
         /// Requeued message identifier.

@@ -237,6 +237,7 @@ mod tests {
                 retain: false,
                 publish_at_ms: 5000,
                 created_at_ms: 1000,
+                username: None,
                 from_client_id: Some("c1".into()),
             }))
             .unwrap();

@@ -12,7 +12,8 @@ use crate::broker::Broker;
 use bytes::Bytes;
 use relayx_proto::{AuthPacket, AuthProperties, MqttStr, Packet, ReasonCode};
 use relayx_security::{
-    AuthRequest, AuthResult, ScramServerState, ScramStepResult, SCRAM_SHA_256_METHOD,
+    AuthRequest, AuthResult, ClientJwtPolicy, ClientSecurityCtx, PendingClientSecurityState,
+    ScramServerState, ScramStepResult, SCRAM_SHA_256_METHOD,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -39,6 +40,8 @@ pub enum EnhancedAuthOutcome {
         username: Option<MqttStr>,
         /// Whether the authenticated principal holds superuser privileges.
         is_superuser: bool,
+        /// ACLs from the verified token, staged until session acceptance.
+        jwt_policy: Option<ClientJwtPolicy>,
         /// Optional server final verification payload (e.g. SCRAM `server-final-message`).
         final_data: Option<Bytes>,
     },
@@ -127,6 +130,7 @@ impl EnhancedAuthState {
                         method: self.method.clone(),
                         username: Some(MqttStr::from(username)),
                         is_superuser,
+                        jwt_policy: None,
                         final_data: Some(Bytes::from(server_final_data)),
                     },
                     ScramStepResult::Failed(_) => {
@@ -183,19 +187,23 @@ impl EnhancedAuthState {
         let user_ref = parsed_user.as_deref().or(self.fallback_username.as_deref());
         let res = broker
             .security
-            .authenticate(&AuthRequest {
-                client_id: &self.client_id,
-                username: user_ref,
-                password: Some(parsed_pass),
-                peer_ip: &self.peer_ip,
-            })
+            .authenticate_staged(
+                &AuthRequest {
+                    client_id: &self.client_id,
+                    username: user_ref,
+                    password: Some(parsed_pass),
+                    peer_ip: &self.peer_ip,
+                },
+                None,
+            )
             .await;
 
-        match res {
+        match res.result {
             AuthResult::Allow { is_superuser } => EnhancedAuthOutcome::Success {
                 method: self.method.clone(),
                 username: user_ref.map(MqttStr::from),
                 is_superuser,
+                jwt_policy: res.pending.jwt_policy,
                 final_data: Some(Bytes::from_static(b"OK")),
             },
             AuthResult::Banned => EnhancedAuthOutcome::Failed(ReasonCode::Banned),
@@ -206,19 +214,23 @@ impl EnhancedAuthState {
     async fn verify_jwt(&self, broker: &Broker, token: &[u8]) -> EnhancedAuthOutcome {
         let res = broker
             .security
-            .authenticate(&AuthRequest {
-                client_id: &self.client_id,
-                username: self.fallback_username.as_deref(),
-                password: Some(token),
-                peer_ip: &self.peer_ip,
-            })
+            .authenticate_staged(
+                &AuthRequest {
+                    client_id: &self.client_id,
+                    username: self.fallback_username.as_deref(),
+                    password: Some(token),
+                    peer_ip: &self.peer_ip,
+                },
+                None,
+            )
             .await;
 
-        match res {
+        match res.result {
             AuthResult::Allow { is_superuser } => EnhancedAuthOutcome::Success {
                 method: self.method.clone(),
                 username: self.fallback_username.as_deref().map(MqttStr::from),
                 is_superuser,
+                jwt_policy: res.pending.jwt_policy,
                 final_data: Some(Bytes::from_static(b"OK")),
             },
             AuthResult::Banned => EnhancedAuthOutcome::Failed(ReasonCode::Banned),
@@ -266,9 +278,8 @@ pub async fn handle_in_session_auth(
     auth_method: Option<&MqttStr>,
     reauth_state: &mut Option<EnhancedAuthState>,
     pkt: AuthPacket,
-    client_id: &str,
-    username: Option<&str>,
-    peer_ip: &str,
+    ctx: &ClientSecurityCtx,
+    conn_id: u64,
 ) -> Result<Packet, ReasonCode> {
     let Some(conn_method) = auth_method else {
         // [MQTT-4.12.1-1]: Client cannot re-authenticate if no auth method was negotiated on CONNECT
@@ -295,61 +306,59 @@ pub async fn handle_in_session_auth(
             if pkt_method.is_none() {
                 return Err(ReasonCode::BadAuthenticationMethod);
             }
-            let mut st = EnhancedAuthState::new(
+            *reauth_state = Some(EnhancedAuthState::new(
                 conn_method.clone(),
-                client_id.to_string(),
-                peer_ip.to_string(),
-                username.map(|u| u.to_string()),
-            )?;
-            match st.step(broker, pkt_data).await {
-                EnhancedAuthOutcome::Continue {
-                    method,
-                    server_data,
-                } => {
-                    *reauth_state = Some(st);
-                    Ok(build_auth_packet(
-                        ReasonCode::ContinueAuthentication,
-                        method,
-                        Some(server_data),
-                    ))
-                }
-                EnhancedAuthOutcome::Success {
-                    method, final_data, ..
-                } => {
-                    *reauth_state = None;
-                    Ok(build_auth_packet(ReasonCode::Success, method, final_data))
-                }
-                EnhancedAuthOutcome::Failed(rc) => {
-                    *reauth_state = None;
-                    Err(rc)
-                }
-            }
+                ctx.client_id.clone(),
+                ctx.peer_ip.clone(),
+                ctx.username.clone(),
+            )?);
         }
-        ReasonCode::ContinueAuthentication => {
-            let Some(st) = reauth_state.as_mut() else {
-                return Err(ReasonCode::ProtocolError);
-            };
-            match st.step(broker, pkt_data).await {
-                EnhancedAuthOutcome::Continue {
-                    method,
-                    server_data,
-                } => Ok(build_auth_packet(
-                    ReasonCode::ContinueAuthentication,
-                    method,
-                    Some(server_data),
-                )),
-                EnhancedAuthOutcome::Success {
-                    method, final_data, ..
-                } => {
-                    *reauth_state = None;
-                    Ok(build_auth_packet(ReasonCode::Success, method, final_data))
-                }
-                EnhancedAuthOutcome::Failed(rc) => {
-                    *reauth_state = None;
-                    Err(rc)
-                }
-            }
+        ReasonCode::ContinueAuthentication => {}
+        _ => return Err(ReasonCode::ProtocolError),
+    }
+    let mut state = reauth_state.take().ok_or(ReasonCode::ProtocolError)?;
+    match state.step(broker, pkt_data).await {
+        EnhancedAuthOutcome::Continue {
+            method,
+            server_data,
+        } => {
+            *reauth_state = Some(state);
+            Ok(build_auth_packet(
+                ReasonCode::ContinueAuthentication,
+                method,
+                Some(server_data),
+            ))
         }
-        _ => Err(ReasonCode::ProtocolError),
+        EnhancedAuthOutcome::Success {
+            method,
+            final_data,
+            username,
+            jwt_policy,
+            ..
+        } => {
+            if username.as_deref() != ctx.username.as_deref() {
+                return Err(ReasonCode::NotAuthorized);
+            }
+            // Keep takeover excluded while refreshing the current token's ACLs.
+            let active = broker
+                .cm
+                .active
+                .get(ctx.client_id.as_str())
+                .ok_or(ReasonCode::SessionTakenOver)?;
+            if active.conn_id != conn_id {
+                return Err(ReasonCode::SessionTakenOver);
+            }
+            let cert_identity = broker.security.get_client_cert_identity(&ctx.client_id);
+            broker.security.commit_client_security_state(
+                &ctx.client_id,
+                conn_id,
+                PendingClientSecurityState {
+                    cert_identity,
+                    jwt_policy,
+                },
+            );
+            Ok(build_auth_packet(ReasonCode::Success, method, final_data))
+        }
+        EnhancedAuthOutcome::Failed(rc) => Err(rc),
     }
 }

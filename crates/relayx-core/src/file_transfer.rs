@@ -7,6 +7,7 @@
 //! - `$file/{file_id}/fin`, `$file/{file_id}/fin/{size}`, or
 //!   `$file/{file_id}/fin/{size}/{sha256}`: Streaming SHA-256 verification and atomic promotion.
 
+use relayx_proto::{MqttStr, ReasonCode};
 use relayx_storage::{CompletedFileInfo, FileTransferError, FileTransferManager, FileTransferMeta};
 use serde::Deserialize;
 use std::sync::Arc;
@@ -57,7 +58,6 @@ struct InitPayload {
     size: Option<u64>,
     #[serde(alias = "checksum", alias = "sha256")]
     checksum_sha256: Option<String>,
-    client_id: Option<String>,
     #[serde(alias = "expire_at")]
     expire_at_secs: Option<u64>,
     user_data: serde_json::Value,
@@ -119,6 +119,35 @@ fn parse_fin_args<'a>(file_id: &'a str, args: &'a str) -> Option<FileTransferCom
     })
 }
 
+/// Use a fixed-length, filesystem-safe ID per mountpoint. Reserve the prefix
+/// on the unmounted MQTT path so a raw client cannot name another tenant's file.
+pub(crate) fn scope_file_command(
+    topic: &str,
+    mountpoint: &str,
+) -> Result<Option<MqttStr>, ReasonCode> {
+    use sha2::{Digest, Sha256};
+    let Some(rest) = topic.strip_prefix("$file/") else {
+        return Ok(None);
+    };
+    let (id, command) = rest.split_once('/').ok_or(ReasonCode::TopicNameInvalid)?;
+    if mountpoint.is_empty() {
+        if id.to_ascii_lowercase().starts_with("rx-tenant-") {
+            return Err(ReasonCode::NotAuthorized);
+        }
+        return Ok(None);
+    }
+    relayx_storage::file_transfer::validate_file_id(id)
+        .map_err(|_| ReasonCode::TopicNameInvalid)?;
+    let hash = Sha256::new()
+        .chain_update(mountpoint)
+        .chain_update([0])
+        .chain_update(id)
+        .finalize();
+    Ok(Some(MqttStr::from(format!(
+        "$file/rx-tenant-{hash:x}/{command}"
+    ))))
+}
+
 /// Execute a parsed `$file/` publish against [`FileTransferManager`].
 ///
 /// Returns `None` if `topic` is not a recognized `$file/` command topic.
@@ -171,10 +200,7 @@ fn parse_init_meta(
         name: parsed.name,
         size: parsed.size,
         checksum_sha256: parsed.checksum_sha256,
-        client_id: client_id
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or(parsed.client_id),
+        client_id: client_id.map(str::to_owned),
         expire_at_secs: parsed.expire_at_secs,
         user_data: parsed.user_data,
     })
@@ -286,7 +312,7 @@ mod tests {
         ));
         send("$file/t/fin", b"{}", "a").unwrap();
 
-        // Fallback to payload client_id only when authenticated client_id is absent/empty.
+        // JSON cannot supply an identity even when the caller is anonymous.
         assert!(matches!(
             handle_file_transfer_publish(
                 &mgr,
@@ -302,7 +328,7 @@ mod tests {
         ));
         match handle_file_transfer_publish(&mgr, "$file/anon-check/fin/2", b"", None) {
             Some(Ok(FileTransferOutcome::Completed(info))) => {
-                assert_eq!(info.meta.client_id.as_deref(), Some("payload-fallback"));
+                assert!(info.meta.client_id.is_none());
             }
             other => panic!("expected Completed, got {:?}", other),
         }

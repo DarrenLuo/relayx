@@ -9,7 +9,7 @@ use crate::metrics::BrokerMetrics;
 use crate::router::{Message, Router, SessionId};
 use crate::session::Session;
 use relayx_cluster::SessionTransfer;
-use relayx_proto::{MqttStr, PublishProperties, WillMessage};
+use relayx_proto::{MqttStr, PublishProperties, ReasonCode, WillMessage};
 use relayx_storage::WalOp;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -17,6 +17,45 @@ use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
 impl ConnectionManager {
+    // Called under the same client stripe as handoff, before sending any control signal.
+    pub(super) fn check_session_owner(
+        &self,
+        req: &super::OpenSessionRequest,
+        broker: &Broker,
+    ) -> Result<(), ReasonCode> {
+        let incoming = req.client_meta.username.as_deref();
+        let check = |owner: Option<&str>| {
+            if owner == incoming
+                || (owner.is_none() && req.clean_start)
+                || (owner.is_some() && req.is_superuser)
+            {
+                Ok(())
+            } else {
+                Err(ReasonCode::NotAuthorized)
+            }
+        };
+        let id = &req.client_id;
+        if let Some(active) = self.active.get(id) {
+            return check(active.info.username.as_deref());
+        }
+        if let Some(parked) = self.parked.get(id) {
+            if parked.expires_at_ms.is_some_and(|at| at <= now_epoch_ms()) {
+                return Ok(());
+            }
+            return check(parked.session.owner_username.as_deref());
+        }
+        if let Some(meta) = broker
+            .durable_sessions
+            .as_ref()
+            .and_then(|store| store.get_session_meta(id.as_str()))
+        {
+            if meta.expires_at_ms.is_none_or(|at| at > now_epoch_ms()) {
+                return check(meta.owner_username.as_deref());
+            }
+        }
+        Ok(())
+    }
+
     /// Remove an active connection (via Takeover or Evict) or parked persistent session under the
     /// caller's already-held stripe lock.
     pub(super) async fn take_local_or_parked(
@@ -418,7 +457,14 @@ pub fn destroy_session_routes_raw(session: &Session, router: &Router, metrics: &
     }
 }
 
-pub(super) fn publish_will_msg(broker: &Broker, session_id: SessionId, will: WillMessage) {
+pub(super) fn publish_will_msg(
+    broker: &Broker,
+    session_id: SessionId,
+    client_id: &str,
+    username: Option<&str>,
+    is_superuser: bool,
+    will: WillMessage,
+) {
     let props = will.properties.map(|wp| {
         Box::new(PublishProperties {
             payload_format_indicator: wp.payload_format_indicator,
@@ -440,7 +486,16 @@ pub(super) fn publish_will_msg(broker: &Broker, session_id: SessionId, will: Wil
         properties: props,
         created_at: Instant::now(),
     });
-    broker.publish(msg);
+    if is_superuser && msg.topic.starts_with("$delayed/") {
+        // Preserve the authorization granted at CONNECT after the client has disconnected.
+        if let Err(reason) =
+            broker.publish_from_client_checked(msg, client_id, username, is_superuser)
+        {
+            tracing::warn!(client_id, ?reason, "Rejected delayed Will");
+        }
+    } else {
+        broker.publish_from_client(msg, client_id, username);
+    }
 }
 
 #[cfg(test)]
@@ -485,6 +540,7 @@ mod tests {
         ds.enqueue(
             CID,
             SessionSpillMessage {
+                queue_lease: None,
                 seq: 0,
                 topic: "evict/1".into(),
                 payload: vec![42],
@@ -500,6 +556,7 @@ mod tests {
         ds.save_inflight(
             CID,
             StoredInflightPacket {
+                queue_lease: None,
                 packet_id: 7,
                 phase: StoredInflightPhase::PubAck,
                 topic: "evict/2".into(),

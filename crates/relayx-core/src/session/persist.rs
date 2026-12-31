@@ -187,6 +187,7 @@ impl Session {
         }
 
         relayx_storage::StoredSession {
+            owner_username: self.owner_username.clone(),
             client_id: self.client_id.as_str().to_string(),
             subscriptions,
             queued_messages,
@@ -197,6 +198,7 @@ impl Session {
 
     /// Restore a persisted session from WAL storage on reconnect.
     pub fn import_stored(&mut self, stored: relayx_storage::StoredSession) {
+        self.owner_username = stored.owner_username;
         for sub in stored.subscriptions {
             let filter = MqttStr::from(sub.filter);
             let opts = SubOptions {
@@ -220,6 +222,7 @@ impl Session {
             });
             self.mqueue.push_back(
                 Delivery {
+                    queue_lease: None,
                     qos: msg.qos,
                     retain: msg.retain,
                     sub_ids: DeliverySubIds::None,
@@ -467,6 +470,7 @@ pub(super) fn stored_packet(
     let now = now_epoch_ms();
     let (properties, expiry_at_ms) = stored_properties(&d.msg, now);
     StoredInflightPacket {
+        queue_lease: d.queue_lease.as_deref().cloned(),
         properties,
         expiry_at_ms,
         packet_id,
@@ -485,6 +489,7 @@ pub(super) fn spill_delivery(msg: SessionSpillMessage) -> Delivery {
     let qos = QoS::from_u8(msg.qos).unwrap_or(QoS::AtMostOnce);
     let (properties, created_at) = restored_properties(msg.properties, msg.expiry_at_ms);
     Delivery {
+        queue_lease: msg.queue_lease.map(Box::new),
         qos,
         retain: msg.retain,
         sub_ids: DeliverySubIds::from_stored(msg.sub_id, msg.sub_ids),
@@ -531,6 +536,7 @@ fn forwarded_delivery(
     };
     let now = Instant::now();
     Delivery {
+        queue_lease: None,
         qos,
         retain: fwd.retain,
         sub_ids: DeliverySubIds::from_option(sub_id),
@@ -561,6 +567,7 @@ fn stored_inflight_to_delivery(pkt: StoredInflightPacket, fallback_qos: QoS) -> 
         created_at,
     });
     Delivery {
+        queue_lease: pkt.queue_lease.map(Box::new),
         qos,
         retain: pkt.retain,
         sub_ids: DeliverySubIds::from_stored(pkt.sub_id, pkt.sub_ids),
@@ -571,6 +578,7 @@ fn stored_inflight_to_delivery(pkt: StoredInflightPacket, fallback_qos: QoS) -> 
 fn delivery_to_spill_msg(d: &Delivery, now_ms: u64) -> SessionSpillMessage {
     let (properties, expiry_at_ms) = stored_properties(&d.msg, now_ms);
     SessionSpillMessage {
+        queue_lease: d.queue_lease.as_deref().cloned(),
         properties,
         seq: 0,
         topic: d.msg.topic.as_str().to_string(),

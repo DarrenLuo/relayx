@@ -38,6 +38,8 @@ pub struct DelayedPublishRequest {
     pub retain: bool,
     /// Originating MQTT client identifier (empty if internal).
     pub from_clientid: String,
+    /// Authenticated username of the original sender.
+    pub username: Option<String>,
     /// Delay interval in seconds.
     pub delay_secs: u64,
     /// Optional MQTT 5.0 PUBLISH properties to preserve until delivery.
@@ -62,6 +64,8 @@ pub struct DelayedHydrateRequest {
     pub retain: bool,
     /// Originating client identifier.
     pub from_clientid: String,
+    /// Authenticated username of the original sender.
+    pub username: Option<String>,
     /// Original publish epoch timestamp in milliseconds.
     pub publish_at_ms: u64,
     /// Target delivery epoch timestamp in milliseconds.
@@ -79,6 +83,7 @@ struct ScheduledDelayed {
     qos: QoS,
     retain: bool,
     from_clientid: String,
+    username: Option<String>,
     publish_at_ms: u64,
     deliver_at_ms: u64,
     delay_interval_secs: u64,
@@ -241,6 +246,7 @@ impl DelayedManager {
                 qos: req.qos,
                 retain: req.retain,
                 from_clientid: req.from_clientid,
+                username: req.username,
                 publish_at_ms: now_ms,
                 deliver_at_ms,
                 delay_interval_secs: req.delay_secs,
@@ -266,6 +272,7 @@ impl DelayedManager {
                 qos: req.qos.as_u8(),
                 retain: req.retain,
                 properties: req.properties.as_deref().map(publish_props_to_timer_props),
+                username: req.username.clone(),
                 from_client_id: req.from_clientid.clone(),
                 publish_at_ms: now_ms,
                 delay_interval_secs: req.delay_secs,
@@ -280,6 +287,7 @@ impl DelayedManager {
                 retain: req.retain,
                 publish_at_ms: deliver_at_ms,
                 created_at_ms: now_ms,
+                username: req.username.clone(),
                 from_client_id: if req.from_clientid.is_empty() {
                     None
                 } else {
@@ -309,6 +317,7 @@ impl DelayedManager {
                 qos: req.qos,
                 retain: req.retain,
                 from_clientid: req.from_clientid,
+                username: req.username,
                 publish_at_ms: req.publish_at_ms,
                 deliver_at_ms: req.deliver_at_ms,
                 delay_interval_secs: req.delay_interval_secs,
@@ -345,6 +354,7 @@ impl DelayedManager {
                 qos: QoS::from_u8(rec.qos).unwrap_or(QoS::AtMostOnce),
                 retain: rec.retain,
                 from_clientid: rec.from_client_id,
+                username: rec.username,
                 publish_at_ms: rec.publish_at_ms,
                 deliver_at_ms: rec.deliver_at_ms,
                 delay_interval_secs,
@@ -441,7 +451,7 @@ impl DelayedManager {
         broker.publish_with_options(
             msg,
             cid,
-            None,
+            s.username.as_deref(),
             PublishOrigin::Local,
             RuleEvalPolicy::Evaluate,
         );
@@ -596,6 +606,7 @@ mod tests {
             qos: QoS::AtLeastOnce,
             retain: false,
             from_clientid: "timer-test".into(),
+            username: None,
             delay_secs: 60,
             properties: None,
         }

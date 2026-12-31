@@ -31,7 +31,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
-use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::{protocol::WebSocketConfig, Message as WsMessage};
 use tokio_tungstenite::WebSocketStream;
 
 /// Serve MQTT over WebSocket (`ws://host:8083/mqtt`) or WSS (`wss://host:8084/mqtt`) with a static acceptor.
@@ -177,7 +177,12 @@ async fn accept_wss_direct_connection(
     tls: Arc<TlsAcceptor>,
     ws_path: String,
 ) {
-    if let Ok(Ok(tls_s)) = tokio::time::timeout(Duration::from_secs(10), tls.accept(stream)).await {
+    if let Ok(Ok(tls_s)) = tokio::time::timeout(
+        Duration::from_secs(broker.config.handshake_timeout_secs),
+        tls.accept(stream),
+    )
+    .await
+    {
         let peer_cert_der = peer_cert_der_from_tls(&tls_s);
         Box::pin(handle_ws_connection(
             broker,
@@ -212,7 +217,7 @@ async fn accept_ws_proxy_connection(
         };
         if let Some(tls) = acc {
             if let Ok(Ok(tls_s)) =
-                tokio::time::timeout(Duration::from_secs(10), tls.accept(wrapped)).await
+                tokio::time::timeout(handshake_timeout, tls.accept(wrapped)).await
             {
                 let peer_cert_der = peer_cert_der_from_tls(&tls_s);
                 Box::pin(handle_ws_connection(
@@ -424,16 +429,11 @@ where
     }
 }
 
-async fn handle_ws_connection<S>(
-    broker: Arc<Broker>,
+async fn accept_upgrade<S: AsyncRead + AsyncWrite + Unpin>(
+    broker: &Broker,
     stream: S,
-    peer: SocketAddr,
-    transport: &'static str,
-    peer_cert_der: Option<Vec<u8>>,
     expected_path: String,
-) where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
+) -> Option<WebSocketStream<S>> {
     let callback = move |req: &Request, mut resp: Response| -> Result<Response, ErrorResponse> {
         let path = req.uri().path();
         if !expected_path.is_empty() && path != expected_path && path != "/" {
@@ -457,7 +457,30 @@ async fn handle_ws_connection<S>(
         Ok(resp)
     };
 
-    let Ok(mut ws) = Box::pin(tokio_tungstenite::accept_hdr_async(stream, callback)).await else {
+    let limit = broker.config.max_packet_size.max(256);
+    let mut cfg = WebSocketConfig::default();
+    cfg.max_message_size = Some(limit);
+    cfg.max_frame_size = Some(limit);
+    tokio::time::timeout(
+        Duration::from_secs(broker.config.handshake_timeout_secs),
+        tokio_tungstenite::accept_hdr_async_with_config(stream, callback, Some(cfg)),
+    )
+    .await
+    .ok()?
+    .ok()
+}
+
+async fn handle_ws_connection<S>(
+    broker: Arc<Broker>,
+    stream: S,
+    peer: SocketAddr,
+    transport: &'static str,
+    peer_cert_der: Option<Vec<u8>>,
+    expected_path: String,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let Some(mut ws) = Box::pin(accept_upgrade(&broker, stream, expected_path)).await else {
         return;
     };
 
@@ -487,4 +510,50 @@ async fn handle_ws_connection<S>(
     )
     .await;
     Box::pin(finish_loop_exit(&broker, hs, exit)).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+    use tokio_tungstenite::tungstenite::Error;
+
+    #[tokio::test]
+    async fn incomplete_upgrade_times_out() {
+        let broker = Broker::new(crate::BrokerConfig {
+            handshake_timeout_secs: 1,
+            ..Default::default()
+        });
+        let (mut client, server) = tokio::io::duplex(1024);
+        client.write_all(b"GET /mqtt HTTP/1.1\r\n").await.unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            accept_upgrade(&broker, server, "/mqtt".into()),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_none());
+    }
+
+    #[tokio::test]
+    async fn oversized_binary_frame_fails_before_mqtt_copy() {
+        let broker = Broker::new(crate::BrokerConfig {
+            max_packet_size: 512,
+            ..Default::default()
+        });
+        let (client, server) = tokio::io::duplex(4096);
+        let (client, server) = tokio::join!(
+            tokio_tungstenite::client_async("ws://localhost/mqtt", client),
+            accept_upgrade(&broker, server, "/mqtt".into()),
+        );
+        let (mut client, _) = client.unwrap();
+        let mut ws = server.unwrap();
+        assert_eq!(ws.get_config().max_message_size, Some(512));
+        assert_eq!(ws.get_config().max_frame_size, Some(512));
+        client
+            .send(WsMessage::Binary(vec![0; 513].into()))
+            .await
+            .unwrap();
+        assert!(matches!(ws.next().await, Some(Err(Error::Capacity(_)))));
+    }
 }

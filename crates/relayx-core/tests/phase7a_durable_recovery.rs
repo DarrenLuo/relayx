@@ -453,6 +453,7 @@ async fn disk_backlog_refills_beyond_ram_and_keeps_unacked_packets_recoverable()
         ds.enqueue(
             cid,
             relayx_storage::SessionSpillMessage {
+                queue_lease: None,
                 seq: 0,
                 topic: "orders/offline".into(),
                 payload: idx.to_string().into_bytes(),
@@ -608,6 +609,7 @@ async fn expired_timer_is_settled_without_publishing() {
             message_expiry_interval: Some(1),
             ..Default::default()
         }),
+        username: None,
         from_client_id: "sender".into(),
         publish_at_ms: now - 2000,
         delay_interval_secs: 2,
@@ -641,6 +643,7 @@ async fn restart_smaller_receive_maximum_discards_oversize_and_settles_one_id_at
     ds.upsert_session_meta(cid, 600, None, vec![]).unwrap();
     let packets = (1..=3)
         .map(|packet_id| StoredInflightPacket {
+            queue_lease: None,
             packet_id,
             phase: StoredInflightPhase::PubAck,
             topic: "quota".into(),

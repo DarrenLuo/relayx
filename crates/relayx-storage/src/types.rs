@@ -60,6 +60,9 @@ pub struct StoredMessage {
 /// Persisted offline MQTT session state (subscriptions and queued messages).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredSession {
+    /// Authenticated principal bound to this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_username: Option<String>,
     /// MQTT client identifier owning this session.
     pub client_id: String,
     /// Active topic subscriptions preserved across disconnects.
@@ -137,6 +140,9 @@ pub struct StoredRule {
 /// Persisted delayed publish message (`$delayed/{DelayInterval}/{TopicName}`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StoredDelayed {
+    /// Authenticated username of the original sender.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
     /// Unique delayed message identifier.
     pub id: String,
     /// Target MQTT topic published when `publish_at_ms` arrives.

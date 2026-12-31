@@ -126,6 +126,7 @@ fn sample_timer(id: u64, deliver_at_ms: u64, topic: &str) -> TimerRecord {
         qos: 1,
         retain: false,
         properties: None,
+        username: None,
         from_client_id: "c1".to_string(),
         publish_at_ms: 1_000,
         delay_interval_secs: 5,
@@ -189,6 +190,7 @@ fn test_lsm_sessions_spill_inflight_and_purge_across_restart() {
                 .enqueue_session_msg(
                     "dev-1",
                     SessionSpillMessage {
+                        queue_lease: None,
                         seq: 0,
                         topic: format!("cmd/{i}"),
                         payload: format!("p{i}").into_bytes(),
@@ -209,6 +211,7 @@ fn test_lsm_sessions_spill_inflight_and_purge_across_restart() {
             .save_inflight(
                 "dev-1",
                 StoredInflightPacket {
+                    queue_lease: None,
                     packet_id: 11,
                     phase: StoredInflightPhase::PubAck,
                     topic: "cmd/11".into(),
@@ -227,6 +230,7 @@ fn test_lsm_sessions_spill_inflight_and_purge_across_restart() {
             .save_inflight(
                 "dev-1",
                 StoredInflightPacket {
+                    queue_lease: None,
                     packet_id: 12,
                     phase: StoredInflightPhase::PubRec,
                     topic: "cmd/12".into(),

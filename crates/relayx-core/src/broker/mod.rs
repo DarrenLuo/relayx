@@ -173,7 +173,12 @@ impl Broker {
         let durable_sessions = opened.durable_sessions;
         let lsm_store = opened.lsm_store;
 
-        let security = SecurityEngine::new(config.security.clone(), storage.clone());
+        let security = if strict {
+            SecurityEngine::try_new(config.security.clone(), storage.clone())
+                .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?
+        } else {
+            SecurityEngine::new(config.security.clone(), storage.clone())
+        };
         let rules = RuleEngine::new(storage.clone());
         let bridges = BridgeManager::new();
         let gateways = GatewayManager::new();
@@ -656,6 +661,28 @@ fn wire_rule_and_bridge_callbacks(broker: &Arc<Broker>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strict_startup_rejects_invalid_master_key() {
+        // Run the environment-dependent assertion in isolation from other broker tests.
+        const INVALID: &str = "invalid-test-key";
+        if std::env::var("RELAYX_MASTER_KEY").as_deref() == Ok(INVALID) {
+            let Err(err) = Broker::try_new(BrokerConfig::default()) else {
+                panic!("invalid key accepted");
+            };
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            return;
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .env("RELAYX_MASTER_KEY", INVALID)
+            .args([
+                "--exact",
+                "broker::tests::strict_startup_rejects_invalid_master_key",
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
 
     #[test]
     fn conflicting_aliases_preserve_original_route_and_lock() {

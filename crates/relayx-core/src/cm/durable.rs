@@ -40,6 +40,7 @@ impl ConnectionManager {
                 None,
             );
             sess.mqueue_store_qos0 = broker.config.mqueue_store_qos0;
+            sess.owner_username = meta.owner_username;
             sess.import_stored_subs(meta.subscriptions);
             sess.import_inflight_packets(store.load_inflight(&cid));
             sess.restore_awaiting_rel(store.load_inbound_qos2(&cid));
@@ -55,11 +56,12 @@ impl ConnectionManager {
         metrics: &BrokerMetrics,
     ) -> std::io::Result<()> {
         let cid = session.client_id.as_str();
-        store.upsert_session_meta(
+        store.upsert_session_meta_with_owner(
             cid,
             session.session_expiry_interval,
             expires_at_ms,
             session.export_stored_subs(),
+            session.owner_username.clone(),
         )?;
         store.replace_inflight(cid, session.export_inflight_packets())?;
         for id in session.awaiting_rel_ids() {
@@ -86,11 +88,12 @@ impl ConnectionManager {
             session.import_inflight_packets(store.load_inflight(key));
             session.restore_awaiting_rel(store.load_inbound_qos2(key));
             // An active session no longer has the previous disconnect deadline.
-            if let Err(err) = store.upsert_session_meta(
+            if let Err(err) = store.upsert_session_meta_with_owner(
                 key,
                 session.session_expiry_interval,
                 None,
                 session.export_stored_subs(),
+                session.owner_username.clone(),
             ) {
                 tracing::warn!(key, %err, "Failed to activate durable session");
             }

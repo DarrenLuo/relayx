@@ -51,6 +51,7 @@ impl ClientBucket {
     pub(super) fn new(client_id: String, now_ms: u64) -> Self {
         Self {
             meta: ClientSessionMeta {
+                owner_username: None,
                 client_id,
                 session_expiry_interval: 0,
                 expires_at_ms: None,
@@ -69,6 +70,8 @@ impl ClientBucket {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) enum SessionWalOp {
     UpsertMeta {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner_username: Option<String>,
         client_id: String,
         session_expiry_interval: u32,
         expires_at_ms: Option<u64>,
@@ -133,6 +136,7 @@ pub(super) fn apply_session_op(
 ) -> usize {
     match op {
         SessionWalOp::UpsertMeta {
+            owner_username,
             client_id,
             session_expiry_interval,
             expires_at_ms,
@@ -140,6 +144,7 @@ pub(super) fn apply_session_op(
             updated_at_ms,
         } => {
             let bucket = bucket_for(clients, client_id);
+            bucket.meta.owner_username = owner_username;
             bucket.meta.session_expiry_interval = session_expiry_interval;
             bucket.meta.expires_at_ms = expires_at_ms;
             bucket.meta.subscriptions = subscriptions;

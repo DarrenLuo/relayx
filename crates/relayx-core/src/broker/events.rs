@@ -144,13 +144,14 @@ impl Broker {
     #[inline]
     pub fn emit_client_disconnected(
         &self,
+        conn_id: u64,
         client_id: &str,
         username: Option<&str>,
         peer_ip: &str,
         reason: &str,
     ) {
         self.security.overload.dec_connections();
-        self.security.on_client_disconnected(client_id);
+        self.security.on_client_disconnected_gen(client_id, conn_id);
         let listeners = LifecycleListeners {
             sys: self.router.has_sys_subscribers(),
             rules: self.rules.has_enabled_rules(),

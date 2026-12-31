@@ -222,6 +222,7 @@ fn hydrate_legacy_wal(broker: &Arc<Broker>, storage: &dyn StorageBackend) -> std
                 qos: QoS::from_u8(d.qos).unwrap_or(QoS::AtMostOnce),
                 retain: d.retain,
                 from_clientid: d.from_client_id.unwrap_or_default(),
+                username: d.username,
                 publish_at_ms: d.created_at_ms,
                 deliver_at_ms: d.publish_at_ms,
                 delay_interval_secs: interval_secs,

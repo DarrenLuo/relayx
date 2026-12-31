@@ -3,7 +3,10 @@
 mod publish;
 mod subscribe;
 
-pub(super) use publish::handle_publish_async_to_buf;
+pub(super) use publish::{
+    authorization_topic, exhook_publish_decision, handle_publish_async_to_buf,
+    prepare_publish_topic,
+};
 pub(super) use subscribe::handle_subscribe_async_to_buf;
 
 use super::handshake::HandshakeSession;
@@ -21,9 +24,8 @@ use publish::{
 };
 use relayx_exhook::{HookClientInfo, HookMessage, HookPoint};
 use relayx_proto::{
-    decode_packet, encode_packet, is_valid_topic_name, AuthPacket, DisconnectPacket, MqttStr,
-    Packet, ProtocolVersion, PubAckPacket, PubCompPacket, PubRecPacket, PublishPacket, QoS,
-    ReasonCode, SubscribePacket,
+    decode_packet, encode_packet, AuthPacket, DisconnectPacket, MqttStr, Packet, ProtocolVersion,
+    PubAckPacket, PubCompPacket, PubRecPacket, PublishPacket, QoS, ReasonCode, SubscribePacket,
 };
 use relayx_security::{AclAction, ClientSecurityCtx, MountpointEngine};
 use std::sync::atomic::Ordering;
@@ -124,7 +126,11 @@ fn dispatch_packet(
                 &broker.metrics,
             ) {
                 if broker.cluster.mq.has_queues() {
-                    broker.on_queue_delivery_acked(&acked, ack.reason_code.as_u8() < 0x80);
+                    broker.on_queue_delivery_acked(
+                        &acked,
+                        hs.session.client_id.as_str(),
+                        ack.reason_code.as_u8() < 0x80,
+                    );
                 }
                 if broker.exhook.has_hook(HookPoint::MessageAcked) {
                     spawn_exhook_acked(broker, &hs.sec_ctx, ack.packet_id, 1);
@@ -142,7 +148,11 @@ fn dispatch_packet(
                 &broker.metrics,
             ) {
                 if broker.cluster.mq.has_queues() {
-                    broker.on_queue_delivery_acked(&acked, rec.reason_code.as_u8() < 0x80);
+                    broker.on_queue_delivery_acked(
+                        &acked,
+                        hs.session.client_id.as_str(),
+                        rec.reason_code.as_u8() < 0x80,
+                    );
                 }
             }
             LoopControl::Continue
@@ -242,15 +252,25 @@ fn dispatch_publish_packet(
         Ok(topic) => topic,
         Err(rc) => return close(rc, write_buf),
     };
-    pkt.topic = if hs.session.mountpoint.is_some() || broker.security.topic_rewrite.has_rules() {
-        let rewritten =
-            rewrite_and_mount_topic(broker, &hs.session, &hs.sec_ctx, AclAction::Publish, topic);
-        if !is_valid_topic_name(&rewritten) {
-            return close(ReasonCode::TopicNameInvalid, write_buf);
+    pkt.topic = match prepare_publish_topic(
+        broker,
+        &hs.sec_ctx,
+        hs.session.mountpoint.as_deref().unwrap_or_default(),
+        topic,
+        false,
+    ) {
+        Ok(topic) => topic,
+        Err(ReasonCode::NotAuthorized) => {
+            encode_publish_ack(
+                pkt.qos,
+                pkt.packet_id,
+                ReasonCode::NotAuthorized,
+                version,
+                write_buf,
+            );
+            return LoopControl::Continue;
         }
-        rewritten
-    } else {
-        topic
+        Err(rc) => return close(rc, write_buf),
     };
     if broker.exhook.has_hook(HookPoint::MessagePublish)
         || broker.exhook.has_hook(HookPoint::ClientAuthorize)
@@ -356,9 +376,8 @@ pub(super) async fn handle_auth_step_to_buf(
         hs.auth_method.as_ref(),
         &mut reauth_unboxed,
         auth_pkt,
-        &hs.sec_ctx.client_id,
-        hs.sec_ctx.username.as_deref(),
-        &hs.sec_ctx.peer_ip,
+        &hs.sec_ctx,
+        hs.conn_id,
     )
     .await;
     hs.reauth_state = reauth_unboxed.map(Box::new);
@@ -443,7 +462,20 @@ pub(super) fn rewrite_and_mount_topic(
     action: AclAction,
     topic: MqttStr,
 ) -> MqttStr {
-    let rewritten = if broker.security.topic_rewrite.has_rules() {
+    let rewritten = rewrite_topic(broker, sec_ctx, action, topic);
+    match session.mountpoint.as_deref() {
+        Some(prefix) => MqttStr::from(MountpointEngine::mount(prefix, rewritten.as_str())),
+        None => rewritten,
+    }
+}
+
+fn rewrite_topic(
+    broker: &Broker,
+    sec_ctx: &ClientSecurityCtx,
+    action: AclAction,
+    topic: MqttStr,
+) -> MqttStr {
+    if broker.security.topic_rewrite.has_rules() {
         broker
             .security
             .topic_rewrite
@@ -457,12 +489,6 @@ pub(super) fn rewrite_and_mount_topic(
             .unwrap_or(topic)
     } else {
         topic
-    };
-    match session.mountpoint.as_deref() {
-        Some(prefix) if !rewritten.as_str().starts_with("$file/") => {
-            MqttStr::from(MountpointEngine::mount(prefix, rewritten.as_str()))
-        }
-        _ => rewritten,
     }
 }
 

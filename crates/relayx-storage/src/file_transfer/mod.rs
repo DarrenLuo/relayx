@@ -27,6 +27,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Callback invoked after a file transfer passes verification and is promoted to `completed/`.
 ///
@@ -84,7 +85,9 @@ pub struct FileTransferManager {
     config: FileTransferConfig,
     staging_dir: PathBuf,
     completed_dir: PathBuf,
-    active: DashMap<String, Mutex<ActiveTransfer>>,
+    active: DashMap<String, Arc<Mutex<ActiveTransfer>>>,
+    finalizers: DashMap<String, Arc<Mutex<()>>>,
+    generation: String,
     active_count: AtomicUsize,
     next_staging_seq: AtomicU64,
     completed_files: AtomicU64,
@@ -102,12 +105,34 @@ impl FileTransferManager {
         if config.enabled {
             fs::create_dir_all(&staging_dir)?;
             fs::create_dir_all(&completed_dir)?;
+            for dir in [&staging_dir, &completed_dir] {
+                for entry in fs::read_dir(dir)? {
+                    let entry = entry?;
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    if (name.ends_with(".meta.json.tmp")
+                        || (dir == &staging_dir && name.ends_with(".part")))
+                        && entry.file_type()?.is_file()
+                    {
+                        fs::remove_file(entry.path())?;
+                    }
+                }
+            }
         }
         Ok(Self {
             config,
             staging_dir,
             completed_dir,
             active: DashMap::new(),
+            finalizers: DashMap::new(),
+            generation: format!(
+                "{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_err(std::io::Error::other)?
+                    .as_nanos()
+            ),
             active_count: AtomicUsize::new(0),
             next_staging_seq: AtomicU64::new(1),
             completed_files: AtomicU64::new(0),
@@ -155,19 +180,33 @@ impl FileTransferManager {
         }
 
         let seq = self.next_staging_seq.fetch_add(1, Ordering::Relaxed);
-        let staging_path = safe_child_path(&self.staging_dir, &format!("{file_id}.{seq}.part"))?;
+        let staging_path = safe_child_path(
+            &self.staging_dir,
+            &format!("{file_id}.{}.{seq}.part", self.generation),
+        )?;
         self.try_reserve_slot()?;
         let mut slot_guard = SlotGuard::armed(self);
 
+        let mut transfer = ActiveTransfer::create(staging_path, meta, now_epoch_ms())?;
         match self.active.entry(file_id.to_string()) {
-            Entry::Occupied(_) => Err(FileTransferError::AlreadyExists(file_id.to_string())),
+            Entry::Occupied(entry) => {
+                drop(entry);
+                transfer.drop_and_delete();
+                Err(FileTransferError::AlreadyExists(file_id.to_string()))
+            }
             Entry::Vacant(slot) => {
-                let transfer = ActiveTransfer::create(staging_path, meta, now_epoch_ms())?;
-                slot.insert(Mutex::new(transfer));
+                slot.insert(Arc::new(Mutex::new(transfer)));
                 slot_guard.disarm();
                 Ok(())
             }
         }
+    }
+
+    fn transfer(&self, file_id: &str) -> Result<Arc<Mutex<ActiveTransfer>>, FileTransferError> {
+        self.active
+            .get(file_id)
+            .map(|e| Arc::clone(e.value()))
+            .ok_or_else(|| FileTransferError::NotFound(file_id.to_owned()))
     }
 
     /// Write a binary chunk at `offset` into an active staged transfer.
@@ -195,11 +234,8 @@ impl FileTransferManager {
 
         let ttl_ms = self.config.transfer_ttl_secs.saturating_mul(1000);
         let expired_path = {
-            let entry = self
-                .active
-                .get(file_id)
-                .ok_or_else(|| FileTransferError::NotFound(file_id.to_string()))?;
-            let mut guard = entry.value().lock();
+            let entry = self.transfer(file_id)?;
+            let mut guard = entry.lock();
             guard.check_owner(client_id)?;
             if guard.is_expired(now_epoch_ms(), ttl_ms) {
                 guard.staging_path.clone()
@@ -239,14 +275,38 @@ impl FileTransferManager {
     ) -> Result<CompletedFileInfo, FileTransferError> {
         self.ensure_enabled()?;
         validate_file_id(file_id)?;
-        let Entry::Occupied(entry) = self.active.entry(file_id.to_owned()) else {
-            return Err(FileTransferError::NotFound(file_id.to_owned()));
+        let active = self.transfer(file_id)?;
+        let key = file_id.to_ascii_lowercase();
+        let lock = self.finalizers.entry(key.clone()).or_default().clone();
+        let result = {
+            let _promotion = lock.lock();
+            self.finalize_locked(file_id, &active, expected_size, expected_sha256, client_id)
         };
-        entry.get().lock().check_owner(client_id)?;
-        let mutex = entry.remove();
-        let slot_guard = SlotGuard::armed(self);
+        drop(lock);
+        self.finalizers
+            .remove_if(&key, |_, lock| Arc::strong_count(lock) == 1);
+        let info = result?;
+        let hook = self.completed_hook.read().clone();
+        if let Some(cb) = hook {
+            cb(info.clone());
+        }
+        Ok(info)
+    }
 
-        let mut transfer = mutex.into_inner();
+    fn finalize_locked(
+        &self,
+        file_id: &str,
+        active: &Arc<Mutex<ActiveTransfer>>,
+        expected_size: Option<u64>,
+        expected_sha256: Option<&str>,
+        client_id: Option<&str>,
+    ) -> Result<CompletedFileInfo, FileTransferError> {
+        let mut transfer = active.lock();
+        transfer.check_owner(client_id)?;
+        self.active
+            .remove_if(file_id, |_, current| Arc::ptr_eq(current, active))
+            .ok_or_else(|| FileTransferError::NotFound(file_id.to_owned()))?;
+        let _slot = SlotGuard::armed(self);
         let ttl_ms = self.config.transfer_ttl_secs.saturating_mul(1000);
         if transfer.is_expired(now_epoch_ms(), ttl_ms) {
             transfer.drop_and_delete();
@@ -262,11 +322,6 @@ impl FileTransferManager {
         ) {
             Ok(info) => {
                 self.completed_files.fetch_add(1, Ordering::Relaxed);
-                drop(slot_guard);
-                let hook = self.completed_hook.read().clone();
-                if let Some(cb) = hook {
-                    cb(info.clone());
-                }
                 Ok(info)
             }
             Err(err) => {
@@ -347,17 +402,20 @@ impl FileTransferManager {
             return 0;
         }
         let ttl_ms = self.config.transfer_ttl_secs.saturating_mul(1000);
-        let mut expired_ids = Vec::new();
-        for entry in self.active.iter() {
-            let transfer = entry.value().lock();
-            if transfer.is_expired(now_ms, ttl_ms) {
-                expired_ids.push((entry.key().clone(), transfer.staging_path.clone()));
-            }
-        }
+        let entries: Vec<_> = self
+            .active
+            .iter()
+            .map(|e| (e.key().clone(), Arc::clone(e.value())))
+            .collect();
         let mut reaped = 0;
-        for (id, path) in expired_ids {
-            if self.remove_and_cleanup(&id, Some((now_ms, &path))) {
-                reaped += 1;
+        for (id, entry) in entries {
+            let transfer = entry.lock();
+            if transfer.is_expired(now_ms, ttl_ms) {
+                let path = transfer.staging_path.clone();
+                drop(transfer);
+                if self.remove_and_cleanup(&id, Some((now_ms, &path))) {
+                    reaped += 1;
+                }
             }
         }
         reaped
@@ -428,16 +486,23 @@ impl FileTransferManager {
 
     fn remove_and_cleanup(&self, file_id: &str, expired_at: Option<(u64, &Path)>) -> bool {
         let ttl = self.config.transfer_ttl_secs.saturating_mul(1000);
-        let Some((_, mutex)) = self.active.remove_if(file_id, |_, entry| {
-            expired_at.is_none_or(|(now, path)| {
-                let transfer = entry.lock();
-                transfer.staging_path == path && transfer.is_expired(now, ttl)
-            })
-        }) else {
+        let Ok(entry) = self.transfer(file_id) else {
             return false;
         };
+        let mut transfer = entry.lock();
+        if let Some((now, path)) = expired_at {
+            if transfer.staging_path != path || !transfer.is_expired(now, ttl) {
+                return false;
+            }
+        }
+        if self
+            .active
+            .remove_if(file_id, |_, current| Arc::ptr_eq(current, &entry))
+            .is_none()
+        {
+            return false;
+        }
         self.release_slot();
-        let mut transfer = mutex.into_inner();
         transfer.drop_and_delete();
         if expired_at.is_some() {
             self.expired_reaped.fetch_add(1, Ordering::Relaxed);

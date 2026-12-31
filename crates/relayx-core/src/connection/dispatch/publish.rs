@@ -4,15 +4,68 @@ use super::{encode_disconnect, encode_publish_ack, hook_client_info};
 use crate::broker::Broker;
 use crate::cm::now_epoch_ms;
 use crate::connection::handshake::HandshakeSession;
+use crate::file_transfer::{parse_file_topic, scope_file_command};
 use crate::router::Message;
 use ahash::AHashMap;
 use bytes::{Bytes, BytesMut};
 use relayx_exhook::{HookAuthzAction, HookMessage, HookPoint};
-use relayx_proto::{is_valid_topic_name, MqttStr, PublishPacket, QoS, ReasonCode};
-use relayx_security::AclAction;
+use relayx_proto::{
+    is_valid_topic_name, parse_delayed_topic, MqttStr, PublishPacket, QoS, ReasonCode,
+};
+use relayx_security::{AclAction, ClientSecurityCtx, MountpointEngine};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
+
+/// The wrapper is broker scheduling metadata, never the ACL resource.
+pub(in crate::connection) fn authorization_topic(topic: &str) -> &str {
+    parse_delayed_topic(topic).map_or(topic, |(_, target)| target)
+}
+
+pub(in crate::connection) fn prepare_publish_topic(
+    broker: &Broker,
+    ctx: &ClientSecurityCtx,
+    prefix: &str,
+    topic: MqttStr,
+    will: bool,
+) -> Result<MqttStr, ReasonCode> {
+    // Both entry points already validated the wire topic.
+    if prefix.is_empty() && !topic.starts_with('$') && !broker.security.topic_rewrite.has_rules() {
+        return Ok(topic);
+    }
+    let rewritten = super::rewrite_topic(broker, ctx, AclAction::Publish, topic);
+    let delayed = parse_delayed_topic(&rewritten);
+    if rewritten.starts_with("$delayed/") && delayed.is_none() {
+        return Err(ReasonCode::TopicNameInvalid);
+    }
+    let target = delayed.map_or(rewritten.as_str(), |(_, target)| target);
+    let restricted = |name: &str| {
+        (!ctx.is_superuser && name.starts_with("$SYS/"))
+            || ((will || (delayed.is_some() && !ctx.is_superuser)) && name.starts_with("$file/"))
+    };
+    if restricted(target) {
+        return Err(ReasonCode::NotAuthorized);
+    }
+    let command = broker.file_transfer.is_enabled()
+        && delayed.is_none()
+        && parse_file_topic(target).is_some();
+    let topic = if prefix.is_empty() || command {
+        rewritten
+    } else {
+        let mounted = MountpointEngine::mount(prefix, target);
+        if restricted(&mounted) || mounted.starts_with("$delayed/") {
+            return Err(ReasonCode::NotAuthorized);
+        }
+        match delayed {
+            Some((secs, _)) => MqttStr::from(format!("$delayed/{secs}/{mounted}")),
+            None => MqttStr::from(mounted),
+        }
+    };
+    if !is_valid_topic_name(&topic) {
+        return Err(ReasonCode::TopicNameInvalid);
+    }
+    Ok(topic)
+}
 
 pub(super) enum RateLimitDecision {
     Allow,
@@ -81,10 +134,11 @@ pub(super) fn handle_publish(
     pkt: PublishPacket,
     write_buf: &mut BytesMut,
 ) -> Result<(), ReasonCode> {
-    if !broker
-        .security
-        .authorize(&hs.sec_ctx, AclAction::Publish, pkt.topic.as_str())
-    {
+    if !broker.security.authorize(
+        &hs.sec_ctx,
+        AclAction::Publish,
+        authorization_topic(&pkt.topic),
+    ) {
         encode_publish_ack(
             pkt.qos,
             pkt.packet_id,
@@ -133,19 +187,37 @@ pub(in crate::connection) async fn handle_publish_async_to_buf(
 }
 
 async fn authorize_publish_async(broker: &Broker, hs: &HandshakeSession, topic: &str) -> bool {
-    if broker.exhook.has_hook(HookPoint::ClientAuthorize) {
-        let ci = hook_client_info(broker, &hs.sec_ctx);
-        if let Some(allow) = broker
-            .exhook
-            .on_client_authorize(ci, HookAuthzAction::Publish, topic)
-            .await
-        {
-            return allow;
+    let target = authorization_topic(topic);
+    let hook = exhook_publish_decision(broker, &hs.sec_ctx, target).await;
+    // An ordinary PUBLISH may delegate authorization to ExHook. Scheduling
+    // requires the local ACL too, even if the hook explicitly allowed it.
+    match hook {
+        Some(false) => false,
+        Some(true) if !topic.starts_with("$delayed/") => true,
+        _ => {
+            broker
+                .security
+                .authorize_async(&hs.sec_ctx, AclAction::Publish, target)
+                .await
         }
     }
+}
+
+pub(in crate::connection) async fn exhook_publish_decision(
+    broker: &Broker,
+    ctx: &ClientSecurityCtx,
+    target: &str,
+) -> Option<bool> {
+    if !broker.exhook.has_hook(HookPoint::ClientAuthorize) {
+        return None;
+    }
     broker
-        .security
-        .authorize_async(&hs.sec_ctx, AclAction::Publish, topic)
+        .exhook
+        .on_client_authorize(
+            hook_client_info(broker, ctx),
+            HookAuthzAction::Publish,
+            target,
+        )
         .await
 }
 
@@ -173,7 +245,14 @@ async fn apply_exhook_message_publish(
                 .iter()
                 .all(|(k, v)| k.len() <= u16::MAX as usize && v.len() <= u16::MAX as usize)
         {
-            pkt.topic = MqttStr::from(modified.topic);
+            if modified.topic != pkt.topic.as_str() {
+                let prefix = hs.session.mountpoint.as_deref().unwrap_or_default();
+                let raw = MountpointEngine::unmount(prefix, &modified.topic);
+                pkt.topic = prepare_publish_topic(broker, &hs.sec_ctx, prefix, raw.into(), false)?;
+                if !authorize_publish_async(broker, hs, &pkt.topic).await {
+                    return Err(ReasonCode::NotAuthorized);
+                }
+            }
             pkt.payload = Bytes::from(modified.payload);
             pkt.qos = QoS::from_u8(modified.qos).unwrap_or(pkt.qos);
             pkt.retain = modified.retain;
@@ -207,6 +286,15 @@ fn dispatch_authorized_publish(
     pkt: PublishPacket,
     write_buf: &mut BytesMut,
 ) -> Result<(), ReasonCode> {
+    let mut pkt = pkt;
+    if broker.file_transfer.is_enabled() && parse_file_topic(&pkt.topic).is_some() {
+        if let Some(scoped) = scope_file_command(
+            &pkt.topic,
+            hs.session.mountpoint.as_deref().unwrap_or_default(),
+        )? {
+            pkt.topic = scoped;
+        }
+    }
     let qos2_id = wire_pid.filter(|_| wire_qos == QoS::ExactlyOnce);
     if let Some(pid) = qos2_id {
         hs.session.track_inbound_qos2(pid)?;
@@ -224,6 +312,7 @@ fn dispatch_authorized_publish(
         msg,
         &hs.sec_ctx.client_id,
         hs.sec_ctx.username.as_deref(),
+        hs.sec_ctx.is_superuser,
     ) {
         Ok(res) => res,
         Err(rc) => {

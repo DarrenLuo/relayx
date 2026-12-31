@@ -40,6 +40,10 @@ pub(super) fn handle_subscribe_sync(
             AclAction::Subscribe,
             raw_filter,
         );
+        if !is_valid_topic_filter(filter.as_str()) {
+            return_codes.push(ReasonCode::TopicFilterInvalid);
+            continue;
+        }
         let (eff_filter, raw_topic, is_shared) = parse_filter_parts(filter.as_str());
         if !broker
             .security
@@ -94,6 +98,10 @@ pub(in crate::connection) async fn handle_subscribe_async_to_buf(
             AclAction::Subscribe,
             raw_filter,
         );
+        if !is_valid_topic_filter(filter.as_str()) {
+            return_codes.push(ReasonCode::TopicFilterInvalid);
+            continue;
+        }
         let (eff_filter, raw_topic, is_shared) = parse_filter_parts(filter.as_str());
         if !authorize_subscribe_async(broker, hs, raw_topic).await {
             return_codes.push(ReasonCode::NotAuthorized);
@@ -240,6 +248,7 @@ fn apply_authorized_subscription(
         for msg in broker.retainer.match_filter(eff_filter) {
             out.retained.push(
                 Delivery {
+                    queue_lease: None,
                     qos: msg.qos.min_qos(opts.qos),
                     retain: true,
                     sub_ids: DeliverySubIds::from_option(opts.sub_id),

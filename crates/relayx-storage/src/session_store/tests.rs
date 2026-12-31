@@ -6,6 +6,7 @@ use std::io::Write;
 
 fn sample_msg(topic: &str, payload: &[u8], expiry_at_ms: Option<u64>) -> SessionSpillMessage {
     SessionSpillMessage {
+        queue_lease: None,
         seq: 0,
         topic: topic.to_string(),
         payload: payload.to_vec(),
@@ -28,6 +29,7 @@ fn sample_inflight(
     sub_id: Option<u32>,
 ) -> StoredInflightPacket {
     StoredInflightPacket {
+        queue_lease: None,
         packet_id,
         phase,
         topic: topic.to_string(),
@@ -278,6 +280,7 @@ fn legacy_spill_and_inflight_json_default_new_fields() {
     }))
     .unwrap();
     assert_eq!(spill.sub_id, Some(7));
+    assert!(spill.queue_lease.is_none());
     assert!(spill.sub_ids.is_empty() && spill.properties.is_none());
     let packet: StoredInflightPacket = serde_json::from_value(serde_json::json!({
         "packet_id": 9, "phase": "pub_ack", "topic": "legacy", "payload": [],
@@ -285,6 +288,7 @@ fn legacy_spill_and_inflight_json_default_new_fields() {
     }))
     .unwrap();
     assert_eq!(packet.sub_id, Some(8));
+    assert!(packet.queue_lease.is_none());
     assert!(
         packet.sub_ids.is_empty() && packet.properties.is_none() && packet.expiry_at_ms.is_none()
     );

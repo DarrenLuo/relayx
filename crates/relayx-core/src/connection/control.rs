@@ -132,13 +132,13 @@ pub(super) async fn finish_loop_exit(broker: &Arc<Broker>, hs: HandshakeSession,
             if let Err(Some(orphaned)) = reply.send(Some(hs.session)) {
                 broker.cm.cleanup_orphaned_handoff(orphaned, broker).await;
             }
-            emit_handoff_disconnect(broker, &hs.sec_ctx, "takenover");
+            emit_handoff_disconnect(broker, hs.conn_id, &hs.sec_ctx, "takenover");
         }
         LoopExit::Evict { reply } => {
             if let Err(Some(orphaned)) = reply.send(Some(hs.session)) {
                 broker.cm.cleanup_orphaned_handoff(orphaned, broker).await;
             }
-            emit_handoff_disconnect(broker, &hs.sec_ctx, "evicted");
+            emit_handoff_disconnect(broker, hs.conn_id, &hs.sec_ctx, "evicted");
         }
     }
 }
@@ -203,11 +203,13 @@ async fn encode_and_flush_disconnect<T: ConnTransport>(
 
 fn emit_handoff_disconnect(
     broker: &Broker,
+    conn_id: u64,
     sec_ctx: &relayx_security::ClientSecurityCtx,
     reason: &'static str,
 ) {
     broker.metrics.on_disconnect();
     broker.emit_client_disconnected(
+        conn_id,
         &sec_ctx.client_id,
         sec_ctx.username.as_deref(),
         &sec_ctx.peer_ip,

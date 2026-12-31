@@ -4,6 +4,8 @@
 
 /// Maximum UTF-8 byte length of an MQTT topic name or filter (`65,535`).
 pub const MAX_TOPIC_LEN: usize = 65_535;
+/// Maximum number of MQTT topic levels, including empty levels.
+pub const MAX_TOPIC_LEVELS: usize = 128;
 /// EMQX maximum delayed publish interval in seconds (~49.7 days).
 pub const MAX_DELAY_INTERVAL_SECS: u64 = 4_294_967;
 const SHARE_PREFIX: &str = "$share/";
@@ -59,7 +61,7 @@ pub fn is_valid_topic_name(topic: &str) -> bool {
     if bytes.contains(&0) {
         return false;
     }
-    !topic_has_wildcard(topic)
+    topic.bytes().filter(|&b| b == b'/').count() < MAX_TOPIC_LEVELS && !topic_has_wildcard(topic)
 }
 
 /// Validate an MQTT Topic Filter (used in SUBSCRIBE / UNSUBSCRIBE).
@@ -148,7 +150,7 @@ pub fn parse_shared_filter(filter: &str) -> Option<ParsedFilter<'_>> {
 }
 
 fn validate_raw_filter(filter: &str) -> bool {
-    if filter.is_empty() {
+    if filter.is_empty() || filter.bytes().filter(|&b| b == b'/').count() >= MAX_TOPIC_LEVELS {
         return false;
     }
     let mut levels = filter.split('/').peekable();
@@ -200,6 +202,18 @@ pub fn topic_matches(name: &str, filter: &str) -> bool {
 /// Iter 3: (Some("#"), None) -> matched by `(Some("#"), _) => return true`!
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn depth_counts_empty_levels_and_wrapped_filters() {
+        let max = "/".repeat(MAX_TOPIC_LEVELS - 1);
+        assert!(is_valid_topic_name(&max));
+        assert!(is_valid_topic_filter(&max));
+        let deep = format!("{max}/");
+        assert!(!is_valid_topic_name(&deep));
+        assert!(!is_valid_topic_filter(&deep));
+        assert!(!is_valid_topic_filter(&format!("$share/g/{deep}")));
+        assert!(parse_exclusive_filter(&format!("$exclusive/{deep}")).is_none());
+    }
+
     use super::*;
 
     #[test]

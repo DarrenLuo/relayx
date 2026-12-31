@@ -243,6 +243,7 @@ impl LsmDurableStore {
 
 fn default_session_meta(client_id: &str) -> ClientSessionMeta {
     ClientSessionMeta {
+        owner_username: None,
         client_id: client_id.to_string(),
         session_expiry_interval: 0,
         expires_at_ms: None,

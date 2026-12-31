@@ -95,6 +95,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> StreamClient<S> {
         }
     }
 
+    async fn publish_qos1(&mut self, topic: &str) -> ReasonCode {
+        self.send(&Packet::Publish(PublishPacket {
+            dup: false,
+            qos: QoS::AtLeastOnce,
+            retain: false,
+            topic: topic.into(),
+            packet_id: Some(1),
+            properties: None,
+            payload: Bytes::new(),
+        }))
+        .await;
+        let Packet::PubAck(ack) = self.read_packet().await else {
+            panic!("expected PUBACK")
+        };
+        ack.reason_code
+    }
+
     async fn expect_publish(&mut self) -> PublishPacket {
         loop {
             match self.read_packet().await {
@@ -487,6 +504,7 @@ async fn test_mtls_enhanced_auth_registers_peer_cert_and_clears_on_plain_takeove
         1
     );
 
+    check_mtls_reauthentication(&broker, tcp_addr, &mut mtls_cli).await;
     let mut plain_cli = StreamClient::new(TcpStream::connect(tcp_addr).await.expect("tcp"));
     assert_eq!(
         plain_cli
@@ -504,4 +522,384 @@ async fn test_mtls_enhanced_auth_registers_peer_cert_and_clears_on_plain_takeove
 
     let _ = shutdown_tx.send(true);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+async fn check_mtls_reauthentication<S: AsyncRead + AsyncWrite + Unpin>(
+    broker: &Broker,
+    tcp_addr: SocketAddr,
+    mtls_cli: &mut StreamClient<S>,
+) {
+    broker.security.add_user("mallory".into(), "other", false);
+    let mut intruder = StreamClient::new(TcpStream::connect(tcp_addr).await.unwrap());
+    assert_eq!(
+        intruder
+            .connect_challenge_plain("device-01", b"\0mallory\0other")
+            .await,
+        ReasonCode::NotAuthorized
+    );
+    mtls_cli.send(&Packet::PingReq).await;
+    assert!(matches!(mtls_cli.read_packet().await, Packet::PingResp));
+    for (reason_code, data, expected) in [
+        (
+            ReasonCode::ReAuthenticate,
+            None,
+            ReasonCode::ContinueAuthentication,
+        ),
+        (
+            ReasonCode::ContinueAuthentication,
+            Some(Bytes::from_static(b"\0alice\0secret123")),
+            ReasonCode::Success,
+        ),
+    ] {
+        mtls_cli
+            .send(&Packet::Auth(AuthPacket {
+                reason_code,
+                properties: Some(Box::new(AuthProperties {
+                    authentication_method: Some("CHALLENGE-PLAIN".into()),
+                    authentication_data: data,
+                    ..Default::default()
+                })),
+            }))
+            .await;
+        assert!(
+            matches!(mtls_cli.read_packet().await, Packet::Auth(a) if a.reason_code == expected)
+        );
+    }
+    assert_eq!(
+        broker
+            .security
+            .get_client_cert_identity("device-01")
+            .unwrap()
+            .common_name
+            .as_deref(),
+        Some("cert-tenant")
+    );
+}
+
+fn will(topic: &str) -> Box<WillMessage> {
+    Box::new(WillMessage {
+        topic: topic.into(),
+        payload: Bytes::from_static(b"will"),
+        qos: QoS::AtLeastOnce,
+        retain: false,
+        properties: None,
+    })
+}
+
+#[tokio::test]
+async fn delayed_publish_and_will_authorize_the_mounted_target() {
+    let mut cfg = BrokerConfig::default();
+    cfg.security.mountpoint = Some("tenant/".into());
+    let (broker, addr, shutdown) = start_tcp_broker(cfg).await;
+    broker.security.add_acl_rule(relayx_storage::StoredAclRule {
+        id: "deny".into(),
+        permission: "deny".into(),
+        action: "publish".into(),
+        username: None,
+        clientid: None,
+        ipaddr: None,
+        topic: "tenant/private/#".into(),
+    });
+    let mut client = StreamClient::new(TcpStream::connect(addr).await.unwrap());
+    assert_eq!(
+        client
+            .connect_pkt(simple_connect("sender", true, None))
+            .await
+            .1,
+        ReasonCode::Success
+    );
+    for topic in [
+        "$delayed/0/private/a",
+        "$delayed/1/private/a",
+        "$SYS/forged",
+        "$delayed/1/$SYS/forged",
+        "$delayed/0/$file/t/init",
+    ] {
+        assert_eq!(
+            client.publish_qos1(topic).await,
+            ReasonCode::NotAuthorized,
+            "{topic}"
+        );
+        let mut candidate = StreamClient::new(TcpStream::connect(addr).await.unwrap());
+        let mut pkt = simple_connect("will", true, None);
+        pkt.will = Some(will(topic));
+        assert_eq!(
+            candidate.connect_pkt(pkt).await.1,
+            ReasonCode::NotAuthorized,
+            "{topic}"
+        );
+    }
+    assert!(broker.delayed.is_empty());
+    let mut candidate = StreamClient::new(TcpStream::connect(addr).await.unwrap());
+    let mut pkt = simple_connect("will", true, None);
+    pkt.will = Some(will("$file/id/init"));
+    assert_eq!(
+        candidate.connect_pkt(pkt).await.1,
+        ReasonCode::NotAuthorized
+    );
+    let mut sub = StreamClient::new(TcpStream::connect(addr).await.unwrap());
+    assert_eq!(
+        sub.connect_pkt(simple_connect("sub", true, None)).await.1,
+        ReasonCode::Success
+    );
+    sub.subscribe("ok").await;
+    for topic in ["$delayed/0/ok", "$delayed/1/ok"] {
+        assert_eq!(client.publish_qos1(topic).await, ReasonCode::Success);
+        assert_eq!(sub.expect_publish().await.topic.as_str(), "ok");
+    }
+    shutdown.send(true).unwrap();
+}
+
+#[tokio::test]
+async fn takeover_checks_owner_before_disconnect_will_or_resume() {
+    let (broker, addr, shutdown) = start_tcp_broker(Default::default()).await;
+    broker.security.add_user("alice".into(), "secret", false);
+    broker.security.add_user("bob".into(), "secret", false);
+    let connect = |user: &str, clean| {
+        let mut pkt = simple_connect("shared", clean, Some(60));
+        pkt.username = Some(user.into());
+        pkt.password = Some(Bytes::from_static(b"secret"));
+        pkt
+    };
+    let mut listener = StreamClient::new(TcpStream::connect(addr).await.unwrap());
+    assert_eq!(
+        listener
+            .connect_pkt(simple_connect("listener", true, None))
+            .await
+            .1,
+        ReasonCode::Success
+    );
+    listener.subscribe("will").await;
+    let mut first = StreamClient::new(TcpStream::connect(addr).await.unwrap());
+    let mut pkt = connect("alice", true);
+    pkt.will = Some(will("will"));
+    assert_eq!(first.connect_pkt(pkt).await.1, ReasonCode::Success);
+    for clean in [false, true] {
+        let mut intruder = StreamClient::new(TcpStream::connect(addr).await.unwrap());
+        assert_eq!(
+            intruder.connect_pkt(connect("bob", clean)).await.1,
+            ReasonCode::NotAuthorized
+        );
+    }
+    first.send(&Packet::PingReq).await;
+    assert!(matches!(first.read_packet().await, Packet::PingResp));
+    listener.expect_no_packet(Duration::from_millis(100)).await;
+    first.disconnect().await;
+    wait_until(|| broker.cm.get_client("shared").is_none()).await;
+    let mut intruder = StreamClient::new(TcpStream::connect(addr).await.unwrap());
+    assert_eq!(
+        intruder.connect_pkt(connect("bob", false)).await.1,
+        ReasonCode::NotAuthorized
+    );
+    let mut resumed = StreamClient::new(TcpStream::connect(addr).await.unwrap());
+    assert_eq!(
+        resumed.connect_pkt(connect("alice", false)).await,
+        (true, ReasonCode::Success)
+    );
+    shutdown.send(true).unwrap();
+}
+
+#[tokio::test]
+async fn mounted_file_commands_and_ordinary_file_topics_are_isolated() {
+    let root = unique_dir("file-isolation");
+    let mut cfg = BrokerConfig::default();
+    cfg.file_transfer.enabled = true;
+    cfg.file_transfer.root_dir = root.clone();
+    cfg.security.namespaces = ["a", "b"]
+        .map(|tenant| NamespaceConfig {
+            name: tenant.into(),
+            mountpoint_prefix: format!("tenants/{tenant}/"),
+            ..Default::default()
+        })
+        .into();
+    let (broker, addr, shutdown) = start_tcp_broker(cfg).await;
+    let mut a = StreamClient::new(TcpStream::connect(addr).await.unwrap());
+    let mut b = StreamClient::new(TcpStream::connect(addr).await.unwrap());
+    assert_eq!(
+        a.connect_pkt(simple_connect("a/user", true, None)).await.1,
+        ReasonCode::Success
+    );
+    assert_eq!(
+        b.connect_pkt(simple_connect("b/user", true, None)).await.1,
+        ReasonCode::Success
+    );
+    b.subscribe("$file/#").await;
+    assert_eq!(
+        a.publish_qos1("$file/test/ordinary").await,
+        ReasonCode::NoMatchingSubscribers
+    );
+    for topic in ["$file/test/init", "$file/test/fin/0"] {
+        assert_eq!(a.publish_qos1(topic).await, ReasonCode::Success);
+        assert_eq!(b.publish_qos1(topic).await, ReasonCode::Success);
+    }
+    assert_eq!(broker.file_transfer.status_snapshot().completed_files, 2);
+    assert_eq!(
+        std::fs::read_dir(root.join("completed")).unwrap().count(),
+        4
+    );
+    shutdown.send(true).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn exhook_receives_final_delayed_destination_and_cannot_override_its_acl() {
+    use relayx_exhook::{priority, HookCallback, HookOutcome, HookPoint, HookRequest, HookValue};
+
+    struct Authorize;
+    #[async_trait::async_trait]
+    impl HookCallback for Authorize {
+        async fn on_hook(&self, _: HookPoint, req: &HookRequest) -> HookOutcome {
+            HookOutcome::StopAndReturn {
+                value: HookValue::Bool(req.topic.as_deref() != Some("tenant/hook-denied")),
+            }
+        }
+    }
+
+    let mut cfg = BrokerConfig::default();
+    cfg.security.mountpoint = Some("tenant/".into());
+    let (broker, addr, shutdown) = start_tcp_broker(cfg).await;
+    broker.exhook.add_local_hook(
+        "targets",
+        HookPoint::ClientAuthorize,
+        priority::HIGH,
+        vec![],
+        Arc::new(Authorize),
+    );
+    broker.security.add_acl_rule(relayx_storage::StoredAclRule {
+        id: "deny".into(),
+        permission: "deny".into(),
+        action: "publish".into(),
+        username: None,
+        clientid: None,
+        ipaddr: None,
+        topic: "tenant/acl-denied".into(),
+    });
+    broker
+        .security
+        .topic_rewrite
+        .add_rule(relayx_storage::StoredTopicRewriteRule {
+            action: "publish".into(),
+            source_topic: "alias".into(),
+            re: "^alias$".into(),
+            dest_topic: "hook-denied".into(),
+        })
+        .unwrap();
+    let mut client = StreamClient::new(TcpStream::connect(addr).await.unwrap());
+    assert_eq!(
+        client
+            .connect_pkt(simple_connect("sender", true, None))
+            .await
+            .1,
+        ReasonCode::Success
+    );
+    for topic in ["$delayed/0/hook-denied", "$delayed/1/acl-denied", "alias"] {
+        assert_eq!(client.publish_qos1(topic).await, ReasonCode::NotAuthorized);
+        let mut candidate = StreamClient::new(TcpStream::connect(addr).await.unwrap());
+        let mut pkt = simple_connect("will", true, None);
+        pkt.will = Some(will(topic));
+        assert_eq!(
+            candidate.connect_pkt(pkt).await.1,
+            ReasonCode::NotAuthorized
+        );
+    }
+    assert!(broker.delayed.is_empty());
+    shutdown.send(true).unwrap();
+}
+
+#[tokio::test]
+async fn mounted_filter_over_depth_limit_is_rejected() {
+    let mut cfg = BrokerConfig::default();
+    cfg.security.mountpoint = Some("tenant/".into());
+    let (_broker, addr, shutdown) = start_tcp_broker(cfg).await;
+    let mut sub = StreamClient::new(TcpStream::connect(addr).await.unwrap());
+    assert_eq!(
+        sub.connect_pkt(simple_connect("sub", true, None)).await.1,
+        ReasonCode::Success
+    );
+    let raw = format!("{}#", "a/".repeat(relayx_proto::MAX_TOPIC_LEVELS - 1));
+    assert!(relayx_proto::is_valid_topic_filter(&raw));
+    sub.send(&Packet::Subscribe(SubscribePacket {
+        packet_id: 1,
+        filters: vec![(raw.into(), SubOptions::default())],
+        properties: None,
+    }))
+    .await;
+    assert!(
+        matches!(sub.read_packet().await, Packet::SubAck(ack) if ack.return_codes == [ReasonCode::TopicFilterInvalid])
+    );
+    shutdown.send(true).unwrap();
+}
+
+#[tokio::test]
+async fn authorized_superuser_delayed_system_will_keeps_its_privilege() {
+    let (broker, addr, shutdown) = start_tcp_broker(Default::default()).await;
+    broker.security.add_user("admin".into(), "secret", true);
+    let mut listener = StreamClient::new(TcpStream::connect(addr).await.unwrap());
+    assert_eq!(
+        listener
+            .connect_pkt(simple_connect("listener", true, None))
+            .await
+            .1,
+        ReasonCode::Success
+    );
+    listener.subscribe("$SYS/notice").await;
+    let mut sender = StreamClient::new(TcpStream::connect(addr).await.unwrap());
+    let mut pkt = simple_connect("admin", true, None);
+    pkt.username = Some("admin".into());
+    pkt.password = Some(Bytes::from_static(b"secret"));
+    pkt.will = Some(will("$delayed/0/$SYS/notice"));
+    assert_eq!(sender.connect_pkt(pkt).await.1, ReasonCode::Success);
+    drop(sender);
+    assert_eq!(listener.expect_publish().await.payload.as_ref(), b"will");
+    shutdown.send(true).unwrap();
+}
+
+#[tokio::test]
+async fn staged_will_decisions_use_candidate_cert_and_jwt_without_polluting_live_cache() {
+    use relayx_security::{
+        AclAction, ClientJwtPolicy, ClientSecurityCtx, PendingClientSecurityState, X509CertIdentity,
+    };
+    let broker = Broker::new(Default::default());
+    let engine = &broker.security;
+    let ctx = ClientSecurityCtx {
+        client_id: "same".into(),
+        username: None,
+        peer_ip: "127.0.0.1".into(),
+        is_superuser: false,
+    };
+    let action = AclAction::Publish;
+    engine.add_acl_rule(relayx_storage::StoredAclRule {
+        id: "deny".into(),
+        permission: "deny".into(),
+        action: "publish".into(),
+        username: None,
+        clientid: None,
+        ipaddr: None,
+        topic: "block/${cert_cn}".into(),
+    });
+    let mut pending = PendingClientSecurityState {
+        cert_identity: Some(X509CertIdentity {
+            common_name: Some("new".into()),
+            ..Default::default()
+        }),
+        jwt_policy: None,
+    };
+    engine.commit_client_security_state("same", 1, PendingClientSecurityState::default());
+    assert!(engine.authorize(&ctx, action, "block/new"));
+    assert!(
+        !engine
+            .authorize_staged(&ctx, action, "block/new", &pending)
+            .await
+    );
+    pending.jwt_policy = Some(ClientJwtPolicy {
+        rules: Vec::new(),
+        nomatch: Some(false),
+    });
+    assert!(
+        !engine
+            .authorize_staged(&ctx, action, "other", &pending)
+            .await
+    );
+    assert!(engine.authorize(&ctx, action, "block/new"));
+    assert!(engine.authorize(&ctx, action, "other"));
 }

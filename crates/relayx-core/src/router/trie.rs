@@ -21,13 +21,36 @@ pub(super) struct TrieNode {
 }
 
 impl TrieNode {
-    fn is_empty(&self) -> bool {
-        self.children.is_empty()
-            && self.plus_child.is_none()
-            && self.terminal_subs.is_empty()
-            && self.hash_subs.is_empty()
-            && self.terminal_shared.is_empty()
-            && self.hash_shared.is_empty()
+    fn has_subscribers(&self) -> bool {
+        !self.terminal_subs.is_empty()
+            || !self.hash_subs.is_empty()
+            || !self.terminal_shared.is_empty()
+            || !self.hash_shared.is_empty()
+    }
+
+    fn child_mut(&mut self, level: &str) -> Option<&mut Self> {
+        if level == "+" {
+            self.plus_child.as_deref_mut()
+        } else {
+            self.children.get_mut(level)
+        }
+    }
+
+    fn take_children(&mut self, stack: &mut Vec<Self>) {
+        if let Some(plus) = self.plus_child.take() {
+            stack.push(*plus);
+        }
+        stack.extend(self.children.drain().map(|(_, child)| child));
+    }
+}
+
+impl Drop for TrieNode {
+    fn drop(&mut self) {
+        let mut stack = Vec::new();
+        self.take_children(&mut stack);
+        while let Some(mut node) = stack.pop() {
+            node.take_children(&mut stack);
+        }
     }
 }
 
@@ -90,41 +113,7 @@ pub(super) fn remove_trie_regular(
     filter: &str,
     session_id: SessionId,
 ) -> bool {
-    let levels: Vec<&str> = filter.split('/').collect();
-    remove_trie_regular_rec(root, &levels, 0, session_id)
-}
-
-fn remove_trie_regular_rec(
-    node: &mut TrieNode,
-    levels: &[&str],
-    idx: usize,
-    session_id: SessionId,
-) -> bool {
-    if idx == levels.len() {
-        return node.terminal_subs.remove(session_id);
-    }
-    let level = levels[idx];
-    if level == "#" {
-        node.hash_subs.remove(session_id)
-    } else if level == "+" {
-        let removed = node
-            .plus_child
-            .as_deref_mut()
-            .is_some_and(|c| remove_trie_regular_rec(c, levels, idx + 1, session_id));
-        if node.plus_child.as_deref().is_some_and(TrieNode::is_empty) {
-            node.plus_child = None;
-        }
-        removed
-    } else {
-        let removed = node
-            .children
-            .get_mut(level)
-            .is_some_and(|c| remove_trie_regular_rec(c, levels, idx + 1, session_id));
-        if node.children.get(level).is_some_and(TrieNode::is_empty) {
-            node.children.remove(level);
-        }
-        removed
-    }
+    remove_sub(root, filter, None, session_id)
 }
 
 pub(super) fn remove_trie_shared(
@@ -133,42 +122,60 @@ pub(super) fn remove_trie_shared(
     group: &str,
     session_id: SessionId,
 ) -> bool {
-    let levels: Vec<&str> = filter.split('/').collect();
-    remove_trie_shared_rec(root, &levels, 0, group, session_id)
+    remove_sub(root, filter, Some(group), session_id)
 }
 
-fn remove_trie_shared_rec(
-    node: &mut TrieNode,
-    levels: &[&str],
-    idx: usize,
-    group: &str,
+fn remove_sub(
+    root: &mut TrieNode,
+    filter: &str,
+    group: Option<&str>,
     session_id: SessionId,
 ) -> bool {
-    if idx == levels.len() {
-        return remove_from_shared_map(&mut node.terminal_shared, group, session_id);
-    }
-    let level = levels[idx];
-    if level == "#" {
-        remove_from_shared_map(&mut node.hash_shared, group, session_id)
-    } else if level == "+" {
-        let removed = node
-            .plus_child
-            .as_deref_mut()
-            .is_some_and(|c| remove_trie_shared_rec(c, levels, idx + 1, group, session_id));
-        if node.plus_child.as_deref().is_some_and(TrieNode::is_empty) {
-            node.plus_child = None;
+    let mut node = &mut *root;
+    let mut path = Vec::new();
+    let mut prune_at = 0;
+    let mut hash = false;
+    for level in filter.split('/') {
+        if level == "#" {
+            hash = true;
+            break;
         }
-        removed
-    } else {
-        let removed = node
-            .children
-            .get_mut(level)
-            .is_some_and(|c| remove_trie_shared_rec(c, levels, idx + 1, group, session_id));
-        if node.children.get(level).is_some_and(TrieNode::is_empty) {
-            node.children.remove(level);
+        // Only the suffix below the last branch or subscription can become empty.
+        if node.has_subscribers()
+            || node.children.len() + usize::from(node.plus_child.is_some()) > 1
+        {
+            prune_at = path.len();
         }
-        removed
+        let Some(child) = node.child_mut(level) else {
+            return false;
+        };
+        path.push(level);
+        node = child;
     }
+    let removed = match (hash, group) {
+        (true, None) => node.hash_subs.remove(session_id),
+        (false, None) => node.terminal_subs.remove(session_id),
+        (true, Some(g)) => remove_from_shared_map(&mut node.hash_shared, g, session_id),
+        (false, Some(g)) => remove_from_shared_map(&mut node.terminal_shared, g, session_id),
+    };
+    if removed
+        && !path.is_empty()
+        && !node.has_subscribers()
+        && node.children.is_empty()
+        && node.plus_child.is_none()
+    {
+        let mut parent = root;
+        for level in &path[..prune_at] {
+            parent = parent.child_mut(level).unwrap();
+        }
+        match path[prune_at] {
+            "+" => parent.plus_child = None,
+            key => {
+                parent.children.remove(key);
+            }
+        }
+    }
+    removed
 }
 
 fn remove_from_shared_map(
@@ -219,40 +226,22 @@ pub(super) fn dispatch_trie_shared(
 }
 
 pub(super) fn match_trie(node: &TrieNode, depth: usize, ctx: &mut TrieMatchCtx<'_>) {
-    // [MQTT-4.7.2-1]: Do not match leading '#' or '+' against topics beginning with '$'.
-    let allow_wildcard_here = !(depth == 0 && ctx.starts_with_dollar);
-
-    if allow_wildcard_here {
-        for entry in &node.hash_subs.entries {
-            merge_regular_match(ctx.dedup, entry, ctx.msg.sender_session_id);
-        }
-        for group in node.hash_shared.values() {
-            let (ok, drop_n) = group.dispatch_one(ctx.msg);
-            *ctx.delivered += ok;
-            *ctx.dropped += drop_n;
-        }
-    }
-
-    if depth == ctx.levels.len() {
-        for entry in &node.terminal_subs.entries {
-            merge_regular_match(ctx.dedup, entry, ctx.msg.sender_session_id);
-        }
-        for group in node.terminal_shared.values() {
-            let (ok, drop_n) = group.dispatch_one(ctx.msg);
-            *ctx.delivered += ok;
-            *ctx.dropped += drop_n;
-        }
-        return;
-    }
-
-    if let Some(child) = node.children.get(ctx.levels[depth]) {
-        match_trie(child, depth + 1, ctx);
-    }
-    if allow_wildcard_here {
-        if let Some(plus_child) = node.plus_child.as_deref() {
-            match_trie(plus_child, depth + 1, ctx);
-        }
-    }
+    visit_matches(
+        node,
+        ctx.levels,
+        depth,
+        ctx.starts_with_dollar,
+        &mut |subs, groups| {
+            for entry in &subs.entries {
+                merge_regular_match(ctx.dedup, entry, ctx.msg.sender_session_id);
+            }
+            for group in groups.values() {
+                let (ok, drop_n) = group.dispatch_one(ctx.msg);
+                *ctx.delivered += ok;
+                *ctx.dropped += drop_n;
+            }
+        },
+    );
 }
 
 pub(super) fn match_trie_regular_only(
@@ -277,20 +266,25 @@ pub(super) fn visit_matches(
     starts_with_dollar: bool,
     visit: &mut impl FnMut(&SubscriberSet, &AHashMap<String, SharedGroup>),
 ) {
-    let allow_wildcard_here = !(depth == 0 && starts_with_dollar);
-    if allow_wildcard_here {
-        visit(&node.hash_subs, &node.hash_shared);
-    }
-    if depth == levels.len() {
-        visit(&node.terminal_subs, &node.terminal_shared);
-        return;
-    }
-    if let Some(child) = node.children.get(levels[depth]) {
-        visit_matches(child, levels, depth + 1, starts_with_dollar, visit);
-    }
-    if allow_wildcard_here {
-        if let Some(plus_child) = node.plus_child.as_deref() {
-            visit_matches(plus_child, levels, depth + 1, starts_with_dollar, visit);
+    // Follow the literal branch first and save only alternative '+' paths.
+    let mut stack = Vec::new();
+    let mut current = Some((node, depth));
+    while let Some((node, depth)) = current {
+        let wildcard = depth != 0 || !starts_with_dollar;
+        if wildcard {
+            visit(&node.hash_subs, &node.hash_shared);
         }
+        current = if let Some(level) = levels.get(depth) {
+            if wildcard {
+                if let Some(plus) = node.plus_child.as_deref() {
+                    stack.push((plus, depth + 1));
+                }
+            }
+            node.children.get(*level).map(|child| (child, depth + 1))
+        } else {
+            visit(&node.terminal_subs, &node.terminal_shared);
+            None
+        }
+        .or_else(|| stack.pop());
     }
 }

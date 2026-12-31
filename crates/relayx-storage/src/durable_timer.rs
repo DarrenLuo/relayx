@@ -41,6 +41,9 @@ pub struct TimerProperties {
 /// Durable delayed publish record stored by [`DurableTimerStore`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimerRecord {
+    /// Authenticated username of the original sender.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
     /// Monotonic delayed message identifier.
     pub id: u64,
     /// Target Unix epoch delivery timestamp in milliseconds.
@@ -108,7 +111,7 @@ pub struct DurableTimerStats {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 enum TimerWalOp {
-    Schedule(TimerRecord),
+    Schedule(Box<TimerRecord>),
     Delivered(u64),
     CancelId(u64),
     CancelTopic(String),
@@ -184,7 +187,7 @@ impl DurableTimerStore {
 
     /// Durably schedule a delayed publish record.
     pub fn schedule(&self, record: TimerRecord) -> io::Result<()> {
-        self.append_op(TimerWalOp::Schedule(record))?;
+        self.append_op(TimerWalOp::Schedule(Box::new(record)))?;
         self.total_scheduled.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
@@ -270,7 +273,7 @@ fn apply_timer_op(pending: &mut BTreeMap<u64, TimerRecord>, op: TimerWalOp) -> u
     let before = pending.len();
     match op {
         TimerWalOp::Schedule(rec) => {
-            pending.insert(rec.id, rec);
+            pending.insert(rec.id, *rec);
         }
         TimerWalOp::Delivered(id) | TimerWalOp::CancelId(id) => {
             pending.remove(&id);
@@ -302,6 +305,7 @@ mod tests {
                 user_properties: vec![("env".to_string(), "prod".to_string())],
                 ..Default::default()
             }),
+            username: None,
             from_client_id: "c-delay".to_string(),
             publish_at_ms: deliver_at_ms.saturating_sub(5_000),
             delay_interval_secs: 5,

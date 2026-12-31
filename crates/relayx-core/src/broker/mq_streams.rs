@@ -11,7 +11,8 @@ use ahash::RandomState;
 use bytes::Bytes;
 use dashmap::{DashMap, DashSet};
 use relayx_cluster::{
-    parse_queue_topic, parse_stream_topic, QueueLease, QueueMessage, ReplayCursor, StreamRecord,
+    parse_queue_topic, parse_stream_topic, NackOutcome, QueueLease, QueueMessage, ReplayCursor,
+    StreamRecord,
 };
 use relayx_proto::{MqttStr, PublishProperties, QoS, SubOptions, SubscribeProperties};
 use std::collections::BTreeMap;
@@ -312,17 +313,17 @@ impl Broker {
             match target.tx.try_send(delivery) {
                 Ok(()) => {
                     if granted_qos == QoS::AtMostOnce {
-                        let _ = mq.ack(queue, lease.msg_id);
+                        let _ = mq.ack_for_consumer(queue, lease.msg_id, &consumer_id);
                     }
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => {
                     self.remove_session_queue_consumer(queue, target.session_id);
-                    let _ = mq.nack(queue, lease.msg_id);
+                    let _ = mq.nack_for_consumer(queue, lease.msg_id, &consumer_id);
                     self.schedule_queue_dispatch(queue, None);
                     return;
                 }
                 Err(mpsc::error::TrySendError::Full(_)) => {
-                    let _ = mq.nack(queue, lease.msg_id);
+                    let _ = mq.nack_for_consumer(queue, lease.msg_id, &consumer_id);
                     self.schedule_queue_dispatch(queue, Some(target));
                     return;
                 }
@@ -368,28 +369,26 @@ impl Broker {
 
     /// Acknowledge a leased `$q/{name}` message when its MQTT QoS 1 PUBACK or QoS 2 PUBREC arrives.
     #[cold]
-    pub(crate) fn on_queue_delivery_acked(&self, delivery: &Delivery, accepted: bool) {
-        let Some(props) = delivery.msg.properties.as_deref() else {
+    pub(crate) fn on_queue_delivery_acked(
+        &self,
+        delivery: &Delivery,
+        consumer_id: &str,
+        accepted: bool,
+    ) {
+        let Some((queue, id)) = delivery.queue_lease.as_deref() else {
             return;
         };
-        let mut qname: Option<&str> = None;
-        let mut msg_id: Option<u64> = None;
-        for (k, v) in &props.user_properties {
-            if k.as_str() == PROP_QUEUE_NAME {
-                qname = Some(v.as_str());
-            } else if k.as_str() == PROP_QUEUE_MSG_ID {
-                msg_id = v.as_str().parse::<u64>().ok();
-            }
-        }
-        if let (Some(q), Some(id)) = (qname, msg_id) {
-            let settled = if accepted {
-                self.cluster.mq.ack(q, id).is_ok()
-            } else {
-                self.cluster.mq.nack(q, id).is_ok()
-            };
-            if settled {
-                self.dispatch_queue_leases(q);
-            }
+        let mq = &self.cluster.mq;
+        let settled = if accepted {
+            matches!(mq.ack_for_consumer(queue, *id, consumer_id), Ok(true))
+        } else {
+            matches!(
+                mq.nack_for_consumer(queue, *id, consumer_id),
+                Ok(NackOutcome::Requeued { .. } | NackOutcome::DeadLettered { .. })
+            )
+        };
+        if settled {
+            self.dispatch_queue_leases(queue);
         }
     }
 
@@ -497,6 +496,15 @@ fn lease_to_delivery(lease: &QueueLease, opts: SubOptions) -> Delivery {
         ),
     ];
     for (k, v) in &lease.message.props {
+        if matches!(
+            k.as_str(),
+            PROP_QUEUE_NAME
+                | PROP_QUEUE_MSG_ID
+                | PROP_QUEUE_DELIVERY_COUNT
+                | PROP_QUEUE_ORIGIN_TOPIC
+        ) {
+            continue;
+        }
         user_properties.push((MqttStr::from(k.clone()), MqttStr::from(v.clone())));
     }
     let msg_qos = QoS::from_u8(lease.message.qos).unwrap_or(QoS::AtMostOnce);
@@ -514,6 +522,7 @@ fn lease_to_delivery(lease: &QueueLease, opts: SubOptions) -> Delivery {
         created_at: Instant::now(),
     });
     Delivery {
+        queue_lease: Some(Box::new((lease.queue.clone(), lease.msg_id))),
         qos: granted_qos,
         retain: false,
         sub_ids: DeliverySubIds::from_option(opts.sub_id),
@@ -555,6 +564,7 @@ fn stream_record_to_delivery(stream: &str, rec: StreamRecord, opts: SubOptions) 
         created_at: Instant::now(),
     });
     Delivery {
+        queue_lease: None,
         qos: granted_qos,
         retain: false,
         sub_ids: DeliverySubIds::from_option(opts.sub_id),

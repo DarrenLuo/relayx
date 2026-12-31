@@ -172,12 +172,14 @@ async fn run_enhanced_auth_loop<T: EnhancedAuthIo>(
                 method,
                 username,
                 is_superuser,
+                jwt_policy,
                 final_data,
             } => {
                 return Ok(Some(EnhancedAuthResult {
                     method,
                     username,
                     is_superuser,
+                    jwt_policy,
                     final_data,
                 }));
             }
