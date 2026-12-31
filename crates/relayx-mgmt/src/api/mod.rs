@@ -22,9 +22,31 @@ use axum::extract::State;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use relayx_bridges::connector::{is_secret_field, redact_url, SECRET_MASK};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
+
+// Match the array indices used in vault AAD. A view echoed back unchanged
+// must not overwrite a credential or replace its URL with the sanitized one.
+pub(crate) fn apply_config_patch(stored: &mut Value, patch: Value) {
+    match (stored, patch) {
+        (_, Value::String(s)) if s == SECRET_MASK => {}
+        (Value::String(old), Value::String(s)) if s == redact_url(old) => {}
+        (Value::Object(old), Value::Object(fields)) => {
+            for (key, value) in fields {
+                apply_config_patch(old.entry(key).or_insert(Value::Null), value);
+            }
+        }
+        (Value::Array(old), Value::Array(items)) => {
+            old.resize(items.len(), Value::Null);
+            for (item, value) in old.iter_mut().zip(items) {
+                apply_config_patch(item, value);
+            }
+        }
+        (old, value) => *old = value,
+    }
+}
 
 // Vault matching is exact. Use the original spelling for both lookup and AAD.
 async fn encrypt_config(
@@ -36,13 +58,19 @@ async fn encrypt_config(
         match value {
             Value::Object(fields) => {
                 for (key, child) in fields {
-                    if relayx_bridges::connector::is_secret_field(key) {
+                    if is_secret_field(key) {
                         names.insert(key.clone());
                     }
                     collect_names(child, names);
                 }
             }
             Value::Array(items) => {
+                if let [Value::String(key), Value::String(_)] = items.as_slice() {
+                    if is_secret_field(key) {
+                        names.insert(key.clone());
+                    }
+                    return;
+                }
                 for child in items {
                     collect_names(child, names);
                 }

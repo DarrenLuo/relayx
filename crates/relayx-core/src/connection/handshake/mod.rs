@@ -481,6 +481,9 @@ async fn acquire_namespace_quota(
         return Ok(open);
     }
     if let Err(err) = broker.security.namespaces.try_acquire_session(&ns_name) {
+        broker
+            .security
+            .discard_client_security_state(open.session.client_id.as_str(), open.conn_id);
         open.session.will = None;
         if !open.session_present {
             open.session.session_expiry_interval = 0;

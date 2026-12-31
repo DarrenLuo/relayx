@@ -485,10 +485,11 @@ async fn check_nested_fields(vault: &SecretVault, prefix: &str) {
     let mut obj = serde_json::json!({
         "api_key": "root",
         "config": {"api_key": "nested", "list": [{"password": "array"}]},
+        "headers": [["Authorization", "Bearer secret"], ["Accept", "text/plain"], ["X-API-Key", "key"]],
         "name": "plain"
     });
     let original = obj.clone();
-    let fields = ["api_key", "password"];
+    let fields = ["api_key", "password", "Authorization", "X-API-Key"];
     let aad = "connector:wh_prod";
     vault
         .encrypt_json_fields_async(&mut obj, &fields, aad)
@@ -501,7 +502,10 @@ async fn check_nested_fields(vault: &SecretVault, prefix: &str) {
         .unwrap();
     assert_eq!(obj, sealed);
     assert_eq!(obj["name"], "plain");
+    assert_eq!(obj["headers"][1], original["headers"][1]);
     for (field, path, value) in [
+        (&obj["headers"][0][1], "headers[0][1]", "Bearer secret"),
+        (&obj["headers"][2][1], "headers[2][1]", "key"),
         (&obj["api_key"], "api_key", "root"),
         (&obj["config"]["api_key"], "config.api_key", "nested"),
         (

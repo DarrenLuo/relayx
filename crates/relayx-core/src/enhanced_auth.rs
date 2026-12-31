@@ -278,7 +278,7 @@ pub async fn handle_in_session_auth(
     auth_method: Option<&MqttStr>,
     reauth_state: &mut Option<EnhancedAuthState>,
     pkt: AuthPacket,
-    ctx: &ClientSecurityCtx,
+    ctx: &mut ClientSecurityCtx,
     conn_id: u64,
 ) -> Result<Packet, ReasonCode> {
     let Some(conn_method) = auth_method else {
@@ -333,8 +333,8 @@ pub async fn handle_in_session_auth(
             method,
             final_data,
             username,
+            is_superuser,
             jwt_policy,
-            ..
         } => {
             if username.as_deref() != ctx.username.as_deref() {
                 return Err(ReasonCode::NotAuthorized);
@@ -357,6 +357,7 @@ pub async fn handle_in_session_auth(
                     jwt_policy,
                 },
             );
+            ctx.is_superuser = is_superuser;
             Ok(build_auth_packet(ReasonCode::Success, method, final_data))
         }
         EnhancedAuthOutcome::Failed(rc) => Err(rc),

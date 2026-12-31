@@ -2,14 +2,14 @@
 //! Connectors (`/api/v5/connectors`), Outbound Actions (`/api/v5/actions`), and Inbound Sources (`/api/v5/sources`).
 
 use crate::api::{
-    api_error, encrypt_config, paginated_json, percent_decode, run_lifecycle, PaginationQuery,
+    api_error, apply_config_patch, encrypt_config, paginated_json, percent_decode, run_lifecycle,
+    PaginationQuery,
 };
 use crate::state::MgmtState;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
-use relayx_bridges::connector::{redact_url, SECRET_MASK};
 use relayx_bridges::{
     ActionConfig, BridgeError, ConnectorConfig, ConnectorKind, ConnectorView, OAuth2Config,
     SourceConfig,
@@ -189,27 +189,6 @@ pub async fn get_connector(
     }
 }
 
-// Match the array indices used in vault AAD. A view echoed back unchanged
-// must not overwrite a credential or replace its URL with the sanitized one.
-fn apply_connector_patch(stored: &mut Value, patch: Value) {
-    match (stored, patch) {
-        (_, Value::String(s)) if s == SECRET_MASK => {}
-        (Value::String(old), Value::String(s)) if s == redact_url(old) => {}
-        (Value::Object(old), Value::Object(fields)) => {
-            for (key, value) in fields {
-                apply_connector_patch(old.entry(key).or_insert(Value::Null), value);
-            }
-        }
-        (Value::Array(old), Value::Array(items)) => {
-            old.resize(items.len(), Value::Null);
-            for (item, value) in old.iter_mut().zip(items) {
-                apply_connector_patch(item, value);
-            }
-        }
-        (old, value) => *old = value,
-    }
-}
-
 /// Update an existing connector (`PUT /api/v5/connectors/{name}`).
 pub async fn update_connector(
     State(state): State<Arc<MgmtState>>,
@@ -254,11 +233,11 @@ pub async fn update_connector(
     }
 
     if let Some(config) = req.config {
-        apply_connector_patch(&mut existing.config, config);
+        apply_config_patch(&mut existing.config, config);
     }
     if let Some(patch) = req.oauth2 {
         let mut oauth2 = json!(existing.oauth2);
-        apply_connector_patch(&mut oauth2, patch);
+        apply_config_patch(&mut oauth2, patch);
         existing.oauth2 = match serde_json::from_value::<OAuth2Config>(oauth2) {
             Ok(cfg) => Some(cfg),
             Err(e) => {

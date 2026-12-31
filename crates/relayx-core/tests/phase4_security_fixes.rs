@@ -21,7 +21,7 @@ use relayx_proto::{
     DecodeOptions, DisconnectPacket, MqttStr, Packet, ProtocolVersion, PublishPacket, QoS,
     ReasonCode, SubOptions, SubscribePacket, WillMessage,
 };
-use relayx_security::NamespaceConfig;
+use relayx_security::{sign_hs256_jwt, NamespaceConfig};
 use rustls::pki_types::ServerName;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -648,6 +648,135 @@ async fn delayed_publish_and_will_authorize_the_mounted_target() {
         assert_eq!(sub.expect_publish().await.topic.as_str(), "ok");
     }
     shutdown.send(true).unwrap();
+}
+
+#[tokio::test]
+async fn jwt_reauthentication_drops_superuser_and_applies_new_acl() {
+    let mut cfg = BrokerConfig::default();
+    cfg.security.jwt_secret = Some("secret".into());
+    let (_broker, addr, _shutdown) = start_tcp_broker(cfg).await;
+    let mut client = StreamClient::new(TcpStream::connect(addr).await.unwrap());
+    let mut conn = simple_connect("device", true, None);
+    conn.properties = Some(Box::new(ConnectProperties {
+        authentication_method: Some("JWT".into()),
+        authentication_data: Some(jwt_token(true, "old")),
+        ..Default::default()
+    }));
+    assert_eq!(client.connect_pkt(conn).await.1, ReasonCode::Success);
+    assert_eq!(
+        client.publish_qos1("other").await,
+        ReasonCode::NoMatchingSubscribers
+    );
+
+    client
+        .send(&Packet::Auth(AuthPacket {
+            reason_code: ReasonCode::ReAuthenticate,
+            properties: Some(Box::new(AuthProperties {
+                authentication_method: Some("JWT".into()),
+                authentication_data: Some(jwt_token(false, "new")),
+                ..Default::default()
+            })),
+        }))
+        .await;
+    assert!(
+        matches!(client.read_packet().await, Packet::Auth(a) if a.reason_code == ReasonCode::Success)
+    );
+    assert_eq!(client.publish_qos1("old").await, ReasonCode::NotAuthorized);
+    assert_eq!(
+        client.publish_qos1("new").await,
+        ReasonCode::NoMatchingSubscribers
+    );
+}
+
+fn jwt_token(is_superuser: bool, topic: &str) -> Bytes {
+    sign_hs256_jwt(
+        &serde_json::json!({
+            "clientid":"device", "exp":9999999999_u64, "is_superuser":is_superuser,
+            "acl":{"pub":[topic]}, "acl_nomatch":"deny"
+        }),
+        "secret",
+    )
+    .into()
+}
+
+#[tokio::test]
+async fn rapid_takeovers_keep_jwt_policy_and_only_count_real_disconnects() {
+    let mut cfg = BrokerConfig::default();
+    cfg.security.jwt_secret = Some("secret".into());
+    cfg.security.flapping.enabled = true;
+    cfg.security.flapping.max_count = 1;
+    cfg.security.rate_limit.client.enabled = true;
+    cfg.security.rate_limit.client.max_msg_rate = 100;
+    let (broker, addr, _shutdown) = start_tcp_broker(cfg).await;
+    let mut previous: Option<StreamClient<TcpStream>> = None;
+    for topic in ["first", "second", "third", "fourth"] {
+        let mut client = StreamClient::new(TcpStream::connect(addr).await.unwrap());
+        let mut conn = simple_connect("device", false, Some(60));
+        conn.password = Some(jwt_token(false, topic));
+        assert_eq!(client.connect_pkt(conn).await.1, ReasonCode::Success);
+        if let Some(mut old) = previous {
+            assert!(
+                matches!(old.read_packet().await, Packet::Disconnect(d) if d.reason_code == ReasonCode::SessionTakenOver)
+            );
+            assert_eq!(broker.security.rate_limiter.client.tracked_clients(), 1);
+        }
+        assert_eq!(
+            client.publish_qos1("other").await,
+            ReasonCode::NotAuthorized
+        );
+        assert_eq!(
+            client.publish_qos1(topic).await,
+            ReasonCode::NoMatchingSubscribers
+        );
+        assert!(broker.security.list_banned().is_empty());
+        previous = Some(client);
+    }
+    previous.unwrap().disconnect().await;
+    wait_until(|| !broker.security.list_banned().is_empty()).await;
+    assert_eq!(broker.security.list_banned().len(), 1);
+    assert_eq!(broker.security.rate_limiter.client.tracked_clients(), 0);
+}
+
+#[tokio::test]
+async fn rejected_takeover_releases_security_state_without_flapping() {
+    use relayx_security::{AclAction, ClientSecurityCtx};
+
+    let mut cfg = BrokerConfig::default();
+    cfg.security.jwt_secret = Some("secret".into());
+    cfg.security.flapping.enabled = true;
+    let (broker, addr, _shutdown) = start_tcp_broker(cfg).await;
+    let mut conn = simple_connect("device", true, None);
+    conn.password = Some(jwt_token(false, "allowed"));
+    let mut client = StreamClient::new(TcpStream::connect(addr).await.unwrap());
+    assert_eq!(
+        client.connect_pkt(conn.clone()).await.1,
+        ReasonCode::Success
+    );
+    assert_eq!(
+        client.publish_qos1("other").await,
+        ReasonCode::NotAuthorized
+    );
+
+    let namespaces = &broker.security.namespaces;
+    namespaces
+        .upsert(NamespaceConfig {
+            name: "full".into(),
+            max_sessions: 1,
+            ..Default::default()
+        })
+        .unwrap();
+    namespaces.try_acquire_session("full").unwrap();
+    namespaces.bind_client_id("device", "full").unwrap();
+    let mut next = StreamClient::new(TcpStream::connect(addr).await.unwrap());
+    assert_eq!(next.connect_pkt(conn).await.1, ReasonCode::QuotaExceeded);
+    let ctx = ClientSecurityCtx {
+        client_id: "device".into(),
+        username: None,
+        peer_ip: "127.0.0.1".into(),
+        is_superuser: false,
+    };
+    assert!(broker.security.authorize(&ctx, AclAction::Publish, "other"));
+    assert_eq!(broker.security.flapping.tracked_clients(), 0);
 }
 
 #[tokio::test]

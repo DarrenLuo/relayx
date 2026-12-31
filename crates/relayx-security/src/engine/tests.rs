@@ -490,6 +490,34 @@ async fn untracked_takeover_retires_installed_generation() {
 }
 
 #[test]
+fn older_commit_cannot_replace_the_current_generation() {
+    let engine = SecurityEngine::new(SecurityConfig::default(), None);
+    let ctx = context();
+    let id = &ctx.client_id;
+    engine.commit_client_security_state(
+        id,
+        8,
+        PendingClientSecurityState {
+            cert_identity: Some(identity("current")),
+            jwt_policy: Some(policy(false)),
+        },
+    );
+    engine.commit_client_security_state(id, 7, PendingClientSecurityState::default());
+    engine.on_client_disconnected_gen(id, 7);
+    assert_eq!(
+        engine
+            .get_client_cert_identity(id)
+            .unwrap()
+            .common_name
+            .as_deref(),
+        Some("current")
+    );
+    assert!(!engine.authorize(&ctx, AclAction::Publish, "topic"));
+    engine.on_client_disconnected_gen(id, 8);
+    assert!(engine.get_client_cert_identity(id).is_none());
+}
+
+#[test]
 fn concurrent_removals_and_replacements_keep_exact_identity_and_ban_counts() {
     let engine = SecurityEngine::new(SecurityConfig::default(), None);
     std::thread::scope(|scope| {

@@ -348,7 +348,7 @@ impl ConnectionManager {
         let taken_session = if reservation.is_some() {
             None
         } else {
-            self.take_local_or_parked(&req.client_id, req.clean_start, None, broker)
+            self.take_local_or_parked(&req.client_id, req.clean_start, Some(conn_id), broker)
                 .await
         };
 

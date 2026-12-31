@@ -204,6 +204,9 @@ pub struct SessionTransfer {
     /// Timestamp for charging transit time against message expiry.
     #[serde(default)]
     pub exported_at_ms: u64,
+    /// Authenticated principal permitted to resume the transferred session.
+    #[serde(default)]
+    pub owner_username: Option<String>,
 }
 
 /// Replicated built-in authentication user record (mirrors `StoredUser`).

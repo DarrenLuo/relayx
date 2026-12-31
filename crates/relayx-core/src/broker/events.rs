@@ -150,8 +150,18 @@ impl Broker {
         peer_ip: &str,
         reason: &str,
     ) {
-        self.security.overload.dec_connections();
         self.security.on_client_disconnected_gen(client_id, conn_id);
+        self.emit_disconnect_events(client_id, username, peer_ip, reason);
+    }
+
+    pub(crate) fn emit_disconnect_events(
+        &self,
+        client_id: &str,
+        username: Option<&str>,
+        peer_ip: &str,
+        reason: &str,
+    ) {
+        self.security.overload.dec_connections();
         let listeners = LifecycleListeners {
             sys: self.router.has_sys_subscribers(),
             rules: self.rules.has_enabled_rules(),

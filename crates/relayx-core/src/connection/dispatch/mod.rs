@@ -376,7 +376,7 @@ pub(super) async fn handle_auth_step_to_buf(
         hs.auth_method.as_ref(),
         &mut reauth_unboxed,
         auth_pkt,
-        &hs.sec_ctx,
+        &mut hs.sec_ctx,
         hs.conn_id,
     )
     .await;

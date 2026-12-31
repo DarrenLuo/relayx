@@ -511,6 +511,14 @@ impl SecurityEngine {
         self.authz_cache.invalidate_client(client_id);
     }
 
+    /// Fence the displaced connection before signaling it, retaining its state until admission.
+    pub fn claim_client_takeover(&self, client_id: &str, session_gen: u64) {
+        self.session_generations
+            .entry(client_id.to_owned())
+            .and_modify(|generation| *generation = (*generation).max(session_gen))
+            .or_insert(session_gen);
+    }
+
     /// Install an accepted candidate while excluding disconnect cleanup for this client.
     pub fn commit_client_security_state(
         &self,
@@ -522,6 +530,9 @@ impl SecurityEngine {
             .session_generations
             .entry(client_id.to_owned())
             .or_insert(session_gen);
+        if *generation > session_gen {
+            return;
+        }
         *generation = session_gen;
         self.install_state(client_id, state);
     }
@@ -583,16 +594,22 @@ impl SecurityEngine {
 
     /// Clean up only the installed generation. A displaced connection has no side effects.
     pub fn on_client_disconnected_gen(&self, client_id: &str, session_gen: u64) {
-        let removed = self.session_generations.remove_if(client_id, |_, current| {
-            if *current != session_gen {
-                return false;
-            }
-            self.clear_session(client_id);
-            true
-        });
-        if removed.is_some() {
+        if self.discard_client_security_state(client_id, session_gen) {
             self.record_disconnect(client_id);
         }
+    }
+
+    /// Release a matching generation without counting a rejected handshake as a disconnect.
+    pub fn discard_client_security_state(&self, client_id: &str, session_gen: u64) -> bool {
+        self.session_generations
+            .remove_if(client_id, |_, current| {
+                if *current != session_gen {
+                    return false;
+                }
+                self.clear_session(client_id);
+                true
+            })
+            .is_some()
     }
 
     /// Clean up unconditionally for callers without session generations.

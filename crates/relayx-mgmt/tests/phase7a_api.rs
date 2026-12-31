@@ -145,6 +145,45 @@ async fn viewer_gets_redacted_chain_and_connector_configs_without_changing_stora
 }
 
 #[tokio::test]
+async fn chain_put_preserves_redacted_urls_and_masked_secrets() {
+    let (broker, base, http, _tx) = start_test_mgmt().await;
+    let mut config = json!({
+        "url":"https://user:pwd@example.com/auth?sig=secret", "password":"original",
+        "headers":[["Authorization","Bearer secret"]], "nested":{"api_key":"key"},
+        "timeout_ms":100
+    });
+    for path in ["authentication", "authorization/sources"] {
+        let url = format!("{base}/api/v5/{path}");
+        let created = http
+            .post(&url)
+            .json(&json!({"id":"sample", "type":"http", "config":config}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(created.status(), 201);
+        let url = format!("{url}/sample");
+        let mut view = get_json(&http, &url).await;
+        let patch = &mut view["config"];
+        assert_eq!(patch["password"], "******");
+        assert_eq!(patch["headers"][0][1], "******");
+        assert_eq!(patch["url"], "https://example.com/auth");
+        patch["timeout_ms"] = json!(250);
+        let updated = http
+            .put(&url)
+            .json(&json!({"config":patch}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(updated.status(), 200);
+    }
+    config["timeout_ms"] = json!(250);
+    let authn = broker.security.authn_chain.get("sample").unwrap();
+    let authz = broker.security.authz_chain.get("sample").unwrap();
+    assert_eq!(authn.source.config, config);
+    assert_eq!(authz.source.config, config);
+}
+
+#[tokio::test]
 async fn connector_partial_put_preserves_masked_omitted_and_oauth2_secrets() {
     let (broker, base, http, _tx) = start_test_mgmt().await;
     let url = format!("{base}/api/v5/connectors");
@@ -239,22 +278,23 @@ async fn external_vault_seals_chain_and_connector_secrets_and_fails_closed() {
             "connector",
         ),
     ] {
-        body["config"] = json!({"nested":[{"Password":"sensitive"}]});
-        let created = http
-            .post(format!("{base}/api/v5/{path}"))
-            .json(&body)
-            .send()
-            .await
-            .unwrap();
+        body["config"] = json!({
+            "nested":[{"Password":"sensitive"}],
+            "headers":[["Authorization","Bearer secret"]]
+        });
+        let url = format!("{base}/api/v5/{path}");
+        let created = http.post(&url).json(&body).send().await.unwrap();
         assert_eq!(created.status(), 201);
         let response: Value = created.json().await.unwrap();
-        assert!(response["config"]["nested"][0]["Password"]
-            .as_str()
-            .unwrap()
-            .starts_with("enc:vault:v1:"));
+        verify_sealed_config_update(&http, &format!("{url}/kms"), &response["config"]).await;
+        let mut contexts = [rx.try_recv().unwrap(), rx.try_recv().unwrap()];
+        contexts.sort();
         assert_eq!(
-            rx.try_recv().unwrap(),
-            format!("{prefix}:kms:nested[0].Password")
+            contexts,
+            [
+                format!("{prefix}:kms:headers[0][1]"),
+                format!("{prefix}:kms:nested[0].Password")
+            ]
         );
     }
     assert_eq!(rx.try_recv().unwrap(), "connector:kms:oauth2:client_secret");
@@ -286,6 +326,23 @@ async fn external_vault_seals_chain_and_connector_secrets_and_fails_closed() {
             .starts_with("enc:vault:v1:"));
     }
     server.abort();
+}
+
+async fn verify_sealed_config_update(http: &Client, url: &str, config: &Value) {
+    for secret in [&config["nested"][0]["Password"], &config["headers"][0][1]] {
+        assert!(secret.as_str().unwrap().starts_with("enc:vault:v1:"));
+    }
+    let updated = http
+        .put(url)
+        .json(&json!({"config":{"headers":[["Authorization","******"]],"timeout_ms":250}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(updated.status(), 200);
+    let updated: Value = updated.json().await.unwrap();
+    assert_eq!(updated["config"]["timeout_ms"], 250);
+    assert_eq!(updated["config"]["headers"], config["headers"]);
+    assert_eq!(updated["config"]["nested"], config["nested"]);
 }
 
 async fn mqtt_connect_ok(addr: &str, client_id: &str) -> bool {

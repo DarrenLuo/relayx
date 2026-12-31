@@ -67,6 +67,7 @@ impl Session {
         }
         relayx_cluster::SessionTransfer {
             client_id: self.client_id.as_str().to_string(),
+            owner_username: self.owner_username.clone(),
             subscriptions,
             queued_messages,
             inflight,
@@ -81,6 +82,7 @@ impl Session {
 
     /// Import transferred subscriptions & queued messages from a remote node during Session Takeover.
     pub fn import_transfer(&mut self, transfer: relayx_cluster::SessionTransfer) {
+        self.owner_username = transfer.owner_username;
         for sub in transfer.subscriptions {
             let filter = MqttStr::from(sub.filter);
             let opts = SubOptions {

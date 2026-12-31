@@ -1029,6 +1029,7 @@ mod tests {
     #[test]
     fn transfer_preserves_both_qos2_directions_and_delivery_properties() {
         let mut s = session(3);
+        s.owner_username = Some("alice".into());
         let metrics = BrokerMetrics::default();
         let mut buf = BytesMut::new();
         s.next_packet_id = u16::MAX;
@@ -1049,6 +1050,7 @@ mod tests {
         s.expires_at_ms = Some(123456);
         let mut receiver = session(1);
         receiver.import_transfer(s.export_transfer("node1"));
+        assert_eq!(receiver.owner_username.as_deref(), Some("alice"));
         assert_eq!(receiver.next_packet_id, 2);
         assert_eq!(receiver.expires_at_ms, Some(123456));
         assert!(!receiver.on_inbound_qos2_publish(42));

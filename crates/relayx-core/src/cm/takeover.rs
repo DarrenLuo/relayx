@@ -56,17 +56,21 @@ impl ConnectionManager {
         Ok(())
     }
 
-    /// Remove an active connection (via Takeover or Evict) or parked persistent session under the
-    /// caller's already-held stripe lock.
+    /// Take over an active or parked session under the caller's client stripe.
     pub(super) async fn take_local_or_parked(
         &self,
         client_id: &MqttStr,
         clean_start: bool,
-        evict_redirect: Option<Option<String>>,
+        local_conn_id: Option<u64>,
         broker: &Broker,
     ) -> Option<Session> {
         if let Some((_, old_conn)) = self.active.remove(client_id) {
-            let mut session = Self::request_handoff(old_conn, clean_start, evict_redirect).await?;
+            if let Some(conn_id) = local_conn_id {
+                broker
+                    .security
+                    .claim_client_takeover(client_id.as_str(), conn_id);
+            }
+            let mut session = Self::request_handoff(old_conn, clean_start, None).await?;
             if clean_start
                 || session.session_expiry_interval == 0
                 || session
@@ -300,6 +304,7 @@ impl ConnectionManager {
                 }
                 sess.restore_awaiting_rel(ds.load_inbound_qos2(&transfer.client_id));
                 sess.session_expiry_interval = meta.session_expiry_interval;
+                transfer.owner_username = transfer.owner_username.or(meta.owner_username);
                 sess.import_transfer(transfer);
                 return self.park_checkpoint(sess, meta.expires_at_ms, broker);
             }
@@ -536,7 +541,13 @@ mod tests {
             retain_handling: 0,
             sub_id: None,
         };
-        ds.upsert_session_meta(CID, 600, expiry_deadline(600), vec![sub])?;
+        ds.upsert_session_meta_with_owner(
+            CID,
+            600,
+            expiry_deadline(600),
+            vec![sub],
+            Some("alice".into()),
+        )?;
         ds.enqueue(
             CID,
             SessionSpillMessage {
@@ -579,6 +590,7 @@ mod tests {
         assert_eq!(receiver.list_client_subscriptions(CID).len(), 1);
         let ds = receiver.durable_sessions.as_ref().unwrap();
         let meta = ds.get_session_meta(CID).unwrap();
+        assert_eq!(meta.owner_username.as_deref(), Some("alice"));
         assert_eq!(meta.session_expiry_interval, 600);
         assert_eq!(meta.expires_at_ms, deadline);
         assert_eq!(ds.load_inbound_qos2(CID), [42]);
@@ -672,6 +684,7 @@ mod tests {
                 .parked
                 .get(CID)
                 .is_some_and(|p| p.session.id != original_id
+                    && p.session.owner_username.as_deref() == Some("alice")
                     && p.expiry_cancel.is_some()
                     && p.session.has_inflight()));
             assert_eq!(broker.list_client_subscriptions(CID).len(), 1);
@@ -692,12 +705,19 @@ mod tests {
             broker.cm.commit_evicted_session(CID, &broker).await;
             let stale = SessionTransfer {
                 client_id: CID.into(),
-                subscriptions: vec![],
-                queued_messages: vec![],
                 ..SessionTransfer::default()
             };
             assert!(!broker.cm.restore_evicted_session(stale, &broker).await);
             assert!(ds.get_session_meta(CID).is_some());
+
+            // A rollback missing the wire owner must recover it from the checkpoint.
+            let mut rollback = broker
+                .cm
+                .evict_local_client(CID, None, &broker)
+                .await
+                .unwrap();
+            rollback.owner_username = None;
+            assert!(broker.cm.restore_evicted_session(rollback, &broker).await);
             let receiver = Broker::try_new(BrokerConfig {
                 data_dir: Some(dir.join("receiver").to_string_lossy().into_owned()),
                 ..Default::default()

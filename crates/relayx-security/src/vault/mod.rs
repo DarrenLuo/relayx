@@ -572,12 +572,19 @@ fn secret_fields<'a>(
                     }
                 }
             }
-            Value::Array(items) => {
-                for (index, child) in items.iter_mut().enumerate() {
-                    let suffix = if child.is_object() { "." } else { "" };
-                    stack.push((child, format!("{path}[{index}]{suffix}")));
+            Value::Array(items) => match items.as_mut_slice() {
+                [Value::String(key), Value::String(value)] => {
+                    if !value.is_empty() && fields.contains(&key.as_str()) {
+                        secrets.push((value, format!("{path}[1]")));
+                    }
                 }
-            }
+                items => {
+                    for (index, child) in items.iter_mut().enumerate() {
+                        let suffix = if child.is_object() { "." } else { "" };
+                        stack.push((child, format!("{path}[{index}]{suffix}")));
+                    }
+                }
+            },
             _ => {}
         }
     }

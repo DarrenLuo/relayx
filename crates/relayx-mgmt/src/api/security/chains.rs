@@ -1,7 +1,9 @@
 //! Ordered AuthN & AuthZ Multi-Source Chains and Bulk CSV Credential Import
 //! (`/api/v5/authentication`, `/api/v5/authorization/sources`, `/api/v5/authentication/users/import_csv`).
 
-use crate::api::{api_error, encrypt_config, paginated_json, percent_decode, PaginationQuery};
+use crate::api::{
+    api_error, apply_config_patch, encrypt_config, paginated_json, percent_decode, PaginationQuery,
+};
 use crate::state::MgmtState;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
@@ -61,7 +63,7 @@ pub struct UpdateChainSourceReq {
     /// Optional updated enable flag (accepts `"enabled"` or `"enable"`).
     #[serde(default, alias = "enable")]
     pub enabled: Option<bool>,
-    /// Optional replacement backend configuration JSON.
+    /// Partial backend configuration. Omitted fields and masked credentials are preserved.
     #[serde(default)]
     pub config: Option<Value>,
 }
@@ -207,19 +209,25 @@ pub async fn update_authn_source(
     Json(mut req): Json<UpdateChainSourceReq>,
 ) -> impl IntoResponse {
     let id = percent_decode(&id);
-    if let Some(ref mut cfg) = req.config {
-        if let Err(err) =
-            encrypt_config(&state.broker.security.vault, &format!("authn:{id}"), cfg).await
+    let chain = &state.broker.security.authn_chain;
+    if let Some(patch) = req.config {
+        let Some(view) = chain.get(&id) else {
+            return map_chain_error(ChainError::NotFound(id));
+        };
+        let mut cfg = view.source.config;
+        apply_config_patch(&mut cfg, patch);
+        if let Err(err) = encrypt_config(
+            &state.broker.security.vault,
+            &format!("authn:{id}"),
+            &mut cfg,
+        )
+        .await
         {
             return err;
         }
+        req.config = Some(cfg);
     }
-    match state
-        .broker
-        .security
-        .authn_chain
-        .update_source(&id, req.enabled, req.config)
-    {
+    match chain.update_source(&id, req.enabled, req.config) {
         Ok(view) => {
             state.record_audit(
                 "authn.chain.update",
@@ -413,19 +421,25 @@ pub async fn update_authz_source(
     Json(mut req): Json<UpdateChainSourceReq>,
 ) -> impl IntoResponse {
     let id = percent_decode(&id);
-    if let Some(ref mut cfg) = req.config {
-        if let Err(err) =
-            encrypt_config(&state.broker.security.vault, &format!("authz:{id}"), cfg).await
+    let chain = &state.broker.security.authz_chain;
+    if let Some(patch) = req.config {
+        let Some(view) = chain.get(&id) else {
+            return map_chain_error(ChainError::NotFound(id));
+        };
+        let mut cfg = view.source.config;
+        apply_config_patch(&mut cfg, patch);
+        if let Err(err) = encrypt_config(
+            &state.broker.security.vault,
+            &format!("authz:{id}"),
+            &mut cfg,
+        )
+        .await
         {
             return err;
         }
+        req.config = Some(cfg);
     }
-    match state
-        .broker
-        .security
-        .authz_chain
-        .update_source(&id, req.enabled, req.config)
-    {
+    match chain.update_source(&id, req.enabled, req.config) {
         Ok(view) => {
             state.record_audit(
                 "authz.chain.update",
