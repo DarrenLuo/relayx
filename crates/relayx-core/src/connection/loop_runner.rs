@@ -247,6 +247,15 @@ impl LoopState {
             .checked_add(Duration::from_secs(timeout_secs))
     }
 
+    fn refresh_bp_deadline(&mut self, can_pull: bool) {
+        if self.bp.fs_enabled && (!can_pull || !self.pending_replays.is_empty()) {
+            self.bp_deadline
+                .get_or_insert_with(|| Instant::now() + Duration::from_millis(50));
+        } else {
+            self.bp_deadline = None;
+        }
+    }
+
     fn next_deadline(
         &mut self,
         broker: &Broker,
@@ -254,12 +263,7 @@ impl LoopState {
         retry: Duration,
         can_pull: bool,
     ) -> Option<Instant> {
-        if self.bp.fs_enabled && !can_pull {
-            self.bp_deadline
-                .get_or_insert_with(|| Instant::now() + Duration::from_millis(50));
-        } else {
-            self.bp_deadline = None;
-        }
+        self.refresh_bp_deadline(can_pull);
         let session = if can_pull {
             hs.session.next_timer_deadline(hs.version, retry)
         } else {
@@ -714,5 +718,28 @@ mod tests {
         .await
         .unwrap();
         assert!(matches!(exit, Err(LoopExit::Takeover { .. })));
+    }
+
+    #[test]
+    fn pending_replay_keeps_backpressure_deadline_armed() {
+        let mut cfg = crate::BrokerConfig::default();
+        cfg.force_shutdown.enable = true;
+        let broker = Broker::new(cfg);
+        let mut state = LoopState::new(&broker);
+
+        state.refresh_bp_deadline(true);
+        assert!(state.bp_deadline.is_none());
+
+        state.pending_replays.push_back(PendingReplay::Retained {
+            filter: MqttStr::from("sensors/#"),
+            opts: relayx_proto::SubOptions::default(),
+            messages: None,
+        });
+        state.refresh_bp_deadline(true);
+        assert!(state.bp_deadline.is_some());
+
+        state.pending_replays.clear();
+        state.refresh_bp_deadline(true);
+        assert!(state.bp_deadline.is_none());
     }
 }

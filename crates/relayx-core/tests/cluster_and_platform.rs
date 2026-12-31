@@ -790,7 +790,13 @@ async fn core_restart_replays_raft_snapshot_before_first_local_subscribe() {
     let core = ClusterEngine::open_with_options(cfg.to_cluster_config(), opts).unwrap();
     let (tx, rx) = watch::channel(false);
     core.start(rx).await.unwrap();
-    wait_for_cluster(|| core.is_raft_leader()).await;
+    wait_for_cluster(|| {
+        core.is_raft_leader()
+            && core
+                .raft_status()
+                .is_some_and(|s| s.last_applied >= 1 && s.snapshot_last_index >= 1)
+    })
+    .await;
     let before = core.raft_status().unwrap().last_applied;
     for _ in 0..4 {
         core.replicate_retained_put(ForwardedMessage {
@@ -807,7 +813,11 @@ async fn core_restart_replays_raft_snapshot_before_first_local_subscribe() {
             user_properties: vec![],
         });
     }
-    wait_for_cluster(|| core.raft_status().unwrap().snapshot_index > before + 1).await;
+    wait_for_cluster(|| {
+        core.raft_status()
+            .is_some_and(|s| s.snapshot_index > before && s.snapshot_last_index > before)
+    })
+    .await;
     tx.send(true).unwrap();
     wait_for_cluster(|| !core.is_raft_leader()).await;
     drop(core);

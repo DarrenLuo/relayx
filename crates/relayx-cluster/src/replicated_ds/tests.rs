@@ -235,7 +235,13 @@ impl DsClusterFixture {
                 .all(|(_, c, _, _)| c.connected_peer_count() >= 2)
                 && self.rep.connected_peer_count() >= 2;
             if leaders.len() == 1 && mesh_ready {
-                return leaders[0];
+                let leader_id = self.cores[leaders[0]].0.as_str();
+                let all_know_leader = self.cores.iter().all(|(_, c, _, _)| {
+                    c.raft_status().and_then(|s| s.leader_id).as_deref() == Some(leader_id)
+                });
+                if all_know_leader {
+                    return leaders[0];
+                }
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
