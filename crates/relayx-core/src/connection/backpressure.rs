@@ -16,6 +16,18 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
+pub(super) const DISCONNECT_FLUSH_TIMEOUT: Duration = Duration::from_millis(500);
+
+pub(super) async fn with_write_timeout<F: std::future::Future>(
+    seconds: u64,
+    write: F,
+) -> Result<F::Output, tokio::time::error::Elapsed> {
+    if seconds == 0 {
+        return Ok(write.await);
+    }
+    tokio::time::timeout(Duration::from_secs(seconds), write).await
+}
+
 /// Pre-computed per-connection `force_shutdown` backpressure thresholds.
 #[derive(Clone, Copy)]
 pub(super) struct BackpressureLimits {
@@ -106,6 +118,7 @@ fn account_force_shutdown_drops(
     write_buf: &mut BytesMut,
     write_buf_msgs: u64,
 ) -> u64 {
+    hs.session.stream_receipts.discard_unflushed();
     let mut dropped = hs.session.drain_and_drop_backlog(&broker.metrics);
     let buf_dropped = if write_buf_msgs > 0 {
         write_buf_msgs
@@ -184,7 +197,8 @@ pub(super) async fn flush_all_blocking<W: AsyncWrite + Unpin>(
     if !write_buf.is_empty() {
         let len = write_buf.len() as u64;
         stream.write_all(write_buf).await?;
-        write_buf.clear();
+        stream.flush().await?;
+        write_buf.advance(len as usize);
         metrics.bytes_sent.fetch_add(len, Ordering::Relaxed);
     }
     Ok(())

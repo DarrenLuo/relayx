@@ -296,6 +296,7 @@ where
         Ok(Ok(pkt)) => pkt,
         Ok(Err(CodecError::UnsupportedProtocolVersion)) => {
             send_connack_reject(
+                broker,
                 stream,
                 ProtocolVersion::V311,
                 ReasonCode::UnsupportedProtocolVersion,
@@ -309,7 +310,7 @@ where
     let (client_id, assigned_client_id) = match resolve_client_id(&connect_pkt) {
         Ok(ids) => ids,
         Err((ver, rc)) => {
-            send_connack_reject(stream, ver, rc).await;
+            send_connack_reject(broker, stream, ver, rc).await;
             return None;
         }
     };
@@ -327,7 +328,7 @@ where
     {
         Ok(ea) => ea,
         Err((ver, rc)) => {
-            send_connack_reject(stream, ver, rc).await;
+            send_connack_reject(broker, stream, ver, rc).await;
             return None;
         }
     };
@@ -349,7 +350,7 @@ where
     {
         Ok(h) => Some(h),
         Err((ver, rc)) => {
-            send_connack_reject(stream, ver, rc).await;
+            send_connack_reject(broker, stream, ver, rc).await;
             None
         }
     }
@@ -390,4 +391,48 @@ async fn handle_async_stream<S>(
     )
     .await;
     Box::pin(finish_loop_exit(&broker, hs, exit)).await;
+}
+
+#[tokio::test]
+async fn kick_interrupts_partial_tls_transport_connack() {
+    use relayx_proto::{encode_packet, ConnectPacket, Packet};
+    use tokio::io::AsyncWriteExt;
+    let broker = Broker::new(crate::BrokerConfig {
+        write_timeout_secs: 0,
+        ..Default::default()
+    });
+    let (mut peer, stream) = tokio::io::duplex(1);
+    let task = tokio::spawn(handle_async_stream(
+        broker.clone(),
+        stream,
+        "127.0.0.1:8883".parse().unwrap(),
+        "tls",
+        None,
+    ));
+    let mut buf = BytesMut::new();
+    encode_packet(
+        &Packet::Connect(ConnectPacket {
+            protocol_version: ProtocolVersion::V5,
+            client_id: "stalled".into(),
+            clean_start: true,
+            keep_alive: 0,
+            username: None,
+            password: None,
+            will: None,
+            properties: None,
+        }),
+        ProtocolVersion::V5,
+        &mut buf,
+    );
+    tokio::time::timeout(Duration::from_secs(2), async {
+        peer.write_all(&buf).await.unwrap();
+        assert_eq!(peer.read_u8().await.unwrap(), 0x20);
+        assert!(broker.cm.kick_local("stalled").await);
+        task.await.unwrap();
+    })
+    .await
+    .unwrap();
+    let mut tail = Vec::new();
+    peer.read_to_end(&mut tail).await.unwrap();
+    assert!(tail.len() <= 1);
 }

@@ -1,8 +1,6 @@
 //! Wildcard (`+`, `#`) topic level Trie for regular and shared MQTT subscriptions.
 
-use super::{
-    merge_regular_match, Message, RegularMatches, SessionId, SharedGroup, SubEntry, SubscriberSet,
-};
+use super::{Message, SessionId, SharedGroup, SubEntry, SubscriberSet};
 use ahash::AHashMap;
 use std::sync::Arc;
 
@@ -52,15 +50,6 @@ impl Drop for TrieNode {
             node.take_children(&mut stack);
         }
     }
-}
-
-pub(super) struct TrieMatchCtx<'a> {
-    pub(super) levels: &'a [&'a str],
-    pub(super) starts_with_dollar: bool,
-    pub(super) msg: &'a Arc<Message>,
-    pub(super) dedup: &'a mut RegularMatches,
-    pub(super) delivered: &'a mut usize,
-    pub(super) dropped: &'a mut usize,
 }
 
 pub(super) fn insert_trie_regular(root: &mut TrieNode, filter: &str, entry: SubEntry) -> bool {
@@ -198,6 +187,7 @@ pub(super) fn dispatch_trie_shared(
     group: &str,
     filter: &str,
     msg: &Arc<Message>,
+    notify: &mut Option<&mut dyn FnMut(SessionId)>,
 ) -> (usize, usize) {
     let mut node = root;
     for level in filter.split('/') {
@@ -205,7 +195,7 @@ pub(super) fn dispatch_trie_shared(
             return node
                 .hash_shared
                 .get(group)
-                .map(|grp| grp.dispatch_one(msg))
+                .map(|grp| grp.dispatch_one(msg, notify))
                 .unwrap_or((0, 0));
         } else if level == "+" {
             let Some(child) = node.plus_child.as_deref() else {
@@ -221,42 +211,8 @@ pub(super) fn dispatch_trie_shared(
     }
     node.terminal_shared
         .get(group)
-        .map(|grp| grp.dispatch_one(msg))
+        .map(|grp| grp.dispatch_one(msg, notify))
         .unwrap_or((0, 0))
-}
-
-pub(super) fn match_trie(node: &TrieNode, depth: usize, ctx: &mut TrieMatchCtx<'_>) {
-    visit_matches(
-        node,
-        ctx.levels,
-        depth,
-        ctx.starts_with_dollar,
-        &mut |subs, groups| {
-            for entry in &subs.entries {
-                merge_regular_match(ctx.dedup, entry, ctx.msg.sender_session_id);
-            }
-            for group in groups.values() {
-                let (ok, drop_n) = group.dispatch_one(ctx.msg);
-                *ctx.delivered += ok;
-                *ctx.dropped += drop_n;
-            }
-        },
-    );
-}
-
-pub(super) fn match_trie_regular_only(
-    node: &TrieNode,
-    levels: &[&str],
-    depth: usize,
-    starts_with_dollar: bool,
-    msg: &Arc<Message>,
-    dedup: &mut RegularMatches,
-) {
-    visit_matches(node, levels, depth, starts_with_dollar, &mut |subs, _| {
-        for entry in &subs.entries {
-            merge_regular_match(dedup, entry, msg.sender_session_id);
-        }
-    });
 }
 
 pub(super) fn visit_matches(

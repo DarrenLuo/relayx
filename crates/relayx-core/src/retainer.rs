@@ -37,11 +37,41 @@ impl RetainedEntry {
     }
 }
 
+/// Configured capacity exceeded by a retained publish.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum RetainerLimitError {
+    /// No free topic slots.
+    #[error("retained message count limit exceeded")]
+    Messages,
+    /// Insufficient payload byte budget.
+    #[error("retained payload byte limit exceeded")]
+    Bytes,
+}
+
 /// Concurrent in-memory retained message store with expiry enforcement.
 pub struct Retainer {
     messages: DashMap<MqttStr, RetainedEntry, RandomState>,
     count: AtomicUsize,
+    max_messages: usize,
+    max_bytes: usize,
+    total_bytes: AtomicUsize,
+    expiring_count: AtomicUsize,
     storage: Option<Arc<dyn StorageBackend>>,
+}
+
+// Different topic shards share the same budgets. Reserve only the positive delta.
+fn reserve(counter: &AtomicUsize, delta: usize, max: usize) -> Option<usize> {
+    let mut used = counter.load(Ordering::Relaxed);
+    loop {
+        let next = used.checked_add(delta)?;
+        if max != 0 && next > max {
+            return None;
+        }
+        match counter.compare_exchange_weak(used, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return Some(next),
+            Err(actual) => used = actual,
+        }
+    }
 }
 
 impl Default for Retainer {
@@ -53,13 +83,26 @@ impl Default for Retainer {
 impl Retainer {
     /// Construct an empty retained message store.
     pub fn new() -> Self {
-        Self::with_storage(None)
+        Self::with_limits(100_000, 256 * 1024 * 1024)
     }
 
-    pub(crate) fn with_storage(storage: Option<Arc<dyn StorageBackend>>) -> Self {
+    /// Construct a store with independent topic and payload limits (zero is unlimited).
+    pub fn with_limits(max_messages: usize, max_bytes: usize) -> Self {
+        Self::with_storage(None, max_messages, max_bytes)
+    }
+
+    pub(crate) fn with_storage(
+        storage: Option<Arc<dyn StorageBackend>>,
+        max_messages: usize,
+        max_bytes: usize,
+    ) -> Self {
         Self {
             messages: DashMap::with_hasher(RandomState::new()),
             count: AtomicUsize::new(0),
+            max_messages,
+            max_bytes,
+            total_bytes: AtomicUsize::new(0),
+            expiring_count: AtomicUsize::new(0),
             storage,
         }
     }
@@ -113,44 +156,102 @@ impl Retainer {
     /// Store or delete (empty payload) a retained message.
     /// Returns the new retained message count.
     pub fn store(&self, msg: Arc<Message>) -> usize {
-        if msg.payload.is_empty() {
-            if self.messages.remove(&msg.topic).is_some() {
-                return self.count.fetch_sub(1, Ordering::Relaxed) - 1;
-            }
-            return self.count.load(Ordering::Relaxed);
-        }
+        self.try_store(msg).unwrap_or_else(|_| self.len())
+    }
 
+    /// Store a retained publish, reclaiming expired entries once on contention for space.
+    pub fn try_store(&self, msg: Arc<Message>) -> Result<usize, RetainerLimitError> {
+        if msg.payload.is_empty() {
+            self.delete(&msg.topic);
+            return Ok(self.len());
+        }
         let expires_at = msg
             .properties
             .as_deref()
             .and_then(|p| p.message_expiry_interval)
-            .map(|secs| msg.created_at + Duration::from_secs(secs as u64));
+            .map(|secs| msg.created_at + Duration::from_secs(u64::from(secs)));
+        let result = self.insert(&msg, expires_at);
+        if result.is_err() && self.expiring_count.load(Ordering::Relaxed) != 0 {
+            self.purge_expired();
+            return self.insert(&msg, expires_at);
+        }
+        result
+    }
 
+    fn insert(
+        &self,
+        msg: &Arc<Message>,
+        expires_at: Option<Instant>,
+    ) -> Result<usize, RetainerLimitError> {
         let entry = RetainedEntry {
             msg: msg.clone(),
             expires_at,
         };
-
-        // Publish the count under the map entry lock, before a concurrent
-        // delete or backup replacement can observe the new topic.
-        match self.messages.entry(msg.topic.clone()) {
+        // Keep the compact key on replacement. A racing insert can win after the miss.
+        if let Some(mut slot) = self.messages.get_mut(&msg.topic) {
+            return self.replace(&mut slot, entry);
+        }
+        match self.messages.entry(msg.topic.to_compact()) {
+            Entry::Occupied(mut slot) => self.replace(slot.get_mut(), entry),
             Entry::Vacant(slot) => {
-                let count = self.count.fetch_add(1, Ordering::Relaxed) + 1;
+                let count = reserve(&self.count, 1, self.max_messages)
+                    .ok_or(RetainerLimitError::Messages)?;
+                if let Err(err) = self.resize(0, msg.payload.len()) {
+                    self.count.fetch_sub(1, Ordering::Relaxed);
+                    return Err(err);
+                }
+                if expires_at.is_some() {
+                    self.expiring_count.fetch_add(1, Ordering::Relaxed);
+                }
                 slot.insert(entry);
-                count
-            }
-            Entry::Occupied(mut slot) => {
-                slot.insert(entry);
-                self.len()
+                Ok(count)
             }
         }
     }
 
+    fn resize(&self, old: usize, new: usize) -> Result<(), RetainerLimitError> {
+        if new <= old {
+            self.total_bytes.fetch_sub(old - new, Ordering::Relaxed);
+        } else {
+            reserve(&self.total_bytes, new - old, self.max_bytes)
+                .ok_or(RetainerLimitError::Bytes)?;
+        }
+        Ok(())
+    }
+
+    fn replace(
+        &self,
+        old: &mut RetainedEntry,
+        new: RetainedEntry,
+    ) -> Result<usize, RetainerLimitError> {
+        self.resize(old.msg.payload.len(), new.msg.payload.len())?;
+        match (old.expires_at, new.expires_at) {
+            (None, Some(_)) => {
+                self.expiring_count.fetch_add(1, Ordering::Relaxed);
+            }
+            (Some(_), None) => {
+                self.expiring_count.fetch_sub(1, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+        *old = new;
+        Ok(self.len())
+    }
+
+    fn release(&self, entry: &RetainedEntry) {
+        self.total_bytes
+            .fetch_sub(entry.msg.payload.len(), Ordering::Relaxed);
+        if entry.expires_at.is_some() {
+            self.expiring_count.fetch_sub(1, Ordering::Relaxed);
+        }
+        self.count.fetch_sub(1, Ordering::Relaxed);
+    }
+
     fn remove_expired(&self, topic: &str, now: Instant) -> bool {
-        let Some((key, _)) = self.messages.remove_if(topic, |_, e| e.is_expired(now)) else {
+        let Some((key, entry)) = self.messages.remove_if(topic, |_, e| e.is_expired(now)) else {
             return false;
         };
-        self.count.fetch_sub(1, Ordering::Relaxed);
+        self.release(&entry);
         if let Some(storage) = &self.storage {
             // Hold the vacant slot until the delete is ordered before any replacement PUT.
             if let Entry::Vacant(_slot) = self.messages.entry(key) {
@@ -164,6 +265,9 @@ impl Retainer {
 
     /// Reclaim expired entries, rechecking each candidate under its shard's write lock.
     pub fn purge_expired(&self) -> Vec<String> {
+        if self.expiring_count.load(Ordering::Relaxed) == 0 {
+            return Vec::new();
+        }
         let now = Instant::now();
         let mut topics: Vec<_> = self
             .messages
@@ -256,18 +360,18 @@ impl Retainer {
     /// Clear all retained entries, returning their topics for cluster deletion.
     pub fn clear(&self) -> Vec<String> {
         let mut topics = Vec::new();
-        self.messages.retain(|topic, _| {
+        self.messages.retain(|topic, entry| {
+            self.release(entry);
             topics.push(topic.as_str().to_owned());
             false
         });
-        self.count.fetch_sub(topics.len(), Ordering::Relaxed);
         topics
     }
 
     /// Delete a retained message by exact topic. Returns `true` if one existed.
     pub fn delete(&self, topic: &str) -> bool {
-        if self.messages.remove(topic).is_some() {
-            self.count.fetch_sub(1, Ordering::Relaxed);
+        if let Some((_, entry)) = self.messages.remove(topic) {
+            self.release(&entry);
             true
         } else {
             false
@@ -292,6 +396,48 @@ mod tests {
             })),
             created_at: Instant::now(),
         })
+    }
+
+    #[test]
+    fn retained_limits_replace_reclaim_and_delete() {
+        let store = Retainer::with_limits(1, 5);
+        let msg = retained("a", None);
+        store.try_store(msg.clone()).unwrap();
+        assert!(Arc::ptr_eq(&msg, &store.match_filter("a")[0]));
+        assert_eq!(
+            store.try_store(retained("b", None)),
+            Err(RetainerLimitError::Messages)
+        );
+        let mut update = retained("a", None);
+        Arc::get_mut(&mut update).unwrap().payload = Bytes::from_static(b"123456");
+        assert_eq!(store.try_store(update), Err(RetainerLimitError::Bytes));
+        assert_eq!(store.total_bytes.load(Ordering::Relaxed), 4);
+        store.try_store(retained("a", Some(0))).unwrap();
+        assert_eq!(store.try_store(retained("b", None)), Ok(1));
+        let mut delete = retained("b", None);
+        Arc::get_mut(&mut delete).unwrap().payload = Bytes::new();
+        assert_eq!(store.try_store(delete), Ok(0));
+        assert_eq!(store.total_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(store.expiring_count.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn sweeps_without_sys_publication_after_first_interval() {
+        let broker = crate::broker::Broker::new(crate::config::BrokerConfig {
+            sys_interval_secs: 0,
+            retainer_expiry_sweep_interval_secs: 1,
+            ..Default::default()
+        });
+        broker.retainer.store(retained("expired", Some(0)));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(broker.retainer.len(), 1);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !broker.retainer.is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[test]

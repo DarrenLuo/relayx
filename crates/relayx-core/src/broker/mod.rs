@@ -20,6 +20,7 @@ mod storage_init;
 pub use publish::{PublishOrigin, RuleEvalPolicy};
 
 use self::enterprise::ClusterLinkInboundBridge;
+pub(crate) use self::mq_streams::StreamReplay;
 use self::mq_streams::{wire_mq_dlq_callback, MqStreamBridge};
 use self::plugin_auth_bridge::GrpcPluginAuthBridge;
 use self::storage_init::{hydrate_from_all_stores, open_all_durable_stores};
@@ -122,6 +123,7 @@ pub struct Broker {
     pub extsub: Arc<ExtSubManager>,
     /// External gRPC/HTTP hook manager.
     pub exhook: Arc<ExHookManager>,
+    exhook_notify_sem: Arc<tokio::sync::Semaphore>,
     /// Native/bytecode plugin manager.
     pub plugins: Arc<PluginManager>,
     /// Chunked `$file/` MQTT file transfer storage manager.
@@ -142,7 +144,7 @@ pub struct Broker {
     pub(super) accepting: AtomicBool,
     pub(super) shutting_down: AtomicBool,
     pub(super) tls_acceptor: RwLock<Option<ReloadableTlsAcceptor>>,
-    pub(super) a2a_sweeper_stop: watch::Sender<bool>,
+    pub(super) sweepers_stop: watch::Sender<bool>,
     pub(super) self_weak: OnceLock<Weak<Self>>,
     started_at: Instant,
 }
@@ -184,7 +186,7 @@ impl Broker {
         let gateways = GatewayManager::new();
         let a2a = Arc::new(A2aRegistry::new());
         let extsub = Arc::new(ExtSubManager::new());
-        let (a2a_sweeper_stop, a2a_sweeper_rx) = watch::channel(false);
+        let (sweepers_stop, a2a_sweeper_rx) = watch::channel(false);
         let cluster = init_cluster_engine(&config, strict)?;
         let exhook = Arc::new(ExHookManager::new(config.cluster.node_id.clone()));
         let plugins = Arc::new(PluginManager::new(Arc::clone(&exhook)));
@@ -193,9 +195,16 @@ impl Broker {
 
         let broker = Arc::new(Self {
             runtime_config: RwLock::new(config.clone()),
+            exhook_notify_sem: Arc::new(tokio::sync::Semaphore::new(
+                config.exhook_notify_concurrency,
+            )),
+            retainer: Retainer::with_storage(
+                storage.clone(),
+                config.max_retained_messages,
+                config.max_retained_bytes,
+            ),
             config,
             router: Router::new(),
-            retainer: Retainer::with_storage(storage.clone()),
             delayed: DelayedManager::with_timer_store(
                 100_000,
                 storage.clone(),
@@ -228,7 +237,7 @@ impl Broker {
             accepting: AtomicBool::new(true),
             shutting_down: AtomicBool::new(false),
             tls_acceptor: RwLock::new(None),
-            a2a_sweeper_stop,
+            sweepers_stop,
             self_weak: OnceLock::new(),
             started_at: Instant::now(),
         });
@@ -237,6 +246,7 @@ impl Broker {
 
         wire_subsystem_callbacks(&broker);
         if tokio::runtime::Handle::try_current().is_ok() {
+            broker.spawn_retainer_sweeper();
             drop(
                 broker
                     .a2a
@@ -248,6 +258,23 @@ impl Broker {
         Ok(broker)
     }
 
+    pub(crate) fn spawn_exhook_notification<F>(&self, build: impl FnOnce(Arc<ExHookManager>) -> F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let Ok(permit) = self.exhook_notify_sem.clone().try_acquire_owned() else {
+            return;
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let notification = build(self.exhook.clone());
+        handle.spawn(async move {
+            let _permit = permit;
+            notification.await;
+        });
+    }
+
     fn attach_cluster_callbacks(self: &Arc<Self>) {
         // A broker WAL may extend past the last compacted Raft snapshot. Keep
         // those local writes until OpenRaft replays the committed suffix.
@@ -255,7 +282,7 @@ impl Broker {
         self.cluster
             .set_callbacks(Arc::downgrade(self) as Weak<dyn ClusterCallbacks>);
         for msg in newer {
-            self.retainer.store(msg);
+            self.store_retained_publish(&msg, None, false);
         }
         self.metrics
             .retained_count
@@ -355,7 +382,7 @@ impl Broker {
                     .fetch_add(1, Ordering::Relaxed);
             }
             self.subscriptions
-                .insert((client_id.clone(), filter.clone()), opts);
+                .insert((client_id.to_compact(), filter.to_compact()), opts);
             self.dispatch_queue_leases(qname);
             return Ok(is_new);
         }
@@ -371,7 +398,7 @@ impl Broker {
         }
         let is_new = self.subscribe(filter, session_id, opts, tx);
         self.subscriptions
-            .insert((client_id.clone(), filter.clone()), opts);
+            .insert((client_id.to_compact(), filter.to_compact()), opts);
         Ok(is_new)
     }
 
@@ -387,7 +414,9 @@ impl Broker {
             return false;
         }
         if let Some(qname) = parse_queue_topic(filter) {
-            let removed = self.mq_streams.remove_queue_consumer(qname, session_id);
+            let removed = self
+                .mq_streams
+                .remove_queue_consumer(qname, client_id, session_id);
             if removed {
                 self.metrics
                     .subscriptions_active
@@ -406,12 +435,14 @@ impl Broker {
         for f in filters {
             let key = (client_id.clone(), f.clone());
             self.subscriptions.remove(&key);
+            if let Some(qname) = parse_queue_topic(f.as_str()) {
+                self.mq_streams
+                    .remove_client_from_queue(qname, client_id.as_str());
+            }
             if let Some(inner) = parse_exclusive_filter(f.as_str()) {
                 self.exclusive.release(inner, client_id.as_str());
             }
         }
-        self.mq_streams.remove_client_consumers(client_id.as_str());
-        self.exclusive.release_all_for_client(client_id.as_str());
     }
 
     /// List all active subscriptions on this node (for `/api/v5/subscriptions`).
@@ -588,7 +619,7 @@ fn wire_subsystem_callbacks(broker: &Arc<Broker>) {
                 properties: None,
                 created_at: Instant::now(),
             });
-            b.router.dispatch(&msg);
+            b.with_parked_spill(|notify| b.router.dispatch_with(&msg, notify));
         }));
 
     wire_rule_and_bridge_callbacks(broker);
@@ -661,6 +692,24 @@ fn wire_rule_and_bridge_callbacks(broker: &Arc<Broker>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn saturated_exhook_does_not_build_notification() {
+        let broker = Broker::new(BrokerConfig {
+            exhook_notify_concurrency: 1,
+            ..Default::default()
+        });
+        let permit = broker.exhook_notify_sem.try_acquire().unwrap();
+        broker.spawn_exhook_notification(|_| -> std::future::Ready<()> {
+            panic!("notification built while saturated")
+        });
+        drop(permit);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        broker.spawn_exhook_notification(|_| async move {
+            tx.send(()).unwrap();
+        });
+        rx.await.unwrap();
+    }
 
     #[test]
     fn strict_startup_rejects_invalid_master_key() {

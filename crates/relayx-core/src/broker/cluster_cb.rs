@@ -37,7 +37,10 @@ impl ClusterCallbacks for Broker {
         self.security
             .topic_metrics
             .record_in(msg.topic.as_str(), msg.qos.as_u8());
-        let res = self.router.dispatch_local_shared(&group, &filter, &msg);
+        let res = self.with_parked_spill(|notify| {
+            self.router
+                .dispatch_local_shared_with(&group, &filter, &msg, notify)
+        });
         if res.delivered > 0 {
             self.security.topic_metrics.record_out(
                 msg.topic.as_str(),
@@ -52,10 +55,7 @@ impl ClusterCallbacks for Broker {
 
     fn on_remote_retained_put(&self, fwd: ForwardedMessage) {
         let msg = forwarded_to_msg(fwd);
-        let cnt = self.retainer.store(msg);
-        self.metrics
-            .retained_count
-            .store(cnt as u64, Ordering::Relaxed);
+        self.store_retained_publish(&msg, None, false);
     }
 
     fn on_remote_retained_del(&self, topic: String) {

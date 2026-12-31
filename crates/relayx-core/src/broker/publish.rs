@@ -172,20 +172,14 @@ impl Broker {
         }
 
         let res = if !is_local {
-            self.router.dispatch_local_regular(&msg)
+            self.with_parked_spill(|notify| self.router.dispatch_local_regular_with(&msg, notify))
         } else if !self.cluster.config.enabled || !self.cluster.routes.has_remote_routes() {
-            self.router.dispatch(&msg)
+            self.with_parked_spill(|notify| self.router.dispatch_with(&msg, notify))
         } else {
             self.dispatch_cluster_publish(&msg, client_id)
         };
 
         self.record_dispatch_outcomes(&msg, client_id, &res);
-
-        if res.delivered > 0 && self.metrics.sessions_persistent.load(Ordering::Relaxed) > 0 {
-            if let Some(ds) = &self.durable_sessions {
-                self.cm.spill_parked_deliveries(ds, &self.metrics);
-            }
-        }
 
         if is_local {
             self.run_local_post_publish_hooks(
@@ -200,17 +194,37 @@ impl Broker {
         Ok(res)
     }
 
+    #[inline]
+    pub(super) fn with_parked_spill(
+        &self,
+        dispatch: impl FnOnce(Option<&mut dyn FnMut(crate::router::SessionId)>) -> DispatchResult,
+    ) -> DispatchResult {
+        let Some(store) = &self.durable_sessions else {
+            return dispatch(None);
+        };
+        if self.metrics.sessions_persistent.load(Ordering::Acquire) == 0 {
+            return dispatch(None);
+        }
+        let result = dispatch(Some(&mut |id| self.cm.mark_parked_dirty_if_present(id)));
+        self.cm.spill_dirty_parked_deliveries(store, &self.metrics);
+        result
+    }
+
     fn dispatch_cluster_publish(
         &self,
         msg: &Arc<Message>,
         client_id: Option<&str>,
     ) -> DispatchResult {
-        let mut res = self.router.dispatch_local_regular(msg);
+        let mut res =
+            self.with_parked_spill(|notify| self.router.dispatch_local_regular_with(msg, notify));
         let local = self.router.matching_local_shared_groups(msg.topic.as_str());
         let fwd = msg_to_forwarded(msg, &self.cluster.config.node_id, client_id);
         self.cluster
             .forward_with_local_shared(&fwd, local, |group, filter| {
-                let shared = self.router.dispatch_local_shared(group, filter, msg);
+                let shared = self.with_parked_spill(|notify| {
+                    self.router
+                        .dispatch_local_shared_with(group, filter, msg, notify)
+                });
                 res.delivered += shared.delivered;
                 res.dropped += shared.dropped;
             });
@@ -305,8 +319,22 @@ impl Broker {
         }
     }
 
-    fn store_retained_publish(&self, msg: &Arc<Message>, client_id: Option<&str>, is_local: bool) {
-        let new_count = self.retainer.store(Arc::clone(msg));
+    pub(super) fn store_retained_publish(
+        &self,
+        msg: &Arc<Message>,
+        client_id: Option<&str>,
+        is_local: bool,
+    ) {
+        let new_count = match self.retainer.try_store(Arc::clone(msg)) {
+            Ok(count) => count,
+            Err(err) => {
+                self.metrics
+                    .messages_dropped
+                    .fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(topic = %msg.topic, %err, "Retained publish rejected");
+                return;
+            }
+        };
         self.metrics
             .retained_count
             .store(new_count as u64, Ordering::Relaxed);
@@ -566,8 +594,7 @@ impl Broker {
             .topic_metrics
             .record_dropped(msg.topic.as_str(), dropped);
         if self.exhook.has_hook(HookPoint::MessageDropped) {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let exhook = Arc::clone(&self.exhook);
+            self.spawn_exhook_notification(|exhook| {
                 let hm = HookMessage {
                     node: self.cluster.config.node_id.clone(),
                     qos: msg.qos.as_u8(),
@@ -578,10 +605,10 @@ impl Broker {
                     timestamp: now_epoch_ms(),
                     ..Default::default()
                 };
-                handle.spawn(async move {
+                async move {
                     exhook.on_message_dropped(hm, "queue_full").await;
-                });
-            }
+                }
+            });
         }
     }
 

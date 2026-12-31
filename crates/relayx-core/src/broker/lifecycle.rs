@@ -219,7 +219,7 @@ impl Broker {
         self.bridges.shutdown_all();
         self.gateways.shutdown_all();
         self.extsub.stop_all();
-        let _ = self.a2a_sweeper_stop.send(true);
+        let _ = self.sweepers_stop.send(true);
         let audit_status = self.security.audit.export_status();
         if audit_status.enabled {
             let _ = self.security.audit.configure_export(AuditExportConfig {

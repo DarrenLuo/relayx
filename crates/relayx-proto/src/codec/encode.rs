@@ -5,7 +5,7 @@ use super::props::{
     encode_disconnect_props, encode_will_props, publish_props_len, write_ack_props,
     write_publish_props,
 };
-use super::{CodecError, PublishFrame, MAX_PACKET_SIZE_LIMIT};
+use super::{CodecError, PublishFrame, PublishPropertyOverrides, MAX_PACKET_SIZE_LIMIT};
 use crate::packet::{
     AuthPacket, ConnAckPacket, ConnectPacket, DisconnectPacket, Packet, PublishPacket,
     SubAckPacket, SubscribePacket, UnsubAckPacket, UnsubscribePacket,
@@ -105,18 +105,43 @@ pub fn try_encode_publish_frame(
     version: ProtocolVersion,
     dst: &mut BytesMut,
 ) -> Result<(), CodecError> {
+    let overrides = frame
+        .properties
+        .map_or_else(PublishPropertyOverrides::default, |p| {
+            PublishPropertyOverrides {
+                message_expiry_interval: p.message_expiry_interval,
+                topic_alias: p.topic_alias,
+                subscription_identifiers: &p.subscription_identifiers,
+            }
+        });
+    try_encode_publish_frame_with_overrides(frame, overrides, version, usize::MAX, dst)
+}
+
+/// Encode with per-delivery properties, checking the negotiated packet limit before reserving.
+#[inline]
+pub fn try_encode_publish_frame_with_overrides(
+    frame: PublishFrame<'_>,
+    overrides: PublishPropertyOverrides<'_>,
+    version: ProtocolVersion,
+    max_packet_size: usize,
+    dst: &mut BytesMut,
+) -> Result<(), CodecError> {
     let is_v5 = version.is_v5();
     let topic_len = mqtt_len(frame.topic.len())?;
     let header_byte =
         0x30 | ((frame.dup as u8) << 3) | (frame.qos.as_u8() << 1) | (frame.retain as u8);
 
-    let prop_len = if is_v5 {
-        if let Some(props) = frame.properties {
-            props.validate_lengths()?;
-            publish_props_len(props)
-        } else {
-            0
+    let empty;
+    let props = match frame.properties {
+        Some(props) => props,
+        None => {
+            empty = crate::PublishProperties::default();
+            &empty
         }
+    };
+    let prop_len = if is_v5 {
+        props.validate_lengths()?;
+        publish_props_len(props, overrides)
     } else {
         0
     };
@@ -143,7 +168,11 @@ pub fn try_encode_publish_frame(
         2 + usize::from(topic_len) + pkt_id_len + prop_section_len + frame.payload.len();
 
     check_remaining_len(remaining_len)?;
-    dst.reserve(1 + varint_len(remaining_len) + remaining_len);
+    let total_len = 1 + varint_len(remaining_len) + remaining_len;
+    if total_len > max_packet_size {
+        return Err(CodecError::PacketTooLarge(total_len));
+    }
+    dst.reserve(total_len);
     dst.put_u8(header_byte);
     write_varint(remaining_len, dst);
     dst.put_u16(topic_len);
@@ -153,10 +182,8 @@ pub fn try_encode_publish_frame(
     }
     if is_v5 {
         write_varint(prop_len, dst);
-        if let Some(p) = frame.properties {
-            if prop_len > 0 {
-                write_publish_props(p, dst);
-            }
+        if prop_len > 0 {
+            write_publish_props(props, overrides, dst);
         }
     }
     dst.put_slice(frame.payload);

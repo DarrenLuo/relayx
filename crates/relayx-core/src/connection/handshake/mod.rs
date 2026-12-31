@@ -83,7 +83,7 @@ pub(super) fn resolve_client_id(
         let generated = MqttStr::from(format!("relayx-auto-{node:016x}-{seed:016x}"));
         Ok((generated.clone(), Some(generated)))
     } else {
-        Ok((connect_pkt.client_id.clone(), None))
+        Ok((connect_pkt.client_id.to_compact(), None))
     }
 }
 
@@ -291,6 +291,9 @@ async fn finalize_handshake_session(
     );
 
     let mut session = open.session;
+    session.drain_byte_cap =
+        super::backpressure::BackpressureLimits::from_config(&broker.config.force_shutdown)
+            .write_high_water;
     session.mountpoint = if ctx.mountpoint.is_empty() {
         None
     } else {
@@ -672,6 +675,7 @@ pub(super) async fn read_auth_packet<R: AsyncRead + Unpin>(
 }
 
 pub(super) async fn send_connack_reject<W: AsyncWrite + Unpin>(
+    broker: &Broker,
     stream: &mut W,
     version: ProtocolVersion,
     rc: ReasonCode,
@@ -686,5 +690,9 @@ pub(super) async fn send_connack_reject<W: AsyncWrite + Unpin>(
         version,
         &mut buf,
     );
-    let _ = stream.write_all(&buf).await;
+    let _ = super::backpressure::with_write_timeout(broker.config.write_timeout_secs, async {
+        stream.write_all(&buf).await?;
+        stream.flush().await
+    })
+    .await;
 }

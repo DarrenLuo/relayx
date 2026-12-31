@@ -15,7 +15,7 @@ use relayx_proto::{
 use relayx_security::SecurityEngine;
 use relayx_storage::{DurableSessionStore, StoredInflightPhase as InflightPhase};
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -77,7 +77,7 @@ pub(crate) struct StreamOffset {
 struct StreamProgress {
     streams: Arc<relayx_cluster::StreamManager>,
     outstanding: AHashMap<(String, String), BTreeMap<u64, bool>>,
-    encoded: Vec<StreamOffset>,
+    encoded: VecDeque<(u64, StreamOffset)>,
     // A successful spill detaches the wire delivery but its session-local
     // replay receipt still belongs to this consumer until promotion.
     spilled: BTreeMap<u64, Box<StreamOffset>>,
@@ -119,17 +119,30 @@ impl StreamProgress {
     }
 }
 
-/// Shared only with this connection's transport. A partial/failed flush never
-/// consumes the encoded QoS 0 offsets.
+/// Shared with the connection transport. Partial flushes settle only complete frames.
 #[derive(Default, Clone)]
-pub(crate) struct StreamReceipts(Arc<OnceLock<Mutex<StreamProgress>>>);
+pub(crate) struct StreamReceipts(Arc<ReceiptState>);
+
+#[derive(Default)]
+struct ReceiptState {
+    conn_bytes_flushed: AtomicU64,
+    progress: OnceLock<Mutex<StreamProgress>>,
+}
 
 impl StreamReceipts {
-    pub(crate) fn flushed(&self) {
-        if let Some(progress) = self.0.get() {
+    pub(crate) fn flushed_up_to(&self, conn_bytes_flushed: u64) {
+        self.0
+            .conn_bytes_flushed
+            .store(conn_bytes_flushed, Ordering::Relaxed);
+        if let Some(progress) = self.0.progress.get() {
             let mut progress = progress.lock();
             let mut groups = ahash::AHashSet::new();
-            for token in std::mem::take(&mut progress.encoded) {
+            while progress
+                .encoded
+                .front()
+                .is_some_and(|(end, _)| *end <= conn_bytes_flushed)
+            {
+                let (_, token) = progress.encoded.pop_front().unwrap();
                 if let Some(done) = progress
                     .outstanding
                     .get_mut(&token.group)
@@ -145,18 +158,25 @@ impl StreamReceipts {
         }
     }
 
+    fn clear_spilled(&self) {
+        if let Some(progress) = self.0.progress.get() {
+            progress.lock().spilled.clear();
+        }
+    }
+
     pub(crate) fn discard_unflushed(&self) {
-        if let Some(progress) = self.0.get() {
+        self.0.conn_bytes_flushed.store(0, Ordering::Relaxed);
+        if let Some(progress) = self.0.progress.get() {
             progress.lock().encoded.clear();
         }
     }
 
     fn register(&self, streams: &Arc<relayx_cluster::StreamManager>, token: &StreamOffset) {
-        let progress = self.0.get_or_init(|| {
+        let progress = self.0.progress.get_or_init(|| {
             Mutex::new(StreamProgress {
                 streams: streams.clone(),
                 outstanding: AHashMap::new(),
-                encoded: Vec::new(),
+                encoded: VecDeque::new(),
                 spilled: BTreeMap::new(),
             })
         });
@@ -215,6 +235,8 @@ pub struct Session {
     pub(crate) expires_at_ms: Option<u64>,
     durable: Option<Arc<DurableSessionStore>>,
     has_disk_backlog: bool,
+    pub(crate) drain_byte_cap: usize,
+    wal_retry_at: Option<Instant>,
     awaiting_rel: AHashMap<u16, Instant>,
 }
 
@@ -254,6 +276,8 @@ impl Session {
             expires_at_ms: None,
             durable: None,
             has_disk_backlog: false,
+            drain_byte_cap: usize::MAX,
+            wal_retry_at: None,
             awaiting_rel: AHashMap::new(),
         }
     }
@@ -337,7 +361,9 @@ impl Session {
             self.stream_receipts
                 .register(&broker.cluster.streams, token);
         }
-        self.send_or_queue(item, version, max_size, dst, &broker.metrics);
+        if let Err(item) = self.send_new(item, version, max_size, dst, &broker.metrics, None) {
+            self.mqueue.push_front(item);
+        }
     }
 
     fn send_or_queue(
@@ -359,6 +385,19 @@ impl Session {
         } else if let Err(item) = self.send_new(item, version, max_size, dst, metrics, None) {
             self.mqueue.push_front(item);
         }
+    }
+
+    pub(crate) fn can_send_replay(&self, qos: QoS) -> bool {
+        !self.has_disk_backlog
+            && self.pending_replay.is_empty()
+            && self.mqueue.is_empty()
+            && (qos == QoS::AtMostOnce || !self.window_full())
+    }
+
+    pub(crate) fn has_drainable_work(&self) -> bool {
+        !self.window_full()
+            && self.wal_retry_at.is_none()
+            && (self.has_disk_backlog || !self.pending_replay.is_empty() || !self.mqueue.is_empty())
     }
 
     fn window_full(&self) -> bool {
@@ -414,6 +453,7 @@ impl Session {
             if let Err(err) = result {
                 tracing::warn!(%err, cid, "Failed to checkpoint outbound delivery");
                 dst.truncate(start);
+                self.wal_retry_at = Some(Instant::now() + Duration::from_secs(1));
                 return Err(item);
             }
         }
@@ -432,8 +472,18 @@ impl Session {
             );
             self.inflight_order.push_back(id);
         } else if let Some(token) = item.replay {
-            if let Some(progress) = self.stream_receipts.0.get() {
-                progress.lock().encoded.push(*token);
+            if let Some(progress) = self.stream_receipts.0.progress.get() {
+                // The buffer includes every preceding packet, including control frames.
+                let conn_bytes_encoded = self
+                    .stream_receipts
+                    .0
+                    .conn_bytes_flushed
+                    .load(Ordering::Relaxed)
+                    + dst.len() as u64;
+                progress
+                    .lock()
+                    .encoded
+                    .push_back((conn_bytes_encoded, *token));
             }
         }
         metrics.messages_sent.fetch_add(1, Ordering::Relaxed);
@@ -478,6 +528,8 @@ impl Session {
     /// Drop all pending deliveries in `self.rx` and `self.mqueue` (used on `force_shutdown`
     /// to reclaim memory immediately) and account them in dropped metrics.
     pub fn drain_and_drop_backlog(&mut self, metrics: &BrokerMetrics) -> u64 {
+        self.stream_receipts.clear_spilled();
+        self.wal_retry_at = None;
         let mut dropped = self.mqueue.len() as u64;
         self.mqueue.clear();
         while self.rx.try_recv().is_ok() {
@@ -502,7 +554,11 @@ impl Session {
         dst: &mut BytesMut,
         metrics: &BrokerMetrics,
     ) {
-        while !self.window_full() {
+        if self.wal_retry_at.is_some_and(|at| Instant::now() < at) {
+            return;
+        }
+        self.wal_retry_at = None;
+        while !self.window_full() && dst.len() < self.drain_byte_cap {
             let Some(id) = self.pending_replay.pop_front() else {
                 break;
             };
@@ -511,6 +567,9 @@ impl Session {
             }
         }
         while self.has_disk_backlog && !self.window_full() {
+            if dst.len() >= self.drain_byte_cap {
+                return;
+            }
             let Some(store) = self.durable.clone() else {
                 return;
             };
@@ -520,9 +579,12 @@ impl Session {
             let page = store.drain_since(cid, store.cursor(cid), limit);
             let last_page = page.len() < limit;
             for msg in page {
+                if dst.len() >= self.drain_byte_cap {
+                    return;
+                }
                 let seq = msg.seq;
                 let mut item = SessionDelivery::from(persist::spill_delivery(msg));
-                if let Some(progress) = self.stream_receipts.0.get() {
+                if let Some(progress) = self.stream_receipts.0.progress.get() {
                     item.replay = progress.lock().spilled.get(&seq).cloned();
                 }
                 if self
@@ -538,7 +600,7 @@ impl Session {
                 {
                     return;
                 }
-                if let Some(progress) = self.stream_receipts.0.get() {
+                if let Some(progress) = self.stream_receipts.0.progress.get() {
                     let mut progress = progress.lock();
                     while progress
                         .spilled
@@ -551,7 +613,7 @@ impl Session {
             }
             self.has_disk_backlog = !last_page;
         }
-        while !self.window_full() {
+        while !self.window_full() && dst.len() < self.drain_byte_cap {
             let Some(item) = self.mqueue.pop_front() else {
                 break;
             };
@@ -579,7 +641,8 @@ impl Session {
             self.inflight_order.remove(pos);
         }
         if settle_stream {
-            if let (Some(token), Some(progress)) = (entry.item.replay, self.stream_receipts.0.get())
+            if let (Some(token), Some(progress)) =
+                (entry.item.replay, self.stream_receipts.0.progress.get())
             {
                 progress.lock().settle(*token);
             }
@@ -727,6 +790,7 @@ impl Session {
         dst: &mut BytesMut,
         metrics: &BrokerMetrics,
     ) {
+        self.wal_retry_at = None;
         // Order contains only packets that have been admitted on this connection.
         // Keep unadmitted IDs reserved in the map, out of retry and ACK paths.
         self.inflight_order.append(&mut self.pending_replay);
@@ -737,6 +801,26 @@ impl Session {
         self.drain_mqueue(version, client_max_packet_size, dst, metrics);
         self.drain_offline_rx_to_mqueue(metrics);
         self.drain_mqueue(version, client_max_packet_size, dst, metrics);
+    }
+
+    /// Next live retransmission or transient durable-store retry. PUBREC updates
+    /// sent_at without changing send order, so the first ID need not be oldest.
+    pub fn next_timer_deadline(
+        &self,
+        version: ProtocolVersion,
+        retry_interval: Duration,
+    ) -> Option<Instant> {
+        if version.is_v5() {
+            return self.wal_retry_at;
+        }
+        self.inflight_order
+            .iter()
+            .filter_map(|id| self.inflight[id].sent_at)
+            .min()
+            .and_then(|at| at.checked_add(retry_interval))
+            .into_iter()
+            .chain(self.wal_retry_at)
+            .min()
     }
 
     /// MQTT 5 section 4.4 allows retransmission only on resume. Keep draining
@@ -873,6 +957,105 @@ mod tests {
             panic!("missing PUBLISH")
         };
         packet
+    }
+
+    #[test]
+    fn qos0_stream_receipts_settle_at_exact_frame_ends() {
+        let broker = crate::Broker::new(Default::default());
+        let streams = &broker.cluster.streams;
+        streams
+            .create_stream(relayx_cluster::StreamConfig {
+                name: "jobs".into(),
+                topic_filter: "a".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut s = session(1);
+        let receipts = s.stream_receipts.clone();
+        receipts.flushed_up_to(17);
+        let mut buf = BytesMut::from(&b"ack"[..]);
+        let mut ends = Vec::new();
+        for offset in 1..=3 {
+            streams.append_for_topic("a", vec![offset as u8], 0);
+            s.send_subscription_delivery(
+                SessionDelivery {
+                    delivery: delivery(QoS::AtMostOnce, b"p"),
+                    replay: Some(Box::new(StreamOffset {
+                        group: ("jobs".into(), "g".into()),
+                        offset,
+                    })),
+                },
+                V5,
+                128,
+                &mut buf,
+                &broker,
+            );
+            ends.push(17 + buf.len() as u64);
+        }
+        let committed = || streams.get_group_offset("jobs", "g").unwrap();
+        receipts.flushed_up_to(ends[0] - 1);
+        assert_eq!(committed(), None);
+        receipts.flushed_up_to(ends[0]);
+        assert_eq!(committed(), Some(1));
+        receipts.flushed_up_to(ends[2] - 1);
+        assert_eq!(committed(), Some(2));
+        receipts.discard_unflushed();
+        receipts.flushed_up_to(ends[2]);
+        assert_eq!(committed(), Some(2));
+    }
+
+    #[test]
+    fn byte_cap_allows_one_oversized_message_then_resumes() {
+        let mut s = session(4);
+        s.drain_byte_cap = 256 * 1024;
+        let metrics = BrokerMetrics::default();
+        let mut buf = BytesMut::new();
+        s.enqueue_mqueue(delivery(QoS::AtLeastOnce, &[7; 512 * 1024]), &metrics);
+        s.enqueue_mqueue(delivery(QoS::AtLeastOnce, b"second"), &metrics);
+        s.drain_mqueue(V5, usize::MAX, &mut buf, &metrics);
+        assert!(buf.len() > s.drain_byte_cap);
+        assert_eq!(s.mqueue_len(), 1);
+        assert!(s.has_drainable_work());
+        buf.clear();
+        s.drain_mqueue(V5, usize::MAX, &mut buf, &metrics);
+        assert_eq!(&publish(&mut buf).payload[..], b"second");
+        assert!(!s.has_drainable_work());
+    }
+
+    #[test]
+    fn retry_deadline_finds_oldest_after_pubrec_refresh() {
+        let mut s = session(4);
+        let metrics = BrokerMetrics::default();
+        let mut buf = BytesMut::new();
+        let version = ProtocolVersion::V311;
+        for _ in 0..2 {
+            s.deliver_to_buf(
+                delivery(QoS::ExactlyOnce, b"p"),
+                version,
+                128,
+                &mut buf,
+                &metrics,
+            );
+        }
+        let old = Instant::now() - Duration::from_secs(10);
+        s.inflight.get_mut(&2).unwrap().sent_at = Some(old);
+        s.on_pubrec(1, ReasonCode::Success, version, 128, &mut buf, &metrics);
+        let delay = Duration::from_secs(5);
+        assert_eq!(s.next_timer_deadline(version, delay), Some(old + delay));
+        assert_eq!(s.next_timer_deadline(V5, delay), None);
+        buf.clear();
+        s.retry_expired(delay, version, 128, &mut buf, &metrics);
+        let opts = DecodeOptions {
+            protocol_version: version,
+            max_packet_size: 128,
+        };
+        assert!(
+            matches!(decode_packet(&mut buf, opts), Ok(Some(Packet::Publish(packet))) if packet.dup && packet.packet_id == Some(2))
+        );
+        s.wal_retry_at = Some(old);
+        assert_eq!(s.next_timer_deadline(V5, delay), Some(old));
+        s.retry_expired(delay, V5, 128, &mut buf, &metrics);
+        assert_eq!(s.next_timer_deadline(V5, delay), None);
     }
 
     #[test]

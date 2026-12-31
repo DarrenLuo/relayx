@@ -75,8 +75,7 @@ impl Broker {
             );
         }
         if listeners.exhook {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let exhook = Arc::clone(&self.exhook);
+            self.spawn_exhook_notification(|exhook| {
                 let ci = HookClientInfo {
                     node: info.node.clone(),
                     clientid: info.clientid.clone(),
@@ -86,10 +85,10 @@ impl Broker {
                     anonymous: info.username.is_none(),
                     ..Default::default()
                 };
-                handle.spawn(async move {
+                async move {
                     exhook.on_client_connected(ci).await;
-                });
-            }
+                }
+            });
         }
         if listeners.trace {
             let detail = format!(
@@ -185,8 +184,7 @@ impl Broker {
         listeners: LifecycleListeners,
     ) {
         if listeners.exhook {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let exhook = Arc::clone(&self.exhook);
+            self.spawn_exhook_notification(|exhook| {
                 let ci = HookClientInfo {
                     node: self.cluster.config.node_id.clone(),
                     clientid: client_id.to_string(),
@@ -196,10 +194,10 @@ impl Broker {
                     ..Default::default()
                 };
                 let rsn = reason.to_string();
-                handle.spawn(async move {
+                async move {
                     exhook.on_client_disconnected(ci, rsn).await;
-                });
-            }
+                }
+            });
         }
         if listeners.trace {
             let detail = format!("reason={}", reason);
@@ -250,7 +248,31 @@ impl Broker {
             properties: None,
             created_at: Instant::now(),
         });
-        self.router.dispatch(&msg);
+        self.with_parked_spill(|notify| self.router.dispatch_with(&msg, notify));
+    }
+
+    pub(super) fn spawn_retainer_sweeper(self: &Arc<Self>) {
+        let interval = Duration::from_secs(self.config.retainer_expiry_sweep_interval_secs);
+        if interval.is_zero() {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        let mut stop = self.sweepers_stop.subscribe();
+        let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = stop.changed() => break,
+                    _ = timer.tick() => {
+                        let Some(broker) = weak.upgrade() else { break };
+                        broker.retainer.purge_expired();
+                        broker.metrics.retained_count.store(broker.retainer.len() as u64, Ordering::Relaxed);
+                    }
+                }
+            }
+        });
     }
 
     /// Periodically publish `$SYS/brokers/{node}/...` system topics (mirrors `emqx_sys`).

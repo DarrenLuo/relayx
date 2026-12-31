@@ -239,7 +239,10 @@ async fn accept_ws_proxy_connection(
     }
 }
 
+use super::backpressure::with_write_timeout;
+
 struct WsTransport<S> {
+    write_timeout_secs: u64,
     ws: WebSocketStream<S>,
     transport: &'static str,
 }
@@ -267,7 +270,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> ConnTransport for WsTra
                 })
             }
             Some(Ok(WsMessage::Ping(p))) => {
-                let _ = self.ws.send(WsMessage::Pong(p)).await;
+                if !matches!(
+                    with_write_timeout(self.write_timeout_secs, self.ws.send(WsMessage::Pong(p)))
+                        .await,
+                    Ok(Ok(()))
+                ) {
+                    return IoReady::Read(ReadOutcome::Closed);
+                }
                 IoReady::Read(ReadOutcome::KeepAliveActivity)
             }
             Some(Ok(WsMessage::Pong(_))) => IoReady::Read(ReadOutcome::KeepAliveActivity),
@@ -323,6 +332,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> ConnTransport for WsTra
 }
 
 async fn send_ws_connack_reject<S: AsyncRead + AsyncWrite + Unpin>(
+    broker: &Broker,
     ws: &mut WebSocketStream<S>,
     write_buf: &mut BytesMut,
     ver: ProtocolVersion,
@@ -337,7 +347,11 @@ async fn send_ws_connack_reject<S: AsyncRead + AsyncWrite + Unpin>(
         ver,
         write_buf,
     );
-    let _ = ws.send(WsMessage::Binary(write_buf.split().freeze())).await;
+    let _ = with_write_timeout(
+        broker.config.write_timeout_secs,
+        ws.send(WsMessage::Binary(write_buf.split().freeze())),
+    )
+    .await;
 }
 
 async fn ws_handshake<S>(
@@ -368,7 +382,16 @@ where
             match ws.next().await {
                 Some(Ok(WsMessage::Binary(data))) => read_buf.extend_from_slice(&data),
                 Some(Ok(WsMessage::Ping(p))) => {
-                    let _ = ws.send(WsMessage::Pong(p)).await;
+                    if !matches!(
+                        with_write_timeout(
+                            broker.config.write_timeout_secs,
+                            ws.send(WsMessage::Pong(p))
+                        )
+                        .await,
+                        Ok(Ok(()))
+                    ) {
+                        return Err(CodecError::MalformedPacket("WS pong failed"));
+                    }
                 }
                 _ => return Err(CodecError::MalformedPacket("WS closed during handshake")),
             }
@@ -383,7 +406,7 @@ where
     let (client_id, assigned_client_id) = match resolve_client_id(&connect_pkt) {
         Ok(ids) => ids,
         Err((ver, rc)) => {
-            send_ws_connack_reject(ws, write_buf, ver, rc).await;
+            send_ws_connack_reject(broker, ws, write_buf, ver, rc).await;
             return None;
         }
     };
@@ -401,7 +424,7 @@ where
     {
         Ok(ea) => ea,
         Err((ver, rc)) => {
-            send_ws_connack_reject(ws, write_buf, ver, rc).await;
+            send_ws_connack_reject(broker, ws, write_buf, ver, rc).await;
             return None;
         }
     };
@@ -423,7 +446,7 @@ where
     {
         Ok(h) => Some(h),
         Err((ver, rc)) => {
-            send_ws_connack_reject(ws, write_buf, ver, rc).await;
+            send_ws_connack_reject(broker, ws, write_buf, ver, rc).await;
             None
         }
     }
@@ -503,7 +526,11 @@ async fn handle_ws_connection<S>(
 
     let exit = run_connection_loop(
         &broker,
-        WsTransport { ws, transport },
+        WsTransport {
+            ws,
+            transport,
+            write_timeout_secs: broker.config.write_timeout_secs,
+        },
         &mut hs,
         &mut read_buf,
         &mut write_buf,

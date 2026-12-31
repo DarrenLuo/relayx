@@ -347,3 +347,63 @@ fn publish_length_errors_preserve_prior_frames() {
     .unwrap();
     assert_eq!(dst.len(), 4 + 1 + 3 + 2 + 65535 + 1 + 1);
 }
+
+#[test]
+fn delivery_overrides_check_limit_before_reserving() {
+    let props = PublishProperties {
+        topic_alias: Some(42),
+        subscription_identifiers: vec![4],
+        ..Default::default()
+    };
+    let frame = PublishFrame {
+        dup: false,
+        qos: QoS::AtMostOnce,
+        retain: false,
+        topic: "t",
+        packet_id: None,
+        payload: &[42; 8192],
+        properties: Some(&props),
+    };
+    let overrides = PublishPropertyOverrides {
+        message_expiry_interval: Some(5),
+        subscription_identifiers: &[3, 129],
+        topic_alias: None,
+    };
+    let mut dst = BytesMut::from(&b"prefix"[..]);
+    let capacity = dst.capacity();
+    let mut expected = BytesMut::new();
+    let effective = PublishProperties {
+        message_expiry_interval: Some(5),
+        subscription_identifiers: vec![3, 129],
+        ..Default::default()
+    };
+    encode_publish_frame(
+        PublishFrame {
+            properties: Some(&effective),
+            ..frame
+        },
+        ProtocolVersion::V5,
+        &mut expected,
+    );
+    assert_eq!(
+        try_encode_publish_frame_with_overrides(
+            frame,
+            overrides,
+            ProtocolVersion::V5,
+            expected.len() - 1,
+            &mut dst
+        ),
+        Err(CodecError::PacketTooLarge(expected.len()))
+    );
+    assert_eq!(dst.capacity(), capacity);
+    assert_eq!(&dst[..], b"prefix");
+    try_encode_publish_frame_with_overrides(
+        frame,
+        overrides,
+        ProtocolVersion::V5,
+        expected.len(),
+        &mut dst,
+    )
+    .unwrap();
+    assert_eq!(&dst[6..], &expected[..]);
+}

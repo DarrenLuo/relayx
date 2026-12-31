@@ -1,9 +1,9 @@
 //! Inbound MQTT `SUBSCRIBE` and `UNSUBSCRIBE` handling (sync fast path + async AuthZ/ExHook).
 
 use super::{encode_disconnect, hook_client_info, rewrite_and_mount_topic};
-use crate::broker::Broker;
+use crate::broker::{Broker, StreamReplay};
 use crate::connection::handshake::HandshakeSession;
-use crate::router::{Delivery, DeliverySubIds};
+use crate::router::{Delivery, DeliverySubIds, Message};
 use crate::session::SessionDelivery;
 use crate::trace::TraceRecord;
 use bytes::BytesMut;
@@ -15,6 +15,7 @@ use relayx_proto::{
     SubscribeProperties, UnsubAckPacket, UnsubscribePacket,
 };
 use relayx_security::{AclAction, ClientSecurityCtx};
+use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -23,9 +24,9 @@ pub(super) fn handle_subscribe_sync(
     hs: &mut HandshakeSession,
     sub: SubscribePacket,
     write_buf: &mut BytesMut,
+    pending: &mut VecDeque<PendingReplay>,
 ) -> bool {
     let mut return_codes = Vec::with_capacity(sub.filters.len());
-    let mut retained_to_send: Vec<SessionDelivery> = Vec::new();
 
     let sub_props = sub.properties.as_deref();
     for (raw_filter, opts) in sub.filters {
@@ -55,7 +56,7 @@ pub(super) fn handle_subscribe_sync(
         let mut out = SubApplyOut {
             write_buf,
             return_codes: &mut return_codes,
-            retained: &mut retained_to_send,
+            pending,
             sub_props,
         };
         if !apply_authorized_subscription(
@@ -65,14 +66,7 @@ pub(super) fn handle_subscribe_sync(
         }
     }
 
-    finish_subscribe_ack(
-        broker,
-        hs,
-        sub.packet_id,
-        return_codes,
-        retained_to_send,
-        write_buf,
-    );
+    finish_subscribe_ack(broker, hs, sub.packet_id, return_codes, write_buf);
     true
 }
 
@@ -81,9 +75,9 @@ pub(in crate::connection) async fn handle_subscribe_async_to_buf(
     hs: &mut HandshakeSession,
     sub: SubscribePacket,
     write_buf: &mut BytesMut,
+    pending: &mut VecDeque<PendingReplay>,
 ) -> bool {
     let mut return_codes = Vec::with_capacity(sub.filters.len());
-    let mut retained_to_send: Vec<SessionDelivery> = Vec::new();
 
     let sub_props = sub.properties.as_deref();
     for (raw_filter, opts) in sub.filters {
@@ -110,7 +104,7 @@ pub(in crate::connection) async fn handle_subscribe_async_to_buf(
         let mut out = SubApplyOut {
             write_buf,
             return_codes: &mut return_codes,
-            retained: &mut retained_to_send,
+            pending,
             sub_props,
         };
         if !apply_authorized_subscription(
@@ -120,14 +114,7 @@ pub(in crate::connection) async fn handle_subscribe_async_to_buf(
         }
     }
 
-    finish_subscribe_ack(
-        broker,
-        hs,
-        sub.packet_id,
-        return_codes,
-        retained_to_send,
-        write_buf,
-    );
+    finish_subscribe_ack(broker, hs, sub.packet_id, return_codes, write_buf);
     true
 }
 
@@ -202,7 +189,7 @@ async fn authorize_subscribe_async(
 struct SubApplyOut<'a> {
     write_buf: &'a mut BytesMut,
     return_codes: &'a mut Vec<ReasonCode>,
-    retained: &'a mut Vec<SessionDelivery>,
+    pending: &'a mut VecDeque<PendingReplay>,
     sub_props: Option<&'a SubscribeProperties>,
 }
 
@@ -221,6 +208,15 @@ fn apply_authorized_subscription(
     }
 
     let existed = hs.session.subscriptions.contains_key(filter);
+    let stream = parse_stream_topic(filter.as_str());
+    let replay_retained = stream.is_none()
+        && !is_shared
+        && !broker.retainer.is_empty()
+        && (opts.retain_handling == 0 || (opts.retain_handling == 1 && !existed));
+    if (stream.is_some() || replay_retained) && out.pending.len() >= MAX_PENDING_REPLAYS {
+        out.return_codes.push(ReasonCode::QuotaExceeded);
+        return true;
+    }
     if let Err(rc) = broker.subscribe_client(
         &hs.session.client_id,
         filter,
@@ -231,34 +227,113 @@ fn apply_authorized_subscription(
         out.return_codes.push(rc);
         return true;
     }
-    hs.session.subscriptions.insert(filter.clone(), opts);
+    hs.session.subscriptions.insert(filter.to_compact(), opts);
     out.return_codes.push(ReasonCode::from_qos(opts.qos));
     observe_subscribe(broker, &hs.sec_ctx, filter, opts.qos.as_u8());
 
-    if let Some(sname) = parse_stream_topic(filter.as_str()) {
-        out.retained
-            .extend(broker.collect_stream_replay_deliveries(sname, opts, out.sub_props));
-        return true;
-    }
-
-    if !is_shared
-        && !broker.retainer.is_empty()
-        && (opts.retain_handling == 0 || (opts.retain_handling == 1 && !existed))
-    {
-        for msg in broker.retainer.match_filter(eff_filter) {
-            out.retained.push(
-                Delivery {
-                    queue_lease: None,
-                    qos: msg.qos.min_qos(opts.qos),
-                    retain: true,
-                    sub_ids: DeliverySubIds::from_option(opts.sub_id),
-                    msg,
-                }
-                .into(),
-            );
+    if let Some(sname) = stream {
+        if let Some(cursor) = broker.stream_replay(sname, opts, out.sub_props) {
+            out.pending.push_back(PendingReplay::Stream(cursor));
         }
+    } else if replay_retained {
+        out.pending.push_back(PendingReplay::Retained {
+            filter: MqttStr::from(eff_filter),
+            opts,
+            messages: None,
+        });
     }
     true
+}
+
+// A client can pipeline SUBSCRIBEs without ever releasing its receive window.
+// Only materialize matches for the front cursor.
+const MAX_PENDING_REPLAYS: usize = 256;
+
+pub(in crate::connection) enum PendingReplay {
+    Retained {
+        filter: MqttStr,
+        opts: SubOptions,
+        messages: Option<std::vec::IntoIter<Arc<Message>>>,
+    },
+    Stream(StreamReplay),
+}
+
+impl PendingReplay {
+    pub(in crate::connection) fn can_send(&self, session: &crate::session::Session) -> bool {
+        let opts = match self {
+            Self::Retained { opts, .. } => opts,
+            Self::Stream(cursor) => &cursor.opts,
+        };
+        session.can_send_replay(opts.qos)
+    }
+
+    fn next(&mut self, broker: &Broker) -> Option<SessionDelivery> {
+        match self {
+            Self::Stream(cursor) => cursor.next_delivery(broker),
+            Self::Retained {
+                filter,
+                opts,
+                messages,
+            } => {
+                let batch = messages
+                    .get_or_insert_with(|| broker.retainer.match_filter(filter).into_iter());
+                let msg = batch.next()?;
+                Some(
+                    Delivery {
+                        queue_lease: None,
+                        qos: msg.qos.min_qos(opts.qos),
+                        retain: true,
+                        sub_ids: DeliverySubIds::from_option(opts.sub_id),
+                        msg,
+                    }
+                    .into(),
+                )
+            }
+        }
+    }
+
+    fn done(&self) -> bool {
+        match self {
+            Self::Retained { messages, .. } => {
+                messages.as_ref().is_some_and(|batch| batch.len() == 0)
+            }
+            Self::Stream(cursor) => cursor.is_done(),
+        }
+    }
+}
+
+pub(in crate::connection) fn pump_replays(
+    broker: &Broker,
+    hs: &mut HandshakeSession,
+    pending: &mut VecDeque<PendingReplay>,
+    write_buf: &mut BytesMut,
+) -> u64 {
+    let mut count = 0;
+    // Count attempts too, so expired or oversized records cannot monopolize the loop.
+    for _ in 0..64 {
+        let Some(cursor) = pending.front_mut() else {
+            break;
+        };
+        if write_buf.len() >= hs.session.drain_byte_cap || !cursor.can_send(&hs.session) {
+            break;
+        }
+        let Some(item) = cursor.next(broker) else {
+            pending.pop_front();
+            continue;
+        };
+        hs.session.send_subscription_delivery(
+            item,
+            hs.version,
+            hs.client_max_packet_size,
+            write_buf,
+            broker,
+        );
+        count += 1;
+        if cursor.done() {
+            pending.pop_front();
+        }
+    }
+    count
 }
 
 fn finish_subscribe_ack(
@@ -266,7 +341,6 @@ fn finish_subscribe_ack(
     hs: &mut HandshakeSession,
     packet_id: u16,
     return_codes: Vec<ReasonCode>,
-    retained_to_send: Vec<SessionDelivery>,
     write_buf: &mut BytesMut,
 ) {
     encode_packet(
@@ -279,16 +353,6 @@ fn finish_subscribe_ack(
         write_buf,
     );
     broker.metrics.packets_sent.fetch_add(1, Ordering::Relaxed);
-
-    for delivery in retained_to_send {
-        hs.session.send_subscription_delivery(
-            delivery,
-            hs.version,
-            hs.client_max_packet_size,
-            write_buf,
-            broker,
-        );
-    }
 }
 
 fn observe_subscribe(broker: &Broker, sec_ctx: &ClientSecurityCtx, filter: &MqttStr, qos: u8) {
@@ -304,17 +368,16 @@ fn observe_subscribe(broker: &Broker, sec_ctx: &ClientSecurityCtx, filter: &Mqtt
         });
     }
     if broker.exhook.has_hook(HookPoint::SessionSubscribed) {
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let exhook = Arc::clone(&broker.exhook);
+        broker.spawn_exhook_notification(|exhook| {
             let ci = hook_client_info(broker, sec_ctx);
             let tf = HookTopicFilter {
                 name: filter.as_str().to_string(),
                 qos,
             };
-            handle.spawn(async move {
+            async move {
                 exhook.on_session_subscribed(ci, vec![tf]).await;
-            });
-        }
+            }
+        });
     }
 }
 
@@ -331,16 +394,15 @@ fn observe_unsubscribe(broker: &Broker, sec_ctx: &ClientSecurityCtx, filter: &Mq
         });
     }
     if broker.exhook.has_hook(HookPoint::SessionUnsubscribed) {
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let exhook = Arc::clone(&broker.exhook);
+        broker.spawn_exhook_notification(|exhook| {
             let ci = hook_client_info(broker, sec_ctx);
             let tf = HookTopicFilter {
                 name: filter.as_str().to_string(),
                 qos: 0,
             };
-            handle.spawn(async move {
+            async move {
                 exhook.on_session_unsubscribed(ci, vec![tf]).await;
-            });
-        }
+            }
+        });
     }
 }

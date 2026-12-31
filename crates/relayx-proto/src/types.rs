@@ -40,6 +40,20 @@ impl MqttStr {
         Self(bytes)
     }
 
+    /// Detach a long-lived key from a potentially much larger receive buffer.
+    pub fn to_compact(&self) -> Self {
+        Self(if self.is_empty() {
+            Bytes::new()
+        } else {
+            Bytes::copy_from_slice(&self.0)
+        })
+    }
+
+    /// Consume this string and detach it from its backing buffer.
+    pub fn into_compact(self) -> Self {
+        self.to_compact()
+    }
+
     /// Borrow the underlying UTF-8 string slice.
     #[inline]
     pub fn as_str(&self) -> &str {
@@ -548,4 +562,15 @@ impl SubOptions {
             self.qos.as_u8()
         }
     }
+}
+
+#[test]
+fn compact_detaches_frame_slice() {
+    let buf = Bytes::from(vec![b'x'; 65536]);
+    let key = MqttStr::from_bytes(buf.slice(3..6)).unwrap();
+    for copy in [key.to_compact(), key.clone().into_compact()] {
+        assert_eq!(copy, key);
+        assert_ne!(copy.as_bytes().as_ptr(), key.as_bytes().as_ptr());
+    }
+    assert!(MqttStr::default().into_compact().is_empty());
 }

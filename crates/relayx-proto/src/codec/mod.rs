@@ -14,6 +14,7 @@ mod tests;
 pub use decode::decode_packet;
 pub use encode::{
     encode_packet, encode_publish_frame, try_encode_packet, try_encode_publish_frame,
+    try_encode_publish_frame_with_overrides,
 };
 
 use crate::properties::PublishProperties;
@@ -88,6 +89,17 @@ pub struct PublishFrame<'a> {
     pub payload: &'a [u8],
     /// Optional MQTT 5.0 `PUBLISH` properties.
     pub properties: Option<&'a PublishProperties>,
+}
+
+/// Effective MQTT 5 properties that vary by delivery. Other properties come from the frame.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PublishPropertyOverrides<'a> {
+    /// Remaining message lifetime, or omit this property.
+    pub message_expiry_interval: Option<u32>,
+    /// Outbound topic alias, or omit this property.
+    pub topic_alias: Option<u16>,
+    /// Matching subscription IDs in delivery order.
+    pub subscription_identifiers: &'a [u32],
 }
 
 /// Zero-copy cursor over a frozen [`Bytes`] buffer backed by `Bytes::split_to`.

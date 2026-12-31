@@ -1,6 +1,6 @@
 //! Session wire encoding, cross-node takeover transfer, and WAL crash-safe persistence helpers.
 
-use super::{InflightEntry, InflightPhase, Session};
+use super::{InflightEntry, InflightPhase, Session, SessionDelivery, StreamReceipts};
 use crate::metrics::BrokerMetrics;
 use crate::router::{Delivery, DeliverySubIds, Message};
 use bytes::{Bytes, BytesMut};
@@ -8,11 +8,13 @@ use relayx_cluster::protocol::types::{InflightTransfer, InflightTransferPhase};
 use relayx_common::time::now_epoch_ms;
 use relayx_proto::PublishProperties;
 use relayx_proto::{
-    try_encode_publish_frame, MqttStr, ProtocolVersion, PublishFrame, QoS, SubOptions,
+    try_encode_publish_frame_with_overrides, MqttStr, ProtocolVersion, PublishFrame,
+    PublishPropertyOverrides, QoS, SubOptions,
 };
 use relayx_storage::session_store::StoredPublishProperties;
 use relayx_storage::DurableSessionStore;
 use relayx_storage::{SessionSpillMessage, StoredInflightPacket, StoredSub};
+use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
@@ -20,6 +22,7 @@ use std::time::Instant;
 impl Session {
     /// Export subscriptions + pending outbound messages for cross-node Session Takeover.
     pub fn export_transfer(&mut self, node_id: &str) -> relayx_cluster::SessionTransfer {
+        self.stream_receipts.clear_spilled();
         let subscriptions = self
             .subscriptions
             .iter()
@@ -325,24 +328,46 @@ impl Session {
                     .fetch_add(1, Ordering::Relaxed);
                 continue;
             }
-            match store.enqueue(
-                self.client_id.as_str(),
-                delivery_to_spill_msg(d, now_epoch_ms()),
-            ) {
-                Ok(seq) => {
-                    if let (Some(token), Some(progress)) =
-                        (item.replay, self.stream_receipts.0.get())
-                    {
-                        progress.lock().spilled.insert(seq, token);
-                    }
-                }
-                Err(err) => {
-                    self.mqueue.push_front(item);
-                    return Err(err);
-                }
+            if let Err(err) = self
+                .stream_receipts
+                .spill_one(store, &self.client_id, &item)
+            {
+                self.mqueue.push_front(item);
+                return Err(err);
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn take_spill_batch(
+        &mut self,
+        metrics: &BrokerMetrics,
+    ) -> VecDeque<SessionDelivery> {
+        let mut batch = std::mem::take(&mut self.mqueue);
+        // Bound the time under the shard guard even if publishers keep refilling rx.
+        for _ in 0..self.rx.len() {
+            let Ok(delivery) = self.rx.try_recv() else {
+                break;
+            };
+            batch.push_back(delivery.into());
+        }
+        if !self.mqueue_store_qos0 {
+            let before = batch.len();
+            batch.retain(|item| item.delivery.qos != QoS::AtMostOnce);
+            let dropped = (before - batch.len()) as u64;
+            metrics
+                .messages_dropped
+                .fetch_add(dropped, Ordering::Relaxed);
+            metrics
+                .messages_mqueue_dropped
+                .fetch_add(dropped, Ordering::Relaxed);
+        }
+        batch
+    }
+
+    pub(crate) fn restore_spill_batch(&mut self, mut batch: VecDeque<SessionDelivery>) {
+        batch.append(&mut self.mqueue);
+        self.mqueue = batch;
     }
 
     /// Drain pending deliveries into records for callers that own the resulting snapshot.
@@ -389,6 +414,21 @@ impl Session {
             }
             self.mqueue.push_front(spill_delivery(msg).into());
         }
+    }
+}
+
+impl StreamReceipts {
+    pub(crate) fn spill_one(
+        &self,
+        store: &DurableSessionStore,
+        cid: &str,
+        item: &SessionDelivery,
+    ) -> std::io::Result<()> {
+        let seq = store.enqueue(cid, delivery_to_spill_msg(&item.delivery, now_epoch_ms()))?;
+        if let (Some(token), Some(progress)) = (&item.replay, self.0.progress.get()) {
+            progress.lock().spilled.insert(seq, token.clone());
+        }
+        Ok(())
     }
 }
 
@@ -638,8 +678,6 @@ pub(super) fn write_delivery_publish(
     mountpoint: Option<&str>,
     dst: &mut BytesMut,
 ) -> bool {
-    let start_len = dst.len();
-    let is_v5 = version.is_v5();
     let msg = &delivery.msg;
     let elapsed = msg.created_at.elapsed().as_secs();
     let expiry = msg
@@ -654,17 +692,7 @@ pub(super) fn write_delivery_publish(
         None => msg.topic.as_str(),
     };
 
-    let props = (is_v5 && (msg.properties.is_some() || !delivery.sub_ids.is_empty())).then(|| {
-        let mut props = msg.properties.as_deref().cloned().unwrap_or_default();
-        props.topic_alias = None;
-        props.message_expiry_interval = expiry.map(|exp| exp - elapsed as u32);
-        props.subscription_identifiers.clear();
-        props
-            .subscription_identifiers
-            .extend(delivery.sub_ids.iter());
-        props
-    });
-    if try_encode_publish_frame(
+    try_encode_publish_frame_with_overrides(
         PublishFrame {
             dup,
             qos: delivery.qos,
@@ -672,19 +700,16 @@ pub(super) fn write_delivery_publish(
             topic: wire_topic,
             packet_id,
             payload: &msg.payload,
-            properties: props.as_ref(),
+            properties: msg.properties.as_deref(),
+        },
+        PublishPropertyOverrides {
+            topic_alias: None,
+            message_expiry_interval: expiry.map(|exp| exp - elapsed as u32),
+            subscription_identifiers: delivery.sub_ids.as_slice(),
         },
         version,
+        client_max_packet_size,
         dst,
     )
-    .is_err()
-    {
-        return false;
-    }
-
-    if dst.len() - start_len > client_max_packet_size {
-        dst.truncate(start_len);
-        return false;
-    }
-    true
+    .is_ok()
 }

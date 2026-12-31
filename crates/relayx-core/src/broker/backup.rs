@@ -96,6 +96,16 @@ impl Broker {
             live.push(msg);
             true
         });
+        let bytes: usize = live.iter().map(|msg| msg.payload.len()).sum();
+        if (self.config.max_retained_messages != 0
+            && live.len() > self.config.max_retained_messages)
+            || (self.config.max_retained_bytes != 0 && bytes > self.config.max_retained_bytes)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "backup exceeds retained message limits",
+            ));
+        }
         if let Some(st) = &self.storage {
             st.compact(snap)?;
         }
@@ -105,7 +115,9 @@ impl Broker {
             }
         }
         for msg in live {
-            self.retainer.store(Arc::clone(&msg));
+            self.retainer
+                .try_store(Arc::clone(&msg))
+                .map_err(std::io::Error::other)?;
             if cluster_enabled {
                 self.cluster.replicate_retained_put(msg_to_forwarded(
                     &msg,

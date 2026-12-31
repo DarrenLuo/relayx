@@ -23,8 +23,8 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::mpsc;
 use trie::{
-    dispatch_trie_shared, insert_trie_regular, insert_trie_shared, match_trie,
-    match_trie_regular_only, remove_trie_regular, remove_trie_shared, TrieMatchCtx, TrieNode,
+    dispatch_trie_shared, insert_trie_regular, insert_trie_shared, remove_trie_regular,
+    remove_trie_shared, TrieNode,
 };
 
 /// Unique monotonically increasing identifier for a broker session.
@@ -88,12 +88,16 @@ impl DeliverySubIds {
 
     /// Iterate over all matching identifiers.
     pub fn iter(&self) -> impl Iterator<Item = u32> + '_ {
-        let ids: &[u32] = match self {
+        self.as_slice().iter().copied()
+    }
+
+    /// Borrow the identifiers without allocating.
+    pub fn as_slice(&self) -> &[u32] {
+        match self {
             Self::None => &[],
             Self::One(id) => std::slice::from_ref(id),
             Self::Many(ids) => ids,
-        };
-        ids.iter().copied()
+        }
     }
 
     /// Whether there are no identifiers to emit.
@@ -181,7 +185,11 @@ impl SharedGroup {
     }
 
     /// Dispatch a single message round-robin to one live subscriber in the group.
-    pub(super) fn dispatch_one(&self, msg: &Arc<Message>) -> (usize, usize) {
+    pub(super) fn dispatch_one(
+        &self,
+        msg: &Arc<Message>,
+        on_delivery: &mut Option<&mut dyn FnMut(SessionId)>,
+    ) -> (usize, usize) {
         let len = self.subs.entries.len();
         if len == 0 {
             return (0, 0);
@@ -198,7 +206,12 @@ impl SharedGroup {
                 sub_ids: DeliverySubIds::from_option(entry.opts.sub_id),
             };
             match entry.tx.try_send(delivery) {
-                Ok(()) => return (1, dropped),
+                Ok(()) => {
+                    if let Some(notify) = on_delivery {
+                        notify(entry.session_id);
+                    }
+                    return (1, dropped);
+                }
                 Err(_) => dropped += 1,
             }
         }
@@ -220,7 +233,8 @@ pub struct Router {
     exact_shared: DashMap<MqttStr, AHashMap<String, SharedGroup>, RandomState>,
     exact_shared_count: AtomicUsize,
     wildcard_trie: RwLock<TrieNode>,
-    wildcard_count: AtomicUsize,
+    wildcard_regular_count: AtomicUsize,
+    wildcard_shared_count: AtomicUsize,
     sys_sub_count: AtomicUsize,
 }
 
@@ -238,7 +252,8 @@ impl Router {
             exact_shared: DashMap::with_hasher(RandomState::new()),
             exact_shared_count: AtomicUsize::new(0),
             wildcard_trie: RwLock::new(TrieNode::default()),
-            wildcard_count: AtomicUsize::new(0),
+            wildcard_regular_count: AtomicUsize::new(0),
+            wildcard_shared_count: AtomicUsize::new(0),
             sys_sub_count: AtomicUsize::new(0),
         }
     }
@@ -268,15 +283,19 @@ impl Router {
         let inserted = match parse_shared_filter(eff_filter.as_str()) {
             Some(ParsedFilter::Regular(filter)) => {
                 if !topic_has_wildcard(filter) {
-                    self.exact_subs
-                        .entry(eff_filter.clone())
-                        .or_default()
-                        .insert(entry)
+                    if let Some(mut set) = self.exact_subs.get_mut(filter) {
+                        set.insert(entry)
+                    } else {
+                        self.exact_subs
+                            .entry(eff_filter.to_compact())
+                            .or_default()
+                            .insert(entry)
+                    }
                 } else {
                     let mut trie = self.wildcard_trie.write();
                     let ok = insert_trie_regular(&mut trie, filter, entry);
                     if ok {
-                        self.wildcard_count.fetch_add(1, Ordering::Release);
+                        self.wildcard_regular_count.fetch_add(1, Ordering::Release);
                     }
                     ok
                 }
@@ -297,7 +316,7 @@ impl Router {
                     let mut trie = self.wildcard_trie.write();
                     let ok = insert_trie_shared(&mut trie, filter, group, entry);
                     if ok {
-                        self.wildcard_count.fetch_add(1, Ordering::Release);
+                        self.wildcard_shared_count.fetch_add(1, Ordering::Release);
                     }
                     ok
                 }
@@ -344,7 +363,7 @@ impl Router {
         let mut trie = self.wildcard_trie.write();
         let removed = remove_trie_regular(&mut trie, filter, session_id);
         if removed {
-            self.wildcard_count.fetch_sub(1, Ordering::Release);
+            self.wildcard_regular_count.fetch_sub(1, Ordering::Release);
         }
         removed
     }
@@ -373,7 +392,7 @@ impl Router {
         let mut trie = self.wildcard_trie.write();
         let removed = remove_trie_shared(&mut trie, filter, group, session_id);
         if removed {
-            self.wildcard_count.fetch_sub(1, Ordering::Release);
+            self.wildcard_shared_count.fetch_sub(1, Ordering::Release);
         }
         removed
     }
@@ -381,24 +400,15 @@ impl Router {
     /// Dispatch a published message forwarded from a remote cluster node ONLY to local regular subscribers.
     #[inline]
     pub fn dispatch_local_regular(&self, msg: &Arc<Message>) -> DispatchResult {
-        if self.wildcard_count.load(Ordering::Acquire) == 0 {
-            return self.dispatch_exact_only(msg);
-        }
-        let mut dedup: RegularMatches = AHashMap::with_capacity(16);
+        self.dispatch_local_regular_with(msg, None)
+    }
 
-        if let Some(set) = self.exact_subs.get(msg.topic.as_str()) {
-            for entry in &set.entries {
-                merge_regular_match(&mut dedup, entry, msg.sender_session_id);
-            }
-        }
-        {
-            let trie = self.wildcard_trie.read();
-            let starts_with_dollar = msg.topic.as_str().starts_with('$');
-            let levels: Vec<&str> = msg.topic.as_str().split('/').collect();
-            match_trie_regular_only(&trie, &levels, 0, starts_with_dollar, msg, &mut dedup);
-        }
-        let (delivered, dropped) = flush_dedup_deliveries(msg, dedup.drain());
-        DispatchResult { delivered, dropped }
+    pub(crate) fn dispatch_local_regular_with(
+        &self,
+        msg: &Arc<Message>,
+        notify: Option<&mut dyn FnMut(SessionId)>,
+    ) -> DispatchResult {
+        self.dispatch_matches(msg, false, notify)
     }
 
     /// Find each local (group, filter) once, without advancing its member cursor.
@@ -409,21 +419,22 @@ impl Router {
                 matched.extend(groups.keys().map(|g| (g.clone(), topic.to_owned())));
             }
         }
-        if self.wildcard_count.load(Ordering::Acquire) != 0 {
-            let levels: Vec<_> = topic.split('/').collect();
-            trie::visit_matches(
-                &self.wildcard_trie.read(),
-                &levels,
-                0,
-                topic.starts_with('$'),
-                &mut |_, groups| {
-                    matched.extend(
-                        groups
-                            .iter()
-                            .map(|(g, set)| (g.clone(), set.filter.clone())),
-                    );
-                },
-            );
+        if self.wildcard_shared_count.load(Ordering::Acquire) != 0 {
+            with_topic_levels(topic, |levels| {
+                trie::visit_matches(
+                    &self.wildcard_trie.read(),
+                    levels,
+                    0,
+                    topic.starts_with('$'),
+                    &mut |_, groups| {
+                        matched.extend(
+                            groups
+                                .iter()
+                                .map(|(g, set)| (g.clone(), set.filter.clone())),
+                        );
+                    },
+                )
+            });
         }
         matched
     }
@@ -435,40 +446,77 @@ impl Router {
         filter: &str,
         msg: &Arc<Message>,
     ) -> DispatchResult {
+        self.dispatch_local_shared_with(group, filter, msg, None)
+    }
+
+    pub(crate) fn dispatch_local_shared_with(
+        &self,
+        group: &str,
+        filter: &str,
+        msg: &Arc<Message>,
+        mut notify: Option<&mut dyn FnMut(SessionId)>,
+    ) -> DispatchResult {
         if !topic_has_wildcard(filter) {
             let (delivered, dropped) = self
                 .exact_shared
                 .get(filter)
-                .and_then(|groups| groups.get(group).map(|grp| grp.dispatch_one(msg)))
+                .and_then(|groups| {
+                    groups
+                        .get(group)
+                        .map(|grp| grp.dispatch_one(msg, &mut notify))
+                })
                 .unwrap_or((0, 0));
             return DispatchResult { delivered, dropped };
         }
         let trie = self.wildcard_trie.read();
-        let (delivered, dropped) = dispatch_trie_shared(&trie, group, filter, msg);
+        let (delivered, dropped) = dispatch_trie_shared(&trie, group, filter, msg, &mut notify);
         DispatchResult { delivered, dropped }
     }
 
     /// Dispatch a published message to all matching regular and shared subscribers.
     #[inline]
     pub fn dispatch(&self, msg: &Arc<Message>) -> DispatchResult {
-        let has_wildcards = self.wildcard_count.load(Ordering::Acquire) > 0;
-        let has_exact_shared = self.exact_shared_count.load(Ordering::Acquire) > 0;
+        self.dispatch_with(msg, None)
+    }
 
-        // Ultra-fast path: exact regular subscriptions only (zero heap allocations!).
+    pub(crate) fn dispatch_with(
+        &self,
+        msg: &Arc<Message>,
+        notify: Option<&mut dyn FnMut(SessionId)>,
+    ) -> DispatchResult {
+        self.dispatch_matches(msg, true, notify)
+    }
+
+    #[inline]
+    fn dispatch_matches(
+        &self,
+        msg: &Arc<Message>,
+        shared: bool,
+        notify: Option<&mut dyn FnMut(SessionId)>,
+    ) -> DispatchResult {
+        let has_wildcards = self.wildcard_regular_count.load(Ordering::Acquire) != 0
+            || (shared && self.wildcard_shared_count.load(Ordering::Acquire) != 0);
+        let has_exact_shared = shared && self.exact_shared_count.load(Ordering::Acquire) != 0;
         if !has_wildcards && !has_exact_shared {
-            return self.dispatch_exact_only(msg);
+            return self.dispatch_exact_only(msg, notify);
         }
         self.dispatch_full(
             msg,
             DispatchFlags {
                 has_wildcards,
                 has_exact_shared,
+                shared,
             },
+            notify,
         )
     }
 
     #[inline]
-    fn dispatch_exact_only(&self, msg: &Arc<Message>) -> DispatchResult {
+    fn dispatch_exact_only(
+        &self,
+        msg: &Arc<Message>,
+        mut notify: Option<&mut dyn FnMut(SessionId)>,
+    ) -> DispatchResult {
         let mut delivered = 0;
         let mut dropped = 0;
 
@@ -485,7 +533,12 @@ impl Router {
                     sub_ids: DeliverySubIds::from_option(entry.opts.sub_id),
                 };
                 match entry.tx.try_send(delivery) {
-                    Ok(()) => delivered += 1,
+                    Ok(()) => {
+                        delivered += 1;
+                        if let Some(f) = &mut notify {
+                            f(entry.session_id);
+                        }
+                    }
                     Err(_) => dropped += 1,
                 }
             }
@@ -493,20 +546,17 @@ impl Router {
         DispatchResult { delivered, dropped }
     }
 
-    fn dispatch_full(&self, msg: &Arc<Message>, flags: DispatchFlags) -> DispatchResult {
-        use std::cell::RefCell;
-
-        thread_local! {
-            static DEDUP_SCRATCH: RefCell<RegularMatches> =
-                RefCell::new(AHashMap::with_capacity(64));
-        }
-
+    fn dispatch_full(
+        &self,
+        msg: &Arc<Message>,
+        flags: DispatchFlags,
+        mut notify: Option<&mut dyn FnMut(SessionId)>,
+    ) -> DispatchResult {
         let mut delivered = 0;
         let mut dropped = 0;
 
         DEDUP_SCRATCH.with(|cell| {
             let mut dedup = cell.borrow_mut();
-            dedup.clear();
 
             if let Some(set) = self.exact_subs.get(msg.topic.as_str()) {
                 for entry in &set.entries {
@@ -516,62 +566,69 @@ impl Router {
             if flags.has_exact_shared {
                 if let Some(groups) = self.exact_shared.get(msg.topic.as_str()) {
                     for group in groups.values() {
-                        let (ok, drop_n) = group.dispatch_one(msg);
+                        let (ok, drop_n) = group.dispatch_one(msg, &mut notify);
                         delivered += ok;
                         dropped += drop_n;
                     }
                 }
             }
             if flags.has_wildcards {
-                self.dispatch_wildcard_matches(msg, &mut dedup, &mut delivered, &mut dropped);
+                with_topic_levels(&msg.topic, |levels| {
+                    trie::visit_matches(
+                        &self.wildcard_trie.read(),
+                        levels,
+                        0,
+                        msg.topic.starts_with('$'),
+                        &mut |subs, groups| {
+                            for entry in &subs.entries {
+                                merge_regular_match(&mut dedup, entry, msg.sender_session_id);
+                            }
+                            if flags.shared {
+                                for group in groups.values() {
+                                    let (ok, drop_n) = group.dispatch_one(msg, &mut notify);
+                                    delivered += ok;
+                                    dropped += drop_n;
+                                }
+                            }
+                        },
+                    );
+                });
             }
 
-            let (d_ok, d_drop) = flush_dedup_deliveries(msg, dedup.drain());
+            let (d_ok, d_drop) = flush_dedup_deliveries(msg, dedup.drain(), notify);
+            if dedup.capacity() > 1024 {
+                dedup.shrink_to(64);
+            }
             delivered += d_ok;
             dropped += d_drop;
         });
 
         DispatchResult { delivered, dropped }
     }
+}
 
-    fn dispatch_wildcard_matches(
-        &self,
-        msg: &Arc<Message>,
-        dedup: &mut RegularMatches,
-        delivered: &mut usize,
-        dropped: &mut usize,
-    ) {
-        let trie = self.wildcard_trie.read();
-        let starts_with_dollar = msg.topic.as_str().starts_with('$');
-        let mut stack_levels = [""; 16];
-        let mut count = 0;
-        let mut overflow: Option<Vec<&str>> = None;
-        for part in msg.topic.as_str().split('/') {
-            if let Some(vec) = overflow.as_mut() {
-                vec.push(part);
-            } else if count < 16 {
-                stack_levels[count] = part;
-                count += 1;
-            } else {
-                let mut vec = Vec::with_capacity(24);
-                vec.extend_from_slice(&stack_levels);
-                vec.push(part);
-                overflow = Some(vec);
-            }
-        }
-        let levels: &[&str] = match overflow.as_deref() {
-            Some(v) => v,
-            None => &stack_levels[..count],
+thread_local! {
+    static DEDUP_SCRATCH: std::cell::RefCell<RegularMatches> =
+        std::cell::RefCell::new(AHashMap::with_capacity(64));
+}
+
+fn with_topic_levels(topic: &str, f: impl FnOnce(&[&str])) {
+    let mut levels = [""; 16];
+    let mut parts = topic.split('/');
+    for (index, level) in levels.iter_mut().enumerate() {
+        let Some(part) = parts.next() else {
+            return f(&levels[..index]);
         };
-        let mut ctx = TrieMatchCtx {
-            levels,
-            starts_with_dollar,
-            msg,
-            dedup,
-            delivered,
-            dropped,
-        };
-        match_trie(&trie, 0, &mut ctx);
+        *level = part;
+    }
+    if let Some(next) = parts.next() {
+        let mut overflow = Vec::with_capacity(24);
+        overflow.extend_from_slice(&levels);
+        overflow.push(next);
+        overflow.extend(parts);
+        f(&overflow);
+    } else {
+        f(&levels);
     }
 }
 
@@ -585,17 +642,22 @@ struct RegularMatch {
 type RegularMatches = AHashMap<SessionId, RegularMatch>;
 
 struct DispatchFlags {
+    shared: bool,
     has_wildcards: bool,
     has_exact_shared: bool,
 }
 
-fn flush_dedup_deliveries<I>(msg: &Arc<Message>, items: I) -> (usize, usize)
+fn flush_dedup_deliveries<I>(
+    msg: &Arc<Message>,
+    items: I,
+    mut notify: Option<&mut dyn FnMut(SessionId)>,
+) -> (usize, usize)
 where
     I: Iterator<Item = (SessionId, RegularMatch)>,
 {
     let mut delivered = 0;
     let mut dropped = 0;
-    for (_, matched) in items {
+    for (session_id, matched) in items {
         let delivery = Delivery {
             queue_lease: None,
             msg: Arc::clone(msg),
@@ -604,7 +666,12 @@ where
             sub_ids: matched.sub_ids,
         };
         match matched.tx.try_send(delivery) {
-            Ok(()) => delivered += 1,
+            Ok(()) => {
+                delivered += 1;
+                if let Some(f) = &mut notify {
+                    f(session_id);
+                }
+            }
             Err(_) => dropped += 1,
         }
     }

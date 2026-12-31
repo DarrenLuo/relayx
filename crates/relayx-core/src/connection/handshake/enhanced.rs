@@ -2,7 +2,7 @@
 
 use super::{read_auth_packet, EnhancedAuthResult, HandshakeErr};
 use crate::broker::Broker;
-use crate::connection::backpressure::flush_all_blocking;
+use crate::connection::backpressure::{flush_all_blocking, with_write_timeout};
 use crate::enhanced_auth::{build_auth_packet, EnhancedAuthOutcome, EnhancedAuthState};
 use bytes::{Bytes, BytesMut};
 use futures_util::{SinkExt, StreamExt};
@@ -45,7 +45,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> EnhancedAuthIo for StreamAuthIo<'_, S> {
     }
 }
 
-struct WsAuthIo<'a, S>(&'a mut WebSocketStream<S>);
+struct WsAuthIo<'a, S>(&'a mut WebSocketStream<S>, u64);
 
 impl<S: AsyncRead + AsyncWrite + Unpin> EnhancedAuthIo for WsAuthIo<'_, S> {
     async fn send_packet(&mut self, broker: &Broker, buf: &mut BytesMut) -> Result<(), ()> {
@@ -73,7 +73,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> EnhancedAuthIo for WsAuthIo<'_, S> {
             match self.0.next().await {
                 Some(Ok(WsMessage::Binary(data))) => read_buf.extend_from_slice(&data),
                 Some(Ok(WsMessage::Ping(p))) => {
-                    let _ = self.0.send(WsMessage::Pong(p)).await;
+                    if !matches!(
+                        with_write_timeout(self.1, self.0.send(WsMessage::Pong(p))).await,
+                        Ok(Ok(()))
+                    ) {
+                        return Err(CodecError::MalformedPacket("WS pong failed during AUTH"));
+                    }
                 }
                 _ => return Err(CodecError::MalformedPacket("WS closed during AUTH")),
             }
@@ -113,7 +118,7 @@ pub(in crate::connection) async fn run_enhanced_auth_ws<S: AsyncRead + AsyncWrit
 ) -> Result<Option<EnhancedAuthResult>, HandshakeErr> {
     run_enhanced_auth_loop(
         broker,
-        &mut WsAuthIo(ws),
+        &mut WsAuthIo(ws, broker.config.write_timeout_secs),
         read_buf,
         connect_pkt,
         client_id,
@@ -157,7 +162,14 @@ async fn run_enhanced_auth_loop<T: EnhancedAuthIo>(
                     ProtocolVersion::V5,
                     &mut wbuf,
                 );
-                if io.send_packet(broker, &mut wbuf).await.is_err() {
+                if !matches!(
+                    with_write_timeout(
+                        broker.config.write_timeout_secs,
+                        io.send_packet(broker, &mut wbuf)
+                    )
+                    .await,
+                    Ok(Ok(()))
+                ) {
                     return Err((ProtocolVersion::V5, ReasonCode::UnspecifiedError));
                 }
                 broker.metrics.packets_sent.fetch_add(1, Ordering::Relaxed);
