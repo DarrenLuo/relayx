@@ -5,7 +5,7 @@ engineering conventions, and mandatory quality gates.
 
 ## Workspace Layering Rules
 
-`relayx` is a 14-crate pure-Rust workspace (zero C/OpenSSL dependencies):
+`relayx` is a 15-crate pure-Rust workspace (zero C/OpenSSL dependencies):
 
 1. **Zero-domain leaves**:
    - `relayx-common`: shared time, crypto (MD5/SHA-256/HMAC/PBKDF2/constant-time eq), 5-byte gRPC
@@ -13,7 +13,7 @@ engineering conventions, and mandatory quality gates.
    - `relayx-proto`: zero-copy MQTT 3.1 / 3.1.1 / 5.0 codec & SWAR topic router helpers.
 2. **Domain subsystems** (depend on leaves, never on `relayx-core` or `relayx-mgmt`):
    - `relayx-storage`, `relayx-security`, `relayx-rule-engine`, `relayx-bridges`,
-     `relayx-gateway`, `relayx-exhook`, `relayx-cluster`.
+     `relayx-gateway`, `relayx-exhook`, `relayx-cluster`, `relayx-operator`.
 3. **Broker core & entrypoints**:
    - `relayx-core`: integrates all subsystems via `Weak` callbacks (zero circular `Arc` leaks).
    - `relayx-mgmt`, `relayx-ctl`, `relayx`, `relayx-bench`.
