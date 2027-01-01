@@ -37,22 +37,27 @@ export function SecurityView({ pollMs, refreshSeq }: SecurityViewProps) {
   const confirm = useConfirm();
   const notify = useToast();
 
-  const load = useCallback(async (signal?: AbortSignal) => {
-    const [anRes, azRes, uRes, aRes, bRes] = await Promise.all([
-      api<Paginated<ChainSourceInfo>>('/api/v5/authentication', { signal }).catch(() => ({ data: [] })),
-      api<Paginated<ChainSourceInfo>>('/api/v5/authorization/sources', { signal }).catch(() => ({ data: [] })),
-      api<Paginated<AuthUser>>('/api/v5/authentication/users', { signal }),
-      api<Paginated<AclRule>>('/api/v5/authorization/rules', { signal }),
-      api<Paginated<BannedEntry>>('/api/v5/banned', { signal }),
-    ]);
-    setAuthnSources(anRes.data || []);
-    setAuthzSources(azRes.data || []);
-    setUsers(uRes.data || []);
-    setAcls(aRes.data || []);
-    setBanned(bRes.data || []);
-  }, []);
+  const load = useCallback(async (signal: AbortSignal) => {
+    if (tab === 'chains') {
+      const [authn, authz] = await Promise.all([
+        api<Paginated<ChainSourceInfo>>('/api/v5/authentication', { signal }),
+        api<Paginated<ChainSourceInfo>>('/api/v5/authorization/sources', { signal }),
+      ]);
+      setAuthnSources(authn.data);
+      setAuthzSources(authz.data);
+    } else if (tab === 'users') {
+      const [accounts, rules, bans] = await Promise.all([
+        api<Paginated<AuthUser>>('/api/v5/authentication/users', { signal }),
+        api<Paginated<AclRule>>('/api/v5/authorization/rules', { signal }),
+        api<Paginated<BannedEntry>>('/api/v5/banned', { signal }),
+      ]);
+      setUsers(accounts.data);
+      setAcls(rules.data);
+      setBanned(bans.data);
+    }
+  }, [tab]);
 
-  const reload = usePoll(load, pollMs, tab !== 'kms', refreshSeq);
+  const reload = usePoll(load, pollMs, tab !== 'kms', `${refreshSeq}:${tab}`);
 
   const createUser = async () => {
     try {

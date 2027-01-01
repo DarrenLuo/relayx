@@ -1,0 +1,2 @@
+# Vite preserves source line endings when injecting the embedded asset tags.
+index.html text eol=lf

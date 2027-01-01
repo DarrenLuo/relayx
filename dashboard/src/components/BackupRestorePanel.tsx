@@ -8,6 +8,8 @@ import { useConfirm } from './ConfirmDialog';
 import { useToast } from './Toast';
 import { KvGrid, Panel } from './UiPrimitives';
 
+const MAX_IMPORT_BYTES = 64 * 1024 * 1024;
+
 interface ParsedSummary {
   format: string;
   node: string;
@@ -116,6 +118,10 @@ export function BackupRestorePanel() {
 
   const loadFile = async (file: File) => {
     if (restoring) return;
+    if (file.size > MAX_IMPORT_BYTES) {
+      notify(t.configs.backupTooLarge, 'error');
+      return;
+    }
     try {
       const content = await file.text();
       setRestoreText(content);
@@ -135,6 +141,11 @@ export function BackupRestorePanel() {
   };
 
   const runRestore = async () => {
+    const importPayload = restoreText.replace(/^\uFEFF/, '');
+    if (new Blob([importPayload]).size > MAX_IMPORT_BYTES) {
+      notify(t.configs.backupTooLarge, 'error');
+      return;
+    }
     if (!restoreSummary?.valid) {
       notify(restoreSummary?.error || t.configs.loadValidFirstErr, 'error');
       return;
@@ -155,7 +166,7 @@ export function BackupRestorePanel() {
     setRestoring(true);
     setRestoreResult(null);
     try {
-      const res = await api<RestoreResult>('/api/v5/data/import', { method: 'POST', body: restoreText.replace(/^\uFEFF/, '') });
+      const res = await api<RestoreResult>('/api/v5/data/import', { method: 'POST', body: importPayload });
       const issue = restoreProblem(res, t.configs);
       setRestoreResult(res);
       if (issue) notify(issue, 'error');

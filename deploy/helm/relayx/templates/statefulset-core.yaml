@@ -105,12 +105,16 @@ spec:
                   key: jwt-secret
             {{- end }}
           ports:
+            {{- if include "relayx.plaintextMqttEnabled" . }}
             - name: mqtt
               containerPort: {{ .Values.service.ports.mqtt }}
               protocol: TCP
+            {{- end }}
+            {{- if include "relayx.plaintextWsEnabled" . }}
             - name: ws
               containerPort: {{ .Values.service.ports.ws }}
               protocol: TCP
+            {{- end }}
             - name: cluster
               containerPort: {{ .Values.cluster.port }}
               protocol: TCP

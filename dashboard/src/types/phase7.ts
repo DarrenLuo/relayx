@@ -31,10 +31,11 @@ export interface ChainSourceInfo {
 }
 
 export interface CsvImportReport {
-  imported?: number;
-  skipped?: number;
-  errors?: string[];
-  [key: string]: unknown;
+  total_rows: number;
+  imported: number;
+  skipped: number;
+  failed: number;
+  errors: { line: number; reason: string }[];
 }
 
 export interface ConnectorInfo {

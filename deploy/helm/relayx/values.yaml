@@ -34,6 +34,12 @@ tls:
   clientMtls: false
   mountPath: "/etc/relayx/tls"
 
+listeners:
+  # null enables plaintext unless both tls.enabled and tls.clientMtls are true.
+  # Set either listener to true or false to override its default.
+  plaintextMqtt: null
+  plaintextWs: null
+
 # Core nodes: authoritative Raft consensus + durable WAL storage (odd replica count: 3 or 5)
 core:
   replicas: 3

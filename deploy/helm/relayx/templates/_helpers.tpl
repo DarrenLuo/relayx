@@ -32,6 +32,30 @@ Service account used by Core and Replicant pods.
 {{- end -}}
 {{- end -}}
 
+{{/* Plaintext listeners default off when clients must present certificates. */}}
+{{- define "relayx.plaintextMqttEnabled" -}}
+{{- $mqtt := .Values.listeners.plaintextMqtt -}}
+{{- if or (eq $mqtt true) (and (kindIs "invalid" $mqtt) (not (and .Values.tls.enabled .Values.tls.clientMtls))) -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{- define "relayx.plaintextWsEnabled" -}}
+{{- $ws := .Values.listeners.plaintextWs -}}
+{{- if or (eq $ws true) (and (kindIs "invalid" $ws) (not (and .Values.tls.enabled .Values.tls.clientMtls))) -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{/* Only TCP gateways contribute ports to the MQTT Service. */}}
+{{- define "relayx.requireTcpListener" -}}
+{{- $gw := .Values.config.gateways -}}
+{{- if not (or (include "relayx.plaintextMqttEnabled" .) (include "relayx.plaintextWsEnabled" .) .Values.tls.enabled
+    $gw.stomp.enabled $gw.jt808.enabled $gw.exproto.enabled $gw.gbt32960.enabled $gw.ocpp.enabled $gw.nats.enabled) -}}
+{{- fail "The MQTT Service requires at least one TCP port. Enable listeners.plaintextMqtt, listeners.plaintextWs, tls.enabled or a TCP gateway." -}}
+{{- end -}}
+{{- end -}}
+
 {{/*
 Gateway ports referenced by the MQTT and UDP Services.
 */}}

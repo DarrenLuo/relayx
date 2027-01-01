@@ -31,24 +31,30 @@ export function GovernanceView({ pollMs, refreshSeq }: GovernanceViewProps) {
   const confirm = useConfirm();
   const notify = useToast();
 
-  const load = useCallback(async (signal?: AbortSignal) => {
-    const [aRes, sRes, tmRes, asRes, rwRes, auRes] = await Promise.all([
-      api<Paginated<AlarmInfo>>('/api/v5/alarms', { signal }),
-      api<Paginated<SlowSubInfo>>('/api/v5/slow_subscriptions', { signal }),
-      api<Paginated<TopicMetricInfo>>('/api/v5/topic_metrics', { signal }),
-      api<Paginated<AutoSubRule>>('/api/v5/auto_subscribe', { signal }),
-      api<Paginated<TopicRewriteRule>>('/api/v5/topic_rewrite', { signal }),
-      api<Paginated<AuditEntry>>('/api/v5/audit?limit=40', { signal }),
-    ]);
-    setAlarms(aRes.data || []);
-    setSlowSubs(sRes.data || []);
-    setTopicMetrics(tmRes.data || []);
-    setAutoSubs(asRes.data || []);
-    setRewrites(rwRes.data || []);
-    setAudit(auRes.data || []);
-  }, []);
+  const load = useCallback(async (signal: AbortSignal) => {
+    if (section === 'alarms') {
+      const [activeAlarms, slow] = await Promise.all([
+        api<Paginated<AlarmInfo>>('/api/v5/alarms', { signal }),
+        api<Paginated<SlowSubInfo>>('/api/v5/slow_subscriptions', { signal }),
+      ]);
+      setAlarms(activeAlarms.data);
+      setSlowSubs(slow.data);
+    } else if (section === 'topics') {
+      const [metrics, subscriptions, rules] = await Promise.all([
+        api<Paginated<TopicMetricInfo>>('/api/v5/topic_metrics', { signal }),
+        api<Paginated<AutoSubRule>>('/api/v5/auto_subscribe', { signal }),
+        api<Paginated<TopicRewriteRule>>('/api/v5/topic_rewrite', { signal }),
+      ]);
+      setTopicMetrics(metrics.data);
+      setAutoSubs(subscriptions.data);
+      setRewrites(rules.data);
+    } else {
+      const entries = await api<Paginated<AuditEntry>>('/api/v5/audit?limit=40', { signal });
+      setAudit(entries.data);
+    }
+  }, [section]);
 
-  const reload = usePoll(load, pollMs, true, refreshSeq);
+  const reload = usePoll(load, pollMs, true, `${refreshSeq}:${section}`);
 
   const runAction = async (fn: () => Promise<unknown>, okMsg?: string) => {
     try {

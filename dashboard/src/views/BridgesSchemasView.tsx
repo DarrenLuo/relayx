@@ -39,24 +39,36 @@ export function BridgesSchemasView({ pollMs, refreshSeq }: BridgesSchemasViewPro
   const confirm = useConfirm();
   const notify = useToast();
 
-  const load = useCallback(async (signal?: AbortSignal) => {
-    const [cRes, aRes, soRes, plRes, brRes, schRes] = await Promise.all([
-      api<Paginated<ConnectorInfo>>('/api/v5/connectors', { signal }).catch(() => ({ data: [] })),
-      api<Paginated<ActionInfo>>('/api/v5/actions', { signal }).catch(() => ({ data: [] })),
-      api<Paginated<SourceInfo>>('/api/v5/sources', { signal }).catch(() => ({ data: [] })),
-      api<Paginated<ConnectorPluginInfo> | ConnectorPluginInfo[]>('/api/v5/connector_plugins', { signal }).catch(() => []),
-      api<Paginated<BridgeInfo>>('/api/v5/bridges', { signal }),
-      api<Paginated<SchemaInfo>>('/api/v5/schemas', { signal }),
-    ]);
-    setConnectors(cRes.data || []);
-    setActions(aRes.data || []);
-    setSources(soRes.data || []);
-    setConnectorPlugins(Array.isArray(plRes) ? plRes : plRes.data || []);
-    setBridges(brRes.data || []);
-    setSchemas(schRes.data || []);
-  }, []);
+  const load = useCallback(async (signal: AbortSignal) => {
+    const loadConnectors = () => api<Paginated<ConnectorInfo>>('/api/v5/connectors', { signal });
+    const loadPlugins = () => api<Paginated<ConnectorPluginInfo>>('/api/v5/connector_plugins', { signal });
+    if (subTab === 'connectors') {
+      const [configured, plugins] = await Promise.all([loadConnectors(), loadPlugins()]);
+      setConnectors(configured.data);
+      setConnectorPlugins(plugins.data);
+    } else if (subTab === 'actions') {
+      const [configured, outgoing, incoming] = await Promise.all([
+        loadConnectors(),
+        api<Paginated<ActionInfo>>('/api/v5/actions', { signal }),
+        api<Paginated<SourceInfo>>('/api/v5/sources', { signal }),
+      ]);
+      setConnectors(configured.data);
+      setActions(outgoing.data);
+      setSources(incoming.data);
+    } else if (subTab === 'plugins') {
+      const plugins = await loadPlugins();
+      setConnectorPlugins(plugins.data);
+    } else {
+      const [legacyBridges, registry] = await Promise.all([
+        api<Paginated<BridgeInfo>>('/api/v5/bridges', { signal }),
+        api<Paginated<SchemaInfo>>('/api/v5/schemas', { signal }),
+      ]);
+      setBridges(legacyBridges.data);
+      setSchemas(registry.data);
+    }
+  }, [subTab]);
 
-  const reload = usePoll(load, pollMs, true, refreshSeq);
+  const reload = usePoll(load, pollMs, true, `${refreshSeq}:${subTab}`);
 
   const statusLabel = (raw: string | undefined) => {
     const st = (raw || '').toLowerCase();

@@ -1,3 +1,4 @@
+{{- include "relayx.requireTcpListener" . -}}
 apiVersion: v1
 kind: Service
 metadata:
@@ -17,14 +18,18 @@ spec:
     app.kubernetes.io/role: replicant
     {{- end }}
   ports:
+    {{- if include "relayx.plaintextMqttEnabled" . }}
     - name: mqtt
       port: {{ .Values.service.ports.mqtt }}
       targetPort: mqtt
       protocol: TCP
+    {{- end }}
+    {{- if include "relayx.plaintextWsEnabled" . }}
     - name: ws
       port: {{ .Values.service.ports.ws }}
       targetPort: ws
       protocol: TCP
+    {{- end }}
     {{- if .Values.tls.enabled }}
     - name: mqtt-tls
       port: {{ .Values.service.ports.mqttTls }}
