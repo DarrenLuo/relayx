@@ -244,15 +244,20 @@ impl LdapSessionGuard {
         group_attr: &str,
     ) -> Result<Option<(String, Vec<String>)>, LdapSsoError> {
         let attrs = vec![group_attr.to_string()];
-        let (entries, res) = self
+        let ldap3::SearchResult(entries, res) = self
             .ldap
             .with_timeout(self.timeout)
+            .with_search_options(ldap3::SearchOptions::new().sizelimit(2))
             .search(base_dn, Scope::Subtree, filter, attrs)
             .await
-            .map_err(|e| LdapSsoError::Transport(e.to_string()))?
-            .success()
             .map_err(|e| LdapSsoError::Transport(e.to_string()))?;
-        let _ = res;
+        // RFC 4511 sizeLimitExceeded can accompany partial entries.
+        if entries.len() > 1 || res.rc == 4 {
+            tracing::warn!("Ambiguous LDAP user search");
+            return Err(LdapSsoError::InvalidCredentials);
+        }
+        res.success()
+            .map_err(|e| LdapSsoError::Transport(e.to_string()))?;
         let Some(first) = entries.into_iter().next() else {
             return Ok(None);
         };
@@ -306,15 +311,6 @@ impl LdapSsoManager {
 
     /// Validate and atomically update the live LDAP SSO configuration.
     pub fn update_config(&self, mut cfg: LdapSsoConfig) -> Result<LdapSsoConfigView, LdapSsoError> {
-        if cfg.bind_password.is_none() {
-            cfg.bind_password = self.config.read().bind_password.clone();
-        } else if cfg
-            .bind_password
-            .as_deref()
-            .is_some_and(|s| s.trim().is_empty())
-        {
-            cfg.bind_password = None;
-        }
         if cfg.filter.trim().is_empty() {
             cfg.filter = "(uid=${username})".to_string();
         }
@@ -348,7 +344,21 @@ impl LdapSsoManager {
                 ));
             }
         }
-        *self.config.write() = cfg;
+        {
+            let mut cur = self.config.write();
+            if cfg.bind_password.is_none() {
+                if cfg.bind_dn == cur.bind_dn && ldap_endpoint(&cfg) == ldap_endpoint(&cur) {
+                    cfg.bind_password.clone_from(&cur.bind_password);
+                }
+            } else if cfg
+                .bind_password
+                .as_deref()
+                .is_some_and(|s| s.trim().is_empty())
+            {
+                cfg.bind_password = None;
+            }
+            *cur = cfg;
+        }
         Ok(self.config_view())
     }
 
@@ -491,6 +501,16 @@ fn extract_dn_cn(dn: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn ldap_endpoint(cfg: &LdapSsoConfig) -> (String, u16, bool, bool) {
+    let (_, host, port) = split_ldap_server(&cfg.server, if cfg.use_tls { 636 } else { 389 });
+    (
+        host.to_ascii_lowercase(),
+        port,
+        cfg.use_tls,
+        cfg.use_starttls,
+    )
 }
 
 fn split_ldap_server(server: &str, default_port: u16) -> (String, String, u16) {

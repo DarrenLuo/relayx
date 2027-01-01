@@ -215,16 +215,37 @@ pub fn paginated_json<T: Serialize>(
     limit: Option<usize>,
 ) -> Value {
     let total = items.len();
-    let page_num = page.unwrap_or(1).max(1);
-    let page_limit = limit.unwrap_or(1000).clamp(1, 10_000);
-    let start = page_num.saturating_sub(1).saturating_mul(page_limit);
-    let page_items: Vec<T> = items.into_iter().skip(start).take(page_limit).collect();
-    let hasnext = start.saturating_add(page_items.len()) < total;
+    let (page, limit, start) = normalize_pagination(page, limit);
+    let page_items = items.into_iter().skip(start).take(limit).collect();
+    paginated_window_json(page_items, total, page, limit)
+}
+
+fn bounded_str(s: &str, max_bytes: usize) -> &str {
+    let mut end = s.len().min(max_bytes);
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn normalize_pagination(page: Option<usize>, limit: Option<usize>) -> (usize, usize, usize) {
+    let page = page.unwrap_or(1).max(1);
+    let limit = limit.unwrap_or(1000).clamp(1, 10_000);
+    (page, limit, (page - 1).saturating_mul(limit))
+}
+
+fn paginated_window_json<T: Serialize>(
+    page_items: Vec<T>,
+    total: usize,
+    page: usize,
+    limit: usize,
+) -> Value {
+    let hasnext = page.saturating_mul(limit) < total;
     json!({
         "data": page_items,
         "meta": {
-            "page": page_num,
-            "limit": page_limit,
+            "page": page,
+            "limit": limit,
             "count": total,
             "hasnext": hasnext,
         }

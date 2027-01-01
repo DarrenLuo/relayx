@@ -87,7 +87,9 @@ impl ResourceDomain {
             }
             ("gateways", _) => Self::Gateways,
             ("exhook" | "plugins", _) => Self::Plugins,
-            ("configs" | "data" | "telemetry" | "otel", _) => Self::Configs,
+            ("configs" | "data" | "telemetry" | "otel" | "auto_subscribe" | "topic_rewrite", _) => {
+                Self::Configs
+            }
             _ => Self::System,
         }
     }
@@ -113,6 +115,11 @@ impl AccessLevel {
         }
         match domain {
             ResourceDomain::Security | ResourceDomain::Configs => Self::Admin,
+            ResourceDomain::System
+                if !is_known_system_segment(api_v5_first_two_segments(path).0) =>
+            {
+                Self::Admin
+            }
             ResourceDomain::Cluster if is_privileged_cluster_mutation(path) => Self::Admin,
             _ => Self::Write,
         }
@@ -130,6 +137,23 @@ fn api_v5_first_two_segments(path: &str) -> (&str, Option<&str>) {
     let first = segs.next().unwrap_or("");
     let second = segs.next();
     (first, second)
+}
+
+fn is_known_system_segment(segment: &str) -> bool {
+    matches!(
+        segment,
+        "alarms"
+            | "audit"
+            | "slow_subscriptions"
+            | "topic_metrics"
+            | "trace"
+            | "metrics"
+            | "stats"
+            | "monitor_current"
+            | "status"
+            | "prometheus"
+            | "file_transfer"
+    )
 }
 
 fn is_privileged_cluster_mutation(path: &str) -> bool {

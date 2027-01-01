@@ -1,6 +1,8 @@
 //! HTTP Publish, Bulk Publish, Retained Messages, and Delayed Messages REST handlers.
 
-use crate::api::{api_error, paginated_json, PaginationQuery};
+use crate::api::{
+    api_error, normalize_pagination, paginated_json, paginated_window_json, PaginationQuery,
+};
 use crate::state::MgmtState;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -8,7 +10,7 @@ use axum::response::IntoResponse;
 use axum::Json;
 use bytes::Bytes;
 use relayx_core::router::Message;
-use relayx_proto::{is_valid_topic_name, topic_matches, MqttStr, QoS, MAX_DELAY_INTERVAL_SECS};
+use relayx_proto::{is_valid_topic_name, MqttStr, QoS, MAX_DELAY_INTERVAL_SECS};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -157,11 +159,12 @@ pub async fn list_retained_messages(
     State(state): State<Arc<MgmtState>>,
     Query(q): Query<RetainerQuery>,
 ) -> Json<Value> {
-    let mut msgs = state.broker.retainer.list_retained();
-    if let Some(filter) = &q.topic {
-        msgs.retain(|m| m.topic == *filter || topic_matches(&m.topic, filter));
-    }
-    Json(paginated_json(msgs, q.page, q.limit))
+    let (page, limit, offset) = normalize_pagination(q.page, q.limit);
+    let (msgs, total) = state
+        .broker
+        .retainer
+        .list_retained_page(q.topic.as_deref(), offset, limit);
+    Json(paginated_window_json(msgs, total, page, limit))
 }
 
 /// Fetch a single retained message by topic (`GET /api/v5/retainer/messages/{*topic}`).
@@ -169,13 +172,7 @@ pub async fn get_retained_message(
     State(state): State<Arc<MgmtState>>,
     Path(topic): Path<String>,
 ) -> impl IntoResponse {
-    if let Some(m) = state
-        .broker
-        .retainer
-        .list_retained()
-        .into_iter()
-        .find(|m| m.topic == topic)
-    {
+    if let Some(m) = state.broker.retainer.get(&topic) {
         (StatusCode::OK, Json(json!(m)))
     } else {
         api_error(

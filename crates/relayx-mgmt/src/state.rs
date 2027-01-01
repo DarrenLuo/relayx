@@ -62,12 +62,21 @@ struct MonitorSample {
     last_rates: MonitorRates,
 }
 
+pub(crate) struct AuditContext {
+    pub(crate) actor: String,
+    pub(crate) source_ip: Option<String>,
+}
+
+tokio::task_local! {
+    pub(crate) static CURRENT_AUDIT_CTX: AuditContext;
+}
+
 /// Shared Axum router state wiring the MQTT broker with auth, RBAC, SSO, ExHook, and monitoring.
 pub struct MgmtState {
     /// Underlying MQTT broker instance.
     pub broker: Arc<Broker>,
     /// Dashboard JWT and scoped API Key manager.
-    pub auth: MgmtAuthManager,
+    pub auth: Arc<MgmtAuthManager>,
     /// Fine-grained Role-Based Access Control policy evaluator.
     pub rbac: RbacPolicy,
     /// Enterprise OIDC Single Sign-On manager.
@@ -78,6 +87,8 @@ pub struct MgmtState {
     pub ldap_sso: LdapSsoManager,
     /// Shared ExHook extension manager.
     pub exhook: Arc<ExHookManager>,
+    /// Concurrent CSV imports admitted for password hashing and persistence.
+    pub csv_import_sem: Arc<tokio::sync::Semaphore>,
     draining: AtomicBool,
     monitor: Mutex<MonitorSample>,
     history: Mutex<VecDeque<MetricsHistoryPoint>>,
@@ -86,6 +97,7 @@ pub struct MgmtState {
 impl MgmtState {
     /// Construct a new shared [`MgmtState`] for `broker` and `auth_cfg`.
     pub fn new(broker: Arc<Broker>, auth_cfg: MgmtAuthConfig) -> Arc<Self> {
+        let auth = MgmtAuthManager::for_broker(&broker, auth_cfg);
         let exhook = Arc::clone(&broker.exhook);
         let snap = broker.metrics.snapshot();
         let mut history = VecDeque::with_capacity(256);
@@ -99,12 +111,13 @@ impl MgmtState {
         });
         Arc::new(Self {
             broker,
-            auth: MgmtAuthManager::new(auth_cfg),
+            auth,
             rbac: RbacPolicy::new(),
             sso: OidcSsoManager::new(OidcSsoConfig::default()),
             saml: SamlSsoManager::new(SamlSsoConfig::default()),
             ldap_sso: LdapSsoManager::new(LdapSsoConfig::default()),
             exhook,
+            csv_import_sem: Arc::new(tokio::sync::Semaphore::new(4)),
             draining: AtomicBool::new(false),
             monitor: Mutex::new(MonitorSample {
                 at: Instant::now(),
@@ -215,10 +228,28 @@ impl MgmtState {
         result: impl Into<String>,
         detail: Value,
     ) {
-        let _ = self
-            .broker
+        let actor = CURRENT_AUDIT_CTX
+            .try_with(|ctx| ctx.actor.clone())
+            .unwrap_or_else(|_| "mgmt_api".into());
+        self.record_audit_as(actor, action, target, result, detail);
+    }
+
+    /// Record a login or other event whose actor is established within the handler.
+    pub fn record_audit_as(
+        &self,
+        actor: impl Into<String>,
+        action: impl Into<String>,
+        target: impl Into<String>,
+        result: impl Into<String>,
+        detail: Value,
+    ) {
+        let source_ip = CURRENT_AUDIT_CTX
+            .try_with(|ctx| ctx.source_ip.clone())
+            .ok()
+            .flatten();
+        self.broker
             .security
             .audit
-            .record("mgmt_api", action, target, result, None, detail);
+            .record(actor, action, target, result, source_ip, detail);
     }
 }

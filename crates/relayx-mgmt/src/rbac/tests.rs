@@ -331,3 +331,67 @@ fn test_phase9_routes_rbac_domains_and_levels() {
         "/api/v5/audit/export/test"
     ));
 }
+
+#[test]
+fn routing_and_unclassified_mutations_require_explicit_admin_access() {
+    let policy = RbacPolicy::new();
+    let custom = RbacRole::Custom("routing".into());
+    policy
+        .register_policy(
+            "routing",
+            vec![RbacRule {
+                domain: ResourceDomain::Configs,
+                level: AccessLevel::Admin,
+            }],
+        )
+        .unwrap();
+    for (segment, domain) in [
+        ("auto_subscribe", ResourceDomain::Configs),
+        ("topic_rewrite", ResourceDomain::Configs),
+        ("future_route", ResourceDomain::System),
+    ] {
+        let path = format!("/api/v5/{segment}/rule");
+        assert_eq!(ResourceDomain::from_api_path(&path), domain);
+        for role in [RbacRole::Viewer, RbacRole::Auditor, RbacRole::Operator] {
+            assert!(policy.allows_request(&role, &[], &Method::GET, &path));
+            for method in [Method::POST, Method::PUT, Method::PATCH, Method::DELETE] {
+                assert!(!policy.allows_request(&role, &[], &method, &path));
+                assert!(policy.allows_request(&RbacRole::Administrator, &[], &method, &path));
+                assert_eq!(
+                    policy.allows_request(&custom, &[], &method, &path),
+                    domain == ResourceDomain::Configs
+                );
+                let write = RbacRule {
+                    domain,
+                    level: AccessLevel::Write,
+                };
+                assert!(!policy.allows_request(
+                    &RbacRole::Custom("other".into()),
+                    &[write],
+                    &method,
+                    &path
+                ));
+            }
+        }
+    }
+    for segment in [
+        "alarms",
+        "audit",
+        "slow_subscriptions",
+        "topic_metrics",
+        "trace",
+        "metrics",
+        "stats",
+        "monitor_current",
+        "status",
+        "prometheus",
+        "file_transfer",
+    ] {
+        assert!(policy.allows_request(
+            &RbacRole::Operator,
+            &[],
+            &Method::POST,
+            &format!("/api/v5/{segment}")
+        ));
+    }
+}

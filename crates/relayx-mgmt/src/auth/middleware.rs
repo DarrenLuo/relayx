@@ -2,14 +2,16 @@
 
 use super::{cookie, AuthPrincipal, MgmtAuthManager};
 use crate::rbac::RbacRole;
-use crate::state::MgmtState;
+use crate::state::{AuditContext, MgmtState, CURRENT_AUDIT_CTX};
 use axum::body::Body;
+use axum::extract::ConnectInfo;
 use axum::extract::State;
 use axum::http::{header, HeaderMap, Method, Request, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::json;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 fn is_public_path(path: &str) -> bool {
@@ -77,7 +79,7 @@ impl MgmtAuthManager {
 /// Axum middleware enforcing JWT / OIDC SSO / scoped API Key auth & fine-grained RBAC on `/api/v5/*`.
 pub async fn auth_middleware(
     State(state): State<Arc<MgmtState>>,
-    req: Request<Body>,
+    mut req: Request<Body>,
     next: Next,
 ) -> Response {
     let path = req.uri().path();
@@ -98,25 +100,32 @@ pub async fn auth_middleware(
         )
         .into_response();
     }
-    if public {
-        return next.run(req).await;
-    }
-
-    let Some(principal) = state.auth.authenticate_request(headers) else {
-        if state.auth.is_enforced() {
-            return unauthorized_response();
+    let principal = state.auth.authenticate_request(headers);
+    if !public {
+        match &principal {
+            Some(p)
+                if !state
+                    .rbac
+                    .allows_request(&p.rbac_role, &p.permissions, req.method(), path) =>
+            {
+                return forbidden_response(&p.rbac_role, req.method(), path)
+            }
+            None if state.auth.is_enforced() => return unauthorized_response(),
+            _ => {}
         }
-        return next.run(req).await;
-    };
-
-    if !state.rbac.allows_request(
-        &principal.rbac_role,
-        &principal.permissions,
-        req.method(),
-        path,
-    ) {
-        return forbidden_response(&principal.rbac_role, req.method(), path);
     }
-
-    next.run(req).await
+    let actor = match principal {
+        Some(principal) => {
+            req.extensions_mut().insert(principal.clone());
+            principal.identity
+        }
+        None => "anonymous".to_owned(),
+    };
+    let source_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|addr| addr.0.ip().to_string());
+    CURRENT_AUDIT_CTX
+        .scope(AuditContext { actor, source_ip }, next.run(req))
+        .await
 }

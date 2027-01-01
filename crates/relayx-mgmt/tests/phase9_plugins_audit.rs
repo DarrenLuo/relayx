@@ -309,7 +309,8 @@ async fn test_phase9_siem_audit_export_live_udp_webhook_rbac_and_cli() {
     let admin_jwt = login_jwt(&base, &http, "admin", "public").await;
     state
         .auth
-        .upsert_dashboard_user("ops-p9", "ops-pass", "operator", "Ops");
+        .upsert_dashboard_user("ops-p9", "ops-pass", "operator", "Ops")
+        .unwrap();
     let op_jwt = login_jwt(&base, &http, "ops-p9", "ops-pass").await;
 
     // RBAC: Operator can read redacted status (200) but is denied PUT/POST (403)

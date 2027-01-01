@@ -1,11 +1,14 @@
 //! Scoped API Key CRUD (`app_id` / `secret_key`), Basic Auth verification, and `Authorization` parsing.
 
+use super::AuthError;
 use super::{
     generate_hex_token, now_ms, sha256_salted, ApiKeyRole, AuthPrincipal, MgmtAuthManager,
 };
 use crate::rbac::{RbacRole, RbacRule};
+use axum::http::StatusCode;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
+use relayx_storage::WalOp;
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
@@ -93,7 +96,7 @@ impl MgmtAuthManager {
         enable: bool,
         expired_at: Option<u64>,
         desc: String,
-    ) -> Result<ApiKeyCreatedView, String> {
+    ) -> Result<ApiKeyCreatedView, AuthError> {
         self.create_api_key_with_rbac(
             name,
             role.to_rbac_role(),
@@ -113,9 +116,13 @@ impl MgmtAuthManager {
         enable: bool,
         expired_at: Option<u64>,
         desc: String,
-    ) -> Result<ApiKeyCreatedView, String> {
+    ) -> Result<ApiKeyCreatedView, AuthError> {
         if name.trim().is_empty() {
-            return Err("api_key name cannot be empty".into());
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "BAD_REQUEST",
+                "api_key name cannot be empty".into(),
+            ));
         }
 
         let role = ApiKeyRole::from_rbac_role(&rbac_role);
@@ -139,15 +146,15 @@ impl MgmtAuthManager {
             created_at: now,
         };
 
-        match self.api_keys_by_name.entry(name.clone()) {
-            dashmap::mapref::entry::Entry::Occupied(_) => {
-                return Err(format!("api_key '{}' already exists", name));
-            }
-            dashmap::mapref::entry::Entry::Vacant(v) => {
-                self.api_keys_by_key.insert(app_id.clone(), name.clone());
-                v.insert(rec);
-            }
+        let _write = self.writes.lock();
+        if self.api_keys_by_name.contains_key(&name) {
+            return Err((
+                StatusCode::CONFLICT,
+                "ALREADY_EXISTS",
+                format!("api_key '{name}' already exists"),
+            ));
         }
+        self.commit_key(rec)?;
 
         Ok(ApiKeyCreatedView {
             name,
@@ -191,7 +198,7 @@ impl MgmtAuthManager {
         role: Option<ApiKeyRole>,
         desc: Option<String>,
         expired_at: Option<Option<u64>>,
-    ) -> Option<ApiKeyView> {
+    ) -> Result<ApiKeyView, AuthError> {
         self.update_api_key_with_rbac(
             name,
             enable,
@@ -211,8 +218,13 @@ impl MgmtAuthManager {
         permissions: Option<Vec<RbacRule>>,
         desc: Option<String>,
         expired_at: Option<Option<u64>>,
-    ) -> Option<ApiKeyView> {
-        let mut rec = self.api_keys_by_name.get_mut(name)?;
+    ) -> Result<ApiKeyView, AuthError> {
+        let _write = self.writes.lock();
+        let mut rec = self
+            .api_keys_by_name
+            .get(name)
+            .map(|r| r.clone())
+            .ok_or_else(|| key_not_found(name))?;
         if let Some(en) = enable {
             rec.enable = en;
         }
@@ -229,24 +241,32 @@ impl MgmtAuthManager {
         if let Some(exp) = expired_at {
             rec.expired_at = exp;
         }
-        Some(rec_to_view(rec.value()))
+        let view = rec_to_view(&rec);
+        self.commit_key(rec)?;
+        Ok(view)
     }
 
-    /// Delete an API key by `name`, returning `true` if a record was removed.
-    pub fn delete_api_key(&self, name: &str) -> bool {
-        if let Some((_, rec)) = self.api_keys_by_name.remove(name) {
-            self.api_keys_by_key.remove(&rec.app_id);
-            true
-        } else {
-            false
+    /// Delete an API key by name and revoke the associated sessions.
+    pub fn delete_api_key(&self, name: &str) -> Result<(), AuthError> {
+        let _write = self.writes.lock();
+        let app_id = self
+            .api_keys_by_name
+            .get(name)
+            .map(|key| key.app_id.clone())
+            .ok_or_else(|| key_not_found(name))?;
+        self.persist(WalOp::DelApiKey(app_id.clone()))?;
+        self.remove_key(&app_id);
+        if let Some(cluster) = &self.cluster {
+            cluster.replicate_api_key_del(&app_id);
         }
+        Ok(())
     }
 
     /// Verify an API key `app_id` and `secret_key` pair in constant time.
     pub fn verify_api_key(&self, app_id: &str, secret_key: &str) -> Option<AuthPrincipal> {
         let name = self.api_keys_by_key.get(app_id)?.value().clone();
         let rec = self.api_keys_by_name.get(&name)?;
-        if !rec.is_active() {
+        if rec.app_id != app_id || !rec.is_active() {
             return None;
         }
         let expected = sha256_salted(secret_key, &rec.salt);
@@ -287,6 +307,14 @@ impl MgmtAuthManager {
     }
 }
 
+fn key_not_found(name: &str) -> AuthError {
+    (
+        StatusCode::NOT_FOUND,
+        "NOT_FOUND",
+        format!("API key '{name}' not found"),
+    )
+}
+
 fn rec_to_view(r: &ApiKeyRecord) -> ApiKeyView {
     ApiKeyView {
         name: r.name.clone(),
@@ -324,7 +352,7 @@ mod tests {
         let principal = auth.verify_api_key(&key.app_id, &key.secret_key).unwrap();
         let first = auth.mint_api_key_session(&principal).unwrap();
         let second = auth.mint_api_key_session(&principal).unwrap();
-        auth.logout(&first);
+        auth.logout(&first).unwrap();
         assert!(auth.verify_jwt(&first).is_none());
         assert!(auth.verify_jwt(&second).is_some());
         auth.update_api_key("ops", Some(false), None, None, None)
@@ -333,7 +361,7 @@ mod tests {
         auth.update_api_key("ops", Some(true), Some(ApiKeyRole::ReadOnly), None, None)
             .unwrap();
         assert!(auth.verify_jwt(&second).is_none());
-        assert!(auth.delete_api_key("ops"));
+        auth.delete_api_key("ops").unwrap();
         create();
         assert!(auth.verify_jwt(&second).is_none());
     }

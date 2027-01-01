@@ -27,11 +27,18 @@ pub async fn login(
     headers: HeaderMap,
     Json(req): Json<LoginReq>,
 ) -> impl IntoResponse {
-    match state.auth.login(&req.username, &req.password) {
+    let username = crate::api::bounded_str(&req.username, 256);
+    let session = if req.username.len() > 256 {
+        None
+    } else {
+        state.auth.login(username, &req.password)
+    };
+    match session {
         Some((token, role)) => {
-            state.record_audit(
+            state.record_audit_as(
+                username,
                 "dashboard.login",
-                &req.username,
+                username,
                 "ok",
                 json!({ "role": role }),
             );
@@ -48,7 +55,7 @@ pub async fn login(
             )
         }
         None => {
-            state.record_audit("dashboard.login", &req.username, "denied", json!({}));
+            state.record_audit_as(username, "dashboard.login", username, "denied", json!({}));
             api_error(
                 StatusCode::UNAUTHORIZED,
                 "BAD_USERNAME_OR_PWD",
@@ -61,22 +68,22 @@ pub async fn login(
 
 /// Revoke both presented sessions and expire the browser cookie.
 pub async fn logout(State(state): State<Arc<MgmtState>>, headers: HeaderMap) -> impl IntoResponse {
-    if let Some((scheme, token)) = headers
+    let bearer = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|value| value.trim().split_once(' '))
-    {
-        if scheme.eq_ignore_ascii_case("bearer") {
-            state.auth.logout(token.trim());
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .map(|(_, token)| token.trim());
+    for token in [bearer, cookie::token(&headers)].into_iter().flatten() {
+        if let Err((status, code, msg)) = state.auth.logout(token) {
+            return api_error(status, code, msg).into_response();
         }
-    }
-    if let Some(token) = cookie::token(&headers) {
-        state.auth.logout(token);
     }
     (
         StatusCode::NO_CONTENT,
         [(header::SET_COOKIE, cookie::session(&headers, None))],
     )
+        .into_response()
 }
 
 /// List configured dashboard administrator accounts (`GET /api/v5/users`).
@@ -119,7 +126,11 @@ pub async fn change_dashboard_password(
             state.record_audit(
                 "dashboard.change_pwd",
                 &username,
-                "denied",
+                if status.is_server_error() {
+                    "failed"
+                } else {
+                    "denied"
+                },
                 json!({ "code": code }),
             );
             api_error(status, code, msg)
@@ -221,7 +232,7 @@ pub async fn create_api_key(
             );
             (StatusCode::CREATED, Json(json!(created)))
         }
-        Err(msg) => api_error(StatusCode::CONFLICT, "ALREADY_EXISTS", msg),
+        Err((status, code, msg)) => api_error(status, code, msg),
     }
 }
 
@@ -247,7 +258,7 @@ pub async fn update_api_key(
         req.desc,
         req.expired_at,
     ) {
-        Some(updated) => {
+        Ok(updated) => {
             state.record_audit(
                 "api_key.update",
                 &name,
@@ -256,11 +267,7 @@ pub async fn update_api_key(
             );
             (StatusCode::OK, Json(json!(updated)))
         }
-        None => api_error(
-            StatusCode::NOT_FOUND,
-            "NOT_FOUND",
-            format!("API key '{}' not found", name),
-        ),
+        Err((status, code, msg)) => api_error(status, code, msg),
     }
 }
 
@@ -270,14 +277,11 @@ pub async fn delete_api_key(
     Path(name): Path<String>,
 ) -> impl IntoResponse {
     let name = percent_decode(&name);
-    if state.auth.delete_api_key(&name) {
-        state.record_audit("api_key.delete", &name, "ok", json!({}));
-        (StatusCode::NO_CONTENT, Json(json!({})))
-    } else {
-        api_error(
-            StatusCode::NOT_FOUND,
-            "NOT_FOUND",
-            format!("API key '{}' not found", name),
-        )
+    match state.auth.delete_api_key(&name) {
+        Ok(()) => {
+            state.record_audit("api_key.delete", &name, "ok", json!({}));
+            (StatusCode::NO_CONTENT, Json(json!({})))
+        }
+        Err((status, code, msg)) => api_error(status, code, msg),
     }
 }

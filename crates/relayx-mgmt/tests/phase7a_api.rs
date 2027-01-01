@@ -72,10 +72,13 @@ async fn viewer_gets_redacted_chain_and_connector_configs_without_changing_stora
         "secret": "enc:v1:sealed", "api_key": "enc:vault:v1:sealed", "token":"enc:awskms:v1:sealed"
     });
     for (path, mut body) in [
-        ("authentication", json!({"id":"sample", "backend":"http"})),
+        (
+            "authentication",
+            json!({"id":"grpc_plugin:sample", "backend":"http"}),
+        ),
         (
             "authorization/sources",
-            json!({"id":"sample", "type":"http"}),
+            json!({"id":"grpc_plugin:sample", "type":"http"}),
         ),
         ("connectors", json!({"name":"sample", "kind":"webhook"})),
     ] {
@@ -93,8 +96,9 @@ async fn viewer_gets_redacted_chain_and_connector_configs_without_changing_stora
         let list = http.get(&url).bearer_auth(&viewer).send().await.unwrap();
         assert_eq!(list.status(), 200);
         assert!(!list.text().await.unwrap().contains("sensitive"));
+        let id = body["id"].as_str().unwrap_or("sample");
         let item: Value = http
-            .get(format!("{url}/sample"))
+            .get(format!("{url}/{id}"))
             .bearer_auth(&viewer)
             .send()
             .await
@@ -113,26 +117,18 @@ async fn viewer_gets_redacted_chain_and_connector_configs_without_changing_stora
             assert_eq!(view[key], config[key]);
         }
     }
-    assert_eq!(
-        broker
-            .security
-            .authn_chain
-            .get("sample")
-            .unwrap()
-            .source
-            .config,
-        config
-    );
-    assert_eq!(
-        broker
-            .security
-            .authz_chain
-            .get("sample")
-            .unwrap()
-            .source
-            .config,
-        config
-    );
+    let authn = broker
+        .security
+        .authn_chain
+        .get("grpc_plugin:sample")
+        .unwrap();
+    let authz = broker
+        .security
+        .authz_chain
+        .get("grpc_plugin:sample")
+        .unwrap();
+    assert_eq!(authn.source.config, config);
+    assert_eq!(authz.source.config, config);
     assert_eq!(
         broker
             .bridges
@@ -156,12 +152,12 @@ async fn chain_put_preserves_redacted_urls_and_masked_secrets() {
         let url = format!("{base}/api/v5/{path}");
         let created = http
             .post(&url)
-            .json(&json!({"id":"sample", "type":"http", "config":config}))
+            .json(&json!({"id":"grpc_plugin:sample", "type":"http", "config":config}))
             .send()
             .await
             .unwrap();
         assert_eq!(created.status(), 201);
-        let url = format!("{url}/sample");
+        let url = format!("{url}/grpc_plugin:sample");
         let mut view = get_json(&http, &url).await;
         let patch = &mut view["config"];
         assert_eq!(patch["password"], "******");
@@ -177,8 +173,16 @@ async fn chain_put_preserves_redacted_urls_and_masked_secrets() {
         assert_eq!(updated.status(), 200);
     }
     config["timeout_ms"] = json!(250);
-    let authn = broker.security.authn_chain.get("sample").unwrap();
-    let authz = broker.security.authz_chain.get("sample").unwrap();
+    let authn = broker
+        .security
+        .authn_chain
+        .get("grpc_plugin:sample")
+        .unwrap();
+    let authz = broker
+        .security
+        .authz_chain
+        .get("grpc_plugin:sample")
+        .unwrap();
     assert_eq!(authn.source.config, config);
     assert_eq!(authz.source.config, config);
 }
@@ -262,12 +266,12 @@ async fn external_vault_seals_chain_and_connector_secrets_and_fails_closed() {
     for (path, mut body, prefix) in [
         (
             "authentication",
-            json!({"id":"kms", "backend":"http"}),
+            json!({"id":"grpc_plugin:kms", "backend":"http"}),
             "authn",
         ),
         (
             "authorization/sources",
-            json!({"id":"kms", "type":"http"}),
+            json!({"id":"grpc_plugin:kms", "type":"http"}),
             "authz",
         ),
         (
@@ -286,14 +290,15 @@ async fn external_vault_seals_chain_and_connector_secrets_and_fails_closed() {
         let created = http.post(&url).json(&body).send().await.unwrap();
         assert_eq!(created.status(), 201);
         let response: Value = created.json().await.unwrap();
-        verify_sealed_config_update(&http, &format!("{url}/kms"), &response["config"]).await;
+        let id = body["id"].as_str().unwrap_or("kms");
+        verify_sealed_config_update(&http, &format!("{url}/{id}"), &response["config"]).await;
         let mut contexts = [rx.try_recv().unwrap(), rx.try_recv().unwrap()];
         contexts.sort();
         assert_eq!(
             contexts,
             [
-                format!("{prefix}:kms:headers[0][1]"),
-                format!("{prefix}:kms:nested[0].Password")
+                format!("{prefix}:{id}:headers[0][1]"),
+                format!("{prefix}:{id}:nested[0].Password")
             ]
         );
     }
@@ -311,7 +316,12 @@ async fn external_vault_seals_chain_and_connector_secrets_and_fails_closed() {
         })
         .unwrap();
     for path in ["authentication", "authorization/sources", "connectors"] {
-        let url = format!("{base}/api/v5/{path}/kms");
+        let id = if path == "connectors" {
+            "kms"
+        } else {
+            "grpc_plugin:kms"
+        };
+        let url = format!("{base}/api/v5/{path}/{id}");
         let failed = http
             .put(&url)
             .json(&json!({"config":{"password":"new"}}))
@@ -547,7 +557,7 @@ async fn verify_authn_chain_crud(base: &str, http: &Client) {
     let c1 = http
         .post(format!("{base}/api/v5/authentication"))
         .json(&json!({
-            "id": "http:ext1",
+            "id": "grpc_plugin:ext1",
             "backend": "http",
             "enabled": true,
             "config": { "url": "http://127.0.0.1:9999/auth", "secret": "s3cr3t" }
@@ -566,7 +576,9 @@ async fn verify_authn_chain_crud(base: &str, http: &Client) {
 
     let c2 = http
         .post(format!("{base}/api/v5/authentication"))
-        .json(&json!({ "id": "redis:ext2", "backend": "redis", "enabled": true, "config": {} }))
+        .json(
+            &json!({ "id": "grpc_plugin:ext2", "backend": "redis", "enabled": true, "config": {} }),
+        )
         .send()
         .await
         .unwrap();
@@ -574,7 +586,7 @@ async fn verify_authn_chain_crud(base: &str, http: &Client) {
 
     // Toggle disabled via PUT
     let toggled: Value = http
-        .put(format!("{base}/api/v5/authentication/http%3Aext1"))
+        .put(format!("{base}/api/v5/authentication/grpc_plugin%3Aext1"))
         .json(&json!({ "enabled": false }))
         .send()
         .await
@@ -584,10 +596,10 @@ async fn verify_authn_chain_crud(base: &str, http: &Client) {
         .unwrap();
     assert_eq!(toggled["enabled"], false);
 
-    // Reorder redis:ext2 to front, then after:http:ext1
+    // Reorder grpc_plugin:ext2 to front, then after:grpc_plugin:ext1
     let moved: Value = http
         .post(format!(
-            "{base}/api/v5/authentication/redis%3Aext2/position"
+            "{base}/api/v5/authentication/grpc_plugin%3Aext2/position"
         ))
         .json(&json!({ "position": "front" }))
         .send()
@@ -597,13 +609,13 @@ async fn verify_authn_chain_crud(base: &str, http: &Client) {
         .await
         .unwrap();
     assert_eq!(moved["position"], 0);
-    assert_eq!(moved["data"][0]["id"], "redis:ext2");
+    assert_eq!(moved["data"][0]["id"], "grpc_plugin:ext2");
 
     let moved2: Value = http
         .post(format!(
-            "{base}/api/v5/authentication/redis%3Aext2/position"
+            "{base}/api/v5/authentication/grpc_plugin%3Aext2/position"
         ))
-        .json(&json!({ "position": "before:http:ext1" }))
+        .json(&json!({ "position": "before:grpc_plugin:ext1" }))
         .send()
         .await
         .unwrap()
@@ -616,13 +628,13 @@ async fn verify_authn_chain_crud(base: &str, http: &Client) {
         .iter()
         .map(|v| v["id"].as_str().unwrap())
         .collect();
-    let pos_redis = ids.iter().position(|x| *x == "redis:ext2").unwrap();
-    let pos_http = ids.iter().position(|x| *x == "http:ext1").unwrap();
+    let pos_redis = ids.iter().position(|x| *x == "grpc_plugin:ext2").unwrap();
+    let pos_http = ids.iter().position(|x| *x == "grpc_plugin:ext1").unwrap();
     assert_eq!(pos_redis + 1, pos_http);
 
     // Delete
     assert_eq!(
-        http.delete(format!("{base}/api/v5/authentication/http%3Aext1"))
+        http.delete(format!("{base}/api/v5/authentication/grpc_plugin%3Aext1"))
             .send()
             .await
             .unwrap()
@@ -635,14 +647,16 @@ async fn verify_authn_chain_crud(base: &str, http: &Client) {
 async fn verify_authz_chain_crud(base: &str, http: &Client) {
     let az1 = http
         .post(format!("{base}/api/v5/authorization/sources"))
-        .json(&json!({ "id": "http_acl", "type": "http", "enabled": true, "config": {} }))
+        .json(
+            &json!({ "id": "grpc_plugin:http_acl", "type": "http", "enabled": true, "config": {} }),
+        )
         .send()
         .await
         .unwrap();
     assert_eq!(az1.status().as_u16(), 201);
     let az2 = http
         .post(format!("{base}/api/v5/authorization/sources"))
-        .json(&json!({ "id": "pg_acl", "backend": "postgresql", "enabled": true, "config": {} }))
+        .json(&json!({ "id": "grpc_plugin:pg_acl", "backend": "postgresql", "enabled": true, "config": {} }))
         .send()
         .await
         .unwrap();
@@ -650,7 +664,7 @@ async fn verify_authz_chain_crud(base: &str, http: &Client) {
 
     let moved: Value = http
         .post(format!(
-            "{base}/api/v5/authorization/sources/pg_acl/position"
+            "{base}/api/v5/authorization/sources/grpc_plugin:pg_acl/position"
         ))
         .json(&json!({ "position": "front" }))
         .send()
@@ -662,7 +676,9 @@ async fn verify_authz_chain_crud(base: &str, http: &Client) {
     assert_eq!(moved["position"], 0);
 
     let upd: Value = http
-        .put(format!("{base}/api/v5/authorization/sources/pg_acl"))
+        .put(format!(
+            "{base}/api/v5/authorization/sources/grpc_plugin:pg_acl"
+        ))
         .json(&json!({ "enabled": false }))
         .send()
         .await
@@ -674,12 +690,14 @@ async fn verify_authz_chain_crud(base: &str, http: &Client) {
     assert_eq!(upd["backend"], "postgresql");
 
     assert_eq!(
-        http.delete(format!("{base}/api/v5/authorization/sources/pg_acl"))
-            .send()
-            .await
-            .unwrap()
-            .status()
-            .as_u16(),
+        http.delete(format!(
+            "{base}/api/v5/authorization/sources/grpc_plugin:pg_acl"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16(),
         204
     );
 }
@@ -1084,4 +1102,25 @@ async fn verify_stream_offsets_and_cli(base: &str, http: &Client) {
     .await;
     assert_eq!(cli_rep["count"], 2);
     let _ = run_ctl(base, &["streams", "delete", "telemetry"]).await;
+}
+
+#[tokio::test]
+async fn chain_creation_rejects_unknown_and_unconfigured_backends() {
+    let (broker, base, http, _tx) = start_test_mgmt().await;
+    for (path, id) in [
+        ("authentication", "sample"),
+        ("authentication", "password_based:redis"),
+        ("authorization/sources", "http_acl"),
+        ("authorization/sources", "http"),
+    ] {
+        let res = http
+            .post(format!("{base}/api/v5/{path}"))
+            .json(&json!({"id":id,"type":"http"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 400, "{path}/{id}");
+        assert!(broker.security.authn_chain.get(id).is_none());
+        assert!(broker.security.authz_chain.get(id).is_none());
+    }
 }

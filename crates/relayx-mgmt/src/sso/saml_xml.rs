@@ -455,6 +455,13 @@ fn handle_saml_content_open(
         "StatusCode" if path_eq(&st.path, &["Response", "Status"]) && out.status_code.is_none() => {
             out.status_code = attr_value(e, "Value");
         }
+        "SubjectConfirmation" if path_eq(&st.path, &["Response", "Assertion", "Subject"]) => {
+            if attr_value(e, "Method").as_deref() != Some("urn:oasis:names:tc:SAML:2.0:cm:bearer") {
+                return Err(SamlError::InvalidResponse(
+                    "SubjectConfirmation requires the bearer method".into(),
+                ));
+            }
+        }
         "SubjectConfirmationData"
             if path_eq(
                 &st.path,

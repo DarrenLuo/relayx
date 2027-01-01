@@ -121,16 +121,19 @@ pub async fn serve_mgmt_with_state(
     });
 
     tokio::spawn(async move {
-        let _ = axum::serve(listener, app)
-            .with_graceful_shutdown(async move {
-                while !*shutdown_rx.borrow() {
-                    if shutdown_rx.changed().await.is_err() {
-                        break;
-                    }
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            while !*shutdown_rx.borrow() {
+                if shutdown_rx.changed().await.is_err() {
+                    break;
                 }
-                state_shutdown.set_draining(true);
-            })
-            .await;
+            }
+            state_shutdown.set_draining(true);
+        })
+        .await;
     });
 
     Ok(local_addr)

@@ -233,6 +233,12 @@ impl SamlSsoManager {
 
     /// Validate and atomically update the live SAML 2.0 SSO configuration.
     pub fn update_config(&self, mut cfg: SamlSsoConfig) -> Result<SamlSsoConfigView, SamlError> {
+        cfg.entity_id = cfg.entity_id.trim().to_owned();
+        cfg.acs_url = cfg.acs_url.trim().to_owned();
+        cfg.idp_entity_id = cfg
+            .idp_entity_id
+            .map(|id| id.trim().to_owned())
+            .filter(|id| !id.is_empty());
         if cfg.idp_cert_pem.is_none() {
             cfg.idp_cert_pem = self.config.read().idp_cert_pem.clone();
         } else if cfg
@@ -383,10 +389,14 @@ impl SamlSsoManager {
     }
 
     fn evict_expired(&self, now_secs: u64, cap: usize) {
+        if self.pending_states.len() < cap / 2 {
+            return;
+        }
         self.pending_states
             .retain(|_, st| now_secs <= st.expires_at_secs);
-        if self.pending_states.len() >= cap {
-            let drop_count = self.pending_states.len() - cap + 1;
+        let len = self.pending_states.len();
+        if len >= cap {
+            let drop_count = len - cap + 1;
             let keys: Vec<String> = self
                 .pending_states
                 .iter()
@@ -637,4 +647,29 @@ fn resolve_mapped_role(values: &[String], mapping: &BTreeMap<String, String>) ->
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_saml_cleanup_waits_for_threshold() {
+        let manager = SamlSsoManager::new(Default::default());
+        let expired = PendingSamlState {
+            request_id: "expired".into(),
+            expires_at_secs: 1,
+        };
+        manager.pending_states.insert("old".into(), expired);
+        manager.evict_expired(2, 4);
+        assert!(manager.pending_states.contains_key("old"));
+        let live = PendingSamlState {
+            request_id: "live".into(),
+            expires_at_secs: 3,
+        };
+        manager.pending_states.insert("current".into(), live);
+        manager.evict_expired(2, 4);
+        assert!(!manager.pending_states.contains_key("old"));
+        assert!(manager.pending_states.contains_key("current"));
+    }
 }

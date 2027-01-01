@@ -957,7 +957,15 @@ async fn test_topic_validation_peerhost_net_and_cluster_rlog_replication() {
     }
     assert!(core_broker.cluster.connected_peer_count() >= 1);
 
-    let mgmt_addr = serve_mgmt(Arc::clone(&core_broker), "127.0.0.1:0", shutdown_rx.clone())
+    let auth = MgmtAuthConfig {
+        admin_username: "admin".into(),
+        admin_password: "initial".into(),
+        enforce_auth: false,
+        ..Default::default()
+    };
+    let core = MgmtState::new(core_broker.clone(), auth.clone());
+    let replica = MgmtState::new(rep_broker.clone(), auth);
+    let mgmt_addr = serve_mgmt_with_state(core.clone(), "127.0.0.1:0", shutdown_rx.clone())
         .await
         .unwrap();
     let http = Client::new();
@@ -966,6 +974,8 @@ async fn test_topic_validation_peerhost_net_and_cluster_rlog_replication() {
     verify_topic_and_delay_validation(&http, &base).await;
     verify_cluster_rlog_replication(&http, &base, &rep_broker).await;
     verify_cluster_config_raft_replication(&http, &base, &rep_broker).await;
+    verify_management_replication(&core, &replica).await;
+    verify_security_import_replication(&http, &base, &rep_broker).await;
 
     let _ = shutdown_tx.send(true);
 }
@@ -1124,13 +1134,20 @@ async fn verify_cluster_config_raft_replication(http: &Client, base: &str, rep_b
     let orig_rep_stats = rep_broker.get_config().stats_addr.clone();
     let orig_rep_data_dir = rep_broker.get_config().data_dir.clone();
 
-    let cfg_resp = http
+    let invalid = http
         .put(format!("{}/api/v5/configs", base))
         .json(&json!({
             "max_inflight": 4096,
             "stats_addr": "127.0.0.1:19999",
             "data_dir": "/tmp/node-local-only"
         }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), 400);
+    let cfg_resp = http
+        .put(format!("{base}/api/v5/configs"))
+        .json(&json!({"max_inflight":4096}))
         .send()
         .await
         .unwrap();
@@ -2165,4 +2182,152 @@ async fn configure_oidc_and_mint_token(
     assert_eq!(cb["role"], "operator");
     let sso_bearer = format!("Bearer {}", cb["token"].as_str().unwrap());
     (state_tok, id_token, sso_bearer)
+}
+
+async fn await_replication(ready: impl Fn() -> bool) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !ready() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("replica did not receive the credential change");
+}
+
+async fn verify_management_replication(core: &MgmtState, replica: &MgmtState) {
+    use relayx_mgmt::ApiKeyRole;
+    let (before, _) = core.auth.login("admin", "initial").unwrap();
+    assert!(replica.auth.verify_jwt(&before).is_some());
+    core.auth
+        .change_password("admin", "initial", "new-password")
+        .unwrap();
+    await_replication(|| replica.auth.login("admin", "new-password").is_some()).await;
+    assert!(replica.auth.verify_jwt(&before).is_none());
+    let (revoked, _) = core.auth.login("admin", "new-password").unwrap();
+    let (live, _) = replica.auth.login("admin", "new-password").unwrap();
+    assert_ne!(revoked, live);
+    assert!(replica.auth.verify_jwt(&revoked).is_some());
+    core.auth.logout(&revoked).unwrap();
+    await_replication(|| replica.auth.verify_jwt(&revoked).is_none()).await;
+    assert!(core.auth.verify_jwt(&live).is_some());
+
+    let key = core
+        .auth
+        .create_api_key(
+            "sync".into(),
+            ApiKeyRole::Operator,
+            true,
+            None,
+            String::new(),
+        )
+        .unwrap();
+    let verify = || replica.auth.verify_api_key(&key.app_id, &key.secret_key);
+    await_replication(|| verify().is_some_and(|p| p.role == ApiKeyRole::Operator)).await;
+    core.auth
+        .update_api_key("sync", None, Some(ApiKeyRole::ReadOnly), None, None)
+        .unwrap();
+    await_replication(|| verify().is_some_and(|p| p.role == ApiKeyRole::ReadOnly)).await;
+    core.auth.delete_api_key("sync").unwrap();
+    await_replication(|| verify().is_none()).await;
+    assert!(!serde_json::to_string(&replica.broker.cluster_config())
+        .unwrap()
+        .contains(&key.app_id));
+}
+
+async fn verify_security_import_replication(http: &Client, base: &str, replica: &Broker) {
+    let report = post_json(
+        http,
+        &format!("{base}/api/v5/authentication/users/import_csv"),
+        json!({"csv":"username,password,is_superuser\naccepted,pass,false\nrejected,,false\n"}),
+    )
+    .await;
+    assert_eq!(report["imported"], 1);
+    assert_eq!(report["failed"], 1);
+    let restore = post_json(
+        http,
+        &format!("{base}/api/v5/data/import"),
+        json!({"acl_rules":[
+            {"id":"batch-1","permission":"DENY","action":"All","topic":"restricted/#"},
+            {"id":"batch-2","permission":"Allow","action":"Subscribe","topic":"public/#"}
+        ],"banned":[{"as_type":"PeerHost_Net","who":"198.51.100.58/24","reason":"test"}]}),
+    )
+    .await;
+    assert_eq!(restore["status"], "ok");
+    await_replication(|| {
+        replica
+            .security
+            .list_banned()
+            .iter()
+            .any(|b| b.who == "198.51.100.0/24")
+    })
+    .await;
+    assert!(replica.security.get_stored_user("accepted").is_some());
+    assert!(replica.security.get_stored_user("rejected").is_none());
+    let rules = replica.security.list_acl_rules();
+    assert!(rules
+        .iter()
+        .any(|r| r.id == "batch-1" && r.permission == "deny" && r.action == "all"));
+    assert!(rules
+        .iter()
+        .any(|r| r.id == "batch-2" && r.permission == "allow" && r.action == "subscribe"));
+    assert!(rules.iter().any(|r| !r.id.starts_with("batch-")));
+}
+
+#[tokio::test]
+async fn paging_filters_before_counting_and_reports_consistent_totals() {
+    let broker = Broker::new(test_broker_config());
+    let listener = bind_listener(&broker).unwrap();
+    let mqtt = listener.local_addr().unwrap();
+    let (tx, rx) = watch::channel(false);
+    let addr = serve_mgmt(broker.clone(), "127.0.0.1:0", rx.clone())
+        .await
+        .unwrap();
+    tokio::spawn(serve(broker.clone(), listener, rx));
+    let base = format!("http://{addr}/api/v5");
+    let http = Client::new();
+    let mut clients = Vec::new();
+    for i in 0..3 {
+        let topic = format!("paged/{i}");
+        // Standalone MQTT subscriptions do not advertise routes to cluster peers.
+        broker.cluster.routes.on_local_subscribe(&topic);
+        clients.push(connect_and_subscribe(mqtt, &format!("paged-{i}"), &topic).await);
+        post_json(
+            &http,
+            &format!("{base}/publish"),
+            json!({"topic":topic,"payload":topic,"retain":true}),
+        )
+        .await;
+        broker.security.alarms.activate(&topic, "test", json!({}));
+        broker
+            .security
+            .audit
+            .record("tester", "test.page", &topic, "ok", None, json!({}));
+    }
+    let metrics = get_json(&http, &format!("{base}/monitor_current")).await;
+    assert_eq!(metrics["topics"], 3);
+    for (path, filter) in [
+        ("clients", "like_clientid=PaGeD"),
+        ("subscriptions", "qos=0"),
+        ("routes", ""),
+        ("retainer/messages", "topic=paged%2F%23"),
+        ("alarms", "activated=true"),
+        ("audit", "action=test.page"),
+    ] {
+        for (page, len, next) in [(1, 2, true), (2, 1, false), (usize::MAX, 0, false)] {
+            let result = get_json(
+                &http,
+                &format!("{base}/{path}?page={page}&limit=2&{filter}"),
+            )
+            .await;
+            assert_eq!(
+                result["meta"],
+                json!({"page":page,"limit":2,"count":3,"hasnext":next}),
+                "{path}"
+            );
+            assert_eq!(result["data"].as_array().unwrap().len(), len);
+        }
+    }
+    let single = get_json(&http, &format!("{base}/retainer/messages/paged/1")).await;
+    assert_eq!(single["payload"], "paged/1");
+    let _ = tx.send(true);
 }

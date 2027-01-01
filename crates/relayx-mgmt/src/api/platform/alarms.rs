@@ -1,6 +1,6 @@
 //! Alarms, Audit Log, and Slow Subscriptions REST handlers.
 
-use crate::api::{api_error, paginated_json};
+use crate::api::{api_error, normalize_pagination, paginated_json, paginated_window_json};
 use crate::state::MgmtState;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
@@ -43,25 +43,14 @@ pub async fn list_alarms(
     State(state): State<Arc<MgmtState>>,
     Query(q): Query<AlarmQuery>,
 ) -> Json<Value> {
-    let alarms_mgr = &state.broker.security.alarms;
-    let items: Vec<Value> = match q.activated {
-        Some(true) => alarms_mgr
-            .list_active()
-            .into_iter()
-            .map(alarm_to_json)
-            .collect(),
-        Some(false) => alarms_mgr
-            .list_history()
-            .into_iter()
-            .map(alarm_to_json)
-            .collect(),
-        None => {
-            let mut all = alarms_mgr.list_active();
-            all.extend(alarms_mgr.list_history());
-            all.into_iter().map(alarm_to_json).collect()
-        }
-    };
-    Json(paginated_json(items, q.page, q.limit))
+    let (page, limit, offset) = normalize_pagination(q.page, q.limit);
+    let (alarms, total) = state
+        .broker
+        .security
+        .alarms
+        .list_page(q.activated, offset, limit);
+    let items = alarms.into_iter().map(alarm_to_json).collect();
+    Json(paginated_window_json(items, total, page, limit))
 }
 
 /// Request body for `POST /api/v5/alarms`.
@@ -145,18 +134,19 @@ pub async fn list_audit(
     State(state): State<Arc<MgmtState>>,
     Query(q): Query<AuditQuery>,
 ) -> Json<Value> {
-    let items: Vec<Value> = state
+    let (page, limit, offset) = normalize_pagination(q.page, q.limit.or(Some(200)));
+    let filter = AuditFilter {
+        actor: q.actor,
+        action: q.action,
+        result: q.result,
+        ..Default::default()
+    };
+    let (entries, total) = state
         .broker
         .security
         .audit
-        .query(&AuditFilter {
-            actor: q.actor,
-            action: q.action,
-            result: q.result,
-            since_ms: None,
-            until_ms: None,
-            limit: Some(10_000),
-        })
+        .query_page(&filter, offset, limit);
+    let items = entries
         .into_iter()
         .map(|e| {
             json!({
@@ -172,7 +162,7 @@ pub async fn list_audit(
             })
         })
         .collect();
-    Json(paginated_json(items, q.page, Some(q.limit.unwrap_or(200))))
+    Json(paginated_window_json(items, total, page, limit))
 }
 
 /// Query parameters for `GET /api/v5/slow_subscriptions`.
