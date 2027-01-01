@@ -14,7 +14,7 @@ pub use commands::dispatch;
 
 use crate::cli::{Cli, Commands, OperatorArgs};
 use crate::client::CtlClient;
-use relayx_cluster::k8s_operator::{run_operator_loop, K8sClientConfig, OperatorReconciler};
+use relayx_operator::{run_operator_loop, K8sClientConfig, OperatorReconciler};
 use std::time::Duration;
 use tokio::sync::watch;
 

@@ -9,12 +9,14 @@
 //! - `RelayXCluster/status` subresource (`phase`, `ready_cores`, `ready_replicants`, `raft_leader`, `conditions`).
 
 pub mod client;
+pub mod error;
 pub mod manifests;
 #[cfg(test)]
 mod tests;
 pub mod types;
 
 pub use client::{K8sRestClient, MgmtRaftStatus};
+pub use error::OperatorError;
 pub use manifests::{
     build_config_map, build_core_statefulset, build_headless_service, build_replicant_deployment,
     compute_core_rollout_plan, render_relayx_toml, resource_needs_update, CoreRolloutPlan,
@@ -26,7 +28,6 @@ pub use types::{
     DEFAULT_NAMESPACE, DEFAULT_STORAGE_SIZE, SA_CA_CERT_PATH, SA_TOKEN_PATH,
 };
 
-use crate::error::ClusterError;
 use manifests::{attach_owner_reference, extract_container_image, extract_status_u32};
 use relayx_common::time::now_epoch_ms;
 use serde_json::Value;
@@ -56,14 +57,14 @@ impl CoreState {
         client: &K8sRestClient,
         spec: &RelayXClusterSpec,
         sts: Option<&Value>,
-    ) -> Result<Self, ClusterError> {
+    ) -> Result<Self, OperatorError> {
         let replicas = match sts {
             None => 0,
             Some(sts) => sts["spec"]["replicas"]
                 .as_u64()
                 .and_then(|count| u32::try_from(count).ok())
                 .ok_or_else(|| {
-                    ClusterError::Kubernetes("invalid StatefulSet replica count".into())
+                    OperatorError::Kubernetes("invalid StatefulSet replica count".into())
                 })?,
         };
         let ready = sts.map_or(0, |sts| extract_status_u32(sts, "readyReplicas"));
@@ -142,14 +143,14 @@ impl CoreState {
 
 impl OperatorReconciler {
     /// Create a reconciler backed by explicit [`K8sClientConfig`].
-    pub fn new(config: K8sClientConfig) -> Result<Self, ClusterError> {
+    pub fn new(config: K8sClientConfig) -> Result<Self, OperatorError> {
         Ok(Self {
             client: K8sRestClient::new(config)?,
         })
     }
 
     /// Create a reconciler automatically configured from in-cluster Kubernetes service-account files.
-    pub fn from_in_cluster() -> Result<Self, ClusterError> {
+    pub fn from_in_cluster() -> Result<Self, OperatorError> {
         Self::new(K8sClientConfig::in_cluster()?)
     }
 
@@ -163,7 +164,7 @@ impl OperatorReconciler {
     pub async fn reconcile(
         &self,
         spec: &RelayXClusterSpec,
-    ) -> Result<ReconcileOutcome, ClusterError> {
+    ) -> Result<ReconcileOutcome, OperatorError> {
         spec.validate()?;
         let path = format!(
             "/apis/{CRD_GROUP}/{CRD_VERSION}/namespaces/{}/{CRD_PLURAL}/{}",
@@ -192,7 +193,7 @@ impl OperatorReconciler {
         spec: &RelayXClusterSpec,
         owner_uid: Option<&str>,
         previous: Option<&RelayXClusterStatus>,
-    ) -> Result<ReconcileOutcome, ClusterError> {
+    ) -> Result<ReconcileOutcome, OperatorError> {
         let mut actions = Vec::new();
         let ns = &spec.namespace;
         let sts_path = format!(
@@ -290,7 +291,7 @@ impl OperatorReconciler {
     pub async fn reconcile_all(
         &self,
         namespace: Option<&str>,
-    ) -> Result<Vec<(String, ReconcileOutcome)>, ClusterError> {
+    ) -> Result<Vec<(String, ReconcileOutcome)>, OperatorError> {
         let clusters = self.client.list_relayx_clusters(namespace).await?;
         let mut results = Vec::with_capacity(clusters.len());
         for cr in clusters {
@@ -318,7 +319,7 @@ impl OperatorReconciler {
                 .await
             {
                 Ok(outcome) => results.push((format!("{ns}/{name}"), outcome)),
-                Err(ClusterError::InvalidConfig(message)) => {
+                Err(OperatorError::InvalidConfig(message)) => {
                     self.report_invalid_spec(&ns, &name, message, previous)
                         .await;
                 }
@@ -335,14 +336,14 @@ impl OperatorReconciler {
         mut spec: RelayXClusterSpec,
         owner_uid: Option<&str>,
         previous: Option<&RelayXClusterStatus>,
-    ) -> Result<ReconcileOutcome, ClusterError> {
+    ) -> Result<ReconcileOutcome, OperatorError> {
         if !spec.namespace.is_empty() && spec.namespace != ns {
-            return Err(ClusterError::InvalidConfig(
+            return Err(OperatorError::InvalidConfig(
                 "spec.namespace must match metadata.namespace".into(),
             ));
         }
         if !spec.name.is_empty() && spec.name != name {
-            return Err(ClusterError::InvalidConfig(
+            return Err(OperatorError::InvalidConfig(
                 "spec.name must match metadata.name".into(),
             ));
         }
@@ -385,7 +386,7 @@ impl OperatorReconciler {
         spec: &RelayXClusterSpec,
         owner_uid: Option<&str>,
         actions: &mut Vec<ReconcileAction>,
-    ) -> Result<(), ClusterError> {
+    ) -> Result<(), OperatorError> {
         let col = format!("/api/v1/namespaces/{}/configmaps", spec.namespace);
         let item = format!("{col}/{}", spec.config_map_name());
         let mut desired = build_config_map(spec);
@@ -413,7 +414,7 @@ impl OperatorReconciler {
         spec: &RelayXClusterSpec,
         owner_uid: Option<&str>,
         actions: &mut Vec<ReconcileAction>,
-    ) -> Result<(), ClusterError> {
+    ) -> Result<(), OperatorError> {
         let col = format!("/api/v1/namespaces/{}/services", spec.namespace);
         let item = format!("{col}/{}", spec.headless_service_name());
         let mut desired = build_headless_service(spec);
@@ -444,7 +445,7 @@ impl OperatorReconciler {
         owner_uid: Option<&str>,
         shrinking: bool,
         actions: &mut Vec<ReconcileAction>,
-    ) -> Result<Value, ClusterError> {
+    ) -> Result<Value, OperatorError> {
         let col = format!("/apis/apps/v1/namespaces/{}/statefulsets", spec.namespace);
         let item = format!("{col}/{}", spec.core_statefulset_name());
         let mut desired = build_core_statefulset(spec, &rollout.core_image, rollout.core_partition);
@@ -480,7 +481,7 @@ impl OperatorReconciler {
         image: &str,
         owner_uid: Option<&str>,
         actions: &mut Vec<ReconcileAction>,
-    ) -> Result<(), ClusterError> {
+    ) -> Result<(), OperatorError> {
         let col = format!("/apis/apps/v1/namespaces/{}/deployments", spec.namespace);
         let item = format!("{col}/{}", spec.replicant_deployment_name());
         let mut desired = build_replicant_deployment(spec, image);
@@ -508,7 +509,7 @@ impl OperatorReconciler {
         spec: &RelayXClusterSpec,
         cores: &CoreState,
         actions: &mut Vec<ReconcileAction>,
-    ) -> Result<(), ClusterError> {
+    ) -> Result<(), OperatorError> {
         let Some(url) = cores.leader_url.as_deref() else {
             return Ok(());
         };
@@ -556,7 +557,7 @@ pub async fn run_operator_loop(
     namespace: Option<String>,
     poll_interval: Duration,
     mut shutdown_rx: watch::Receiver<bool>,
-) -> Result<(), ClusterError> {
+) -> Result<(), OperatorError> {
     let reconciler = OperatorReconciler::new(config)?;
     let mut ticker = tokio::time::interval(poll_interval.max(Duration::from_secs(1)));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

@@ -90,10 +90,6 @@ pub enum ClusterError {
         remote_max: u16,
     },
 
-    /// Kubernetes Operator API or reconciliation error.
-    #[error("kubernetes operator error: {0}")]
-    Kubernetes(String),
-
     /// Wire compression or anti-zip-bomb decompression failure.
     #[error("cluster compression error: {0}")]
     Compression(String),

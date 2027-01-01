@@ -10,6 +10,7 @@ members = [
     "crates/relayx-gateway",
     "crates/relayx-exhook",
     "crates/relayx-cluster",
+    "crates/relayx-operator",
     "crates/relayx-core",
     "crates/relayx-mgmt",
     "crates/relayx-ctl",
