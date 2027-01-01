@@ -7,6 +7,7 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
 use relayx_cluster::ClusterError;
+use relayx_common::redact::redacted_config;
 use relayx_security::SlowSubsConfig;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -79,7 +80,7 @@ pub async fn update_configs(
         );
     };
     let changed_keys: Vec<_> = obj.keys().cloned().collect();
-    let audit_patch = relayx_bridges::connector::redacted_config(&raw);
+    let audit_patch = redacted_config(&raw);
     let mut request = match serde_json::from_value::<ConfigPatch>(raw) {
         Ok(request) => request,
         Err(err) => return api_error(StatusCode::BAD_REQUEST, "BAD_CONFIG", err.to_string()),

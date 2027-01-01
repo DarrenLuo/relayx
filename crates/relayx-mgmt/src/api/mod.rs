@@ -22,7 +22,7 @@ use axum::extract::State;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use relayx_bridges::connector::{is_secret_field, redact_url, SECRET_MASK};
+use relayx_common::redact::{is_secret_field, redact_url, SECRET_MASK};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;

@@ -1,3 +1,5 @@
+#![cfg(feature = "sso")]
+
 //! End-to-end integration tests for Phase 7B Enterprise SSO:
 //! 1. SAML 2.0 Service Provider (`GET/PUT /api/v5/sso/saml`, `/metadata`, `/login`, `/acs`)
 //!    with real 2048-bit RSA-SHA256 XMLDSig (`ds:Signature`) verification, `flate2` raw-deflate

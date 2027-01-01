@@ -55,6 +55,40 @@ jobs:
       - name: Release build verification
         run: cargo build --release --workspace
 
+  lean-edge:
+    name: Lean edge dependencies, Clippy, docs and tests
+    runs-on: ubuntu-latest
+    env:
+      PACKAGES: >-
+        -p relayx-bridges -p relayx-rule-engine -p relayx-exhook -p relayx-gateway
+        -p relayx-security -p relayx-core -p relayx-mgmt -p relayx
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check excluded dependencies in the lean binary
+        env:
+          CARGO_TERM_COLOR: never
+        run: |
+          tree=$(cargo tree -p relayx --no-default-features --edges normal --prefix none)
+          excluded='wasmtime|opentelemetry-otlp|ldap3|quick-xml|quinn|rcgen|tonic|prost|mongodb|mysql_async|tokio-postgres|redis|kafka-protocol|amqprs|async-nats|apache-avro|protox'
+          if printf '%s\n' "$tree" | grep -E "^($excluded)[[:space:]]"; then
+            echo "::error::Excluded dependencies found in the lean binary"
+            exit 1
+          fi
+
+      - name: Run Clippy without default features
+        run: cargo clippy $PACKAGES --no-default-features --all-targets -- -D warnings -D clippy::too_many_lines -D clippy::cognitive_complexity
+
+      - name: Check Rustdoc without default features
+        run: cargo doc $PACKAGES --no-default-features --no-deps
+
+      - name: Run tests without default features
+        run: cargo test $PACKAGES --no-default-features
+
   opt-in-storage:
     name: Opt-in storage features
     runs-on: ubuntu-latest

@@ -4,44 +4,54 @@
 //!    end-to-end TCP MQTT 5.0 clients).
 //! 2. Clean `AuditExporter` flush & shutdown via `Broker::shutdown_subsystems()` without hanging.
 
-use bytes::{Bytes, BytesMut};
-use relayx_bridges::{
-    AuthenticateRequest, AuthenticateResponse, AuthorizeRequest, AuthorizeResponse,
-    ConnectorPluginSpec, DescribeRequest, DescribeResponse, PluginAuthDecision, PluginCapability,
-    GRPC_PATH_AUTHENTICATE, GRPC_PATH_AUTHORIZE, GRPC_PATH_DESCRIBE, GRPC_SERVICE_NAME,
-};
-use relayx_core::connection::{bind_listener, serve};
 use relayx_core::{Broker, BrokerConfig};
-use relayx_proto::{
-    decode_packet, encode_packet, ConnectPacket, DecodeOptions, DisconnectPacket, MqttStr, Packet,
-    ProtocolVersion, PublishPacket, QoS, ReasonCode, SubOptions, SubscribePacket,
-};
-use relayx_security::{
-    AclAction, AuditExportConfig, AuthRequest, AuthResult, AuthnSource, AuthzSource,
-    ClientSecurityCtx, SecurityConfig, AUTHN_SRC_GRPC_PLUGIN, AUTHZ_SRC_GRPC_PLUGIN,
-};
-use serde_json::{json, Value};
-use std::convert::Infallible;
-use std::future::Future;
-use std::net::SocketAddr;
-use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::task::{Context, Poll};
+use relayx_security::AuditExportConfig;
+use serde_json::json;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::watch;
-use tonic::body::BoxBody;
-use tonic::codec::ProstCodec;
-use tonic::codegen::{http, Service};
-use tonic::server::{Grpc, NamedService, UnaryService};
-use tonic::transport::server::TcpIncoming;
-use tonic::transport::Server;
-use tonic::{Request, Response, Status};
+use tokio::net::UdpSocket;
 
+#[cfg(any(feature = "full", feature = "grpc"))]
+use {
+    bytes::{Bytes, BytesMut},
+    relayx_bridges::{
+        AuthenticateRequest, AuthenticateResponse, AuthorizeRequest, AuthorizeResponse,
+        ConnectorPluginSpec, DescribeRequest, DescribeResponse, PluginAuthDecision,
+        PluginCapability, GRPC_PATH_AUTHENTICATE, GRPC_PATH_AUTHORIZE, GRPC_PATH_DESCRIBE,
+        GRPC_SERVICE_NAME,
+    },
+    relayx_core::connection::{bind_listener, serve},
+    relayx_proto::{
+        decode_packet, encode_packet, ConnectPacket, DecodeOptions, DisconnectPacket, MqttStr,
+        Packet, ProtocolVersion, PublishPacket, QoS, ReasonCode, SubOptions, SubscribePacket,
+    },
+    relayx_security::{
+        AclAction, AuthRequest, AuthResult, AuthnSource, AuthzSource, ClientSecurityCtx,
+        SecurityConfig, AUTHN_SRC_GRPC_PLUGIN, AUTHZ_SRC_GRPC_PLUGIN,
+    },
+    serde_json::Value,
+    std::convert::Infallible,
+    std::future::Future,
+    std::net::SocketAddr,
+    std::pin::Pin,
+    std::sync::atomic::{AtomicU64, Ordering},
+    std::sync::Arc,
+    std::task::{Context, Poll},
+    tokio::io::{AsyncReadExt, AsyncWriteExt},
+    tokio::net::{TcpListener, TcpStream},
+    tokio::sync::watch,
+    tonic::body::BoxBody,
+    tonic::codec::ProstCodec,
+    tonic::codegen::{http, Service},
+    tonic::server::{Grpc, NamedService, UnaryService},
+    tonic::transport::server::TcpIncoming,
+    tonic::transport::Server,
+    tonic::{Request, Response, Status},
+};
+
+#[cfg(any(feature = "full", feature = "grpc"))]
 struct UnaryFn<F>(F);
 
+#[cfg(any(feature = "full", feature = "grpc"))]
 impl<Req, Resp, F, Fut> UnaryService<Req> for UnaryFn<F>
 where
     F: Fn(Request<Req>) -> Fut + Send + 'static,
@@ -55,16 +65,19 @@ where
     }
 }
 
+#[cfg(any(feature = "full", feature = "grpc"))]
 #[derive(Clone, Default)]
 struct AuthPluginService {
     authn_calls: Arc<AtomicU64>,
     authz_calls: Arc<AtomicU64>,
 }
 
+#[cfg(any(feature = "full", feature = "grpc"))]
 impl NamedService for AuthPluginService {
     const NAME: &'static str = GRPC_SERVICE_NAME;
 }
 
+#[cfg(any(feature = "full", feature = "grpc"))]
 impl Service<http::Request<BoxBody>> for AuthPluginService {
     type Response = http::Response<BoxBody>;
     type Error = Infallible;
@@ -89,6 +102,7 @@ impl Service<http::Request<BoxBody>> for AuthPluginService {
     }
 }
 
+#[cfg(any(feature = "full", feature = "grpc"))]
 async fn serve_describe(req: http::Request<BoxBody>) -> http::Response<BoxBody> {
     let mut grpc = Grpc::new(ProstCodec::<DescribeResponse, DescribeRequest>::default());
     grpc.unary(
@@ -117,6 +131,7 @@ async fn serve_describe(req: http::Request<BoxBody>) -> http::Response<BoxBody> 
     .await
 }
 
+#[cfg(any(feature = "full", feature = "grpc"))]
 async fn serve_authn(
     req: http::Request<BoxBody>,
     st: AuthPluginService,
@@ -156,6 +171,7 @@ async fn serve_authn(
     .await
 }
 
+#[cfg(any(feature = "full", feature = "grpc"))]
 async fn serve_authz(
     req: http::Request<BoxBody>,
     st: AuthPluginService,
@@ -193,6 +209,7 @@ async fn serve_authz(
     .await
 }
 
+#[cfg(any(feature = "full", feature = "grpc"))]
 async fn spawn_mock_plugin() -> (String, AuthPluginService, watch::Sender<bool>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind grpc");
     let addr = listener.local_addr().expect("grpc local addr");
@@ -215,11 +232,13 @@ async fn spawn_mock_plugin() -> (String, AuthPluginService, watch::Sender<bool>)
     (format!("http://{addr}"), svc, sd_tx)
 }
 
+#[cfg(any(feature = "full", feature = "grpc"))]
 struct MqttClient {
     stream: TcpStream,
     rbuf: BytesMut,
 }
 
+#[cfg(any(feature = "full", feature = "grpc"))]
 impl MqttClient {
     async fn connect(
         addr: SocketAddr,
@@ -291,6 +310,7 @@ impl MqttClient {
     }
 }
 
+#[cfg(any(feature = "full", feature = "grpc"))]
 #[tokio::test]
 async fn test_broker_wires_grpc_plugin_authn_and_authz_live_http2() {
     let (endpoint, svc, plugin_sd) = spawn_mock_plugin().await;
@@ -346,6 +366,7 @@ async fn test_broker_wires_grpc_plugin_authn_and_authz_live_http2() {
     let _ = plugin_sd.send(true);
 }
 
+#[cfg(any(feature = "full", feature = "grpc"))]
 fn configure_grpc_auth_chains(broker: &Broker) {
     broker
         .security
@@ -377,6 +398,7 @@ fn configure_grpc_auth_chains(broker: &Broker) {
         .expect("add grpc_plugin authz source");
 }
 
+#[cfg(any(feature = "full", feature = "grpc"))]
 async fn verify_direct_security_calls(broker: &Broker) {
     let ok = broker
         .security
@@ -409,6 +431,7 @@ async fn verify_direct_security_calls(broker: &Broker) {
     );
 }
 
+#[cfg(any(feature = "full", feature = "grpc"))]
 async fn verify_live_mqtt_clients(broker: &Arc<Broker>) {
     let listener = bind_listener(broker).expect("bind listener");
     let addr = listener.local_addr().expect("local addr");

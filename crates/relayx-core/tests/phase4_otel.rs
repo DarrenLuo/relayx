@@ -1,3 +1,5 @@
+#![cfg(feature = "otel")]
+
 //! Integration Test: OpenTelemetry OTLP/HTTP trace + metrics export, real span durations,
 //! and bidirectional W3C `traceparent` + `tracestate` propagation over MQTT 5.0 `User-Property`.
 

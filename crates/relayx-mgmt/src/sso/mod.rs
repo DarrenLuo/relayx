@@ -9,7 +9,9 @@
 mod ldap_sso;
 mod oidc;
 mod saml;
+#[cfg(feature = "sso")]
 mod saml_sig;
+#[cfg(feature = "sso")]
 mod saml_xml;
 #[cfg(test)]
 mod tests;

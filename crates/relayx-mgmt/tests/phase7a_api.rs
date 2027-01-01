@@ -878,7 +878,19 @@ async fn verify_actions_sources_and_cli(base: &str, http: &Client) {
         .send()
         .await
         .unwrap();
-    assert_eq!(src.status().as_u16(), 201);
+    // Only the full management profile includes the MQTT bridge driver.
+    let expected_count = if cfg!(feature = "full") {
+        assert_eq!(src.status(), 201);
+        1
+    } else {
+        assert_eq!(src.status(), 400);
+        let error: Value = src.json().await.unwrap();
+        assert!(error["message"]
+            .as_str()
+            .unwrap()
+            .contains("requires the `mq` feature on `relayx-bridges`"));
+        0
+    };
     let srcs: Value = http
         .get(format!("{base}/api/v5/sources"))
         .send()
@@ -887,7 +899,7 @@ async fn verify_actions_sources_and_cli(base: &str, http: &Client) {
         .json()
         .await
         .unwrap();
-    assert_eq!(srcs["meta"]["count"], 1);
+    assert_eq!(srcs["meta"]["count"], expected_count);
 
     let _ = run_ctl(base, &["connectors", "delete", "mqtt_in", "--force"]).await;
 }

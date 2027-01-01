@@ -42,3 +42,10 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 cargo test --workspace
 cargo build --release --workspace
 ```
+
+Changes to optional dependencies also run through the `lean-edge` CI job.
+The [Cargo feature profiles](README.md#cargo-feature-profiles) default to `full`.
+Check the lean binary with `cargo tree -p relayx --no-default-features --edges normal`.
+Use `-p relayx` to avoid enabling features through other workspace members.
+To test forwarding, run `cargo check -p relayx --no-default-features --features wasm,grpc,ocpp`.
+The storage features `lsm` and `multi-raft-ds` have separate opt-in checks.

@@ -41,6 +41,7 @@ async fn test_phase4_stage_b_enterprise_endpoints_and_cli() {
 
     verify_cluster_links_rebalance_and_raft(&client, &base).await;
     verify_namespaces_and_plugins(&client, &base).await;
+    #[cfg(any(feature = "full", feature = "wasm"))]
     verify_wasm_plugin_api(&client, &base).await;
     verify_otel_api(&client, &broker, &base).await;
     verify_file_transfer_crl_and_gateways(&client, &base).await;
@@ -239,6 +240,7 @@ async fn verify_namespaces_and_plugins(client: &Client, base: &str) {
     assert_eq!(stop_pl["status"], "stopped");
 }
 
+#[cfg(any(feature = "full", feature = "wasm"))]
 const SAMPLE_WAT_ALERT_TAGGER: &str = r#"
 (module
   (import "env" "get_topic" (func $get_topic (param i32 i32) (result i32)))
@@ -262,6 +264,7 @@ const SAMPLE_WAT_ALERT_TAGGER: &str = r#"
 )
 "#;
 
+#[cfg(any(feature = "full", feature = "wasm"))]
 const SAMPLE_WAT_RELOAD_V2: &str = r#"
 (module
   (import "env" "kv_incr" (func $kv_incr (param i32 i32 i64) (result i64)))
@@ -278,6 +281,7 @@ const SAMPLE_WAT_RELOAD_V2: &str = r#"
 )
 "#;
 
+#[cfg(any(feature = "full", feature = "wasm"))]
 async fn verify_wasm_plugin_api(client: &Client, base: &str) {
     // Reject missing source & program and reject legacy non-Wasm source cleanly
     for body in [

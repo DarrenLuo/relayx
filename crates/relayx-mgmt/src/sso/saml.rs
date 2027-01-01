@@ -10,31 +10,41 @@
 //!   `clock_skew_secs`), `Audience`, and cryptographic XMLDSig `ds:Signature` (`x509-parser` +
 //!   `ring`), then maps `NameID` + `role_attribute` to [`RbacRole`].
 
-use super::saml_sig::{parse_idp_cert_pem, verify_xml_signature, IdpPublicKey};
-use super::saml_xml::{
-    build_authn_request_xml, build_sp_metadata_xml, format_iso8601_utc, parse_saml_response,
-    ParsedSamlResponse, SignatureTarget,
-};
 use crate::rbac::RbacRole;
-use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD};
-use base64::Engine;
-use dashmap::DashMap;
-use flate2::write::DeflateEncoder;
-use flate2::Compression;
 use parking_lot::RwLock;
-use relayx_common::time::now_epoch_secs;
-use relayx_common::url::{percent_encode_segment, validate_http_url};
+use relayx_common::url::validate_http_url;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::io::Write;
-use subtle::ConstantTimeEq;
 use thiserror::Error;
 
+#[cfg(feature = "sso")]
+use {
+    super::saml_sig::{parse_idp_cert_pem, verify_xml_signature, IdpPublicKey},
+    super::saml_xml::{
+        build_authn_request_xml, build_sp_metadata_xml, format_iso8601_utc, parse_saml_response,
+        ParsedSamlResponse, SignatureTarget,
+    },
+    base64::{
+        engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD},
+        Engine,
+    },
+    dashmap::DashMap,
+    flate2::{write::DeflateEncoder, Compression},
+    relayx_common::{time::now_epoch_secs, url::percent_encode_segment},
+    std::io::Write,
+    subtle::ConstantTimeEq,
+};
+
+#[cfg(not(feature = "sso"))]
+const SAML_UNAVAILABLE: &str = "SAML SSO requires the `sso` feature of `relayx-mgmt`";
+
+#[cfg(feature = "sso")]
 const SAML_STATUS_SUCCESS: &str = "urn:oasis:names:tc:SAML:2.0:status:Success";
 const DEFAULT_CLOCK_SKEW_SECS: u64 = 60;
 const MAX_CLOCK_SKEW_SECS: u64 = 300;
 const DEFAULT_STATE_TTL_SECS: u64 = 300;
 const DEFAULT_MAX_PENDING_STATES: usize = 4096;
+#[cfg(feature = "sso")]
 const MAX_SAML_RESPONSE_BYTES: usize = 512 * 1024;
 
 /// Typed errors emitted by the SAML 2.0 SSO flow.
@@ -182,6 +192,7 @@ pub struct SamlIdentity {
     pub attributes: BTreeMap<String, Vec<String>>,
 }
 
+#[cfg(feature = "sso")]
 #[derive(Debug, Clone)]
 struct PendingSamlState {
     request_id: String,
@@ -191,6 +202,7 @@ struct PendingSamlState {
 /// Thread-safe Enterprise SAML 2.0 SP manager with bounded CSRF state store & XMLDSig verifier.
 pub struct SamlSsoManager {
     config: RwLock<SamlSsoConfig>,
+    #[cfg(feature = "sso")]
     pending_states: DashMap<String, PendingSamlState>,
 }
 
@@ -199,6 +211,7 @@ impl SamlSsoManager {
     pub fn new(cfg: SamlSsoConfig) -> Self {
         Self {
             config: RwLock::new(cfg),
+            #[cfg(feature = "sso")]
             pending_states: DashMap::new(),
         }
     }
@@ -211,15 +224,27 @@ impl SamlSsoManager {
     /// Return a redacted configuration snapshot safe for API responses.
     pub fn config_view(&self) -> SamlSsoConfigView {
         let cfg = self.config.read().clone();
-        let key_subject = cfg.signing_key().ok().map(|key| key.subject);
+        #[cfg(feature = "sso")]
+        let (has_idp_cert, idp_cert_subject, pending_states) = {
+            let subject = cfg.signing_key().ok().map(|key| key.subject);
+            (subject.is_some(), subject, self.pending_states.len())
+        };
+        #[cfg(not(feature = "sso"))]
+        let (has_idp_cert, idp_cert_subject, pending_states) = (
+            cfg.idp_cert_pem
+                .as_deref()
+                .is_some_and(|pem| !pem.trim().is_empty()),
+            None,
+            0,
+        );
         SamlSsoConfigView {
             enabled: cfg.enabled,
             entity_id: cfg.entity_id,
             idp_sso_url: cfg.idp_sso_url,
             idp_entity_id: cfg.idp_entity_id,
             acs_url: cfg.acs_url,
-            has_idp_cert: key_subject.is_some(),
-            idp_cert_subject: key_subject,
+            has_idp_cert,
+            idp_cert_subject,
             role_attribute: cfg.role_attribute,
             default_role: cfg.default_role,
             role_mapping: cfg.role_mapping,
@@ -227,7 +252,7 @@ impl SamlSsoManager {
             clock_skew_secs: cfg.clock_skew_secs,
             state_ttl_secs: cfg.state_ttl_secs,
             max_pending_states: cfg.max_pending_states,
-            pending_states: self.pending_states.len(),
+            pending_states,
         }
     }
 
@@ -248,6 +273,7 @@ impl SamlSsoManager {
         {
             cfg.idp_cert_pem = None;
         }
+        cfg.validate()?;
         if cfg.role_attribute.trim().is_empty() {
             cfg.role_attribute = "role".to_string();
         }
@@ -267,12 +293,38 @@ impl SamlSsoManager {
             cfg.max_pending_states = DEFAULT_MAX_PENDING_STATES;
         }
 
-        cfg.validate()?;
         *self.config.write() = cfg;
+        #[cfg(feature = "sso")]
         self.pending_states.clear();
         Ok(self.config_view())
     }
+}
 
+#[cfg(not(feature = "sso"))]
+impl SamlSsoManager {
+    fn unavailable(&self) -> SamlError {
+        if self.is_enabled() {
+            SamlError::Misconfigured(SAML_UNAVAILABLE.into())
+        } else {
+            SamlError::Disabled
+        }
+    }
+
+    pub fn sp_metadata_xml(&self) -> Result<String, SamlError> {
+        Err(self.unavailable())
+    }
+
+    pub fn start_login(&self) -> Result<SamlLoginStart, SamlError> {
+        Err(self.unavailable())
+    }
+
+    pub fn verify_acs_response(&self, _: &str, _: &str) -> Result<SamlIdentity, SamlError> {
+        Err(self.unavailable())
+    }
+}
+
+#[cfg(feature = "sso")]
+impl SamlSsoManager {
     /// Render the Service Provider SAML 2.0 metadata XML (`GET /api/v5/sso/saml/metadata`).
     pub fn sp_metadata_xml(&self) -> Result<String, SamlError> {
         let cfg = self.config.read().clone();
@@ -411,6 +463,7 @@ impl SamlSsoManager {
 }
 
 impl SamlSsoConfig {
+    #[cfg(feature = "sso")]
     fn signing_key(&self) -> Result<IdpPublicKey, SamlError> {
         let pem = self.idp_cert_pem.as_deref().ok_or_else(|| {
             SamlError::Misconfigured("idp_cert_pem is required for SAML SSO".into())
@@ -420,6 +473,11 @@ impl SamlSsoConfig {
 
     /// Validate both the requested signature policy and its IdP trust anchor.
     pub fn validate(&self) -> Result<(), SamlError> {
+        #[cfg(not(feature = "sso"))]
+        if self.enabled {
+            return Err(SamlError::Misconfigured(SAML_UNAVAILABLE.into()));
+        }
+        #[cfg(feature = "sso")]
         if self.enabled || self.idp_cert_pem.is_some() {
             self.signing_key()?;
         }
@@ -444,6 +502,7 @@ impl SamlSsoConfig {
     }
 }
 
+#[cfg(feature = "sso")]
 fn deflate_and_encode_b64url(xml: &[u8]) -> Result<String, SamlError> {
     let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
     encoder
@@ -455,6 +514,7 @@ fn deflate_and_encode_b64url(xml: &[u8]) -> Result<String, SamlError> {
     Ok(URL_SAFE_NO_PAD.encode(&deflated))
 }
 
+#[cfg(feature = "sso")]
 fn decode_saml_response_xml(raw_b64: &str) -> Result<String, SamlError> {
     let compact: String = raw_b64.chars().filter(|c| !c.is_whitespace()).collect();
     if compact.is_empty() || compact.len() > MAX_SAML_RESPONSE_BYTES * 2 {
@@ -475,6 +535,7 @@ fn decode_saml_response_xml(raw_b64: &str) -> Result<String, SamlError> {
         .map_err(|_| SamlError::InvalidResponse("SAMLResponse XML must be valid UTF-8".into()))
 }
 
+#[cfg(feature = "sso")]
 fn validate_parsed_response(
     parsed: &ParsedSamlResponse,
     cfg: &SamlSsoConfig,
@@ -525,6 +586,7 @@ fn validate_parsed_response(
     validate_assertion_times(parsed, cfg.clock_skew_secs, now_secs)
 }
 
+#[cfg(feature = "sso")]
 fn validate_assertion_times(
     parsed: &ParsedSamlResponse,
     skew: u64,
@@ -550,6 +612,7 @@ fn validate_assertion_times(
     Ok(())
 }
 
+#[cfg(feature = "sso")]
 fn validate_in_response_to(
     parsed: &ParsedSamlResponse,
     expected_req_id: &str,
@@ -586,6 +649,7 @@ fn validate_in_response_to(
     Ok(())
 }
 
+#[cfg(feature = "sso")]
 fn extract_saml_identity(
     parsed: &ParsedSamlResponse,
     cfg: &SamlSsoConfig,
@@ -626,6 +690,7 @@ fn extract_saml_identity(
     })
 }
 
+#[cfg(feature = "sso")]
 fn resolve_mapped_role(values: &[String], mapping: &BTreeMap<String, String>) -> Option<RbacRole> {
     for raw in values {
         let trimmed = raw.trim();
@@ -649,7 +714,7 @@ fn resolve_mapped_role(values: &[String], mapping: &BTreeMap<String, String>) ->
     None
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sso"))]
 mod tests {
     use super::*;
 
