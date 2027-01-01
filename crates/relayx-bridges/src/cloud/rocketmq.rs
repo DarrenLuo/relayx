@@ -8,16 +8,20 @@ use crate::types::{
 };
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use http::uri::PathAndQuery;
-use prost::Message as ProstMessage;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::time::Duration;
-use tonic::codec::ProstCodec;
-use tonic::metadata::MetadataValue;
-use tonic::transport::{Channel, Endpoint};
+
+#[cfg(feature = "grpc")]
+use {
+    http::uri::PathAndQuery,
+    prost::Message as ProstMessage,
+    std::collections::{HashMap, HashSet},
+    std::time::Duration,
+    tonic::codec::ProstCodec,
+    tonic::metadata::MetadataValue,
+    tonic::transport::{Channel, Endpoint},
+};
 
 fn default_timeout_ms() -> u64 {
     10_000
@@ -28,15 +32,19 @@ fn default_rocketmq_client_id() -> String {
 }
 
 /// Canonical RocketMQ 5.x gRPC unary RPC path for `MessagingService/SendMessage`.
+#[cfg(feature = "grpc")]
 pub const ROCKETMQ_GRPC_SEND_PATH: &str = "/apache.rocketmq.v2.MessagingService/SendMessage";
 
 /// RocketMQ 5.x `apache.rocketmq.v2.Code.OK` numeric status code (`20000`).
+#[cfg(feature = "grpc")]
 pub const ROCKETMQ_STATUS_OK: i32 = 20_000;
 
 /// RocketMQ 5.x `Code.MULTIPLE_RESULTS` requires inspecting each send result.
+#[cfg(feature = "grpc")]
 pub const ROCKETMQ_STATUS_MULTIPLE_RESULTS: i32 = 30_000;
 
 /// RocketMQ 5.x `apache.rocketmq.v2.Resource` protobuf wire message.
+#[cfg(feature = "grpc")]
 #[derive(Clone, PartialEq, ProstMessage)]
 pub struct RocketMqResource {
     /// Resource namespace.
@@ -48,6 +56,7 @@ pub struct RocketMqResource {
 }
 
 /// RocketMQ 5.x `apache.rocketmq.v2.SystemProperties` protobuf wire message.
+#[cfg(feature = "grpc")]
 #[derive(Clone, PartialEq, ProstMessage)]
 pub struct RocketMqSystemProps {
     /// Optional message tag.
@@ -62,6 +71,7 @@ pub struct RocketMqSystemProps {
 }
 
 /// RocketMQ 5.x `apache.rocketmq.v2.Message` protobuf wire message.
+#[cfg(feature = "grpc")]
 #[derive(Clone, PartialEq, ProstMessage)]
 pub struct RocketMqMessage {
     /// Destination topic resource.
@@ -79,6 +89,7 @@ pub struct RocketMqMessage {
 }
 
 /// RocketMQ 5.x `apache.rocketmq.v2.SendMessageRequest` protobuf wire message.
+#[cfg(feature = "grpc")]
 #[derive(Clone, PartialEq, ProstMessage)]
 pub struct RocketMqSendRequest {
     /// Batch of messages to send to RocketMQ 5.x proxy.
@@ -87,6 +98,7 @@ pub struct RocketMqSendRequest {
 }
 
 /// RocketMQ 5.x `apache.rocketmq.v2.Status` protobuf wire message.
+#[cfg(feature = "grpc")]
 #[derive(Clone, PartialEq, ProstMessage)]
 pub struct RocketMqStatus {
     /// RocketMQ v2 status code (`20000` = `OK`).
@@ -98,6 +110,7 @@ pub struct RocketMqStatus {
 }
 
 /// RocketMQ 5.x `apache.rocketmq.v2.SendResultEntry` protobuf wire message.
+#[cfg(feature = "grpc")]
 #[derive(Clone, PartialEq, ProstMessage)]
 pub struct RocketMqSendEntry {
     /// Per-message status.
@@ -115,6 +128,7 @@ pub struct RocketMqSendEntry {
 }
 
 /// RocketMQ 5.x `apache.rocketmq.v2.SendMessageResponse` protobuf wire message.
+#[cfg(feature = "grpc")]
 #[derive(Clone, PartialEq, ProstMessage)]
 pub struct RocketMqSendResponse {
     /// Top-level RPC status.
@@ -193,13 +207,22 @@ pub struct RocketMqSink {
     endpoint: String,
     config: RocketMqSinkConfig,
     http: reqwest::Client,
+    #[cfg(feature = "grpc")]
     grpc_channel: tokio::sync::RwLock<Option<Channel>>,
+    #[cfg(feature = "grpc")]
     accepted: tokio::sync::Mutex<HashSet<(usize, String)>>,
 }
 
 impl RocketMqSink {
     /// Validate configuration and build a [`RocketMqSink`].
     pub fn new(name: impl Into<String>, config: RocketMqSinkConfig) -> Result<Self, BridgeError> {
+        #[cfg(not(feature = "grpc"))]
+        if config.protocol == RocketMqProtocol::Grpc {
+            return Err(BridgeError::missing_feature(
+                "RocketMQ gRPC transport",
+                "grpc",
+            ));
+        }
         let endpoint = validate_http_endpoint(&config.endpoint, "RocketMQ")?;
         if config.topic.trim().is_empty() {
             return Err(BridgeError::Config("RocketMQ topic cannot be empty".into()));
@@ -211,11 +234,14 @@ impl RocketMqSink {
             endpoint,
             config,
             http,
+            #[cfg(feature = "grpc")]
             grpc_channel: tokio::sync::RwLock::new(None),
+            #[cfg(feature = "grpc")]
             accepted: tokio::sync::Mutex::default(),
         })
     }
 
+    #[cfg(feature = "grpc")]
     async fn get_or_connect_grpc(&self) -> Result<Channel, BridgeError> {
         if let Some(ch) = self.grpc_channel.read().await.as_ref() {
             return Ok(ch.clone());
@@ -233,6 +259,7 @@ impl RocketMqSink {
         Ok(channel)
     }
 
+    #[cfg(feature = "grpc")]
     async fn send_via_grpc(&self, batch: &[BridgeMessage]) -> Result<(), BridgeError> {
         let mut accepted = self.accepted.lock().await;
         accepted.retain(|(i, id)| batch.get(*i).is_some_and(|msg| msg.id == *id));
@@ -257,6 +284,7 @@ impl RocketMqSink {
         Ok(())
     }
 
+    #[cfg(feature = "grpc")]
     fn grpc_message(&self, msg: &BridgeMessage) -> RocketMqMessage {
         let ctx = MessageRenderCtx::new(msg);
         let mut user_properties = HashMap::new();
@@ -293,6 +321,7 @@ impl RocketMqSink {
         }
     }
 
+    #[cfg(feature = "grpc")]
     async fn send_messages(
         &self,
         channel: Channel,
@@ -372,6 +401,7 @@ impl Connector for RocketMqSink {
     }
 
     async fn connect(&self) -> Result<(), BridgeError> {
+        #[cfg(feature = "grpc")]
         if self.config.protocol == RocketMqProtocol::Grpc {
             let _ = self.get_or_connect_grpc().await?;
         }
@@ -379,30 +409,32 @@ impl Connector for RocketMqSink {
     }
 
     async fn disconnect(&self) -> Result<(), BridgeError> {
-        *self.grpc_channel.write().await = None;
+        #[cfg(feature = "grpc")]
+        {
+            *self.grpc_channel.write().await = None;
+        }
         Ok(())
     }
 
     async fn health_check(&self) -> BridgeHealth {
-        match self.config.protocol {
-            RocketMqProtocol::Grpc => match self.get_or_connect_grpc().await {
+        #[cfg(feature = "grpc")]
+        if self.config.protocol == RocketMqProtocol::Grpc {
+            return match self.get_or_connect_grpc().await {
                 Ok(_) => BridgeHealth::Connected,
                 Err(e) => BridgeHealth::Disconnected {
                     reason: e.to_string(),
                 },
+            };
+        }
+        let url = format!("{}/health", self.endpoint);
+        match self.http.get(&url).send().await {
+            Ok(resp) if resp.status().is_success() => BridgeHealth::Connected,
+            Ok(resp) => BridgeHealth::Disconnected {
+                reason: format!("RocketMQ HTTP proxy returned {}", resp.status()),
             },
-            RocketMqProtocol::Http => {
-                let url = format!("{}/health", self.endpoint);
-                match self.http.get(&url).send().await {
-                    Ok(resp) if resp.status().is_success() => BridgeHealth::Connected,
-                    Ok(resp) => BridgeHealth::Disconnected {
-                        reason: format!("RocketMQ HTTP proxy returned {}", resp.status()),
-                    },
-                    Err(e) => BridgeHealth::Disconnected {
-                        reason: e.to_string(),
-                    },
-                }
-            }
+            Err(e) => BridgeHealth::Disconnected {
+                reason: e.to_string(),
+            },
         }
     }
 }
@@ -413,13 +445,15 @@ impl Sink for RocketMqSink {
         if batch.is_empty() {
             return Ok(());
         }
-        match self.config.protocol {
-            RocketMqProtocol::Grpc => self.send_via_grpc(batch).await,
-            RocketMqProtocol::Http => self.send_via_http(batch).await,
+        #[cfg(feature = "grpc")]
+        if self.config.protocol == RocketMqProtocol::Grpc {
+            return self.send_via_grpc(batch).await;
         }
+        self.send_via_http(batch).await
     }
 }
 
+#[cfg(feature = "grpc")]
 fn record_send_results(
     response: RocketMqSendResponse,
     pending: Vec<(usize, String)>,
@@ -471,7 +505,7 @@ fn record_send_results(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "grpc"))]
 mod tests {
     use super::*;
 

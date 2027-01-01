@@ -9,15 +9,22 @@ pub mod proto;
 pub mod registry;
 pub mod sink;
 
-pub use client::{validate_plugin_endpoint, GrpcPluginClient};
+pub use client::validate_plugin_endpoint;
+#[cfg(feature = "grpc")]
+pub use client::GrpcPluginClient;
+#[cfg(feature = "grpc")]
 pub use proto::{
     AuthenticateRequest, AuthenticateResponse, AuthorizeRequest, AuthorizeResponse,
-    ConnectorPluginInfo, ConnectorPluginSpec, DescribeRequest, DescribeResponse,
-    PluginAuthDecision, PluginAuthRequest, PluginAuthResult, PluginAuthzRequest, PluginAuthzResult,
-    PluginBatchOutcome, PluginBridgeMessage, PluginCapability, PluginProbeOutcome, ProbeRequest,
-    ProbeResponse, SendBatchRequest, SendBatchResponse, SourceMessage, SubscribeRequest,
-    GRPC_PATH_AUTHENTICATE, GRPC_PATH_AUTHORIZE, GRPC_PATH_DESCRIBE, GRPC_PATH_PROBE,
-    GRPC_PATH_SEND_BATCH, GRPC_PATH_SUBSCRIBE, GRPC_SERVICE_NAME,
+    DescribeRequest, DescribeResponse, PluginBridgeMessage, ProbeRequest, ProbeResponse,
+    SendBatchRequest, SendBatchResponse, SourceMessage, SubscribeRequest,
+};
+pub use proto::{
+    ConnectorPluginInfo, ConnectorPluginSpec, PluginAuthDecision, PluginAuthRequest,
+    PluginAuthResult, PluginAuthzRequest, PluginAuthzResult, PluginBatchOutcome, PluginCapability,
+    PluginProbeOutcome, GRPC_PATH_AUTHENTICATE, GRPC_PATH_AUTHORIZE, GRPC_PATH_DESCRIBE,
+    GRPC_PATH_PROBE, GRPC_PATH_SEND_BATCH, GRPC_PATH_SUBSCRIBE, GRPC_SERVICE_NAME,
 };
 pub use registry::ConnectorPluginRegistry;
-pub use sink::{GrpcPluginSink, GrpcPluginSinkConfig, GrpcPluginSource, GrpcPluginSourceConfig};
+#[cfg(feature = "grpc")]
+pub use sink::{GrpcPluginSink, GrpcPluginSource};
+pub use sink::{GrpcPluginSinkConfig, GrpcPluginSourceConfig};

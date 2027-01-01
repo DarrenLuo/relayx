@@ -499,6 +499,7 @@ fn test_message_transformation_pipeline() {
     ));
 }
 
+#[cfg(feature = "schema-binary")]
 #[test]
 fn protobuf_json_validates_descriptor_fields_and_paths() {
     let schemas = registry_with_schema(
@@ -572,6 +573,7 @@ fn protobuf_json_validates_descriptor_fields_and_paths() {
     assert!(validate(&json!({"next":nested})).is_err());
 }
 
+#[cfg(feature = "schema-binary")]
 #[test]
 fn avro_json_resolves_named_records_enums_and_fixed() {
     let schemas = registry_with_schema(
@@ -614,6 +616,7 @@ fn avro_json_resolves_named_records_enums_and_fixed() {
     }
 }
 
+#[cfg(feature = "schema-binary")]
 #[test]
 fn avro_json_bounds_recursive_references() {
     let schemas = registry_with_schema(
@@ -640,8 +643,10 @@ fn test_schema_registry_and_json_protobuf_avro_validation() {
     let mgr = SchemaValidationManager::new();
     let (good, bad) = setup_json_telemetry_schema(&mgr);
 
-    // 2. Protobuf schema CRUD + validation
-    let proto_src = r#"
+    #[cfg(feature = "schema-binary")]
+    {
+        // 2. Protobuf schema CRUD + validation
+        let proto_src = r#"
         syntax = "proto3";
         package iot.telemetry;
         message SensorReading {
@@ -650,52 +655,53 @@ fn test_schema_registry_and_json_protobuf_avro_validation() {
             repeated string tags = 3;
         }
     "#;
-    let pv = mgr
-        .upsert_schema(SchemaDefinition {
-            name: "sensor_proto".into(),
-            schema_type: SchemaType::Protobuf,
-            source: proto_src.into(),
-            description: "proto schema".into(),
+        let pv = mgr
+            .upsert_schema(SchemaDefinition {
+                name: "sensor_proto".into(),
+                schema_type: SchemaType::Protobuf,
+                source: proto_src.into(),
+                description: "proto schema".into(),
+                created_at_ms: 0,
+                updated_at_ms: 0,
+            })
+            .unwrap();
+        assert_eq!(pv.schema_type, SchemaType::Protobuf);
+        assert!(mgr
+            .validate_with_schema(
+                "sensor_proto",
+                br#"{"device_id":"d1","temp":22.5,"tags":["a"]}"#,
+                Some("SensorReading"),
+            )
+            .is_ok());
+
+        // 3. Avro schema CRUD + validation
+        let avro_src = serde_json::json!({
+            "type": "record",
+            "name": "Metric",
+            "namespace": "io.emqx",
+            "fields": [
+                {"name": "host", "type": "string"},
+                {"name": "cpu", "type": "double"},
+                {"name": "note", "type": ["null", "string"]}
+            ]
+        })
+        .to_string();
+        mgr.upsert_schema(SchemaDefinition {
+            name: "metric_avro".into(),
+            schema_type: SchemaType::Avro,
+            source: avro_src,
+            description: "avro schema".into(),
             created_at_ms: 0,
             updated_at_ms: 0,
         })
         .unwrap();
-    assert_eq!(pv.schema_type, SchemaType::Protobuf);
-    assert!(mgr
-        .validate_with_schema(
-            "sensor_proto",
-            br#"{"device_id":"d1","temp":22.5,"tags":["a"]}"#,
-            Some("SensorReading"),
-        )
-        .is_ok());
-
-    // 3. Avro schema CRUD + validation
-    let avro_src = serde_json::json!({
-        "type": "record",
-        "name": "Metric",
-        "namespace": "io.emqx",
-        "fields": [
-            {"name": "host", "type": "string"},
-            {"name": "cpu", "type": "double"},
-            {"name": "note", "type": ["null", "string"]}
-        ]
-    })
-    .to_string();
-    mgr.upsert_schema(SchemaDefinition {
-        name: "metric_avro".into(),
-        schema_type: SchemaType::Avro,
-        source: avro_src,
-        description: "avro schema".into(),
-        created_at_ms: 0,
-        updated_at_ms: 0,
-    })
-    .unwrap();
-    assert!(mgr
-        .validate_with_schema("metric_avro", br#"{"host":"n1","cpu":0.42}"#, None)
-        .is_ok());
-    assert!(mgr
-        .validate_with_schema("metric_avro", br#"{"cpu":"not_a_number"}"#, None)
-        .is_err());
+        assert!(mgr
+            .validate_with_schema("metric_avro", br#"{"host":"n1","cpu":0.42}"#, None)
+            .is_ok());
+        assert!(mgr
+            .validate_with_schema("metric_avro", br#"{"cpu":"not_a_number"}"#, None)
+            .is_err());
+    }
 
     // 4. Topic-matched ValidationRule
     mgr.upsert_validation(ValidationRule {
@@ -721,9 +727,12 @@ fn test_schema_registry_and_json_protobuf_avro_validation() {
         mgr.validate_message("devices/d1/telemetry", bad),
         ValidationOutcome::Dropped { .. }
     ));
-    assert_eq!(mgr.list_schemas().len(), 3);
-    assert!(mgr.delete_schema("metric_avro"));
-    assert_eq!(mgr.list_schemas().len(), 2);
+    #[cfg(feature = "schema-binary")]
+    {
+        assert_eq!(mgr.list_schemas().len(), 3);
+        assert!(mgr.delete_schema("metric_avro"));
+        assert_eq!(mgr.list_schemas().len(), 2);
+    }
 }
 
 fn setup_json_telemetry_schema(mgr: &SchemaValidationManager) -> (&'static [u8], &'static [u8]) {
@@ -856,24 +865,27 @@ fn test_json_schema_combinators_formats_and_protobuf_wire() {
     let errs = validate_json_schema(&schema, &bad).unwrap_err();
     assert!(errs.len() >= 4, "expected >=4 errors, got {:?}", errs);
 
-    // Protobuf binary wire validation (field 1 length-delimited "hi": tag 0x0a, len 2, 'h', 'i')
-    let mgr = SchemaValidationManager::new();
-    mgr.upsert_schema(SchemaDefinition {
-        name: "p".into(),
-        schema_type: SchemaType::Protobuf,
-        source: "syntax = \"proto3\"; message Msg { string name = 1; }".into(),
-        description: String::new(),
-        created_at_ms: 0,
-        updated_at_ms: 0,
-    })
-    .unwrap();
-    assert!(mgr
-        .validate_with_schema("p", &[0x0a, 0x02, b'h', b'i'], None)
-        .is_ok());
-    // Truncated length-delimited field should fail cleanly
-    assert!(mgr
-        .validate_with_schema("p", &[0x0a, 0x10, b'h'], None)
-        .is_err());
+    #[cfg(feature = "schema-binary")]
+    {
+        // Protobuf binary wire validation (field 1 length-delimited "hi": tag 0x0a, len 2, 'h', 'i')
+        let mgr = SchemaValidationManager::new();
+        mgr.upsert_schema(SchemaDefinition {
+            name: "p".into(),
+            schema_type: SchemaType::Protobuf,
+            source: "syntax = \"proto3\"; message Msg { string name = 1; }".into(),
+            description: String::new(),
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        })
+        .unwrap();
+        assert!(mgr
+            .validate_with_schema("p", &[0x0a, 0x02, b'h', b'i'], None)
+            .is_ok());
+        // Truncated length-delimited field should fail cleanly
+        assert!(mgr
+            .validate_with_schema("p", &[0x0a, 0x10, b'h'], None)
+            .is_err());
+    }
 }
 
 #[test]
@@ -920,6 +932,7 @@ fn test_transform_sql_select_and_base64_roundtrip() {
     }
 }
 
+#[cfg(feature = "schema-binary")]
 fn write_proto_varint(mut v: u64, dst: &mut Vec<u8>) {
     loop {
         let mut b = (v & 0x7F) as u8;
@@ -934,11 +947,13 @@ fn write_proto_varint(mut v: u64, dst: &mut Vec<u8>) {
     }
 }
 
+#[cfg(feature = "schema-binary")]
 fn write_avro_zigzag(v: i64, dst: &mut Vec<u8>) {
     let zz = ((v << 1) ^ (v >> 63)) as u64;
     write_proto_varint(zz, dst);
 }
 
+#[cfg(feature = "schema-binary")]
 #[test]
 fn test_binary_protobuf_decode_nested_packed_and_malformed() {
     let proto_src = r#"
@@ -1049,6 +1064,7 @@ fn test_binary_protobuf_decode_nested_packed_and_malformed() {
     assert!(decode_protobuf_to_json(&rec_proto, &nested, Some("Node")).is_err());
 }
 
+#[cfg(feature = "schema-binary")]
 #[test]
 fn test_binary_avro_decode_complex_types_and_malformed() {
     let avro_schema = serde_json::json!({
@@ -1171,6 +1187,7 @@ fn test_binary_avro_decode_complex_types_and_malformed() {
     assert!(decode_avro_to_json(&nested_null_avro, &bomb).is_err());
 }
 
+#[cfg(feature = "schema-binary")]
 #[test]
 fn test_transform_decode_schema_protobuf_and_avro_before_sql() {
     let engine = RuleEngine::new(None);

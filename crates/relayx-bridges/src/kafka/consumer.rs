@@ -3,29 +3,33 @@
 //! multi-broker bootstrap failover, per-partition `Metadata v1` leader discovery,
 //! and atomic local disk offset checkpoints.
 
-use super::consumer_wire::{
-    decode_fetch_response_v4, decode_list_offsets_response_v1, encode_fetch_request_v4,
-    encode_list_offsets_request_v1, FetchRequestParams, KafkaConsumedRecord,
-};
-use super::group::OffsetCheckpointStore;
-use super::group_session::GroupSession;
-use super::transport::{open_kafka_stream, KafkaConnParams, KafkaStream};
-use super::wire::{decode_metadata_response_v1, encode_metadata_request_v1};
 use super::{KafkaSaslConfig, KafkaTlsConfig};
-use crate::auth_tls::build_tls_connector;
-use crate::template::render_value_template;
-use crate::types::{BridgeError, BridgeHealth, BridgeMessage, Connector, IngressCallback, Source};
-use async_trait::async_trait;
-use dashmap::DashMap;
-use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI32, Ordering};
-use std::time::Duration;
-use tokio::sync::watch;
-use tokio_rustls::TlsConnector;
+
+#[cfg(feature = "mq")]
+use {
+    super::consumer_wire::{
+        decode_fetch_response_v4, decode_list_offsets_response_v1, encode_fetch_request_v4,
+        encode_list_offsets_request_v1, FetchRequestParams, KafkaConsumedRecord,
+    },
+    super::group::OffsetCheckpointStore,
+    super::group_session::GroupSession,
+    super::transport::{open_kafka_stream, KafkaConnParams, KafkaStream},
+    super::wire::{decode_metadata_response_v1, encode_metadata_request_v1},
+    crate::auth_tls::build_tls_connector,
+    crate::template::render_value_template,
+    crate::types::{BridgeError, BridgeHealth, BridgeMessage, Connector, IngressCallback, Source},
+    async_trait::async_trait,
+    dashmap::DashMap,
+    parking_lot::RwLock,
+    serde_json::{json, Value},
+    std::collections::HashMap,
+    std::sync::atomic::{AtomicI32, Ordering},
+    std::time::Duration,
+    tokio::sync::watch,
+    tokio_rustls::TlsConnector,
+};
 
 /// Initial offset strategy when starting consumption on a partition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -40,7 +44,7 @@ pub enum KafkaOffsetReset {
     Offset(i64),
 }
 
-/// Configuration for [`KafkaSource`] ingress consumption.
+/// Configuration for `KafkaSource` ingress consumption.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KafkaSourceConfig {
     /// Primary Kafka broker `host:port`.
@@ -146,6 +150,7 @@ fn default_auto_commit_interval_ms() -> u64 {
     5_000
 }
 
+#[cfg(feature = "mq")]
 /// Pure-Rust Kafka Consumer Source implementing [`Connector`] and [`Source`].
 pub struct KafkaSource {
     pub(super) name: String,
@@ -158,8 +163,9 @@ pub struct KafkaSource {
     pub(super) corr_id: AtomicI32,
 }
 
+#[cfg(feature = "mq")]
 impl KafkaSource {
-    /// Validate configuration, hydrate any local disk offset checkpoints, and construct a [`KafkaSource`].
+    /// Validate configuration, hydrate any local disk offset checkpoints, and construct a `KafkaSource`.
     pub fn new(name: impl Into<String>, config: KafkaSourceConfig) -> Result<Self, BridgeError> {
         if config.broker.trim().is_empty() && config.bootstrap_brokers.is_empty() {
             return Err(BridgeError::Config(
@@ -550,6 +556,7 @@ impl KafkaSource {
     }
 }
 
+#[cfg(feature = "mq")]
 #[async_trait]
 impl Connector for KafkaSource {
     fn name(&self) -> &str {
@@ -580,6 +587,7 @@ impl Connector for KafkaSource {
     }
 }
 
+#[cfg(feature = "mq")]
 #[async_trait]
 impl Source for KafkaSource {
     async fn start_ingress(
@@ -654,6 +662,7 @@ impl Source for KafkaSource {
     }
 }
 
+#[cfg(feature = "mq")]
 async fn sleep_or_shutdown(shutdown: &mut watch::Receiver<bool>, delay: Duration) -> bool {
     tokio::select! {
         _ = shutdown.changed() => true,

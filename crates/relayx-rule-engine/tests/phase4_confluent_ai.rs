@@ -73,8 +73,13 @@ async fn test_confluent_schema_registry_wire_decode_and_cache() {
     })
     .to_string();
 
+    let requests = if cfg!(feature = "schema-binary") {
+        3
+    } else {
+        1
+    };
     let srv = tokio::spawn(async move {
-        for _ in 0..3 {
+        for _ in 0..requests {
             let (mut sock, _) = listener.accept().await.unwrap();
             let (first, _, _) = read_http_req(&mut sock).await;
             hits_srv.fetch_add(1, Ordering::SeqCst);
@@ -115,6 +120,35 @@ async fn test_confluent_schema_registry_wire_decode_and_cache() {
     })
     .unwrap();
 
+    #[cfg(feature = "schema-binary")]
+    check_binary_wire_decoding(&client, &hits).await;
+
+    // 4. Fetch latest subject version (JSON schema) -> also populates ID cache for id=99
+    let rec = client
+        .fetch_latest_subject_version("telemetry-value")
+        .await
+        .unwrap();
+    assert_eq!(rec.id, 99);
+    assert_eq!(rec.schema_type, SchemaType::Json);
+    assert_eq!(rec.version, Some(3));
+    let wire_json = encode_confluent_wire_envelope(99, br#"{"ok":true}"#);
+    assert_eq!(parse_confluent_wire_envelope(&wire_json).unwrap().0, 99);
+    let (_, val3) = client.decode_wire_payload(&wire_json, None).await.unwrap();
+    assert_eq!(val3["ok"], true);
+    assert_eq!(hits.load(Ordering::SeqCst), requests);
+
+    // 5. Invalid magic byte rejected cleanly
+    let err = client
+        .decode_wire_payload(&[0x01, 0, 0, 0, 42], None)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ConfluentRegistryError::InvalidEnvelope(_)));
+
+    srv.await.unwrap();
+}
+
+#[cfg(feature = "schema-binary")]
+async fn check_binary_wire_decoding(client: &ConfluentSchemaRegistryClient, hits: &AtomicUsize) {
     // 1. Confluent 5-byte wire Avro payload: device="s1" (zigzag len 2 -> 0x04, "s1"), temp=25 (zigzag 50 -> 0x32)
     let avro_raw = vec![0x04, b's', b'1', 0x32];
     let wire_avro = encode_confluent_wire_envelope(42, &avro_raw);
@@ -143,28 +177,6 @@ async fn test_confluent_schema_registry_wire_decode_and_cache() {
     assert_eq!(id2, 7);
     assert_eq!(val2["id"], "p9");
     assert_eq!(val2["val"], 100);
-
-    // 4. Fetch latest subject version (JSON schema) -> also populates ID cache for id=99
-    let rec = client
-        .fetch_latest_subject_version("telemetry-value")
-        .await
-        .unwrap();
-    assert_eq!(rec.id, 99);
-    assert_eq!(rec.schema_type, SchemaType::Json);
-    assert_eq!(rec.version, Some(3));
-    let wire_json = encode_confluent_wire_envelope(99, br#"{"ok":true}"#);
-    let (_, val3) = client.decode_wire_payload(&wire_json, None).await.unwrap();
-    assert_eq!(val3["ok"], true);
-    assert_eq!(hits.load(Ordering::SeqCst), 3);
-
-    // 5. Invalid magic byte rejected cleanly
-    let err = client
-        .decode_wire_payload(&[0x01, 0, 0, 0, 42], None)
-        .await
-        .unwrap_err();
-    assert!(matches!(err, ConfluentRegistryError::InvalidEnvelope(_)));
-
-    srv.await.unwrap();
 }
 
 async fn spawn_mock_openai_server(listener: TcpListener, requests: usize) -> Vec<Value> {

@@ -11,6 +11,7 @@ mod registry_children;
 
 pub use oauth2::{OAuth2Config, OAuth2Token, OAuth2TokenProvider, OAuth2View};
 pub use registry::ResourceRegistry;
+pub use relayx_common::redact::{is_secret_field, redact_url, redacted_config, SECRET_MASK};
 
 use crate::types::{now_ms, BridgeHealth};
 use parking_lot::Mutex;
@@ -21,89 +22,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 fn default_true() -> bool {
     true
-}
-
-/// Placeholder used by management views for credentials stored in plaintext.
-pub const SECRET_MASK: &str = "******";
-
-/// Credential names shared by connector and authentication chain configuration.
-pub fn is_secret_field(key: &str) -> bool {
-    matches!(
-        key.to_ascii_lowercase().replace('-', "_").as_str(),
-        "password"
-            | "passwd"
-            | "secret"
-            | "secret_key"
-            | "secret_access_key"
-            | "access_key_secret"
-            | "api_key"
-            | "x_api_key"
-            | "api_secret"
-            | "private_key"
-            | "private_key_pem"
-            | "passphrase"
-            | "token"
-            | "access_token"
-            | "refresh_token"
-            | "auth_token"
-            | "session_token"
-            | "client_secret"
-            | "bearer_token"
-            | "bind_password"
-            | "sasl_password"
-            | "sas_key"
-            | "authorization"
-            | "proxy_authorization"
-            | "cookie"
-    )
-}
-
-/// Strip credentials and query strings before displaying endpoint URLs.
-pub fn redact_url(value: &str) -> String {
-    if !value.contains("://") || !value.contains(['@', '?', '#']) {
-        return value.to_owned();
-    }
-    let Ok(mut url) = reqwest::Url::parse(value) else {
-        return SECRET_MASK.to_owned();
-    };
-    if url.set_password(None).is_err() || url.set_username("").is_err() {
-        return SECRET_MASK.to_owned();
-    }
-    url.set_query(None);
-    url.set_fragment(None);
-    url.into()
-}
-
-/// Build a read-only view without changing stored credentials or sealed vault values.
-pub fn redacted_config(config: &Value) -> Value {
-    fn redact(value: &Value, sensitive: bool) -> Value {
-        match value {
-            Value::String(s)
-                if s.starts_with("enc:v1:")
-                    || s.starts_with("enc:vault:v1:")
-                    || s.starts_with("enc:awskms:v1:") =>
-            {
-                value.clone()
-            }
-            Value::Object(fields) => Value::Object(
-                fields
-                    .iter()
-                    .map(|(key, v)| (key.clone(), redact(v, sensitive || is_secret_field(key))))
-                    .collect(),
-            ),
-            Value::Array(items) => match items.as_slice() {
-                // Webhook headers are serialized as [name, value] pairs.
-                [Value::String(key), v] if is_secret_field(key) => {
-                    Value::Array(vec![Value::String(key.clone()), redact(v, true)])
-                }
-                _ => Value::Array(items.iter().map(|v| redact(v, sensitive)).collect()),
-            },
-            _ if sensitive => Value::String(SECRET_MASK.to_owned()),
-            Value::String(s) => Value::String(redact_url(s)),
-            _ => value.clone(),
-        }
-    }
-    redact(config, false)
 }
 
 /// Supported external resource connector types in the three-layer resource model.

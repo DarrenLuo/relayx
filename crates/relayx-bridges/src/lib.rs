@@ -1,5 +1,10 @@
 //! EMQX-compatible Data Bridges & Connectors framework (`emqx_bridge` / `emqx_connector`).
 //!
+//! The default `full` feature enables all transports. Select `db` for database drivers,
+//! `mq` for brokers and Pulsar WebSocket, and `grpc` for plugins and RocketMQ gRPC.
+//! HTTP transports and all configuration types are always available. Creating a bridge
+//! with a disabled transport returns [`BridgeError::Config`].
+//!
 //! Pure-Rust pluggable `Connector` / `Sink` / `Source` framework with:
 //! - Async batching (`run_sink_worker`)
 //! - Bounded memory + disk spillover queue (`HybridBuffer`)
@@ -56,9 +61,13 @@ pub use cloud::{
     AzureEventHubsSinkConfig, DorisSink, DorisSinkConfig, DynamoDbSink, DynamoDbSinkConfig,
     DynamoDbWriteMode, GcpPubSubSink, GcpPubSubSinkConfig, GreptimeDbSink, GreptimeDbSinkConfig,
     GreptimeMode, IoTdbSink, IoTdbSinkConfig, KinesisSink, KinesisSinkConfig, PulsarMode,
-    PulsarSink, PulsarSinkConfig, RocketMqMessage, RocketMqProtocol, RocketMqResource,
-    RocketMqSendEntry, RocketMqSendRequest, RocketMqSendResponse, RocketMqSink, RocketMqSinkConfig,
-    RocketMqStatus, RocketMqSystemProps, SigV4ApiRequest, SigV4ApiSigned, ROCKETMQ_GRPC_SEND_PATH,
+    PulsarSink, PulsarSinkConfig, RocketMqProtocol, RocketMqSink, RocketMqSinkConfig,
+    SigV4ApiRequest, SigV4ApiSigned,
+};
+#[cfg(feature = "grpc")]
+pub use cloud::{
+    RocketMqMessage, RocketMqResource, RocketMqSendEntry, RocketMqSendRequest,
+    RocketMqSendResponse, RocketMqStatus, RocketMqSystemProps, ROCKETMQ_GRPC_SEND_PATH,
     ROCKETMQ_STATUS_MULTIPLE_RESULTS, ROCKETMQ_STATUS_OK,
 };
 pub use connector::{
@@ -69,6 +78,7 @@ pub use connector::{
 pub use elasticsearch::{
     check_bulk_response_errors, ElasticsearchSink, ElasticsearchSinkConfig, EsAuth, EsBulkAction,
 };
+#[cfg(feature = "mq")]
 pub use kafka::{
     crc32c, decode_consumer_protocol_assignment, decode_fetch_response_v4,
     decode_find_coordinator_response_v1, decode_heartbeat_response_v1,
@@ -82,33 +92,52 @@ pub use kafka::{
     encode_metadata_request_v1, encode_offset_commit_request_v2, encode_offset_fetch_request_v3,
     encode_produce_request_v3, encode_record_batch_v2, encode_record_batch_v2_with_compression,
     encode_sasl_authenticate_request_v1, encode_sasl_handshake_request_v1,
-    encode_sync_group_request_v1, FetchRequestParams, JoinGroupRequestParams, KafkaBrokerMeta,
-    KafkaClusterMetadata, KafkaCompression, KafkaConsumedRecord, KafkaCoordinatorInfo,
-    KafkaFetchPartitionResult, KafkaJoinGroupMember, KafkaJoinGroupResult, KafkaListOffsetResult,
-    KafkaOffsetCommitResult, KafkaOffsetFetchResult, KafkaOffsetReset, KafkaPartitionMeta,
-    KafkaProducePartitionResult, KafkaRecord, KafkaSaslConfig, KafkaSaslMechanism, KafkaSink,
-    KafkaSinkConfig, KafkaSource, KafkaSourceConfig, KafkaSyncGroupResult, KafkaTlsConfig,
-    KafkaTopicMeta, OffsetCheckpointStore, OffsetCommitRequestParams, SyncGroupRequestParams,
+    encode_sync_group_request_v1, FetchRequestParams, JoinGroupRequestParams, KafkaConsumedRecord,
+    KafkaCoordinatorInfo, KafkaFetchPartitionResult, KafkaJoinGroupMember, KafkaJoinGroupResult,
+    KafkaListOffsetResult, KafkaOffsetCommitResult, KafkaOffsetFetchResult, KafkaSink, KafkaSource,
+    KafkaSyncGroupResult, OffsetCheckpointStore, OffsetCommitRequestParams, SyncGroupRequestParams,
+};
+pub use kafka::{
+    KafkaBrokerMeta, KafkaClusterMetadata, KafkaCompression, KafkaOffsetReset, KafkaPartitionMeta,
+    KafkaProducePartitionResult, KafkaRecord, KafkaSaslConfig, KafkaSaslMechanism, KafkaSinkConfig,
+    KafkaSourceConfig, KafkaTlsConfig, KafkaTopicMeta,
 };
 pub use manager::BridgeManager;
-pub use mongo_sink::{message_to_bson_doc, redact_mongo_uri, MongoSink, MongoSinkConfig};
-pub use mqtt::{MqttBridge, MqttBridgeConfig, MqttIngressRule};
-pub use mysql_sink::{MysqlSink, MysqlSinkConfig, MysqlSslMode};
-pub use nats::{validate_nats_subject, NatsSink, NatsSinkConfig};
-pub use pg_wire::{PgSslMode, PgWireConfig, PgWireSink};
+#[cfg(feature = "db")]
+pub use mongo_sink::{message_to_bson_doc, MongoSink};
+pub use mongo_sink::{redact_mongo_uri, MongoSinkConfig};
+#[cfg(feature = "mq")]
+pub use mqtt::MqttBridge;
+pub use mqtt::{MqttBridgeConfig, MqttIngressRule};
+#[cfg(feature = "db")]
+pub use mysql_sink::MysqlSink;
+pub use mysql_sink::{MysqlSinkConfig, MysqlSslMode};
+#[cfg(feature = "mq")]
+pub use nats::NatsSink;
+pub use nats::{validate_nats_subject, NatsSinkConfig};
+#[cfg(feature = "db")]
+pub use pg_wire::PgWireSink;
+pub use pg_wire::{PgSslMode, PgWireConfig};
 pub use plugin_grpc::{
-    validate_plugin_endpoint, AuthenticateRequest, AuthenticateResponse, AuthorizeRequest,
-    AuthorizeResponse, ConnectorPluginInfo, ConnectorPluginRegistry, ConnectorPluginSpec,
-    DescribeRequest, DescribeResponse, GrpcPluginClient, GrpcPluginSink, GrpcPluginSinkConfig,
-    GrpcPluginSource, GrpcPluginSourceConfig, PluginAuthDecision, PluginAuthRequest,
-    PluginAuthResult, PluginAuthzRequest, PluginAuthzResult, PluginBatchOutcome,
-    PluginBridgeMessage, PluginCapability, PluginProbeOutcome, ProbeRequest, ProbeResponse,
-    SendBatchRequest, SendBatchResponse, SourceMessage, SubscribeRequest, GRPC_PATH_AUTHENTICATE,
-    GRPC_PATH_AUTHORIZE, GRPC_PATH_DESCRIBE, GRPC_PATH_PROBE, GRPC_PATH_SEND_BATCH,
-    GRPC_PATH_SUBSCRIBE, GRPC_SERVICE_NAME,
+    validate_plugin_endpoint, ConnectorPluginInfo, ConnectorPluginRegistry, ConnectorPluginSpec,
+    GrpcPluginSinkConfig, GrpcPluginSourceConfig, PluginAuthDecision, PluginAuthRequest,
+    PluginAuthResult, PluginAuthzRequest, PluginAuthzResult, PluginBatchOutcome, PluginCapability,
+    PluginProbeOutcome, GRPC_PATH_AUTHENTICATE, GRPC_PATH_AUTHORIZE, GRPC_PATH_DESCRIBE,
+    GRPC_PATH_PROBE, GRPC_PATH_SEND_BATCH, GRPC_PATH_SUBSCRIBE, GRPC_SERVICE_NAME,
 };
-pub use rabbitmq::{RabbitMqSink, RabbitMqSinkConfig, RabbitMqSource, RabbitMqSourceConfig};
-pub use redis::{build_redis_args, RedisCommand, RedisSink, RedisSinkConfig};
+#[cfg(feature = "grpc")]
+pub use plugin_grpc::{
+    AuthenticateRequest, AuthenticateResponse, AuthorizeRequest, AuthorizeResponse,
+    DescribeRequest, DescribeResponse, GrpcPluginClient, GrpcPluginSink, GrpcPluginSource,
+    PluginBridgeMessage, ProbeRequest, ProbeResponse, SendBatchRequest, SendBatchResponse,
+    SourceMessage, SubscribeRequest,
+};
+#[cfg(feature = "mq")]
+pub use rabbitmq::{RabbitMqSink, RabbitMqSource};
+pub use rabbitmq::{RabbitMqSinkConfig, RabbitMqSourceConfig};
+#[cfg(feature = "db")]
+pub use redis::RedisSink;
+pub use redis::{build_redis_args, RedisCommand, RedisSinkConfig};
 pub use s3::{
     aws_uri_encode, derive_sigv4_signing_key, sigv4_sign_put_object, unix_secs_to_amz_dates,
     S3Sink, S3SinkConfig, SigV4PutObjectRequest, SigV4SignedRequest,

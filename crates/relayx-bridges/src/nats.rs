@@ -1,20 +1,26 @@
-//! Pure-Rust NATS Sink (`emqx_bridge_nats`) powered by [`async_nats`].
+//! Pure-Rust NATS Sink (`emqx_bridge_nats`) powered by `async_nats`.
 //!
 //! Zero C dependencies! Supports TLS/mTLS (`rustls` + `ring`), token and username/password
 //! authentication, NATS `PUB` and `HPUB` (with MQTT metadata headers), and flush verification.
 
-use crate::auth_tls::{build_tls_client_config, install_rustls_ring_provider, ClientTlsConfig};
-use crate::template::MessageRenderCtx;
-use crate::types::{BridgeError, BridgeHealth, BridgeMessage, Connector, Sink};
-use async_nats::header::{HeaderName, HeaderValue};
-use async_nats::{Client, ConnectOptions, HeaderMap};
-use async_trait::async_trait;
+use crate::auth_tls::ClientTlsConfig;
+use crate::types::BridgeError;
 use serde::{Deserialize, Serialize};
-use std::str::FromStr;
-use std::time::Duration;
-use tokio::sync::Mutex;
 
-/// Configuration for [`NatsSink`].
+#[cfg(feature = "mq")]
+use {
+    crate::auth_tls::{build_tls_client_config, install_rustls_ring_provider},
+    crate::template::MessageRenderCtx,
+    crate::types::{BridgeHealth, BridgeMessage, Connector, Sink},
+    async_nats::header::{HeaderName, HeaderValue},
+    async_nats::{Client, ConnectOptions, HeaderMap},
+    async_trait::async_trait,
+    std::str::FromStr,
+    std::time::Duration,
+    tokio::sync::Mutex,
+};
+
+/// Configuration for `NatsSink`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NatsSinkConfig {
     /// NATS server `host:port` or `nats://host:port` (e.g. `127.0.0.1:4222`).
@@ -77,7 +83,8 @@ pub fn validate_nats_subject(subject: &str) -> Result<(), BridgeError> {
     Ok(())
 }
 
-/// Pure-Rust NATS Sink powered by [`async_nats`], implementing [`Connector`] and [`Sink`].
+#[cfg(feature = "mq")]
+/// Pure-Rust NATS Sink powered by `async_nats`, implementing [`Connector`] and [`Sink`].
 pub struct NatsSink {
     name: String,
     config: NatsSinkConfig,
@@ -85,8 +92,9 @@ pub struct NatsSink {
     client: Mutex<Option<Client>>,
 }
 
+#[cfg(feature = "mq")]
 impl NatsSink {
-    /// Validate configuration and build a [`NatsSink`].
+    /// Validate configuration and build a `NatsSink`.
     pub fn new(name: impl Into<String>, config: NatsSinkConfig) -> Result<Self, BridgeError> {
         if config.server.trim().is_empty() || config.subject_template.trim().is_empty() {
             return Err(BridgeError::Config(
@@ -174,6 +182,7 @@ impl NatsSink {
     }
 }
 
+#[cfg(feature = "mq")]
 fn insert_sanitized_header(map: &mut HeaderMap, key: &str, value: &str) {
     let clean_k = key.replace(['\r', '\n', ':', ' '], "");
     let clean_v = value.replace(['\r', '\n'], " ");
@@ -188,6 +197,7 @@ fn insert_sanitized_header(map: &mut HeaderMap, key: &str, value: &str) {
     }
 }
 
+#[cfg(feature = "mq")]
 #[async_trait]
 impl Connector for NatsSink {
     fn name(&self) -> &str {
@@ -236,6 +246,7 @@ impl Connector for NatsSink {
     }
 }
 
+#[cfg(feature = "mq")]
 #[async_trait]
 impl Sink for NatsSink {
     async fn send_batch(&self, batch: &[BridgeMessage]) -> Result<(), BridgeError> {

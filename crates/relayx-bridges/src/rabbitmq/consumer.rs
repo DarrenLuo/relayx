@@ -1,29 +1,34 @@
 //! Pure-Rust RabbitMQ AMQP 0-9-1 Ingress Consumer Source (`emqx_bridge_rabbitmq_source`)
-//! powered by [`amqprs`].
+//! powered by `amqprs`.
 //!
 //! Consumes messages from a RabbitMQ queue using `Basic.Qos` + `Basic.Consume` ->
-//! [`IngressCallback`] forwarding -> `Basic.Ack` (when `!auto_ack`), with optional
+//! `IngressCallback` forwarding -> `Basic.Ack` (when `!auto_ack`), with optional
 //! topology declaration (`Exchange.Declare`, `Queue.Declare`, `Queue.Bind`) and
 //! automatic reconnect on disconnect.
 
-use super::{declare_amqprs_topology, open_amqprs_session, AmqpConnectParams, AmqpTopologySpec};
-use crate::auth_tls::{build_tls_connector, ClientTlsConfig};
-use crate::template::render_value_template;
-use crate::types::{BridgeError, BridgeHealth, BridgeMessage, Connector, IngressCallback, Source};
-use amqprs::callbacks::DefaultChannelCallback;
-use amqprs::channel::{
-    BasicAckArguments, BasicConsumeArguments, BasicQosArguments, Channel, ConsumerMessage,
-};
-use amqprs::connection::Connection;
-use amqprs::Deliver;
-use async_trait::async_trait;
+use crate::auth_tls::ClientTlsConfig;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
-use std::time::Duration;
-use tokio::sync::{mpsc, watch};
-use tokio_rustls::TlsConnector;
 
-/// Configuration for [`RabbitMqSource`] (AMQP 0-9-1 Consumer -> MQTT Ingress).
+#[cfg(feature = "mq")]
+use {
+    super::{declare_amqprs_topology, open_amqprs_session, AmqpConnectParams, AmqpTopologySpec},
+    crate::auth_tls::build_tls_connector,
+    crate::template::render_value_template,
+    crate::types::{BridgeError, BridgeHealth, BridgeMessage, Connector, IngressCallback, Source},
+    amqprs::callbacks::DefaultChannelCallback,
+    amqprs::channel::{
+        BasicAckArguments, BasicConsumeArguments, BasicQosArguments, Channel, ConsumerMessage,
+    },
+    amqprs::connection::Connection,
+    amqprs::Deliver,
+    async_trait::async_trait,
+    serde_json::json,
+    std::time::Duration,
+    tokio::sync::{mpsc, watch},
+    tokio_rustls::TlsConnector,
+};
+
+/// Configuration for `RabbitMqSource` (AMQP 0-9-1 Consumer -> MQTT Ingress).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RabbitMqSourceConfig {
     /// RabbitMQ broker `host:port` (e.g. `127.0.0.1:5672`).
@@ -117,7 +122,8 @@ fn default_reconnect_ms() -> u64 {
     1_000
 }
 
-/// Pure-Rust RabbitMQ AMQP 0-9-1 Ingress Consumer powered by [`amqprs`],
+#[cfg(feature = "mq")]
+/// Pure-Rust RabbitMQ AMQP 0-9-1 Ingress Consumer powered by `amqprs`,
 /// implementing [`Connector`] and [`Source`].
 pub struct RabbitMqSource {
     name: String,
@@ -125,8 +131,9 @@ pub struct RabbitMqSource {
     tls_connector: Option<TlsConnector>,
 }
 
+#[cfg(feature = "mq")]
 impl RabbitMqSource {
-    /// Validate configuration and build a [`RabbitMqSource`].
+    /// Validate configuration and build a `RabbitMqSource`.
     pub fn new(name: impl Into<String>, config: RabbitMqSourceConfig) -> Result<Self, BridgeError> {
         if config.server.trim().is_empty() {
             return Err(BridgeError::Config(
@@ -278,6 +285,7 @@ impl RabbitMqSource {
     }
 }
 
+#[cfg(feature = "mq")]
 #[async_trait]
 impl Connector for RabbitMqSource {
     fn name(&self) -> &str {
@@ -311,6 +319,7 @@ impl Connector for RabbitMqSource {
     }
 }
 
+#[cfg(feature = "mq")]
 #[async_trait]
 impl Source for RabbitMqSource {
     async fn start_ingress(

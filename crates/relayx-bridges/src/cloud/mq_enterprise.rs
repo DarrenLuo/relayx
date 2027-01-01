@@ -2,14 +2,16 @@
 //! - **Apache Pulsar** WebSocket (`/ws/v2/producer/...` via `tokio-tungstenite`) & HTTP REST Producer ([`PulsarSink`])
 //! - Re-exports **Apache RocketMQ 5.x** (`tonic` + `prost` gRPC proxy & HTTP fallback) from [`super::rocketmq`].
 
+#[cfg(feature = "grpc")]
 pub use super::rocketmq::{
-    RocketMqMessage, RocketMqProtocol, RocketMqResource, RocketMqSendEntry, RocketMqSendRequest,
-    RocketMqSendResponse, RocketMqSink, RocketMqSinkConfig, RocketMqStatus, RocketMqSystemProps,
-    ROCKETMQ_GRPC_SEND_PATH, ROCKETMQ_STATUS_MULTIPLE_RESULTS, ROCKETMQ_STATUS_OK,
+    RocketMqMessage, RocketMqResource, RocketMqSendEntry, RocketMqSendRequest,
+    RocketMqSendResponse, RocketMqStatus, RocketMqSystemProps, ROCKETMQ_GRPC_SEND_PATH,
+    ROCKETMQ_STATUS_MULTIPLE_RESULTS, ROCKETMQ_STATUS_OK,
 };
+pub use super::rocketmq::{RocketMqProtocol, RocketMqSink, RocketMqSinkConfig};
 
 use super::build_http_client;
-use crate::auth_tls::{build_tls_connector, split_host_port, ClientTlsConfig};
+use crate::auth_tls::ClientTlsConfig;
 use crate::connector::{OAuth2Config, OAuth2TokenProvider};
 use crate::template::render_message_template;
 use crate::types::{
@@ -17,17 +19,22 @@ use crate::types::{
 };
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use futures_util::{SinkExt, StreamExt};
-use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fmt;
 use std::sync::Arc;
-use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::TcpStream;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+#[cfg(feature = "mq")]
+use {
+    crate::auth_tls::{build_tls_connector, split_host_port},
+    futures_util::{SinkExt, StreamExt},
+    rustls::pki_types::ServerName,
+    std::time::Duration,
+    tokio::io::{AsyncRead, AsyncWrite},
+    tokio::net::TcpStream,
+    tokio_tungstenite::tungstenite::client::IntoClientRequest,
+    tokio_tungstenite::tungstenite::Message as WsMessage,
+};
 
 fn default_timeout_ms() -> u64 {
     10_000
@@ -118,6 +125,13 @@ pub struct PulsarSink {
 impl PulsarSink {
     /// Validate configuration and build a [`PulsarSink`].
     pub fn new(name: impl Into<String>, config: PulsarSinkConfig) -> Result<Self, BridgeError> {
+        #[cfg(not(feature = "mq"))]
+        if config.mode == PulsarMode::WebSocket {
+            return Err(BridgeError::missing_feature(
+                "Pulsar WebSocket transport",
+                "mq",
+            ));
+        }
         let ep = config.endpoint.trim().trim_end_matches('/').to_string();
         if !(ep.starts_with("ws://")
             || ep.starts_with("wss://")
@@ -158,6 +172,7 @@ impl PulsarSink {
             .map(|t| format!("Bearer {t}")))
     }
 
+    #[cfg(feature = "mq")]
     fn ws_producer_url(&self) -> String {
         let base = if let Some(rest) = self.endpoint.strip_prefix("http://") {
             format!("ws://{rest}")
@@ -190,6 +205,7 @@ impl PulsarSink {
         }
     }
 
+    #[cfg(feature = "mq")]
     async fn send_via_ws_stream<S>(
         &self,
         stream: S,
@@ -236,6 +252,7 @@ impl PulsarSink {
         Ok(())
     }
 
+    #[cfg(feature = "mq")]
     async fn send_via_websocket(&self, batch: &[BridgeMessage]) -> Result<(), BridgeError> {
         let ws_url = self.ws_producer_url();
         let (scheme, rest) = ws_url
@@ -317,6 +334,7 @@ impl PulsarSink {
     }
 }
 
+#[cfg(feature = "mq")]
 async fn await_pulsar_ack<S: AsyncRead + AsyncWrite + Unpin>(
     ws: &mut tokio_tungstenite::WebSocketStream<S>,
     id: &str,
@@ -344,6 +362,7 @@ async fn await_pulsar_ack<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
+#[cfg(feature = "mq")]
 fn validate_pulsar_ws_ack(data: &[u8], id: &str) -> Result<(), BridgeError> {
     let parsed: Value = serde_json::from_slice(data)
         .map_err(|e| BridgeError::Protocol(format!("invalid Pulsar ACK JSON: {e}")))?;
@@ -406,9 +425,10 @@ impl Sink for PulsarSink {
         if batch.is_empty() {
             return Ok(());
         }
-        match self.config.mode {
-            PulsarMode::WebSocket => self.send_via_websocket(batch).await,
-            PulsarMode::Http => self.send_via_http(batch).await,
+        #[cfg(feature = "mq")]
+        if self.config.mode == PulsarMode::WebSocket {
+            return self.send_via_websocket(batch).await;
         }
+        self.send_via_http(batch).await
     }
 }

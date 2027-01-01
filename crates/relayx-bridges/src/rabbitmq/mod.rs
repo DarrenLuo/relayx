@@ -1,4 +1,4 @@
-//! Pure-Rust RabbitMQ AMQP 0-9-1 Sink & Source (`emqx_bridge_rabbitmq`) powered by [`amqprs`].
+//! Pure-Rust RabbitMQ AMQP 0-9-1 Sink & Source (`emqx_bridge_rabbitmq`) powered by `amqprs`.
 //!
 //! Zero C dependencies! Supports TLS/mTLS (`rustls` + `ring`), optional topology declarations
 //! (`Exchange.Declare`, `Queue.Declare`, `Queue.Bind`), `Confirm.Select` Publisher Confirms with
@@ -6,31 +6,36 @@
 
 mod consumer;
 
-pub use consumer::{RabbitMqSource, RabbitMqSourceConfig};
+#[cfg(feature = "mq")]
+pub use consumer::RabbitMqSource;
+pub use consumer::RabbitMqSourceConfig;
 
-use crate::auth_tls::{
-    build_tls_connector, install_rustls_ring_provider, split_host_port, ClientTlsConfig,
-};
-use crate::template::MessageRenderCtx;
-use crate::types::{BridgeError, BridgeHealth, BridgeMessage, Connector, Sink};
-use amqprs::callbacks::{ChannelCallback, DefaultConnectionCallback};
-use amqprs::channel::{
-    BasicPublishArguments, Channel, ConfirmSelectArguments, ExchangeDeclareArguments,
-    QueueBindArguments, QueueDeclareArguments,
-};
-use amqprs::connection::{Connection, OpenConnectionArguments};
-use amqprs::tls::TlsAdaptor;
-use amqprs::{Ack, BasicProperties, Cancel, CloseChannel, Nack, Return};
-use async_trait::async_trait;
-use parking_lot::Mutex as SyncMutex;
+use crate::auth_tls::ClientTlsConfig;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
-use std::sync::Arc;
-use std::time::Duration;
-use tokio::sync::{Mutex, Notify};
-use tokio_rustls::TlsConnector;
 
-/// Configuration for [`RabbitMqSink`].
+#[cfg(feature = "mq")]
+use {
+    crate::auth_tls::{build_tls_connector, install_rustls_ring_provider, split_host_port},
+    crate::template::MessageRenderCtx,
+    crate::types::{BridgeError, BridgeHealth, BridgeMessage, Connector, Sink},
+    amqprs::callbacks::{ChannelCallback, DefaultConnectionCallback},
+    amqprs::channel::{
+        BasicPublishArguments, Channel, ConfirmSelectArguments, ExchangeDeclareArguments,
+        QueueBindArguments, QueueDeclareArguments,
+    },
+    amqprs::connection::{Connection, OpenConnectionArguments},
+    amqprs::tls::TlsAdaptor,
+    amqprs::{Ack, BasicProperties, Cancel, CloseChannel, Nack, Return},
+    async_trait::async_trait,
+    parking_lot::Mutex as SyncMutex,
+    std::collections::BTreeSet,
+    std::sync::Arc,
+    std::time::Duration,
+    tokio::sync::{Mutex, Notify},
+    tokio_rustls::TlsConnector,
+};
+
+/// Configuration for `RabbitMqSink`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RabbitMqSinkConfig {
     /// RabbitMQ broker `host:port` (e.g. `127.0.0.1:5672`).
@@ -116,6 +121,7 @@ fn default_timeout_ms() -> u64 {
     5_000
 }
 
+#[cfg(feature = "mq")]
 pub(super) struct AmqpConnectParams<'a> {
     pub(super) server: &'a str,
     pub(super) username: &'a str,
@@ -126,6 +132,7 @@ pub(super) struct AmqpConnectParams<'a> {
     pub(super) timeout: Duration,
 }
 
+#[cfg(feature = "mq")]
 pub(super) struct AmqpTopologySpec<'a> {
     pub(super) declare_exchange: bool,
     pub(super) exchange: &'a str,
@@ -135,6 +142,7 @@ pub(super) struct AmqpTopologySpec<'a> {
     pub(super) durable: bool,
 }
 
+#[cfg(feature = "mq")]
 pub(super) async fn open_amqprs_session(
     params: &AmqpConnectParams<'_>,
 ) -> Result<(Connection, Channel), BridgeError> {
@@ -169,6 +177,7 @@ pub(super) async fn open_amqprs_session(
     Ok((conn, channel))
 }
 
+#[cfg(feature = "mq")]
 pub(super) async fn declare_amqprs_topology(
     channel: &Channel,
     spec: &AmqpTopologySpec<'_>,
@@ -211,6 +220,7 @@ pub(super) async fn declare_amqprs_topology(
     .map_err(|_| BridgeError::Timeout)?
 }
 
+#[cfg(feature = "mq")]
 #[derive(Default)]
 struct ConfirmState {
     pending: BTreeSet<u64>,
@@ -218,11 +228,13 @@ struct ConfirmState {
     closed_reason: Option<String>,
 }
 
+#[cfg(feature = "mq")]
 struct ConfirmTracker {
     state: SyncMutex<ConfirmState>,
     notify: Notify,
 }
 
+#[cfg(feature = "mq")]
 impl ConfirmTracker {
     fn new() -> Self {
         Self {
@@ -266,10 +278,12 @@ impl ConfirmTracker {
     }
 }
 
+#[cfg(feature = "mq")]
 struct ConfirmChannelCallback {
     tracker: Arc<ConfirmTracker>,
 }
 
+#[cfg(feature = "mq")]
 #[async_trait]
 impl ChannelCallback for ConfirmChannelCallback {
     async fn close(
@@ -324,6 +338,7 @@ impl ChannelCallback for ConfirmChannelCallback {
     }
 }
 
+#[cfg(feature = "mq")]
 struct PooledAmqpChannel {
     _conn: Connection,
     channel: Channel,
@@ -331,7 +346,8 @@ struct PooledAmqpChannel {
     next_publish_seq: u64,
 }
 
-/// Pure-Rust RabbitMQ AMQP 0-9-1 Sink powered by [`amqprs`], implementing [`Connector`] and [`Sink`].
+#[cfg(feature = "mq")]
+/// Pure-Rust RabbitMQ AMQP 0-9-1 Sink powered by `amqprs`, implementing [`Connector`] and [`Sink`].
 pub struct RabbitMqSink {
     name: String,
     config: RabbitMqSinkConfig,
@@ -339,8 +355,9 @@ pub struct RabbitMqSink {
     pool: Mutex<Vec<PooledAmqpChannel>>,
 }
 
+#[cfg(feature = "mq")]
 impl RabbitMqSink {
-    /// Validate configuration and build a [`RabbitMqSink`].
+    /// Validate configuration and build a `RabbitMqSink`.
     pub fn new(name: impl Into<String>, config: RabbitMqSinkConfig) -> Result<Self, BridgeError> {
         if config.server.trim().is_empty() {
             return Err(BridgeError::Config(
@@ -442,6 +459,7 @@ impl RabbitMqSink {
     }
 }
 
+#[cfg(feature = "mq")]
 #[async_trait]
 impl Connector for RabbitMqSink {
     fn name(&self) -> &str {
@@ -479,6 +497,7 @@ impl Connector for RabbitMqSink {
     }
 }
 
+#[cfg(feature = "mq")]
 #[async_trait]
 impl Sink for RabbitMqSink {
     async fn send_batch(&self, batch: &[BridgeMessage]) -> Result<(), BridgeError> {

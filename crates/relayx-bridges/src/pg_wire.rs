@@ -1,26 +1,29 @@
 //! Native Pure-Rust PostgreSQL / TimescaleDB Wire Protocol v3 Sink (`emqx_bridge_pgsql`)
-//! powered by [`tokio_postgres`] + [`tokio_postgres_rustls`].
+//! powered by `tokio_postgres` + `tokio_postgres_rustls`.
 //!
 //! Supports `SSLRequest` TLS/mTLS (`rustls` + `ring`), `Trust` / `Cleartext` / `MD5` /
 //! `SCRAM-SHA-256` authentication, parameterized prepared-statement batch execution, and
 //! automatic reconnect on disconnect.
 
-use crate::auth_tls::{
-    build_tls_client_config, install_rustls_ring_provider, split_host_port, ClientTlsConfig,
-};
-use crate::template::{insert_chunk_size, MessageRenderCtx};
-use crate::types::{BridgeError, BridgeHealth, BridgeMessage, Connector, Sink};
-use async_trait::async_trait;
+use crate::auth_tls::ClientTlsConfig;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::Duration;
-use tokio::sync::Mutex;
-use tokio::task::JoinHandle;
-use tokio_postgres::config::SslMode as TpSslMode;
-use tokio_postgres::types::{ToSql, Type};
-use tokio_postgres::{Client, Config, NoTls};
-use tokio_postgres_rustls::MakeRustlsConnect;
+
+#[cfg(feature = "db")]
+use {
+    crate::auth_tls::{build_tls_client_config, install_rustls_ring_provider, split_host_port},
+    crate::template::{insert_chunk_size, MessageRenderCtx},
+    crate::types::{BridgeError, BridgeHealth, BridgeMessage, Connector, Sink},
+    async_trait::async_trait,
+    std::collections::HashMap,
+    std::sync::Arc,
+    std::time::Duration,
+    tokio::sync::Mutex,
+    tokio::task::JoinHandle,
+    tokio_postgres::config::SslMode as TpSslMode,
+    tokio_postgres::types::{ToSql, Type},
+    tokio_postgres::{Client, Config, NoTls},
+    tokio_postgres_rustls::MakeRustlsConnect,
+};
 
 /// SSL/TLS negotiation mode for PostgreSQL / TimescaleDB connections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -35,7 +38,7 @@ pub enum PgSslMode {
     Require,
 }
 
-/// Configuration for [`PgWireSink`].
+/// Configuration for `PgWireSink`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PgWireConfig {
     /// PostgreSQL / TimescaleDB `host:port` (e.g. `127.0.0.1:5432`).
@@ -88,6 +91,7 @@ fn default_pg_timeout() -> u64 {
     5_000
 }
 
+#[cfg(feature = "db")]
 struct ActivePgClient {
     client: Client,
     stmts: parking_lot::Mutex<HashMap<usize, tokio_postgres::Statement>>,
@@ -95,13 +99,15 @@ struct ActivePgClient {
     driver: JoinHandle<()>,
 }
 
+#[cfg(feature = "db")]
 impl Drop for ActivePgClient {
     fn drop(&mut self) {
         self.driver.abort();
     }
 }
 
-/// Pure-Rust PostgreSQL / TimescaleDB Wire v3 Sink powered by [`tokio_postgres`],
+#[cfg(feature = "db")]
+/// Pure-Rust PostgreSQL / TimescaleDB Wire v3 Sink powered by `tokio_postgres`,
 /// implementing [`Connector`] and [`Sink`].
 pub struct PgWireSink {
     name: String,
@@ -114,8 +120,9 @@ pub struct PgWireSink {
     active: Mutex<Option<Arc<ActivePgClient>>>,
 }
 
+#[cfg(feature = "db")]
 impl PgWireSink {
-    /// Validate configuration and build a [`PgWireSink`].
+    /// Validate configuration and build a `PgWireSink`.
     pub fn new(name: impl Into<String>, config: PgWireConfig) -> Result<Self, BridgeError> {
         let (host, port) = split_host_port(&config.server, 5432).map_err(|_| {
             BridgeError::Config("PostgreSQL server address cannot be empty or invalid".into())
@@ -272,6 +279,7 @@ impl PgWireSink {
     }
 }
 
+#[cfg(feature = "db")]
 fn map_pg_error(err: tokio_postgres::Error) -> BridgeError {
     if let Some(db) = err.as_db_error() {
         return BridgeError::Protocol(format!(
@@ -287,6 +295,7 @@ fn map_pg_error(err: tokio_postgres::Error) -> BridgeError {
     }
 }
 
+#[cfg(feature = "db")]
 fn build_prepared_sql_and_templates(
     config: &PgWireConfig,
 ) -> Result<(String, Vec<String>), BridgeError> {
@@ -340,6 +349,7 @@ fn build_prepared_sql_and_templates(
     Ok((sql, templates))
 }
 
+#[cfg(feature = "db")]
 fn validate_pg_ident(ident: &str) -> Result<(), BridgeError> {
     if ident.is_empty()
         || !ident
@@ -354,6 +364,7 @@ fn validate_pg_ident(ident: &str) -> Result<(), BridgeError> {
     Ok(())
 }
 
+#[cfg(feature = "db")]
 #[async_trait]
 impl Connector for PgWireSink {
     fn name(&self) -> &str {
@@ -402,6 +413,7 @@ impl Connector for PgWireSink {
     }
 }
 
+#[cfg(feature = "db")]
 #[async_trait]
 impl Sink for PgWireSink {
     async fn send_batch(&self, batch: &[BridgeMessage]) -> Result<(), BridgeError> {

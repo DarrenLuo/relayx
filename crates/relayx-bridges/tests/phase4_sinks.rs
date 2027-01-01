@@ -1,16 +1,22 @@
 //! Phase 4 loopback tests for Elasticsearch, TDengine, RabbitMQ, and NATS sinks.
 
+#[cfg(feature = "mq")]
 use bytes::{BufMut, BytesMut};
 use relayx_bridges::{
     validate_nats_subject, BridgeMessage, ElasticsearchSink, ElasticsearchSinkConfig, EsAuth,
-    EsBulkAction, NatsSink, NatsSinkConfig, RabbitMqSink, RabbitMqSinkConfig, Sink, TdengineMode,
-    TdengineSink, TdengineSinkConfig,
+    EsBulkAction, Sink, TdengineMode, TdengineSink, TdengineSinkConfig,
 };
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+#[cfg(feature = "mq")]
+use relayx_bridges::{NatsSink, NatsSinkConfig, RabbitMqSink, RabbitMqSinkConfig};
+#[cfg(feature = "mq")]
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+#[cfg(feature = "mq")]
 const AMQP_PROTOCOL_HEADER: &[u8; 8] = b"AMQP\x00\x00\x09\x01";
 
+#[cfg(feature = "mq")]
 fn encode_amqp_frame(frame_type: u8, channel: u16, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(8 + payload.len());
     out.push(frame_type);
@@ -21,6 +27,7 @@ fn encode_amqp_frame(frame_type: u8, channel: u16, payload: &[u8]) -> Vec<u8> {
     out
 }
 
+#[cfg(feature = "mq")]
 fn build_amqp_connection_start() -> Vec<u8> {
     let mut p = BytesMut::new();
     p.put_u16(10);
@@ -261,6 +268,7 @@ async fn test_tdengine_sql_and_schemaless_loopback() {
     assert_tdengine_edge_regressions();
 }
 
+#[cfg(feature = "mq")]
 async fn read_amqp_frame(sock: &mut tokio::net::TcpStream) -> (u8, u16, Vec<u8>) {
     loop {
         let mut hdr = [0u8; 7];
@@ -282,6 +290,7 @@ async fn read_amqp_frame(sock: &mut tokio::net::TcpStream) -> (u8, u16, Vec<u8>)
     }
 }
 
+#[cfg(feature = "mq")]
 fn spawn_mock_rmq_confirm_server(listener: TcpListener) -> tokio::task::JoinHandle<Vec<u8>> {
     tokio::spawn(async move {
         let (mut sock, _) = listener.accept().await.unwrap();
@@ -368,6 +377,7 @@ fn spawn_mock_rmq_confirm_server(listener: TcpListener) -> tokio::task::JoinHand
     })
 }
 
+#[cfg(feature = "mq")]
 #[tokio::test]
 async fn test_rabbitmq_amqp_091_handshake_publish_confirm_and_nack() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -418,6 +428,7 @@ async fn test_rabbitmq_amqp_091_handshake_publish_confirm_and_nack() {
     assert_eq!(got_body, b"{\"ok\":true}");
 }
 
+#[cfg(feature = "mq")]
 #[tokio::test]
 async fn test_nats_pub_and_hpub_loopback() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -502,6 +513,10 @@ async fn test_nats_pub_and_hpub_loopback() {
     assert!(hpub_body.starts_with("NATS/1.0\r\n"));
     assert!(hpub_body.contains("MQTT-Topic: sensors/temp"));
     assert!(hpub_body.contains("23.4"));
+}
+
+#[test]
+fn nats_subject_rejects_empty_tokens() {
     assert!(validate_nats_subject(".leading").is_err());
     assert!(validate_nats_subject("a..b").is_err());
     assert!(validate_nats_subject("trailing.").is_err());

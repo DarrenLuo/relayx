@@ -1,23 +1,28 @@
-//! Pure-Rust Redis RESP2 / RESP3 Sink (`emqx_bridge_redis`) powered by [`redis`].
+//! Pure-Rust Redis RESP2 / RESP3 Sink (`emqx_bridge_redis`) powered by `redis`.
 //!
 //! Supports `SET`, `PUBLISH`, `LPUSH`, `RPUSH`, `HSET`, `SADD`, and custom raw commands with
 //! pipelined batching, `AUTH`, `HELLO 3` (RESP3), `SELECT db`, TLS (`rustls` + `ring`), and
 //! multiplexed async connections via `redis::aio::MultiplexedConnection`.
 
-use crate::auth_tls::{install_rustls_ring_provider, split_host_port};
 use crate::template::MessageRenderCtx;
-use crate::types::{BridgeError, BridgeHealth, BridgeMessage, Connector, Sink};
-use async_trait::async_trait;
-use redis::aio::MultiplexedConnection;
-use redis::{
-    Client, Cmd, ConnectionAddr, ConnectionInfo, Pipeline, ProtocolVersion, RedisConnectionInfo,
-    Value as RedisValue,
-};
+use crate::types::BridgeMessage;
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
-use tokio::sync::Mutex;
 
-/// Templated Redis write command executed per message by [`RedisSink`].
+#[cfg(feature = "db")]
+use {
+    crate::auth_tls::{install_rustls_ring_provider, split_host_port},
+    crate::types::{BridgeError, BridgeHealth, Connector, Sink},
+    async_trait::async_trait,
+    redis::aio::MultiplexedConnection,
+    redis::{
+        Client, Cmd, ConnectionAddr, ConnectionInfo, Pipeline, ProtocolVersion,
+        RedisConnectionInfo, Value as RedisValue,
+    },
+    std::time::Duration,
+    tokio::sync::Mutex,
+};
+
+/// Templated Redis write command executed per message by `RedisSink`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum RedisCommand {
@@ -73,7 +78,7 @@ pub enum RedisCommand {
     },
 }
 
-/// Configuration for [`RedisSink`].
+/// Configuration for `RedisSink`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RedisSinkConfig {
     /// Redis server `host:port` or `redis://` / `rediss://` URL (e.g. `127.0.0.1:6379`).
@@ -159,7 +164,8 @@ pub fn build_redis_args(cmd: &RedisCommand, msg: &BridgeMessage) -> Vec<Vec<u8>>
     }
 }
 
-/// Pure-Rust pipelined Redis RESP2/RESP3 Sink powered by [`redis`], implementing [`Connector`] and [`Sink`].
+#[cfg(feature = "db")]
+/// Pure-Rust pipelined Redis RESP2/RESP3 Sink powered by `redis`, implementing [`Connector`] and [`Sink`].
 pub struct RedisSink {
     name: String,
     config: RedisSinkConfig,
@@ -167,8 +173,9 @@ pub struct RedisSink {
     conn: Mutex<Option<MultiplexedConnection>>,
 }
 
+#[cfg(feature = "db")]
 impl RedisSink {
-    /// Validate configuration and build a [`RedisSink`].
+    /// Validate configuration and build a `RedisSink`.
     pub fn new(name: impl Into<String>, config: RedisSinkConfig) -> Result<Self, BridgeError> {
         if config.server.trim().is_empty() {
             return Err(BridgeError::Config("redis server cannot be empty".into()));
@@ -236,6 +243,7 @@ impl RedisSink {
     }
 }
 
+#[cfg(feature = "db")]
 fn build_connection_info(config: &RedisSinkConfig) -> Result<ConnectionInfo, BridgeError> {
     let trimmed = config.server.trim();
     let mut info = if trimmed.contains("://") {
@@ -277,6 +285,7 @@ fn build_connection_info(config: &RedisSinkConfig) -> Result<ConnectionInfo, Bri
     Ok(info)
 }
 
+#[cfg(feature = "db")]
 fn map_redis_error(err: redis::RedisError) -> BridgeError {
     if err.is_timeout() {
         BridgeError::Timeout
@@ -287,6 +296,7 @@ fn map_redis_error(err: redis::RedisError) -> BridgeError {
     }
 }
 
+#[cfg(feature = "db")]
 #[async_trait]
 impl Connector for RedisSink {
     fn name(&self) -> &str {
@@ -340,6 +350,7 @@ impl Connector for RedisSink {
     }
 }
 
+#[cfg(feature = "db")]
 #[async_trait]
 impl Sink for RedisSink {
     async fn send_batch(&self, batch: &[BridgeMessage]) -> Result<(), BridgeError> {

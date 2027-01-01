@@ -9,22 +9,23 @@ use crate::cloud::{
 };
 use crate::connector::ResourceRegistry;
 use crate::elasticsearch::ElasticsearchSink;
-use crate::kafka::{KafkaSink, KafkaSource};
-use crate::mongo_sink::MongoSink;
-use crate::mqtt::MqttBridge;
-use crate::mysql_sink::MysqlSink;
-use crate::nats::NatsSink;
-use crate::plugin_grpc::{ConnectorPluginRegistry, GrpcPluginSink, GrpcPluginSource};
-use crate::rabbitmq::{RabbitMqSink, RabbitMqSource};
-use crate::redis::RedisSink;
+use crate::plugin_grpc::ConnectorPluginRegistry;
+#[cfg(feature = "grpc")]
+use crate::plugin_grpc::{GrpcPluginSink, GrpcPluginSource};
 use crate::s3::S3Sink;
 use crate::tdengine::TdengineSink;
 use crate::tsdb::{ClickHouseSink, InfluxDbSink, TimescaleDbSink};
+#[cfg(any(feature = "mq", feature = "grpc"))]
+use crate::types::Source;
 use crate::types::{
     BridgeConfig, BridgeError, BridgeHealth, BridgeMessage, BridgeMetrics, BridgeSpec, BridgeView,
-    IngressCallback, Sink, Source,
+    IngressCallback, Sink,
 };
 use crate::webhook::WebhookSink;
+#[cfg(feature = "mq")]
+use crate::{KafkaSink, KafkaSource, MqttBridge, NatsSink, RabbitMqSink, RabbitMqSource};
+#[cfg(feature = "db")]
+use crate::{MongoSink, MysqlSink, RedisSink};
 use dashmap::DashMap;
 use parking_lot::{Mutex, RwLock};
 use relayx_proto::topic_matches;
@@ -42,6 +43,7 @@ struct ManagedBridge {
     admitting: RwLock<bool>,
     stop_tx: watch::Sender<bool>,
     done: Mutex<std::sync::mpsc::Receiver<()>>,
+    #[cfg(feature = "mq")]
     mqtt_bridge: Option<Arc<MqttBridge>>,
     is_source_only: bool,
 }
@@ -84,6 +86,7 @@ impl ManagedBridge {
         *self.health.write() = BridgeHealth::Stopped;
     }
 
+    #[cfg(feature = "mq")]
     fn install_mqtt_callback(&self, cb: &IngressCallback) {
         if let Some(mqtt) = &self.mqtt_bridge {
             let cb = cb.clone();
@@ -98,8 +101,10 @@ impl ManagedBridge {
     fn worker(
         &self,
         built: BuiltBridge,
-        mut callbacks: watch::Receiver<Option<IngressCallback>>,
-        mut stop: watch::Receiver<bool>,
+        #[cfg(any(feature = "mq", feature = "grpc"))] mut callbacks: watch::Receiver<
+            Option<IngressCallback>,
+        >,
+        stop: watch::Receiver<bool>,
     ) -> impl std::future::Future<Output = ()> + Send + 'static {
         let buffer = self.buffer.clone();
         let breaker = self.breaker.clone();
@@ -120,7 +125,9 @@ impl ManagedBridge {
                         let _ = timer.await;
                     }
                 }
+                #[cfg(any(feature = "mq", feature = "grpc"))]
                 BuiltBridge::Source(source) => {
+                    let mut stop = stop;
                     tokio::select! {
                         biased;
                         _ = stop.changed() => return,
@@ -222,6 +229,7 @@ impl BridgeManager {
     pub fn set_ingress_callback(&self, cb: IngressCallback) {
         let _lifecycle = self.lifecycle.lock();
         self.ingress_cb.send_replace(Some(cb.clone()));
+        #[cfg(feature = "mq")]
         for entry in self.bridges.iter() {
             entry.install_mqtt_callback(&cb);
         }
@@ -234,7 +242,11 @@ impl BridgeManager {
             return Err(BridgeError::Config("bridge id cannot be empty".into()));
         }
         let _lifecycle = self.lifecycle.lock();
-        let built = build_bridge(&spec, &self.plugins)?;
+        let built = build_bridge(
+            &spec,
+            #[cfg(feature = "grpc")]
+            &self.plugins,
+        )?;
         let runtime = if spec.enable && tokio::runtime::Handle::try_current().is_ok() {
             Some(worker_runtime()?)
         } else {
@@ -242,10 +254,15 @@ impl BridgeManager {
         };
         let old = self.bridges.get(&spec.id).map(|b| Arc::clone(b.value()));
         let buffer = self.prepare_buffer(old.as_deref(), &mut spec)?;
-        let (mqtt_bridge, is_source_only) = match &built {
-            BuiltBridge::Sink { mqtt, .. } => (mqtt.clone(), false),
-            BuiltBridge::Source(_) => (None, true),
+        #[cfg(feature = "mq")]
+        let mqtt_bridge = match &built {
+            BuiltBridge::Sink { mqtt, .. } => mqtt.clone(),
+            BuiltBridge::Source(_) => None,
         };
+        #[cfg(any(feature = "mq", feature = "grpc"))]
+        let is_source_only = matches!(built, BuiltBridge::Source(_));
+        #[cfg(not(any(feature = "mq", feature = "grpc")))]
+        let is_source_only = false;
         let metrics = Arc::new(BridgeMetrics::default());
         metrics
             .buffered
@@ -265,9 +282,11 @@ impl BridgeManager {
             metrics,
             stop_tx,
             done: Mutex::new(done_rx),
+            #[cfg(feature = "mq")]
             mqtt_bridge,
             is_source_only,
         });
+        #[cfg(feature = "mq")]
         if let Some(cb) = self.ingress_cb.borrow().as_ref() {
             managed.install_mqtt_callback(cb);
         }
@@ -277,7 +296,12 @@ impl BridgeManager {
             self.active_count.fetch_add(1, Ordering::Release);
         }
         if let Some(runtime) = runtime {
-            let task = managed.worker(built, self.ingress_cb.subscribe(), stop_rx);
+            let task = managed.worker(
+                built,
+                #[cfg(any(feature = "mq", feature = "grpc"))]
+                self.ingress_cb.subscribe(),
+                stop_rx,
+            );
             runtime.spawn(async move {
                 task.await;
                 drop(done_tx);
@@ -468,75 +492,104 @@ fn enqueue_into_bridge(bridge: &ManagedBridge, msg: BridgeMessage) -> Result<(),
 enum BuiltBridge {
     Sink {
         sink: Arc<dyn Sink>,
+        #[cfg(feature = "mq")]
         mqtt: Option<Arc<MqttBridge>>,
         aggregator: Option<Arc<BatchAggregatorSink>>,
     },
+    #[cfg(any(feature = "mq", feature = "grpc"))]
     Source(Arc<dyn Source>),
 }
 
 fn build_bridge(
     spec: &BridgeSpec,
-    plugins: &Arc<ConnectorPluginRegistry>,
+    #[cfg(feature = "grpc")] plugins: &Arc<ConnectorPluginRegistry>,
 ) -> Result<BuiltBridge, BridgeError> {
-    let sink: Arc<dyn Sink> = match &spec.config {
-        BridgeConfig::Webhook(cfg) => Arc::new(WebhookSink::new(&spec.name, cfg.clone())?),
+    let name = &spec.name;
+    let config = &spec.config;
+    #[cfg(not(all(feature = "db", feature = "mq", feature = "grpc")))]
+    let disabled = |feature| Err(BridgeError::missing_feature(config.kind_name(), feature));
+    let sink: Arc<dyn Sink> = match config {
+        #[cfg(not(feature = "db"))]
+        BridgeConfig::Redis(_) | BridgeConfig::Mysql(_) | BridgeConfig::Mongodb(_) => {
+            return disabled("db")
+        }
+        #[cfg(not(feature = "mq"))]
+        BridgeConfig::Mqtt(_)
+        | BridgeConfig::Kafka(_)
+        | BridgeConfig::KafkaSource(_)
+        | BridgeConfig::Rabbitmq(_)
+        | BridgeConfig::RabbitmqSource(_)
+        | BridgeConfig::Nats(_) => return disabled("mq"),
+        #[cfg(not(feature = "grpc"))]
+        BridgeConfig::GrpcPlugin(_) | BridgeConfig::GrpcPluginSource(_) => return disabled("grpc"),
+        BridgeConfig::Webhook(cfg) => Arc::new(WebhookSink::new(name, cfg.clone())?),
+        #[cfg(feature = "mq")]
         BridgeConfig::Mqtt(cfg) => {
-            let b = Arc::new(MqttBridge::new(&spec.name, cfg.clone())?);
+            let b = Arc::new(MqttBridge::new(name, cfg.clone())?);
             return Ok(BuiltBridge::Sink {
                 sink: Arc::clone(&b) as Arc<dyn Sink>,
                 mqtt: Some(b),
                 aggregator: None,
             });
         }
-        BridgeConfig::Redis(cfg) => Arc::new(RedisSink::new(&spec.name, cfg.clone())?),
-        BridgeConfig::Kafka(cfg) => Arc::new(KafkaSink::new(&spec.name, cfg.clone())?),
+        #[cfg(feature = "db")]
+        BridgeConfig::Redis(cfg) => Arc::new(RedisSink::new(name, cfg.clone())?),
+        #[cfg(feature = "mq")]
+        BridgeConfig::Kafka(cfg) => Arc::new(KafkaSink::new(name, cfg.clone())?),
+        #[cfg(feature = "mq")]
         BridgeConfig::KafkaSource(cfg) => {
-            let src = Arc::new(KafkaSource::new(&spec.name, cfg.clone())?);
+            let src = Arc::new(KafkaSource::new(name, cfg.clone())?);
             return Ok(BuiltBridge::Source(src));
         }
-        BridgeConfig::Clickhouse(cfg) => Arc::new(ClickHouseSink::new(&spec.name, cfg.clone())?),
-        BridgeConfig::Influxdb(cfg) => Arc::new(InfluxDbSink::new(&spec.name, cfg.clone())?),
-        BridgeConfig::Timescaledb(cfg) => Arc::new(TimescaleDbSink::new(&spec.name, cfg.clone())?),
-        BridgeConfig::S3(cfg) => Arc::new(S3Sink::new(&spec.name, cfg.clone())?),
+        BridgeConfig::Clickhouse(cfg) => Arc::new(ClickHouseSink::new(name, cfg.clone())?),
+        BridgeConfig::Influxdb(cfg) => Arc::new(InfluxDbSink::new(name, cfg.clone())?),
+        BridgeConfig::Timescaledb(cfg) => Arc::new(TimescaleDbSink::new(name, cfg.clone())?),
+        BridgeConfig::S3(cfg) => Arc::new(S3Sink::new(name, cfg.clone())?),
         BridgeConfig::S3Aggregator(cfg) => {
-            let agg = Arc::new(BatchAggregatorSink::with_s3(&spec.name, cfg.clone())?);
+            let agg = Arc::new(BatchAggregatorSink::with_s3(name, cfg.clone())?);
             return Ok(BuiltBridge::Sink {
                 sink: Arc::clone(&agg) as Arc<dyn Sink>,
+                #[cfg(feature = "mq")]
                 mqtt: None,
                 aggregator: Some(agg),
             });
         }
-        BridgeConfig::Mysql(cfg) => Arc::new(MysqlSink::new(&spec.name, cfg.clone())?),
-        BridgeConfig::Elasticsearch(cfg) => {
-            Arc::new(ElasticsearchSink::new(&spec.name, cfg.clone())?)
-        }
-        BridgeConfig::Tdengine(cfg) => Arc::new(TdengineSink::new(&spec.name, cfg.clone())?),
-        BridgeConfig::Rabbitmq(cfg) => Arc::new(RabbitMqSink::new(&spec.name, cfg.clone())?),
+        #[cfg(feature = "db")]
+        BridgeConfig::Mysql(cfg) => Arc::new(MysqlSink::new(name, cfg.clone())?),
+        BridgeConfig::Elasticsearch(cfg) => Arc::new(ElasticsearchSink::new(name, cfg.clone())?),
+        BridgeConfig::Tdengine(cfg) => Arc::new(TdengineSink::new(name, cfg.clone())?),
+        #[cfg(feature = "mq")]
+        BridgeConfig::Rabbitmq(cfg) => Arc::new(RabbitMqSink::new(name, cfg.clone())?),
+        #[cfg(feature = "mq")]
         BridgeConfig::RabbitmqSource(cfg) => {
-            let src = Arc::new(RabbitMqSource::new(&spec.name, cfg.clone())?);
+            let src = Arc::new(RabbitMqSource::new(name, cfg.clone())?);
             return Ok(BuiltBridge::Source(src));
         }
-        BridgeConfig::Nats(cfg) => Arc::new(NatsSink::new(&spec.name, cfg.clone())?),
-        BridgeConfig::Mongodb(cfg) => Arc::new(MongoSink::new(&spec.name, cfg.clone())?),
-        BridgeConfig::Doris(cfg) => Arc::new(DorisSink::new(&spec.name, cfg.clone())?),
-        BridgeConfig::Greptimedb(cfg) => Arc::new(GreptimeDbSink::new(&spec.name, cfg.clone())?),
-        BridgeConfig::Iotdb(cfg) => Arc::new(IoTdbSink::new(&spec.name, cfg.clone())?),
-        BridgeConfig::Kinesis(cfg) => Arc::new(KinesisSink::new(&spec.name, cfg.clone())?),
-        BridgeConfig::Dynamodb(cfg) => Arc::new(DynamoDbSink::new(&spec.name, cfg.clone())?),
-        BridgeConfig::GcpPubsub(cfg) => Arc::new(GcpPubSubSink::new(&spec.name, (**cfg).clone())?),
+        #[cfg(feature = "mq")]
+        BridgeConfig::Nats(cfg) => Arc::new(NatsSink::new(name, cfg.clone())?),
+        #[cfg(feature = "db")]
+        BridgeConfig::Mongodb(cfg) => Arc::new(MongoSink::new(name, cfg.clone())?),
+        BridgeConfig::Doris(cfg) => Arc::new(DorisSink::new(name, cfg.clone())?),
+        BridgeConfig::Greptimedb(cfg) => Arc::new(GreptimeDbSink::new(name, cfg.clone())?),
+        BridgeConfig::Iotdb(cfg) => Arc::new(IoTdbSink::new(name, cfg.clone())?),
+        BridgeConfig::Kinesis(cfg) => Arc::new(KinesisSink::new(name, cfg.clone())?),
+        BridgeConfig::Dynamodb(cfg) => Arc::new(DynamoDbSink::new(name, cfg.clone())?),
+        BridgeConfig::GcpPubsub(cfg) => Arc::new(GcpPubSubSink::new(name, (**cfg).clone())?),
         BridgeConfig::AzureEventHubs(cfg) => {
-            Arc::new(AzureEventHubsSink::new(&spec.name, (**cfg).clone())?)
+            Arc::new(AzureEventHubsSink::new(name, (**cfg).clone())?)
         }
-        BridgeConfig::Pulsar(cfg) => Arc::new(PulsarSink::new(&spec.name, (**cfg).clone())?),
-        BridgeConfig::Rocketmq(cfg) => Arc::new(RocketMqSink::new(&spec.name, cfg.clone())?),
+        BridgeConfig::Pulsar(cfg) => Arc::new(PulsarSink::new(name, (**cfg).clone())?),
+        BridgeConfig::Rocketmq(cfg) => Arc::new(RocketMqSink::new(name, cfg.clone())?),
+        #[cfg(feature = "grpc")]
         BridgeConfig::GrpcPlugin(cfg) => Arc::new(GrpcPluginSink::with_registry(
-            &spec.name,
+            name,
             cfg.clone(),
             Arc::clone(plugins),
         )?),
+        #[cfg(feature = "grpc")]
         BridgeConfig::GrpcPluginSource(cfg) => {
             let src = Arc::new(GrpcPluginSource::with_registry(
-                &spec.name,
+                name,
                 cfg.clone(),
                 Arc::clone(plugins),
             )?);
@@ -545,6 +598,7 @@ fn build_bridge(
     };
     Ok(BuiltBridge::Sink {
         sink,
+        #[cfg(feature = "mq")]
         mqtt: None,
         aggregator: None,
     })

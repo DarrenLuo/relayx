@@ -1,23 +1,28 @@
 //! Pure-Rust HTTP/2 `tonic 0.12` + `prost 0.13` gRPC client for `relayx.connector.v1.ConnectorPlugin`.
 
-use super::proto::{
-    AuthenticateRequest, AuthenticateResponse, AuthorizeRequest, AuthorizeResponse,
-    ConnectorPluginSpec, DescribeRequest, DescribeResponse, PluginAuthDecision, PluginAuthRequest,
-    PluginAuthResult, PluginAuthzRequest, PluginAuthzResult, PluginBatchOutcome,
-    PluginBridgeMessage, PluginProbeOutcome, ProbeRequest, ProbeResponse, SendBatchRequest,
-    SendBatchResponse, SourceMessage, SubscribeRequest, GRPC_PATH_AUTHENTICATE,
-    GRPC_PATH_AUTHORIZE, GRPC_PATH_DESCRIBE, GRPC_PATH_PROBE, GRPC_PATH_SEND_BATCH,
-    GRPC_PATH_SUBSCRIBE,
+use crate::types::BridgeError;
+
+#[cfg(feature = "grpc")]
+use {
+    super::proto::{
+        AuthenticateRequest, AuthenticateResponse, AuthorizeRequest, AuthorizeResponse,
+        ConnectorPluginSpec, DescribeRequest, DescribeResponse, PluginAuthDecision,
+        PluginAuthRequest, PluginAuthResult, PluginAuthzRequest, PluginAuthzResult,
+        PluginBatchOutcome, PluginBridgeMessage, PluginProbeOutcome, ProbeRequest, ProbeResponse,
+        SendBatchRequest, SendBatchResponse, SourceMessage, SubscribeRequest,
+        GRPC_PATH_AUTHENTICATE, GRPC_PATH_AUTHORIZE, GRPC_PATH_DESCRIBE, GRPC_PATH_PROBE,
+        GRPC_PATH_SEND_BATCH, GRPC_PATH_SUBSCRIBE,
+    },
+    crate::auth_tls::install_rustls_ring_provider,
+    crate::types::BridgeMessage,
+    http::uri::PathAndQuery,
+    serde_json::Value,
+    std::collections::HashMap,
+    std::time::{Duration, Instant},
+    tokio::sync::RwLock,
+    tonic::codec::ProstCodec,
+    tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint},
 };
-use crate::auth_tls::install_rustls_ring_provider;
-use crate::types::{BridgeError, BridgeMessage};
-use http::uri::PathAndQuery;
-use serde_json::Value;
-use std::collections::HashMap;
-use std::time::{Duration, Instant};
-use tokio::sync::RwLock;
-use tonic::codec::ProstCodec;
-use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint};
 
 /// Validate that a plugin gRPC endpoint uses `http://` or `https://` and has a non-empty host.
 pub fn validate_plugin_endpoint(endpoint: &str) -> Result<String, BridgeError> {
@@ -37,6 +42,7 @@ pub fn validate_plugin_endpoint(endpoint: &str) -> Result<String, BridgeError> {
     Ok(trimmed.to_string())
 }
 
+#[cfg(feature = "grpc")]
 /// Thread-safe lazy HTTP/2 `tonic` client talking to one external `ConnectorPlugin` process.
 pub struct GrpcPluginClient {
     spec: ConnectorPluginSpec,
@@ -44,8 +50,9 @@ pub struct GrpcPluginClient {
     channel: RwLock<Option<Channel>>,
 }
 
+#[cfg(feature = "grpc")]
 impl GrpcPluginClient {
-    /// Validate `spec` and construct a [`GrpcPluginClient`].
+    /// Validate `spec` and construct a `GrpcPluginClient`.
     pub fn new(spec: ConnectorPluginSpec) -> Result<Self, BridgeError> {
         let normalized_endpoint = validate_plugin_endpoint(&spec.endpoint)?;
         install_rustls_ring_provider();
@@ -298,6 +305,7 @@ impl GrpcPluginClient {
     }
 }
 
+#[cfg(feature = "grpc")]
 fn rpc_error(method: &str, status: tonic::Status) -> BridgeError {
     // Tonic 0.12 reports its transport timeout as Cancelled. It can win
     // the race with the outer deadline when both timers wake together.
@@ -310,6 +318,7 @@ fn rpc_error(method: &str, status: tonic::Status) -> BridgeError {
     }
 }
 
+#[cfg(feature = "grpc")]
 fn bridge_msg_to_proto(msg: &BridgeMessage) -> PluginBridgeMessage {
     let mut headers = HashMap::with_capacity(msg.headers.len());
     for (k, v) in &msg.headers {

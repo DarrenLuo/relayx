@@ -2,11 +2,13 @@
 //! and Message Transformation Pipeline Engine (`transform::pipeline`).
 
 use relayx_rule_engine::{
-    CheckKind, MessageTransformEngine, MessageTransformRule, RuleEngine, SchemaDefinition,
-    SchemaType, SchemaValidationCheck, SchemaValidationEngine, SchemaValidationRule,
-    TransformFailureAction, TransformMessage, TransformOp, TransformOutcome, ValidationCheck,
-    ValidationFailureAction, ValidationOutcome, ValidationRule, ValidationStrategy,
+    CheckKind, MessageTransformEngine, MessageTransformRule, SchemaDefinition, SchemaType,
+    SchemaValidationCheck, SchemaValidationEngine, SchemaValidationRule, TransformFailureAction,
+    TransformMessage, TransformOp, TransformOutcome, ValidationFailureAction, ValidationOutcome,
+    ValidationRule, ValidationStrategy,
 };
+#[cfg(feature = "schema-binary")]
+use relayx_rule_engine::{RuleEngine, ValidationCheck};
 use serde_json::{json, Value};
 
 fn sample_msg(topic: &str, payload: &[u8]) -> TransformMessage {
@@ -40,10 +42,12 @@ fn register_demo_schemas(reg: &SchemaValidationEngine) {
     })
     .unwrap();
 
-    reg.upsert_schema(SchemaDefinition {
-        name: "sensor_proto".into(),
-        schema_type: SchemaType::Protobuf,
-        source: r#"
+    #[cfg(feature = "schema-binary")]
+    {
+        reg.upsert_schema(SchemaDefinition {
+            name: "sensor_proto".into(),
+            schema_type: SchemaType::Protobuf,
+            source: r#"
             syntax = "proto3";
             package iot;
             message Telemetry {
@@ -51,30 +55,31 @@ fn register_demo_schemas(reg: &SchemaValidationEngine) {
                 int32 temp = 2;
             }
         "#
-        .into(),
-        description: "Telemetry Protobuf".into(),
-        created_at_ms: 0,
-        updated_at_ms: 0,
-    })
-    .unwrap();
-
-    reg.upsert_schema(SchemaDefinition {
-        name: "sensor_avro".into(),
-        schema_type: SchemaType::Avro,
-        source: json!({
-            "type": "record",
-            "name": "Reading",
-            "fields": [
-                { "name": "id", "type": "string" },
-                { "name": "val", "type": "int" }
-            ]
+            .into(),
+            description: "Telemetry Protobuf".into(),
+            created_at_ms: 0,
+            updated_at_ms: 0,
         })
-        .to_string(),
-        description: "Reading Avro".into(),
-        created_at_ms: 0,
-        updated_at_ms: 0,
-    })
-    .unwrap();
+        .unwrap();
+
+        reg.upsert_schema(SchemaDefinition {
+            name: "sensor_avro".into(),
+            schema_type: SchemaType::Avro,
+            source: json!({
+                "type": "record",
+                "name": "Reading",
+                "fields": [
+                    { "name": "id", "type": "string" },
+                    { "name": "val", "type": "int" }
+                ]
+            })
+            .to_string(),
+            description: "Reading Avro".into(),
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        })
+        .unwrap();
+    }
 }
 
 #[test]
@@ -162,6 +167,7 @@ fn test_schema_validation_engine_crud_reorder_metrics_and_dry_run() {
     assert_eq!(eng.validation_metrics().matched, 0);
 }
 
+#[cfg(feature = "schema-binary")]
 #[test]
 fn test_schema_validation_protobuf_and_avro_wire_payloads() {
     let eng = SchemaValidationEngine::new();
@@ -310,6 +316,7 @@ fn test_message_transform_pipeline_all_ops_serde_aliases_and_reorder() {
     assert_eq!(eng.aggregate_metrics().matched, 0);
 }
 
+#[cfg(feature = "schema-binary")]
 #[test]
 fn test_message_transform_decode_protobuf_and_avro_typed_pipeline() {
     let engine = RuleEngine::new(None);

@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+#[cfg(feature = "schema-binary")]
 use std::sync::Arc;
 
 /// Supported schema definition languages in the Schema Registry.
@@ -82,6 +83,7 @@ pub struct ProtoSchemaMeta {
     /// Enum descriptors parsed from the document.
     #[serde(default)]
     pub enums: Vec<ProtoEnumDesc>,
+    #[cfg(feature = "schema-binary")]
     #[serde(skip)]
     pub(crate) pool: Option<Arc<prost_reflect::DescriptorPool>>,
 }

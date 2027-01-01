@@ -13,7 +13,9 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+#[cfg(feature = "db")]
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 #[derive(Debug, Clone)]
@@ -167,6 +169,7 @@ async fn spawn_mock_webhook_server(
     (addr, log)
 }
 
+#[cfg(feature = "db")]
 async fn read_resp_command(reader: &mut BufReader<TcpStream>) -> Option<Vec<String>> {
     let mut line = String::new();
     let n = reader.read_line(&mut line).await.ok()?;
@@ -186,6 +189,7 @@ async fn read_resp_command(reader: &mut BufReader<TcpStream>) -> Option<Vec<Stri
     Some(args)
 }
 
+#[cfg(feature = "db")]
 async fn spawn_mock_redis_server() -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -438,10 +442,9 @@ async fn test_resource_registry_crud_referential_integrity_and_cascade() {
 }
 
 #[tokio::test]
-async fn test_connector_live_probe_http_oauth2_redis_and_failure() {
+async fn test_connector_live_probe_http_oauth2_and_failure() {
     let (oauth_addr, _, _) = spawn_mock_oauth2_server(3_600, "bad-secret").await;
     let (hook_addr, hook_log) = spawn_mock_webhook_server(|| Some("tok-1".into())).await;
-    let redis_addr = spawn_mock_redis_server().await;
 
     let reg = ResourceRegistry::new();
 
@@ -481,8 +484,14 @@ async fn test_connector_live_probe_http_oauth2_redis_and_failure() {
     assert!(!unauth.ok);
     assert_eq!(unauth.status, ConnectorStatus::Disconnected);
     assert_eq!(reg.get_connector("unauth_hook").unwrap().metrics.failed, 1);
+}
 
-    // 3. Live Redis RESP probe succeeds against mock Redis server.
+#[cfg(feature = "db")]
+#[tokio::test]
+async fn test_connector_live_probe_redis_and_failure() {
+    let redis_addr = spawn_mock_redis_server().await;
+    let reg = ResourceRegistry::new();
+    // Live Redis RESP probe succeeds against mock Redis server.
     reg.create_connector(ConnectorConfig {
         name: "cache_redis".into(),
         kind: ConnectorKind::Redis,
@@ -761,6 +770,7 @@ async fn webhook_action_refreshes_oauth2_during_live_delivery() {
     assert_eq!(log[1].authorization.as_deref(), Some("Bearer tok-2"));
 }
 
+#[cfg(feature = "mq")]
 #[test]
 fn failed_kafka_source_build_rolls_back_the_action_and_connector() {
     let mgr = BridgeManager::new();
