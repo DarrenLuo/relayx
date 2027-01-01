@@ -154,7 +154,12 @@ pub async fn get_file_transfer_stats(State(state): State<Arc<MgmtState>>) -> imp
 
 /// `POST /api/v5/revocation/crl/reload`: hot-reload configured X.509 CRL from disk.
 pub async fn reload_crl(State(state): State<Arc<MgmtState>>) -> impl IntoResponse {
-    match state.broker.reload_crl() {
+    let result = match crate::api::run_lifecycle(&state.broker, |broker| broker.reload_crl()).await
+    {
+        Ok(result) => result,
+        Err(err) => return err,
+    };
+    match result {
         Ok(revoked_count) => {
             state.record_audit(
                 "revocation.crl.reload",

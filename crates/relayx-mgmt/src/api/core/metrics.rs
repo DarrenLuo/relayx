@@ -144,7 +144,7 @@ pub async fn get_monitor_current(State(state): State<Arc<MgmtState>>) -> Json<Va
     let broker = &state.broker;
     let snap = broker.metrics.snapshot();
     let rates = state.sample_rates();
-    let routes_count = broker.cluster.routes.list_routes().len();
+    let routes_count = broker.cluster.routes.len();
     Json(json!({
         "node": broker.cluster.config.node_id,
         "connections": snap.connections_active,

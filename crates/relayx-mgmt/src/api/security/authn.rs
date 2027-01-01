@@ -1,12 +1,14 @@
 //! Built-in MQTT AuthN Users, AuthZ ACL Rules, and Banned List REST handlers.
 
+use super::{admin_error, replicated_user};
 use crate::api::{api_error, paginated_json, percent_decode, PaginationQuery};
 use crate::state::MgmtState;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
-use relayx_cluster::{ReplicatedAclRule, ReplicatedBanned, ReplicatedUser};
+use relayx_cluster::{ReplicatedAclRule, ReplicatedBanned};
+use relayx_security::{normalize_and_validate_acl_rule, normalize_and_validate_ban};
 use relayx_storage::StoredAclRule;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -41,25 +43,20 @@ pub async fn create_user(
     State(state): State<Arc<MgmtState>>,
     Json(req): Json<CreateUserReq>,
 ) -> impl IntoResponse {
-    if req.user_id.trim().is_empty() {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "BAD_REQUEST",
-            "user_id cannot be empty",
-        );
+    if let Err(err) =
+        state
+            .broker
+            .security
+            .try_add_user(req.user_id.clone(), &req.password, req.is_superuser)
+    {
+        return admin_error(err);
     }
-    state
-        .broker
-        .security
-        .add_user(req.user_id.clone(), &req.password, req.is_superuser);
     if state.broker.cluster.config.enabled {
         if let Some(stored) = state.broker.security.get_stored_user(&req.user_id) {
-            state.broker.cluster.replicate_user_put(ReplicatedUser {
-                username: stored.username,
-                password_hash: stored.password_hash,
-                salt: stored.salt,
-                is_superuser: stored.is_superuser,
-            });
+            state
+                .broker
+                .cluster
+                .replicate_user_put(replicated_user(stored));
         }
     }
     state.record_audit(
@@ -80,18 +77,20 @@ pub async fn delete_user(
     Path(username): Path<String>,
 ) -> impl IntoResponse {
     let username = percent_decode(&username);
-    if state.broker.security.remove_user(&username) {
-        if state.broker.cluster.config.enabled {
-            state.broker.cluster.replicate_user_del(username.clone());
+    match state.broker.security.try_remove_user(&username) {
+        Err(err) => admin_error(err),
+        Ok(true) => {
+            if state.broker.cluster.config.enabled {
+                state.broker.cluster.replicate_user_del(username.clone());
+            }
+            state.record_audit("authn.user.delete", &username, "ok", json!({}));
+            (StatusCode::NO_CONTENT, Json(json!({})))
         }
-        state.record_audit("authn.user.delete", &username, "ok", json!({}));
-        (StatusCode::NO_CONTENT, Json(json!({})))
-    } else {
-        api_error(
+        Ok(false) => api_error(
             StatusCode::NOT_FOUND,
             "NOT_FOUND",
             format!("User '{}' not found", username),
-        )
+        ),
     }
 }
 
@@ -112,34 +111,13 @@ pub async fn create_acl_rule(
     State(state): State<Arc<MgmtState>>,
     Json(rule): Json<StoredAclRule>,
 ) -> impl IntoResponse {
-    if rule.id.trim().is_empty() || rule.topic.trim().is_empty() {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "BAD_REQUEST",
-            "ACL rule 'id' and 'topic' are required",
-        );
+    let rule = match normalize_and_validate_acl_rule(rule) {
+        Ok(rule) => rule,
+        Err(err) => return admin_error(err),
+    };
+    if let Err(err) = state.broker.security.try_add_acl_rule(rule.clone()) {
+        return admin_error(err);
     }
-    if !matches!(
-        rule.permission.to_ascii_lowercase().as_str(),
-        "allow" | "deny"
-    ) {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "BAD_REQUEST",
-            "ACL permission must be 'allow' or 'deny'",
-        );
-    }
-    if !matches!(
-        rule.action.to_ascii_lowercase().as_str(),
-        "publish" | "subscribe" | "all"
-    ) {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "BAD_REQUEST",
-            "ACL action must be 'publish', 'subscribe', or 'all'",
-        );
-    }
-    state.broker.security.add_acl_rule(rule.clone());
     if state.broker.cluster.config.enabled {
         state.broker.cluster.replicate_acl_put(ReplicatedAclRule {
             id: rule.id.clone(),
@@ -166,18 +144,20 @@ pub async fn delete_acl_rule(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let id = percent_decode(&id);
-    if state.broker.security.remove_acl_rule(&id) {
-        if state.broker.cluster.config.enabled {
-            state.broker.cluster.replicate_acl_del(id.clone());
+    match state.broker.security.try_remove_acl_rule(&id) {
+        Err(err) => admin_error(err),
+        Ok(true) => {
+            if state.broker.cluster.config.enabled {
+                state.broker.cluster.replicate_acl_del(id.clone());
+            }
+            state.record_audit("authz.rule.delete", &id, "ok", json!({}));
+            (StatusCode::NO_CONTENT, Json(json!({})))
         }
-        state.record_audit("authz.rule.delete", &id, "ok", json!({}));
-        (StatusCode::NO_CONTENT, Json(json!({})))
-    } else {
-        api_error(
+        Ok(false) => api_error(
             StatusCode::NOT_FOUND,
             "NOT_FOUND",
             format!("ACL rule '{}' not found", id),
-        )
+        ),
     }
 }
 
@@ -213,31 +193,25 @@ pub async fn create_banned(
     State(state): State<Arc<MgmtState>>,
     Json(req): Json<CreateBannedReq>,
 ) -> impl IntoResponse {
-    if req.who.trim().is_empty()
-        || !matches!(
-            req.as_type.as_str(),
-            "clientid" | "username" | "peerhost" | "peerhost_net"
-        )
-    {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "BAD_REQUEST",
-            "banned requires non-empty 'who' and 'as' in {clientid, username, peerhost, peerhost_net}",
-        );
-    }
-    state.broker.security.ban(
-        req.as_type.clone(),
-        req.who.clone(),
+    let (as_type, who) = match normalize_and_validate_ban(&req.as_type, &req.who) {
+        Ok(target) => target,
+        Err(err) => return admin_error(err),
+    };
+    if let Err(err) = state.broker.security.try_ban(
+        as_type.clone(),
+        who.clone(),
         req.reason.clone(),
         req.until_ms,
-    );
+    ) {
+        return admin_error(err);
+    }
     if state.broker.cluster.config.enabled {
-        let key = format!("{}:{}", req.as_type, req.who);
+        let key = format!("{}:{}", as_type, who);
         state.broker.cluster.replicate_banned_put(
             key,
             ReplicatedBanned {
-                who: req.who.clone(),
-                as_type: req.as_type.clone(),
+                who: who.clone(),
+                as_type: as_type.clone(),
                 reason: req.reason.clone(),
                 until_ms: req.until_ms,
             },
@@ -245,13 +219,13 @@ pub async fn create_banned(
     }
     state.record_audit(
         "banned.create",
-        format!("{}:{}", req.as_type, req.who),
+        format!("{}:{}", as_type, who),
         "ok",
         json!({ "reason": req.reason }),
     );
     (
         StatusCode::CREATED,
-        Json(json!({ "who": req.who, "as": req.as_type })),
+        Json(json!({ "who": who, "as": as_type })),
     )
 }
 
@@ -260,27 +234,32 @@ pub async fn delete_banned(
     State(state): State<Arc<MgmtState>>,
     Path((as_type, who)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    let as_type = percent_decode(&as_type);
-    let who = percent_decode(&who);
-    if state.broker.security.unban(&as_type, &who) {
-        if state.broker.cluster.config.enabled {
-            state
-                .broker
-                .cluster
-                .replicate_banned_del(format!("{}:{}", as_type, who));
+    let (as_type, who) =
+        match normalize_and_validate_ban(&percent_decode(&as_type), &percent_decode(&who)) {
+            Ok(target) => target,
+            Err(err) => return admin_error(err),
+        };
+    match state.broker.security.try_unban(&as_type, &who) {
+        Err(err) => admin_error(err),
+        Ok(true) => {
+            if state.broker.cluster.config.enabled {
+                state
+                    .broker
+                    .cluster
+                    .replicate_banned_del(format!("{}:{}", as_type, who));
+            }
+            state.record_audit(
+                "banned.delete",
+                format!("{}:{}", as_type, who),
+                "ok",
+                json!({}),
+            );
+            (StatusCode::NO_CONTENT, Json(json!({})))
         }
-        state.record_audit(
-            "banned.delete",
-            format!("{}:{}", as_type, who),
-            "ok",
-            json!({}),
-        );
-        (StatusCode::NO_CONTENT, Json(json!({})))
-    } else {
-        api_error(
+        Ok(false) => api_error(
             StatusCode::NOT_FOUND,
             "NOT_FOUND",
             format!("Banned entry '{}:{}' not found", as_type, who),
-        )
+        ),
     }
 }

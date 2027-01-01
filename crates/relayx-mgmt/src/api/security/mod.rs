@@ -24,3 +24,31 @@ pub use dashboard_auth::{
 pub use rules::{
     create_rule, delete_rule, get_rule, list_rules, test_rule_sql, update_rule, RuleTestReq,
 };
+
+use axum::{http::StatusCode, Json};
+use relayx_cluster::ReplicatedUser;
+use relayx_security::SecurityAdminError;
+use relayx_storage::StoredUser;
+use serde_json::Value;
+
+pub(super) fn admin_error(err: SecurityAdminError) -> (StatusCode, Json<Value>) {
+    match err {
+        SecurityAdminError::InvalidInput(msg) => {
+            crate::api::api_error(StatusCode::BAD_REQUEST, "BAD_REQUEST", msg)
+        }
+        SecurityAdminError::Storage(err) => crate::api::api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "STORAGE_ERROR",
+            err.to_string(),
+        ),
+    }
+}
+
+pub(super) fn replicated_user(user: StoredUser) -> ReplicatedUser {
+    ReplicatedUser {
+        username: user.username,
+        password_hash: user.password_hash,
+        salt: user.salt,
+        is_superuser: user.is_superuser,
+    }
+}

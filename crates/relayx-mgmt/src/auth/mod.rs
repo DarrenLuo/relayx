@@ -12,6 +12,7 @@
 mod api_keys;
 pub(crate) mod cookie;
 mod middleware;
+mod sync;
 mod users;
 
 pub use api_keys::{ApiKeyCreatedView, ApiKeyView};
@@ -21,12 +22,17 @@ pub use users::DashboardUserView;
 use crate::rbac::{RbacRole, RbacRule};
 use api_keys::ApiKeyRecord;
 use dashmap::DashMap;
+use relayx_cluster::ClusterEngine;
 use relayx_common::time::{now_epoch_ms, now_epoch_secs};
+use relayx_storage::{StorageBackend, StoredDashboardUser};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use users::DashboardUserRecord;
+use std::sync::Arc;
+
+/// HTTP status, error code and message for management credential mutations.
+pub type AuthError = (axum::http::StatusCode, &'static str, String);
 
 /// Coarse role tag assigned to a Dashboard API Key or JWT principal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -189,11 +195,15 @@ pub struct MgmtAuthManager {
     enforce_auth: AtomicBool,
     jwt_secret: parking_lot::RwLock<String>,
     token_ttl_secs: AtomicU64,
-    dashboard_users: DashMap<String, DashboardUserRecord>,
+    dashboard_users: DashMap<String, StoredDashboardUser>,
     api_keys_by_name: DashMap<String, ApiKeyRecord>,
     api_keys_by_key: DashMap<String, String>,
     revoked_tokens: DashMap<String, u64>,
-    seq: AtomicU64,
+    last_prune_secs: AtomicU64,
+    storage: Option<Arc<dyn StorageBackend>>,
+    cluster: Option<Arc<ClusterEngine>>,
+    // Serialize credential changes across the WAL and both API key indexes.
+    writes: parking_lot::Mutex<()>,
 }
 
 impl MgmtAuthManager {
@@ -207,14 +217,18 @@ impl MgmtAuthManager {
             api_keys_by_name: DashMap::new(),
             api_keys_by_key: DashMap::new(),
             revoked_tokens: DashMap::new(),
-            seq: AtomicU64::new(1),
+            last_prune_secs: AtomicU64::new(0),
+            storage: None,
+            cluster: None,
+            writes: parking_lot::Mutex::new(()),
         };
         mgr.upsert_dashboard_user(
             &cfg.admin_username,
             &cfg.admin_password,
             "administrator",
             "Built-in dashboard administrator",
-        );
+        )
+        .expect("seeding a new in-memory account cannot fail");
         mgr
     }
 

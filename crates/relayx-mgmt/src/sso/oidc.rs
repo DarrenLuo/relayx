@@ -265,14 +265,25 @@ impl OidcSsoManager {
         let jwks_cfg = {
             let mut cur = self.config.write();
             match next.client_secret.as_deref() {
-                None => next.client_secret = cur.client_secret.clone(),
+                None if cur.client_id == next.client_id
+                    && same_http_origin(
+                        cur.token_endpoint.as_deref(),
+                        next.token_endpoint.as_deref(),
+                    ) =>
+                {
+                    next.client_secret = cur.client_secret.clone()
+                }
                 Some("") => next.client_secret = None,
-                Some(_) => {}
+                _ => {}
             }
             match next.hs256_secret.as_deref() {
-                None => next.hs256_secret = cur.hs256_secret.clone(),
+                None if cur.client_id == next.client_id
+                    && same_http_origin(Some(&cur.issuer), Some(&next.issuer)) =>
+                {
+                    next.hs256_secret = cur.hs256_secret.clone()
+                }
                 Some("") => next.hs256_secret = None,
-                Some(_) => {}
+                _ => {}
             }
             let rebuild = cur.jwks_endpoint != next.jwks_endpoint;
             let cfg_opt = if rebuild { Some(next.clone()) } else { None };
@@ -499,6 +510,15 @@ fn build_jwks_cache(cfg: &OidcSsoConfig) -> Arc<JwksCache> {
         jwks_endpoint: cfg.jwks_endpoint.clone(),
         ..JwksConfig::default()
     }))
+}
+
+fn same_http_origin(current: Option<&str>, next: Option<&str>) -> bool {
+    let origin = |s: &str| reqwest::Url::parse(s).ok().map(|url| url.origin());
+    match (current, next) {
+        (None, None) => true,
+        (Some(a), Some(b)) => origin(a).is_some_and(|o| Some(o) == origin(b)),
+        _ => false,
+    }
 }
 
 fn validate_optional_http_url(field: &str, raw: &str) -> Result<(), OidcError> {

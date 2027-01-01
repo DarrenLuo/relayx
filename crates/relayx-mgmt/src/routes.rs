@@ -321,7 +321,11 @@ fn platform_routes() -> Router<Arc<MgmtState>> {
         )
         .route("/api/v5/trace/{name}", delete(api::platform::delete_trace))
         .route("/api/v5/data/export", post(api::backup::export_backup))
-        .route("/api/v5/data/import", post(api::backup::import_backup))
+        .route(
+            "/api/v5/data/import",
+            post(api::backup::import_backup)
+                .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
         .route(
             "/api/v5/configs",
             get(api::configs::get_configs).put(api::configs::update_configs),

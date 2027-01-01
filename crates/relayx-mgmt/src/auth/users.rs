@@ -1,25 +1,17 @@
 //! Dashboard user records, salted password verification, and HS256 JWT issuance/validation.
 
+use super::AuthError;
 use super::{
     generate_hex_token, now_secs, sha256_salted, ApiKeyRole, AuthPrincipal, MgmtAuthManager,
 };
 use crate::rbac::{RbacRole, RbacRule};
 use axum::http::StatusCode;
-use relayx_common::jwt::{parse_jwt_numeric_date, sign_hs256, verify_hs_jwt, JwtAlg};
+use relayx_common::jwt::{sign_hs256, verify_hs_jwt, JwtAlg};
+use relayx_storage::{StoredDashboardUser, WalOp};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 use subtle::ConstantTimeEq;
-
-#[derive(Debug, Clone)]
-pub(super) struct DashboardUserRecord {
-    pub(super) username: String,
-    pub(super) password_hash: String,
-    pub(super) salt: String,
-    pub(super) role: String,
-    pub(super) description: String,
-    pub(super) password_version: u64,
-}
 
 /// Safe, redacted representation of a Dashboard administrator user.
 #[derive(Debug, Clone, Serialize)]
@@ -34,25 +26,43 @@ pub struct DashboardUserView {
 
 impl MgmtAuthManager {
     /// Create or replace a Dashboard user with a fresh salted SHA-256 password hash.
-    pub fn upsert_dashboard_user(&self, username: &str, password: &str, role: &str, desc: &str) {
+    pub fn upsert_dashboard_user(
+        &self,
+        username: &str,
+        password: &str,
+        role: &str,
+        desc: &str,
+    ) -> Result<(), AuthError> {
+        let _write = self.writes.lock();
         let salt = generate_hex_token::<16>();
         let hash = sha256_salted(password, &salt);
         let next_ver = self
             .dashboard_users
             .get(username)
-            .map(|u| u.password_version.wrapping_add(1))
+            .map(|u| u.password_version + 1)
             .unwrap_or(1);
-        self.dashboard_users.insert(
-            username.to_string(),
-            DashboardUserRecord {
-                username: username.to_string(),
-                password_hash: hash,
-                salt,
-                role: role.to_string(),
-                description: desc.to_string(),
-                password_version: next_ver,
-            },
-        );
+        self.commit_user(StoredDashboardUser {
+            username: username.to_string(),
+            password_hash: hash,
+            salt,
+            role: role.to_string(),
+            description: desc.to_string(),
+            password_version: next_ver,
+        })
+    }
+
+    /// Delete a dashboard user and invalidate their sessions on all replicas.
+    pub fn delete_dashboard_user(&self, username: &str) -> Result<bool, AuthError> {
+        let _write = self.writes.lock();
+        if !self.dashboard_users.contains_key(username) {
+            return Ok(false);
+        }
+        self.persist(WalOp::DelDashboardUser(username.to_owned()))?;
+        self.dashboard_users.remove(username);
+        if let Some(cluster) = &self.cluster {
+            cluster.replicate_dashboard_user_del(username);
+        }
+        Ok(true)
     }
 
     /// Return all Dashboard users sorted alphabetically by username.
@@ -76,7 +86,7 @@ impl MgmtAuthManager {
         username: &str,
         old_pwd: &str,
         new_pwd: &str,
-    ) -> Result<(), (StatusCode, &'static str, String)> {
+    ) -> Result<(), AuthError> {
         if new_pwd.len() < 4 {
             return Err((
                 StatusCode::BAD_REQUEST,
@@ -84,7 +94,8 @@ impl MgmtAuthManager {
                 "new_pwd must be at least 4 characters".to_string(),
             ));
         }
-        let Some(mut entry) = self.dashboard_users.get_mut(username) else {
+        let _write = self.writes.lock();
+        let Some(mut entry) = self.dashboard_users.get(username).map(|u| u.clone()) else {
             return Err((
                 StatusCode::NOT_FOUND,
                 "USER_NOT_FOUND",
@@ -102,8 +113,8 @@ impl MgmtAuthManager {
         let new_salt = generate_hex_token::<16>();
         entry.password_hash = sha256_salted(new_pwd, &new_salt);
         entry.salt = new_salt;
-        entry.password_version = entry.password_version.wrapping_add(1);
-        Ok(())
+        entry.password_version += 1;
+        self.commit_user(entry)
     }
 
     /// Authenticate a dashboard user and return a signed HS256 JWT token and role name.
@@ -122,23 +133,39 @@ impl MgmtAuthManager {
     }
 
     /// Revoke a currently valid Dashboard JWT until its TTL expires.
-    pub fn logout(&self, token: &str) {
-        if self.verify_jwt(token).is_none() {
+    pub fn logout(&self, token: &str) -> Result<(), AuthError> {
+        let Some((_, jti, exp)) = self.verify_session(token) else {
+            return Ok(());
+        };
+        self.persist(WalOp::RevokeJwtJti {
+            jti: jti.clone(),
+            expires_at_secs: exp,
+        })?;
+        self.revoke(&jti, exp);
+        if let Some(cluster) = &self.cluster {
+            cluster.replicate_jwt_revoke(jti, exp);
+        }
+        Ok(())
+    }
+
+    pub(super) fn revoke(&self, jti: &str, exp: u64) {
+        let now = now_secs();
+        if exp <= now {
             return;
         }
-        let now = now_secs();
-        if self.revoked_tokens.len() >= 1024 {
-            self.revoked_tokens.retain(|_, exp| *exp > now);
+        let last = self.last_prune_secs.load(Ordering::Relaxed);
+        if now.saturating_sub(last) >= 60
+            && self
+                .last_prune_secs
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            self.revoked_tokens.retain(|_, expires| *expires > now);
         }
-        if self.revoked_tokens.len() >= 10_000 {
-            // Drop the iterator's shard read lock before removing from that same shard.
-            let victim = self.revoked_tokens.iter().next().map(|e| e.key().clone());
-            if let Some(victim) = victim {
-                self.revoked_tokens.remove(&victim);
-            }
-        }
-        let exp = now + self.token_ttl_secs.load(Ordering::Relaxed);
-        self.revoked_tokens.insert(token.to_string(), exp);
+        self.revoked_tokens
+            .entry(jti.to_owned())
+            .and_modify(|until| *until = (*until).max(exp))
+            .or_insert(exp);
     }
 
     /// Mint a signed Dashboard HS256 JWT for an externally authenticated OIDC SSO principal.
@@ -166,15 +193,17 @@ impl MgmtAuthManager {
         claims["exp"] = json!(now + self.token_ttl_secs.load(Ordering::Relaxed));
         claims["iss"] = json!("relayx-mgmt");
         // Sessions issued in the same second must be independently revocable.
-        claims["jti"] = json!(self.seq.fetch_add(1, Ordering::Relaxed).to_string());
+        claims["jti"] = json!(generate_hex_token::<16>());
         sign_hs256(&claims, self.jwt_secret.read().as_bytes()).ok()
     }
 
     /// Verify an HS256 Dashboard JWT against revocation, signature, expiry, and `pver`.
     pub fn verify_jwt(&self, token: &str) -> Option<AuthPrincipal> {
-        if self.revoked_tokens.contains_key(token) {
-            return None;
-        }
+        self.verify_session(token)
+            .map(|(principal, _, _)| principal)
+    }
+
+    fn verify_session(&self, token: &str) -> Option<(AuthPrincipal, String, u64)> {
         let claims = verify_hs_jwt(
             token,
             self.jwt_secret.read().as_bytes(),
@@ -182,9 +211,10 @@ impl MgmtAuthManager {
             now_secs(),
         )
         .ok()?;
-        // verify_hs_jwt checks the deadline when present. Dashboard sessions require one.
-        parse_jwt_numeric_date(&claims["exp"])?;
         let claims: SessionClaims = serde_json::from_value(claims).ok()?;
+        if self.revoked_tokens.contains_key(&claims.jti) {
+            return None;
+        }
         let rbac_role = RbacRole::parse(&claims.role).ok()?;
         if let Some(id) = &claims.api_key_id {
             let key = self
@@ -203,18 +233,24 @@ impl MgmtAuthManager {
                 return None;
             }
         }
-        Some(AuthPrincipal {
-            identity: claims.sub,
-            role: ApiKeyRole::from_rbac_role(&rbac_role),
-            rbac_role,
-            permissions: claims.permissions,
-            api_key_id: claims.api_key_id,
-        })
+        Some((
+            AuthPrincipal {
+                identity: claims.sub,
+                role: ApiKeyRole::from_rbac_role(&rbac_role),
+                rbac_role,
+                permissions: claims.permissions,
+                api_key_id: claims.api_key_id,
+            },
+            claims.jti,
+            claims.exp,
+        ))
     }
 }
 
 #[derive(Deserialize)]
 struct SessionClaims {
+    jti: String,
+    exp: u64,
     sub: String,
     role: String,
     pver: Option<u64>,
@@ -232,24 +268,35 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn logout_evicts_at_capacity_without_locking_its_own_shard() {
+    fn logout_keeps_live_revocations_and_throttles_pruning_without_shard_deadlock() {
         let auth = MgmtAuthManager::new(MgmtAuthConfig::default());
         let token = auth.mint_sso_token("viewer", RbacRole::Viewer).unwrap();
+        let (_, jti, exp) = auth.verify_session(&token).unwrap();
+        assert_eq!(jti.len(), 32);
+        auth.token_ttl_secs.store(100, Ordering::Relaxed);
+        auth.revoked_tokens.insert("expired".into(), 1);
         for i in 0..10_000 {
             auth.revoked_tokens.insert(i.to_string(), u64::MAX);
         }
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            auth.logout(&token);
-            tx.send((
-                auth.revoked_tokens.len(),
-                auth.revoked_tokens.contains_key(&token),
-            ))
-            .unwrap();
+            auth.logout(&token).unwrap();
+            assert!(!auth.revoked_tokens.contains_key(&token));
+            assert!(!auth.revoked_tokens.contains_key("expired"));
+            assert_eq!(*auth.revoked_tokens.get(&jti).unwrap(), exp);
+            auth.revoked_tokens.insert("expired".into(), 1);
+            auth.revoke("duplicate", exp);
+            assert!(auth.revoked_tokens.contains_key("expired"));
+            auth.last_prune_secs
+                .store(now_secs() - 60, Ordering::Relaxed);
+            auth.revoke("duplicate", exp);
+            assert!(!auth.revoked_tokens.contains_key("expired"));
+            tx.send((auth.revoked_tokens.len(), auth.verify_jwt(&token).is_none()))
+                .unwrap();
         });
         assert_eq!(
             rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-            (10_000, true)
+            (10_002, true)
         );
     }
 }

@@ -413,7 +413,8 @@ async fn test_phase8_kms_vault_rest_rbac_and_cli() {
 
     state
         .auth
-        .upsert_dashboard_user("ops-user", "ops-pass", "operator", "Test operator");
+        .upsert_dashboard_user("ops-user", "ops-pass", "operator", "Test operator")
+        .unwrap();
     let op_jwt = login_jwt(&base, &http, "ops-user", "ops-pass").await;
 
     // Operator can inspect redacted KMS status (GET) but CANNOT mutate or run self-test (403)

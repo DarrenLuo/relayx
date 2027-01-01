@@ -258,7 +258,8 @@ fn finish_oidc(
         return token_failure(browser.is_some());
     };
     let role_name = identity.role.as_str();
-    state.record_audit(
+    state.record_audit_as(
+        &identity.username,
         "sso.oidc.login",
         &identity.username,
         "ok",
@@ -416,7 +417,8 @@ pub(crate) async fn saml_acs(
     };
 
     let role_name = identity.role.as_str();
-    state.record_audit(
+    state.record_audit_as(
+        &identity.username,
         "sso.saml.login",
         &identity.username,
         "ok",
@@ -509,6 +511,16 @@ pub async fn ldap_sso_login(
     headers: HeaderMap,
     Json(req): Json<LdapLoginReq>,
 ) -> Response {
+    if req.username.len() > 256 {
+        let username = crate::api::bounded_str(&req.username, 256);
+        state.record_audit_as(username, "sso.ldap.login", username, "denied", json!({}));
+        return api_error(
+            StatusCode::UNAUTHORIZED,
+            "INVALID_CREDENTIALS",
+            "Invalid LDAP username or password",
+        )
+        .into_response();
+    }
     let identity = match state
         .ldap_sso
         .authenticate(&req.username, &req.password)
@@ -524,7 +536,13 @@ pub async fn ldap_sso_login(
             .into_response();
         }
         Err(LdapSsoError::InvalidCredentials) => {
-            state.record_audit("sso.ldap.login", &req.username, "denied", json!({}));
+            state.record_audit_as(
+                &req.username,
+                "sso.ldap.login",
+                &req.username,
+                "denied",
+                json!({}),
+            );
             return api_error(
                 StatusCode::UNAUTHORIZED,
                 "INVALID_CREDENTIALS",
@@ -541,7 +559,8 @@ pub async fn ldap_sso_login(
             .into_response();
         }
         Err(err) => {
-            state.record_audit(
+            state.record_audit_as(
+                &req.username,
                 "sso.ldap.login",
                 &req.username,
                 "error",
@@ -560,7 +579,8 @@ pub async fn ldap_sso_login(
     };
 
     let role_name = identity.role.as_str();
-    state.record_audit(
+    state.record_audit_as(
+        &identity.username,
         "sso.ldap.login",
         &identity.username,
         "ok",

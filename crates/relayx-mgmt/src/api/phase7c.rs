@@ -185,8 +185,15 @@ pub async fn reload_psks(
 ) -> impl IntoResponse {
     let store = state.broker.gateways.psk_store();
     let sep = req.separator.unwrap_or(':');
-    let res = if let Some(fp) = req.file_path.as_deref().filter(|s| !s.trim().is_empty()) {
-        store.hot_reload_file(FsPath::new(fp), sep)
+    let res = if let Some(fp) = req.file_path.filter(|s| !s.trim().is_empty()) {
+        match crate::api::run_lifecycle(&store, move |store| {
+            store.hot_reload_file(FsPath::new(&fp), sep)
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(err) => return err,
+        }
     } else if let Some(json_val) = req.json {
         let raw = match json_val {
             Value::String(s) => s,

@@ -38,6 +38,7 @@ const EXCHANGE_TTL: Duration = Duration::from_secs(60);
 /// Only the opaque lookup code is sent through the browser redirect.
 #[derive(serde::Serialize)]
 pub(crate) struct SsoExchangeSession {
+    #[serde(skip_serializing)]
     pub token: String,
     pub username: String,
     pub role: String,
@@ -66,7 +67,9 @@ impl SsoExchangeStore {
         let code = URL_SAFE_NO_PAD.encode(bytes);
         let mut sessions = self.0.lock();
         let now = Instant::now();
-        sessions.retain(|_, session| session.expires_at > now);
+        if sessions.len() >= EXCHANGE_CAPACITY / 2 {
+            sessions.retain(|_, session| session.expires_at > now);
+        }
         if sessions.len() >= EXCHANGE_CAPACITY || sessions.contains_key(&code) {
             return None;
         }

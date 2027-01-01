@@ -342,6 +342,16 @@ fn signed_saml_response_requires_bound_destination_subject_audience_expiry_and_i
             r#" Destination="https://wrong""#,
             "Destination",
         ),
+        (
+            r#" Method="urn:oasis:names:tc:SAML:2.0:cm:bearer""#,
+            "",
+            "bearer",
+        ),
+        (
+            "urn:oasis:names:tc:SAML:2.0:cm:bearer",
+            "urn:oasis:names:tc:SAML:2.0:cm:holder-of-key",
+            "bearer",
+        ),
         (&recipient, "", "Recipient"),
         (&recipient, r#" Recipient="https://wrong""#, "Recipient"),
         (&recipient, &expired_subject, "expired"),
@@ -504,11 +514,11 @@ async fn verify_browser_exchange(
     assert_eq!(session["subject"], subject);
     assert_eq!(session["role"], "operator");
     assert!(session["version"].is_string());
-    let jwt = session["token"].as_str().unwrap();
-    assert_eq!(cookie, format!("relayx_session={jwt}"));
+    assert!(session.get("token").is_none());
+    let jwt = cookie.strip_prefix("relayx_session=").unwrap();
     assert_eq!(
         http.get(format!("{base}/api/v5/clients"))
-            .header("cookie", cookie)
+            .header("cookie", &cookie)
             .send()
             .await
             .unwrap()
@@ -1105,7 +1115,11 @@ async fn handle_mock_ldap_conn(mut stream: tokio::net::TcpStream) {
                 let _ = stream.write_all(&ldap_res_pdu(msg_id, 1, rc)).await;
             }
             3 => {
-                // SearchRequest
+                // The fourth field of the RFC 4511 SearchRequest is sizeLimit.
+                let PL::C(fields) = &op.payload else {
+                    panic!("malformed search")
+                };
+                assert!(matches!(&fields[3].payload, PL::P(bytes) if bytes == &[2]));
                 let mut text = String::new();
                 collect_strings(op, &mut text);
                 if text.contains("alice") {
@@ -1116,6 +1130,16 @@ async fn handle_mock_ldap_conn(mut stream: tokio::net::TcpStream) {
                             "cn=relayx-admins,ou=groups,dc=corp,dc=io",
                         ))
                         .await;
+                }
+                if text.contains("alice-ambiguous") {
+                    stream
+                        .write_all(&ldap_entry_pdu(
+                            msg_id,
+                            "uid=second,ou=users,dc=corp,dc=io",
+                            "cn=others",
+                        ))
+                        .await
+                        .unwrap();
                 }
                 let _ = stream.write_all(&ldap_res_pdu(msg_id, 5, 0)).await;
             }
@@ -1176,6 +1200,14 @@ async fn test_phase7b_direct_ldap_sso_login_and_rbac() {
         .await
         .unwrap();
     assert_eq!(st["ldap_sso_enabled"], true);
+
+    let ambiguous = http
+        .post(format!("{base}/api/v5/sso/ldap/login"))
+        .json(&json!({"username":"alice-ambiguous","password":"alice-pass"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ambiguous.status(), 401);
 
     // Valid LDAP login mints administrator Dashboard JWT
     let login_ok = http

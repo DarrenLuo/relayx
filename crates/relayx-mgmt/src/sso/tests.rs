@@ -302,3 +302,130 @@ fn test_oidc_update_config_validates_http_schemes_and_preserves_secret() {
         .unwrap();
     assert!(!v3.has_hs256_secret);
 }
+
+#[test]
+fn oidc_only_reuses_secrets_for_same_client_and_respective_origin() {
+    let cfg = OidcSsoConfig {
+        client_id: "console".into(),
+        issuer: "https://IdP.example:443/a".into(),
+        token_endpoint: Some("http://127.0.0.1:9000/oauth".into()),
+        client_secret: Some("client".into()),
+        hs256_secret: Some("signing".into()),
+        ..Default::default()
+    };
+    for (client, issuer, endpoint, keep_client, keep_signing) in [
+        (
+            "console",
+            "https://idp.example/b",
+            Some("http://127.0.0.1:9000/new"),
+            true,
+            true,
+        ),
+        (
+            "console",
+            "https://idp.example/b",
+            Some("http://127.0.0.1:9001/new"),
+            false,
+            true,
+        ),
+        (
+            "console",
+            "https://elsewhere.example",
+            Some("http://127.0.0.1:9000/new"),
+            true,
+            false,
+        ),
+        ("console", "http://idp.example", None, false, false),
+        (
+            "other",
+            "https://idp.example",
+            Some("http://127.0.0.1:9000/oauth"),
+            false,
+            false,
+        ),
+    ] {
+        let mgr = OidcSsoManager::new(cfg.clone());
+        let view = mgr
+            .update_config(OidcSsoConfig {
+                client_id: client.into(),
+                issuer: issuer.into(),
+                token_endpoint: endpoint.map(str::to_owned),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            (view.has_client_secret, view.has_hs256_secret),
+            (keep_client, keep_signing)
+        );
+    }
+}
+
+#[test]
+fn ldap_reuses_password_only_for_same_transport_host_port_and_bind_dn() {
+    let cfg = LdapSsoConfig {
+        server: "ldap://Corp.Example".into(),
+        bind_dn: Some("cn=service".into()),
+        bind_password: Some("secret".into()),
+        ..Default::default()
+    };
+    for (server, tls, starttls, dn, keep) in [
+        ("corp.example:389", false, false, "cn=service", true),
+        ("other.example:389", false, false, "cn=service", false),
+        ("corp.example:389", false, false, "cn=other", false),
+        ("corp.example:390", false, false, "cn=service", false),
+        ("corp.example:389", true, false, "cn=service", false),
+        ("corp.example:389", false, true, "cn=service", false),
+    ] {
+        let mgr = LdapSsoManager::new(cfg.clone());
+        let view = mgr
+            .update_config(LdapSsoConfig {
+                server: server.into(),
+                use_tls: tls,
+                use_starttls: starttls,
+                bind_dn: Some(dn.into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(view.has_bind_password, keep);
+    }
+}
+
+#[test]
+fn saml_normalizes_binding_and_optional_issuer() {
+    let mgr = SamlSsoManager::new(Default::default());
+    let view = mgr
+        .update_config(SamlSsoConfig {
+            entity_id: "  urn:relayx:test  ".into(),
+            acs_url: " http://127.0.0.1/acs ".into(),
+            idp_entity_id: Some("   ".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(view.entity_id, "urn:relayx:test");
+    assert_eq!(view.acs_url, "http://127.0.0.1/acs");
+    assert!(view.idp_entity_id.is_none());
+}
+
+#[test]
+fn exchange_cleanup_waits_for_threshold_and_reclaims_expired_codes() {
+    let store = SsoExchangeStore::default();
+    let issue = || {
+        store
+            .issue(
+                "jwt".into(),
+                "user".into(),
+                "viewer".into(),
+                "oidc",
+                "sub".into(),
+            )
+            .unwrap()
+    };
+    let expired = issue();
+    store.0.lock().get_mut(&expired).unwrap().expires_at = Instant::now();
+    for _ in 1..EXCHANGE_CAPACITY / 2 {
+        issue();
+    }
+    assert!(store.0.lock().contains_key(&expired));
+    issue();
+    assert!(!store.0.lock().contains_key(&expired));
+}

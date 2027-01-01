@@ -3,19 +3,23 @@
 use crate::api::api_error;
 use crate::auth::now_ms;
 use crate::state::MgmtState;
+use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
-use bytes::Bytes;
-use relayx_cluster::{ReplicatedAclRule, ReplicatedBanned, ReplicatedRule, ReplicatedUser};
+use relayx_cluster::{ReplicatedAclRule, ReplicatedBanned, ReplicatedRule};
 use relayx_core::router::Message;
 use relayx_proto::{is_valid_topic_filter, is_valid_topic_name, MqttStr, QoS};
 use relayx_rule_engine::SchemaDefinition;
+use relayx_security::{
+    normalize_and_validate_acl_rule, normalize_and_validate_ban, SecurityAdminError,
+};
 use relayx_storage::{
     StoredAclRule, StoredAutoSubscribeRule, StoredBanned, StoredRule, StoredTopicRewriteRule,
     StoredUser,
 };
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -168,16 +172,35 @@ pub async fn export_backup(State(state): State<Arc<MgmtState>>) -> impl IntoResp
         }),
     );
 
-    (StatusCode::OK, Json(json!(bundle)))
+    (StatusCode::OK, Json(bundle))
+}
+
+#[derive(Deserialize)]
+struct BackupProbe {
+    #[serde(rename = "snapshot")]
+    _snapshot: IgnoredAny,
+    #[serde(rename = "crc32")]
+    _crc32: IgnoredAny,
 }
 
 /// EMQX v5 `POST /api/v5/data/import`: restore users, ACLs, banned, rules, routing, schemas, and retained state.
 /// Supports both `BrokerBackupBundle` JSON (from `/api/v5/data/export`) and CRC32-verified
 /// `StorageBackup` JSON (from `Broker::export_backup_json()`).
-pub async fn import_backup(
-    State(state): State<Arc<MgmtState>>,
-    Json(raw): Json<Value>,
-) -> impl IntoResponse {
+pub async fn import_backup(State(state): State<Arc<MgmtState>>, body: Bytes) -> impl IntoResponse {
+    let Ok(text) = std::str::from_utf8(&body) else {
+        return api_error(StatusCode::BAD_REQUEST, "BAD_BACKUP", "expected UTF-8 JSON");
+    };
+    if serde_json::from_str::<BackupProbe>(text).is_ok() {
+        return import_storage_backup_crc32(&state, text);
+    }
+    let raw = match serde_json::from_slice::<Value>(&body) {
+        Ok(raw) => raw,
+        Err(err) => return api_error(StatusCode::BAD_REQUEST, "BAD_BACKUP", err.to_string()),
+    };
+    import_bundle(&state, raw)
+}
+
+fn import_bundle(state: &MgmtState, raw: Value) -> (StatusCode, Json<Value>) {
     let Some(fields) = raw.as_object() else {
         return api_error(
             StatusCode::BAD_REQUEST,
@@ -185,10 +208,6 @@ pub async fn import_backup(
             "expected a backup object",
         );
     };
-    if fields.contains_key("snapshot") && fields.contains_key("crc32") {
-        return import_storage_backup_crc32(&state, &raw);
-    }
-
     // Check presence before serde defaults erase the distinction between missing
     // and empty sections. Unknown extension arrays alone are not a backup.
     let has_metadata = fields.contains_key("version") && fields.contains_key("node");
@@ -222,13 +241,20 @@ pub async fn import_backup(
     let broker = &state.broker;
     let clustered = broker.cluster.config.enabled;
 
-    let (users_imported, acls_imported, banned_imported) = import_security_section(
+    let (users_imported, acls_imported, banned_imported) = match import_security_section(
         broker,
         clustered,
         bundle.users,
         bundle.acl_rules,
         bundle.banned,
-    );
+        &mut errors,
+    ) {
+        Ok(counts) => counts,
+        Err(err) => {
+            state.record_audit("data.import", "broker", "failed", json!({}));
+            return super::security::admin_error(err);
+        }
+    };
     let (rules_imported, auto_sub_imported, rewrite_imported, schemas_imported) =
         import_rules_and_routing(
             broker,
@@ -284,7 +310,7 @@ fn read_rows<T: serde::de::DeserializeOwned>(
     raw: &mut Value,
     section: &str,
     errors: &mut Vec<String>,
-    validate: impl Fn(&T) -> Result<(), &'static str>,
+    validate: impl Fn(T) -> Result<T, String>,
 ) -> Vec<T> {
     let Some(rows) = raw.get_mut(section).and_then(Value::as_array_mut) else {
         return Vec::new();
@@ -293,7 +319,7 @@ fn read_rows<T: serde::de::DeserializeOwned>(
     for (index, row) in rows.drain(..).enumerate() {
         let result = serde_json::from_value(row)
             .map_err(|err| err.to_string().chars().take(200).collect::<String>())
-            .and_then(|entry| validate(&entry).map(|()| entry).map_err(str::to_owned));
+            .and_then(&validate);
         match result {
             Ok(entry) => accepted.push(entry),
             Err(reason) => errors.push(format!("{section}[{index}]: {reason}")),
@@ -307,80 +333,54 @@ fn parse_backup_bundle(
     errors: &mut Vec<String>,
 ) -> serde_json::Result<BrokerBackupBundle> {
     Ok(BrokerBackupBundle {
-        users: read_rows(&mut raw, "users", errors, |u: &StoredUser| {
-            if u.username.trim().is_empty() {
-                return Err("blank username");
+        users: read_rows(&mut raw, "users", errors, |u: StoredUser| {
+            if u.username.trim().is_empty() || u.password_hash.trim().is_empty() {
+                return Err("username and password hash are required".into());
             }
-            if u.password_hash.trim().is_empty() {
-                return Err("missing password hash");
-            }
-            Ok(())
+            Ok(u)
         }),
-        acl_rules: read_rows(&mut raw, "acl_rules", errors, |r: &StoredAclRule| {
-            if r.id.trim().is_empty() || r.topic.trim().is_empty() {
-                return Err("id and topic are required");
-            }
-            if !matches!(r.permission.to_ascii_lowercase().as_str(), "allow" | "deny") {
-                return Err("invalid ACL permission");
-            }
-            if !matches!(
-                r.action.to_ascii_lowercase().as_str(),
-                "publish" | "subscribe" | "all"
-            ) {
-                return Err("invalid ACL action");
-            }
-            Ok(())
+        acl_rules: read_rows(&mut raw, "acl_rules", errors, |rule| {
+            normalize_and_validate_acl_rule(rule).map_err(|err| err.to_string())
         }),
-        banned: read_rows(&mut raw, "banned", errors, |b: &StoredBanned| {
-            if b.who.trim().is_empty() {
-                return Err("blank who");
-            }
-            if !matches!(
-                b.as_type.as_str(),
-                "clientid" | "username" | "peerhost" | "peerhost_net"
-            ) {
-                return Err("invalid ban type");
-            }
-            Ok(())
+        banned: read_rows(&mut raw, "banned", errors, |mut ban: StoredBanned| {
+            (ban.as_type, ban.who) = normalize_and_validate_ban(&ban.as_type, &ban.who)
+                .map_err(|err| err.to_string())?;
+            Ok(ban)
         }),
         auto_subscribe: read_rows(
             &mut raw,
             "auto_subscribe",
             errors,
-            |a: &StoredAutoSubscribeRule| {
+            |a: StoredAutoSubscribeRule| {
                 if a.topic.trim().is_empty() || !is_valid_topic_filter(&a.topic) {
-                    return Err("invalid topic filter");
+                    return Err("invalid topic filter".into());
                 }
                 if a.qos > 2 || a.rh > 2 {
-                    return Err("QoS and retain handling must be 0, 1, or 2");
+                    return Err("QoS and retain handling must be 0, 1, or 2".into());
                 }
-                Ok(())
+                Ok(a)
             },
         ),
         topic_rewrite: read_rows(
             &mut raw,
             "topic_rewrite",
             errors,
-            |r: &StoredTopicRewriteRule| {
+            |r: StoredTopicRewriteRule| {
                 if !is_valid_topic_filter(&r.source_topic) || r.dest_topic.trim().is_empty() {
-                    return Err("invalid source or destination topic");
+                    return Err("invalid source or destination topic".into());
                 }
-                Ok(())
+                Ok(r)
             },
         ),
-        rules: read_rows(&mut raw, "rules", errors, |_| Ok(())),
-        schemas: read_rows(&mut raw, "schemas", errors, |_| Ok(())),
-        retained: read_rows(&mut raw, "retained", errors, |_| Ok(())),
+        rules: read_rows(&mut raw, "rules", errors, Ok),
+        schemas: read_rows(&mut raw, "schemas", errors, Ok),
+        retained: read_rows(&mut raw, "retained", errors, Ok),
         ..serde_json::from_value(raw)?
     })
 }
 
-fn import_storage_backup_crc32(state: &MgmtState, raw: &Value) -> (StatusCode, Json<Value>) {
-    let json_str = match serde_json::to_string(raw) {
-        Ok(s) => s,
-        Err(e) => return api_error(StatusCode::BAD_REQUEST, "BAD_BACKUP", e.to_string()),
-    };
-    match state.broker.import_backup_json(&json_str) {
+fn import_storage_backup_crc32(state: &MgmtState, raw: &str) -> (StatusCode, Json<Value>) {
+    match state.broker.import_backup_json(raw) {
         Ok(snap) => {
             let summary = json!({
                 "users": snap.users.len(),
@@ -406,46 +406,56 @@ fn import_security_section(
     users: Vec<StoredUser>,
     acl_rules: Vec<StoredAclRule>,
     banned: Vec<StoredBanned>,
-) -> (usize, usize, usize) {
-    let mut users_imported = 0usize;
-    for u in users {
-        broker.security.upsert_stored_user(u.clone());
-        if clustered {
-            broker.cluster.replicate_user_put(ReplicatedUser {
-                username: u.username,
-                password_hash: u.password_hash,
-                salt: u.salt,
-                is_superuser: u.is_superuser,
-            });
+    errors: &mut Vec<String>,
+) -> Result<(usize, usize, usize), SecurityAdminError> {
+    let mut users_imported = 0;
+    for user in users {
+        match broker.security.try_upsert_stored_user(user.clone()) {
+            Ok(()) => {
+                if clustered {
+                    broker
+                        .cluster
+                        .replicate_user_put(super::security::replicated_user(user));
+                }
+                users_imported += 1;
+            }
+            Err(SecurityAdminError::InvalidInput(msg)) => {
+                errors.push(format!("user '{}': {msg}", user.username))
+            }
+            Err(err) => return Err(err),
         }
-        users_imported += 1;
     }
 
-    let mut acls_imported = 0usize;
-    for r in acl_rules {
-        broker.security.add_acl_rule(r.clone());
-        if clustered {
-            broker.cluster.replicate_acl_put(ReplicatedAclRule {
-                id: r.id,
-                permission: r.permission,
-                action: r.action,
-                username: r.username,
-                clientid: r.clientid,
-                ipaddr: r.ipaddr,
-                topic: r.topic,
-            });
-        }
-        acls_imported += 1;
+    let acls_imported = acl_rules.len();
+    broker.security.try_upsert_acl_rules_batch(acl_rules)?;
+    if clustered && acls_imported > 0 {
+        // Replicate the merged list, including pre-existing rules outside the backup.
+        broker.cluster.replicate_acl_set(
+            broker
+                .security
+                .list_acl_rules()
+                .into_iter()
+                .map(|r| ReplicatedAclRule {
+                    id: r.id,
+                    permission: r.permission,
+                    action: r.action,
+                    username: r.username,
+                    clientid: r.clientid,
+                    ipaddr: r.ipaddr,
+                    topic: r.topic,
+                })
+                .collect(),
+        );
     }
 
     let mut banned_imported = 0usize;
     for b in banned {
-        broker.security.ban(
+        broker.security.try_ban(
             b.as_type.clone(),
             b.who.clone(),
             b.reason.clone(),
             b.until_ms,
-        );
+        )?;
         if clustered {
             let key = format!("{}:{}", b.as_type, b.who);
             broker.cluster.replicate_banned_put(
@@ -461,7 +471,7 @@ fn import_security_section(
         banned_imported += 1;
     }
 
-    (users_imported, acls_imported, banned_imported)
+    Ok((users_imported, acls_imported, banned_imported))
 }
 
 fn import_rules_and_routing(

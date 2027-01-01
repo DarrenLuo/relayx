@@ -156,27 +156,30 @@ pub async fn list_authn_sources(
 /// Append a new AuthN source to the authentication chain (`POST /api/v5/authentication`).
 pub async fn create_authn_source(
     State(state): State<Arc<MgmtState>>,
-    Json(mut req): Json<CreateAuthnSourceReq>,
+    Json(req): Json<CreateAuthnSourceReq>,
 ) -> impl IntoResponse {
     let id = req.id.trim().to_string();
     let backend = req.backend.trim().to_string();
     let mechanism = infer_authn_mechanism(req.mechanism, &backend);
-    if let Err(err) = encrypt_config(
-        &state.broker.security.vault,
-        &format!("authn:{id}"),
-        &mut req.config,
-    )
-    .await
-    {
-        return err;
-    }
-    let source = AuthnSource {
+    let mut source = AuthnSource {
         id: id.clone(),
         mechanism,
         backend,
         enable: req.enabled,
         config: req.config,
     };
+    if let Err(err) = state.broker.security.validate_authn_source(&source) {
+        return map_chain_error(err);
+    }
+    if let Err(err) = encrypt_config(
+        &state.broker.security.vault,
+        &format!("authn:{id}"),
+        &mut source.config,
+    )
+    .await
+    {
+        return err;
+    }
     match state.broker.security.authn_chain.add_source(source) {
         Ok(view) => {
             state.record_audit("authn.chain.create", &id, "ok", json!({}));
@@ -300,6 +303,13 @@ pub async fn import_users_csv(
     headers: HeaderMap,
     body: Bytes,
 ) -> impl IntoResponse {
+    let Ok(_permit) = state.csv_import_sem.clone().try_acquire_owned() else {
+        return api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "TOO_MANY_REQUESTS",
+            "CSV import capacity reached",
+        );
+    };
     let content_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -337,11 +347,34 @@ pub async fn import_users_csv(
         );
     }
 
-    let report = state.broker.security.import_users_csv(&csv);
+    let (report, users) = match state
+        .broker
+        .security
+        .import_users_csv_with_users_async(csv)
+        .await
+    {
+        Ok(result) => result,
+        Err(err) => return super::admin_error(err),
+    };
+    if state.broker.cluster.config.enabled {
+        for user in users {
+            state
+                .broker
+                .cluster
+                .replicate_user_put(super::replicated_user(user));
+        }
+    }
+    let outcome = if report.failed == 0 {
+        "ok"
+    } else if report.imported > 0 {
+        "partial"
+    } else {
+        "failed"
+    };
     state.record_audit(
         "authn.users.import_csv",
         "built_in_database",
-        "ok",
+        outcome,
         json!({
             "total_rows": report.total_rows,
             "imported": report.imported,
@@ -370,25 +403,28 @@ pub async fn list_authz_sources(
 /// Append a new AuthZ source to the authorization chain (`POST /api/v5/authorization/sources`).
 pub async fn create_authz_source(
     State(state): State<Arc<MgmtState>>,
-    Json(mut req): Json<CreateAuthzSourceReq>,
+    Json(req): Json<CreateAuthzSourceReq>,
 ) -> impl IntoResponse {
     let id = req.id.trim().to_string();
     let kind = req.kind.trim().to_string();
-    if let Err(err) = encrypt_config(
-        &state.broker.security.vault,
-        &format!("authz:{id}"),
-        &mut req.config,
-    )
-    .await
-    {
-        return err;
-    }
-    let source = AuthzSource {
+    let mut source = AuthzSource {
         id: id.clone(),
         kind,
         enable: req.enabled,
         config: req.config,
     };
+    if let Err(err) = state.broker.security.validate_authz_source(&source) {
+        return map_chain_error(err);
+    }
+    if let Err(err) = encrypt_config(
+        &state.broker.security.vault,
+        &format!("authz:{id}"),
+        &mut source.config,
+    )
+    .await
+    {
+        return err;
+    }
     match state.broker.security.authz_chain.add_source(source) {
         Ok(view) => {
             state.record_audit("authz.chain.create", &id, "ok", json!({}));
