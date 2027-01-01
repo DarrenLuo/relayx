@@ -4,24 +4,27 @@
 //! while holding zero locks across `.await` points, aborting driver tasks on discard, and
 //! transparently evicting idle or cancelled connections.
 
-use super::{
-    LdapAuthConfig, LdapError, LdapSearchEntry, LDAP_RESULT_NO_SUCH_OBJECT, LDAP_RESULT_SUCCESS,
-};
-use crate::pg_auth::build_rustls_client_config;
-use ldap3::adapters::{Adapter, EntriesOnly, PagedResults};
-use ldap3::asn1::PL;
-use ldap3::{Ldap, LdapConnAsync, LdapConnSettings, ResultEntry, Scope, SearchStream, StdStream};
-use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
-use tokio::net::TcpStream;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tokio::task::JoinHandle;
+#[cfg(feature = "external-db")]
+use {
+    super::{
+        LdapAuthConfig, LdapError, LdapSearchEntry, LDAP_RESULT_NO_SUCH_OBJECT, LDAP_RESULT_SUCCESS,
+    },
+    crate::pg_auth::build_rustls_client_config,
+    ldap3::adapters::{Adapter, EntriesOnly, PagedResults},
+    ldap3::asn1::PL,
+    ldap3::{Ldap, LdapConnAsync, LdapConnSettings, ResultEntry, Scope, SearchStream, StdStream},
+    parking_lot::Mutex,
+    std::collections::{HashMap, VecDeque},
+    std::sync::atomic::{AtomicU64, Ordering},
+    std::sync::Arc,
+    std::time::{Duration, Instant},
+    tokio::net::TcpStream,
+    tokio::sync::{OwnedSemaphorePermit, Semaphore},
+    tokio::task::JoinHandle,
+};
 
-/// Point-in-time pool telemetry for [`LdapPool`].
+/// Point-in-time pool telemetry for `LdapPool`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LdapPoolStats {
     /// Configured maximum concurrent pooled connections.
@@ -37,18 +40,21 @@ pub struct LdapPoolStats {
 }
 
 /// Owned `ldap3` handle paired with its spawned Tokio connection driver task.
+#[cfg(feature = "external-db")]
 pub(crate) struct LdapHandle {
     ldap: Ldap,
     driver: JoinHandle<()>,
     timeout: Duration,
 }
 
+#[cfg(feature = "external-db")]
 impl Drop for LdapHandle {
     fn drop(&mut self) {
         self.driver.abort();
     }
 }
 
+#[cfg(feature = "external-db")]
 impl LdapHandle {
     pub(crate) fn is_closed(&self) -> bool {
         self.driver.is_finished()
@@ -170,6 +176,7 @@ impl LdapHandle {
     }
 }
 
+#[cfg(feature = "external-db")]
 async fn collect_search_entries<'a, S, A>(
     stream: &mut SearchStream<'a, S, A>,
     max_entries: usize,
@@ -197,6 +204,7 @@ where
     }
 }
 
+#[cfg(feature = "external-db")]
 fn parse_result_entry(re: ResultEntry) -> Result<LdapSearchEntry, LdapError> {
     let PL::C(mut children) = re.0.payload else {
         return Err(LdapError::Protocol(
@@ -245,6 +253,7 @@ fn parse_result_entry(re: ResultEntry) -> Result<LdapSearchEntry, LdapError> {
     Ok(LdapSearchEntry { dn, attributes })
 }
 
+#[cfg(feature = "external-db")]
 fn split_ldap_server(server: &str, default_port: u16) -> (String, String, u16) {
     let trimmed = server
         .trim()
@@ -272,6 +281,7 @@ fn split_ldap_server(server: &str, default_port: u16) -> (String, String, u16) {
     )
 }
 
+#[cfg(feature = "external-db")]
 fn map_ldap_err(err: ldap3::LdapError) -> LdapError {
     match err {
         ldap3::LdapError::Io { source } => LdapError::Io(source),
@@ -282,12 +292,14 @@ fn map_ldap_err(err: ldap3::LdapError) -> LdapError {
     }
 }
 
+#[cfg(feature = "external-db")]
 struct IdleConn {
     handle: LdapHandle,
     returned_at: Instant,
 }
 
 /// Bounded async pool of service-bound `ldap3` connections.
+#[cfg(feature = "external-db")]
 pub struct LdapPool {
     config: LdapAuthConfig,
     pool_size: usize,
@@ -299,6 +311,7 @@ pub struct LdapPool {
     discarded: AtomicU64,
 }
 
+#[cfg(feature = "external-db")]
 impl std::fmt::Debug for LdapPool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LdapPool")
@@ -309,6 +322,7 @@ impl std::fmt::Debug for LdapPool {
     }
 }
 
+#[cfg(feature = "external-db")]
 impl LdapPool {
     /// Create a bounded LDAP connection pool from `config`.
     pub fn new(config: LdapAuthConfig) -> Self {
@@ -416,6 +430,7 @@ impl LdapPool {
 /// Discards the connection (and aborts its `ldap3` driver task) on drop unless
 /// [`Self::mark_healthy`] is called after the in-flight LDAP exchange finishes cleanly,
 /// preventing dropped or cancelled futures from returning mid-flight sockets to the idle pool.
+#[cfg(feature = "external-db")]
 pub struct PooledLdapConn {
     pool: Arc<LdapPool>,
     _permit: OwnedSemaphorePermit,
@@ -424,6 +439,7 @@ pub struct PooledLdapConn {
     healthy: bool,
 }
 
+#[cfg(feature = "external-db")]
 impl PooledLdapConn {
     /// Return `true` if this connection was reused from the idle pool.
     #[inline]
@@ -440,7 +456,7 @@ impl PooledLdapConn {
         self.handle.as_mut()
     }
 
-    /// Mark this connection healthy so it is returned to [`LdapPool`] when dropped.
+    /// Mark this connection healthy so it is returned to `LdapPool` when dropped.
     pub fn mark_healthy(&mut self) {
         self.healthy = true;
     }
@@ -451,6 +467,7 @@ impl PooledLdapConn {
     }
 }
 
+#[cfg(feature = "external-db")]
 impl Drop for PooledLdapConn {
     fn drop(&mut self) {
         let Some(handle) = self.handle.take() else {

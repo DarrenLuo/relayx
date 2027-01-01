@@ -126,17 +126,25 @@ impl SecurityEngine {
             AUTHN_SRC_BUILTIN => true,
             AUTHN_SRC_CINFO => self.cinfo_auth.is_some(),
             AUTHN_SRC_JWT => self.jwt_auth.is_enabled(),
+            #[cfg(feature = "external-db")]
             AUTHN_SRC_REDIS => self.redis_auth.is_some(),
+            #[cfg(feature = "external-db")]
             AUTHN_SRC_POSTGRESQL => self
                 .pg_auth
                 .as_ref()
                 .is_some_and(|p| p.config().authn_query.is_some()),
+            #[cfg(feature = "external-db")]
             AUTHN_SRC_MYSQL => self
                 .mysql_auth
                 .as_ref()
                 .is_some_and(|p| p.config().authn_query.is_some()),
+            #[cfg(feature = "external-db")]
             AUTHN_SRC_MONGODB => self.mongo_auth.is_some(),
+            #[cfg(feature = "external-db")]
             AUTHN_SRC_LDAP => self.ldap_auth.is_some(),
+            #[cfg(not(feature = "external-db"))]
+            AUTHN_SRC_REDIS | AUTHN_SRC_POSTGRESQL | AUTHN_SRC_MYSQL | AUTHN_SRC_MONGODB
+            | AUTHN_SRC_LDAP => false,
             AUTHN_SRC_HTTP => self
                 .config
                 .http_auth_url
@@ -159,16 +167,22 @@ impl SecurityEngine {
         let valid = match source.id.as_str() {
             AUTHZ_SRC_BUILTIN => true,
             AUTHZ_SRC_JWT => self.jwt_auth.is_enabled(),
+            #[cfg(feature = "external-db")]
             AUTHZ_SRC_POSTGRESQL => self
                 .pg_auth
                 .as_ref()
                 .is_some_and(|p| p.config().authz_query.is_some()),
+            #[cfg(feature = "external-db")]
             AUTHZ_SRC_MYSQL => self
                 .mysql_auth
                 .as_ref()
                 .is_some_and(|p| p.config().authz_query.is_some()),
+            #[cfg(feature = "external-db")]
             AUTHZ_SRC_MONGODB => self.mongo_auth.as_ref().is_some_and(|p| p.has_authz()),
+            #[cfg(feature = "external-db")]
             AUTHZ_SRC_LDAP => self.ldap_auth.as_ref().is_some_and(|p| p.has_authz()),
+            #[cfg(not(feature = "external-db"))]
+            AUTHZ_SRC_POSTGRESQL | AUTHZ_SRC_MYSQL | AUTHZ_SRC_MONGODB | AUTHZ_SRC_LDAP => false,
             AUTHZ_SRC_HTTP => self
                 .config
                 .http_authz_url

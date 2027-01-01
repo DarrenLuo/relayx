@@ -14,38 +14,48 @@
 
 pub mod pool;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "external-db"))]
 mod tests;
 
-pub use pool::{LdapPool, LdapPoolStats, PooledLdapConn};
+pub use pool::LdapPoolStats;
+#[cfg(feature = "external-db")]
+pub use pool::{LdapPool, PooledLdapConn};
 
-use crate::{acl_topic_matches, action_matches, verify_password, AclAction, DbAuthOutcome};
-use base64::engine::general_purpose::STANDARD as BASE64_STD;
-use base64::Engine;
-use pool::LdapHandle;
 use relayx_common::tls::ClientTlsConfig;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::sync::Arc;
-use subtle::ConstantTimeEq;
 use thiserror::Error;
+#[cfg(feature = "external-db")]
+use {
+    crate::{acl_topic_matches, action_matches, verify_password, AclAction, DbAuthOutcome},
+    base64::engine::general_purpose::STANDARD as BASE64_STD,
+    base64::Engine,
+    pool::LdapHandle,
+    sha2::{Digest, Sha256},
+    std::sync::Arc,
+    subtle::ConstantTimeEq,
+};
 
 /// RFC 4511 StartTLS Extended Operation OID (`1.3.6.1.4.1.1466.20037`).
 pub const LDAP_STARTTLS_OID: &str = "1.3.6.1.4.1.1466.20037";
 /// RFC 2696 Simple Paged Results Control OID (`1.2.840.113556.1.4.319`).
 pub const LDAP_PAGED_RESULTS_OID: &str = "1.2.840.113556.1.4.319";
 
+#[cfg(feature = "external-db")]
 pub(crate) const LDAP_RESULT_SUCCESS: u32 = 0;
+#[cfg(feature = "external-db")]
 pub(crate) const LDAP_RESULT_NO_SUCH_OBJECT: u32 = 32;
+#[cfg(feature = "external-db")]
 pub(crate) const LDAP_RESULT_INVALID_CREDENTIALS: u32 = 49;
 
 /// Escape untrusted text before interpolating it into an RFC 4515 LDAP search filter.
+#[cfg(feature = "external-db")]
 pub fn escape_ldap_filter_value(input: &str) -> String {
     ldap3::ldap_escape(input).into_owned()
 }
 
 /// Escape untrusted text before interpolating it into an RFC 4514 LDAP Distinguished Name (DN).
+#[cfg(feature = "external-db")]
 pub fn escape_ldap_dn_value(input: &str) -> String {
     ldap3::dn_escape(input).into_owned()
 }
@@ -53,6 +63,7 @@ pub fn escape_ldap_dn_value(input: &str) -> String {
 /// Expand `${username}`, `${clientid}`, `${peerhost}`, and `${cert_cn}` in an LDAP filter
 /// template in a single left-to-right pass using RFC 4515 escaping so substituted values
 /// can never trigger second-order placeholder expansion.
+#[cfg(feature = "external-db")]
 pub(crate) fn expand_ldap_filter(
     template: &str,
     client_id: &str,
@@ -115,7 +126,7 @@ pub enum LdapError {
     },
 }
 
-/// Strategy used by [`LdapAuthProvider`] to verify user passwords.
+/// Strategy used by `LdapAuthProvider` to verify user passwords.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LdapAuthMode {
@@ -243,11 +254,13 @@ impl LdapSearchEntry {
 
 /// LDAP v3 Authentication and Authorization provider with bounded service connection pooling.
 #[derive(Debug, Clone)]
+#[cfg(feature = "external-db")]
 pub struct LdapAuthProvider {
     config: LdapAuthConfig,
     pool: Arc<LdapPool>,
 }
 
+#[cfg(feature = "external-db")]
 impl LdapAuthProvider {
     /// Construct a new LDAP provider and bounded service-connection pool from `config`.
     pub fn new(config: LdapAuthConfig) -> Self {
@@ -537,6 +550,7 @@ impl LdapAuthProvider {
     }
 }
 
+#[cfg(feature = "external-db")]
 struct LdapAuthzCtx<'a> {
     client_id: &'a str,
     username: Option<&'a str>,
@@ -548,6 +562,7 @@ struct LdapAuthzCtx<'a> {
 
 /// Verify an LDAP `userPassword` value supporting `{SHA256}`, `{SSHA256}`, `{PLAIN}`,
 /// RelayX dollar-delimited digests, EMQX `sha256:`/`sha512:`/`pbkdf2_sha256:` hashes, and constant-time raw comparison.
+#[cfg(feature = "external-db")]
 pub fn verify_ldap_password(password: &[u8], stored: &str) -> bool {
     if password.is_empty() || stored.starts_with("$plain$") {
         return false;

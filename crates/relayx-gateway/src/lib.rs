@@ -16,6 +16,10 @@
 //! - `a2a`: Agent-to-Agent (A2A) agent card registry, discovery, TTL expiry, and `$a2a/` MQTT helpers
 //! - `extsub`: External subscriptions manager (`mqtt`/`kafka`/`rabbitmq`/`nats`) with dedup & metrics
 //! - `manager`: unified `GatewayManager` registry for EMQX `/api/v5/gateways`
+//!
+//! The default `full` feature enables `quic`, `exproto`, and `ocpp`. Each can be
+//! selected independently. Disabled listeners retain their configuration types
+//! and return a protocol error on startup.
 
 pub mod a2a;
 pub mod bridge;

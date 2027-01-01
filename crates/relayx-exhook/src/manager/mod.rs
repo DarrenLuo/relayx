@@ -1,6 +1,7 @@
 //! Priority-ordered EMQX Hook Chain & External ExHook Server Manager (`emqx_hooks` + `emqx_exhook`).
 
 mod breaker;
+#[cfg(feature = "grpc")]
 pub(crate) mod grpc;
 mod hooks;
 mod transport;

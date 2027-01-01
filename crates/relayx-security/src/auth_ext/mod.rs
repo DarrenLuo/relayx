@@ -19,7 +19,9 @@ pub use password::{
     generate_salt, hash_password_sha256, hash_password_with_algo, is_expensive_hash,
     pbkdf2_hmac_sha256, verify_password, verify_password_async, PasswordHashAlgo,
 };
-pub use redis::{RedisAuthConfig, RedisAuthOutcome, RedisAuthenticator};
+#[cfg(feature = "external-db")]
+pub use redis::RedisAuthenticator;
+pub use redis::{RedisAuthConfig, RedisAuthOutcome};
 pub use x509::{extract_x509_identity_der, extract_x509_identity_pem, X509CertIdentity, X509Error};
 
 use serde::{Deserialize, Serialize};

@@ -1,14 +1,17 @@
 //! Async Redis RESP2/RESP3 Authentication backend backed by the `redis` crate
 //! (mirrors `emqx_auth_redis`, supporting plaintext TCP and `rediss://` TLS via `rustls`).
 
-use super::password::verify_password_async;
-use redis::aio::{ConnectionManager, ConnectionManagerConfig};
-use redis::{ConnectionAddr, ConnectionInfo, RedisConnectionInfo};
 use serde::{Deserialize, Serialize};
-use std::io;
-use std::sync::Arc;
-use std::time::Duration;
-use tokio::sync::OnceCell;
+#[cfg(feature = "external-db")]
+use {
+    super::password::verify_password_async,
+    redis::aio::{ConnectionManager, ConnectionManagerConfig},
+    redis::{ConnectionAddr, ConnectionInfo, RedisConnectionInfo},
+    std::io,
+    std::sync::Arc,
+    std::time::Duration,
+    tokio::sync::OnceCell,
+};
 
 /// Configuration for the Redis AuthN backend.
 #[derive(Clone, Serialize, Deserialize)]
@@ -98,6 +101,7 @@ impl RedisAuthConfig {
         })
     }
 
+    #[cfg(feature = "external-db")]
     fn to_connection_info(&self) -> io::Result<ConnectionInfo> {
         let (host, port) = parse_host_port(&self.server, 6379)?;
         let addr = if self.use_tls {
@@ -122,6 +126,7 @@ impl RedisAuthConfig {
     }
 }
 
+#[cfg(feature = "external-db")]
 fn parse_host_port(server: &str, default_port: u16) -> io::Result<(String, u16)> {
     let trimmed = server.trim();
     if trimmed.is_empty() {
@@ -154,7 +159,7 @@ fn parse_host_port(server: &str, default_port: u16) -> io::Result<(String, u16)>
     Ok((trimmed.to_string(), default_port))
 }
 
-/// Outcome returned by [`RedisAuthenticator::authenticate`].
+/// Outcome returned by `RedisAuthenticator::authenticate`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RedisAuthOutcome {
     /// User matched in Redis and password verified.
@@ -170,12 +175,14 @@ pub enum RedisAuthOutcome {
 
 /// Async Redis Authenticator backed by `redis::Client`.
 #[derive(Clone)]
+#[cfg(feature = "external-db")]
 pub struct RedisAuthenticator {
     manager: Arc<OnceCell<ConnectionManager>>,
     /// Active Redis connection and hash-field mapping configuration.
     pub config: RedisAuthConfig,
 }
 
+#[cfg(feature = "external-db")]
 impl std::fmt::Debug for RedisAuthenticator {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RedisAuthenticator")
@@ -184,6 +191,7 @@ impl std::fmt::Debug for RedisAuthenticator {
     }
 }
 
+#[cfg(feature = "external-db")]
 impl RedisAuthenticator {
     /// Construct a new [`RedisAuthenticator`] from `config`.
     pub fn new(config: RedisAuthConfig) -> Self {
@@ -276,6 +284,7 @@ impl RedisAuthenticator {
     }
 }
 
+#[cfg(feature = "external-db")]
 fn map_redis_err(err: redis::RedisError) -> io::Error {
     let kind = match err.kind() {
         redis::ErrorKind::AuthenticationFailed => io::ErrorKind::PermissionDenied,

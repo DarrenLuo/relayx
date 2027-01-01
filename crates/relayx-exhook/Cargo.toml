@@ -5,24 +5,30 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = ["full"]
+full = ["wasm", "grpc"]
+wasm = ["dep:wasmtime", "dep:wat"]
+grpc = ["dep:tonic", "dep:prost", "dep:http"]
+
 [dependencies]
 async-trait.workspace = true
 base64.workspace = true
 bytes.workspace = true
 dashmap.workspace = true
-http.workspace = true
+http = { workspace = true, optional = true }
 parking_lot.workspace = true
-prost.workspace = true
+prost = { workspace = true, optional = true }
 reqwest.workspace = true
 relayx-common = { workspace = true, features = ["http", "tls"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-tonic.workspace = true
+tonic = { workspace = true, optional = true }
 tracing.workspace = true
-wasmtime = { workspace = true, features = ["pooling-allocator"] }
-wat.workspace = true
+wasmtime = { workspace = true, optional = true, features = ["pooling-allocator"] }
+wat = { workspace = true, optional = true }
 
 [dev-dependencies]
 axum.workspace = true

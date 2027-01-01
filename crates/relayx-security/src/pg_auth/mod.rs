@@ -5,23 +5,27 @@
 //! `ring`, parameterized Extended Query statements (`$1`, `$2`), bounded connection pooling,
 //! and EMQX AuthN/AuthZ row evaluation.
 
-use crate::auth_ext::{verify_password_async, DbAclRow, DbAuthOutcome};
-use crate::{acl_topic_matches, action_matches, AclAction};
-use parking_lot::Mutex;
-use relayx_common::tls::{
-    load_pem_certs, load_pem_certs_from_str, load_pem_key, load_pem_key_from_str, ring_provider,
-    ClientTlsConfig, InsecureSkipVerifier,
-};
-use rustls::{ClientConfig, RootCertStore};
+use relayx_common::tls::ring_provider;
 use serde::{Deserialize, Serialize};
-use std::io;
-use std::sync::Arc;
-use std::time::Duration;
-use tokio::sync::Semaphore;
-use tokio_postgres::config::SslMode;
-use tokio_postgres::types::{ToSql, Type};
-use tokio_postgres::{Client, NoTls, Row};
-use tokio_postgres_rustls::MakeRustlsConnect;
+#[cfg(feature = "external-db")]
+use {
+    crate::auth_ext::{verify_password_async, DbAclRow, DbAuthOutcome},
+    crate::{acl_topic_matches, action_matches, AclAction},
+    parking_lot::Mutex,
+    relayx_common::tls::{
+        load_pem_certs, load_pem_certs_from_str, load_pem_key, load_pem_key_from_str,
+        ClientTlsConfig, InsecureSkipVerifier,
+    },
+    rustls::{ClientConfig, RootCertStore},
+    std::io,
+    std::sync::Arc,
+    std::time::Duration,
+    tokio::sync::Semaphore,
+    tokio_postgres::config::SslMode,
+    tokio_postgres::types::{ToSql, Type},
+    tokio_postgres::{Client, NoTls, Row},
+    tokio_postgres_rustls::MakeRustlsConnect,
+};
 
 const DEFAULT_PG_AUTHN_QUERY: &str =
     "SELECT password_hash, salt, is_superuser FROM mqtt_user WHERE username = $1 LIMIT 1";
@@ -86,6 +90,7 @@ pub(crate) fn ensure_rustls_ring_provider() {
 }
 
 /// Build a shared `rustls::ClientConfig` from [`ClientTlsConfig`] (used by PostgreSQL & LDAP).
+#[cfg(feature = "external-db")]
 pub(crate) fn build_rustls_client_config(cfg: &ClientTlsConfig) -> io::Result<ClientConfig> {
     ensure_rustls_ring_provider();
     let provider = ring_provider();
@@ -158,12 +163,14 @@ pub(crate) fn build_rustls_client_config(cfg: &ClientTlsConfig) -> io::Result<Cl
 }
 
 /// PostgreSQL AuthN & AuthZ Provider backed by `tokio-postgres` with bounded connection pooling.
+#[cfg(feature = "external-db")]
 pub struct PgAuthProvider {
     config: PgAuthConfig,
     pool_limit: Arc<Semaphore>,
     idle: Mutex<Vec<Client>>,
 }
 
+#[cfg(feature = "external-db")]
 impl PgAuthProvider {
     /// Create a new [`PgAuthProvider`] with a bounded connection pool (`1..=64`).
     pub fn new(config: PgAuthConfig) -> Self {
@@ -349,6 +356,7 @@ impl PgAuthProvider {
     }
 }
 
+#[cfg(feature = "external-db")]
 async fn run_pg_query(
     client: &Client,
     sql: &str,
@@ -359,6 +367,7 @@ async fn run_pg_query(
     Ok(rows.iter().map(decode_pg_row).collect())
 }
 
+#[cfg(feature = "external-db")]
 fn decode_pg_row(row: &Row) -> Vec<Option<String>> {
     let mut cols = Vec::with_capacity(row.len());
     for (idx, col) in row.columns().iter().enumerate() {
@@ -390,6 +399,7 @@ fn decode_pg_row(row: &Row) -> Vec<Option<String>> {
     cols
 }
 
+#[cfg(feature = "external-db")]
 fn map_pg_connect_err(err: tokio_postgres::Error) -> io::Error {
     let msg = err.to_string();
     let lower = msg.to_ascii_lowercase();
@@ -408,11 +418,13 @@ fn map_pg_connect_err(err: tokio_postgres::Error) -> io::Error {
     io::Error::new(kind, msg)
 }
 
+#[cfg(feature = "external-db")]
 fn map_pg_err(err: tokio_postgres::Error) -> io::Error {
     io::Error::other(err.to_string())
 }
 
 /// Evaluate the first `(password_hash, salt, is_superuser)` row returned by a DB AuthN query.
+#[cfg(feature = "external-db")]
 pub(crate) async fn evaluate_db_authn_rows(
     rows: &[Vec<Option<String>>],
     password: &[u8],
@@ -442,6 +454,7 @@ pub(crate) async fn evaluate_db_authn_rows(
 }
 
 /// Parse `(action, permission, topic)` rows returned by a DB AuthZ query into [`DbAclRow`] values.
+#[cfg(feature = "external-db")]
 pub(crate) fn parse_db_acl_rows(rows: Vec<Vec<Option<String>>>) -> Vec<DbAclRow> {
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
@@ -464,6 +477,7 @@ pub(crate) fn parse_db_acl_rows(rows: Vec<Vec<Option<String>>>) -> Vec<DbAclRow>
 }
 
 /// Parse PostgreSQL/MySQL stringified boolean representations (`t`, `true`, `1`, `yes`, `y`).
+#[cfg(feature = "external-db")]
 pub(crate) fn parse_db_bool(s: &str) -> bool {
     matches!(
         s.trim().to_ascii_lowercase().as_str(),
@@ -472,6 +486,7 @@ pub(crate) fn parse_db_bool(s: &str) -> bool {
 }
 
 /// Evaluate fetched [`DbAclRow`] rules against the client context, action, and topic.
+#[cfg(feature = "external-db")]
 pub(crate) fn evaluate_db_acl_rows(
     rules: &[DbAclRow],
     client_id: &str,
@@ -492,5 +507,5 @@ pub(crate) fn evaluate_db_acl_rows(
     None
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "external-db"))]
 mod tests;

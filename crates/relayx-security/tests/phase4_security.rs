@@ -198,6 +198,7 @@ async fn test_security_engine_revocation_and_namespace_mountpoint() {
     );
 }
 
+#[cfg(feature = "external-db")]
 fn encode_mock_tag(tag: ldap3::asn1::Tag) -> Vec<u8> {
     let mut b = bytes::BytesMut::new();
     ldap3::asn1::write::encode_into(&mut b, ldap3::asn1::ASNTag::into_structure(tag))
@@ -205,6 +206,7 @@ fn encode_mock_tag(tag: ldap3::asn1::Tag) -> Vec<u8> {
     b.to_vec()
 }
 
+#[cfg(feature = "external-db")]
 fn mock_ldap_ok_pdu(msg_id: i64, op_id: u64) -> Vec<u8> {
     use ldap3::asn1::{Enumerated, Integer, OctetString, Sequence, Tag, TagClass};
     encode_mock_tag(Tag::Sequence(Sequence {
@@ -230,6 +232,7 @@ fn mock_ldap_ok_pdu(msg_id: i64, op_id: u64) -> Vec<u8> {
     }))
 }
 
+#[cfg(feature = "external-db")]
 fn mock_ldap_entry_pdu(msg_id: i64) -> Vec<u8> {
     use ldap3::asn1::{Integer, OctetString, Sequence, Set, Tag, TagClass};
     let attr = |k: &str, v: &str| {
@@ -278,6 +281,7 @@ fn mock_ldap_entry_pdu(msg_id: i64) -> Vec<u8> {
     }))
 }
 
+#[cfg(feature = "external-db")]
 async fn handle_mock_phase4_ldap_conn(mut sock: tokio::net::TcpStream) {
     use ldap3::asn1::{parse_tag, parse_uint, PL};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -320,6 +324,7 @@ async fn handle_mock_phase4_ldap_conn(mut sock: tokio::net::TcpStream) {
     }
 }
 
+#[cfg(feature = "external-db")]
 async fn spawn_mock_phase4_ldap_server() -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -333,6 +338,7 @@ async fn spawn_mock_phase4_ldap_server() -> (std::net::SocketAddr, tokio::task::
     (addr, srv)
 }
 
+#[cfg(feature = "external-db")]
 #[tokio::test]
 async fn test_security_engine_ldap_auth_and_authz_end_to_end() {
     use relayx_security::{AclAction, ClientSecurityCtx, LdapAuthConfig, LdapAuthMode};

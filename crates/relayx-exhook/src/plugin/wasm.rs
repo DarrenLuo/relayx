@@ -1,4 +1,4 @@
-//! Fuel-metered, memory-bounded WebAssembly plugin runtime powered by [`wasmtime`].
+//! Fuel-metered, memory-bounded WebAssembly plugin runtime powered by `wasmtime`.
 //!
 //! Safety & DoS invariants:
 //! - Powered by Cranelift via `wasmtime` with `Config::consume_fuel(true)`, per-invocation
@@ -8,26 +8,37 @@
 //! - Rejects disallowed host imports (zero WASI, zero filesystem, zero network) at install time.
 //! - Zero `unsafe`, zero locks held across `.await`, and validated MQTT topic/payload mutations.
 
-use super::sandbox::{EvalEffects, FuelExhausted};
-use super::wasm_host::{decode_i64, register_host_functions, WasmHostState, ALLOWED_ENV_IMPORTS};
-use super::wasm_pool::{
-    shared_wasm_engine, DEFAULT_POOL_MAX_MEMORIES_PER_MODULE, DEFAULT_POOL_MAX_TABLES_PER_MODULE,
-    DEFAULT_POOL_TABLE_ELEMENTS, DEFAULT_WASM_TIMEOUT_MS, MAX_ALLOWED_WASM_TIMEOUT_MS,
-    WASM_EPOCH_TICK_MS,
-};
-use super::{compute_avg_exec_us, EmqxPlugin, PluginError, PluginManifest, PluginMetricsView};
+use super::sandbox::FuelExhausted;
+use super::wasm_pool::DEFAULT_WASM_TIMEOUT_MS;
+use super::{EmqxPlugin, PluginError, PluginManifest, PluginMetricsView};
 use crate::types::{HookOutcome, HookPoint, HookRequest};
 use async_trait::async_trait;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
-use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
-use wasmtime::{Engine, InstancePre, Linker, Module, Store, StoreLimitsBuilder, Trap};
+#[cfg(feature = "wasm")]
+use {
+    super::compute_avg_exec_us,
+    super::sandbox::EvalEffects,
+    super::wasm_host::{decode_i64, register_host_functions, WasmHostState, ALLOWED_ENV_IMPORTS},
+    super::wasm_pool::{
+        shared_wasm_engine, DEFAULT_POOL_MAX_MEMORIES_PER_MODULE,
+        DEFAULT_POOL_MAX_TABLES_PER_MODULE, DEFAULT_POOL_TABLE_ELEMENTS,
+        MAX_ALLOWED_WASM_TIMEOUT_MS, WASM_EPOCH_TICK_MS,
+    },
+    dashmap::DashMap,
+    std::sync::atomic::{AtomicU64, Ordering},
+    std::time::Instant,
+    wasmtime::{Engine, InstancePre, Linker, Module, Store, StoreLimitsBuilder, Trap},
+};
 
 pub use super::wasm_pool::wasm_pooling_enabled;
+
+#[cfg(not(feature = "wasm"))]
+mod disabled;
+#[cfg(not(feature = "wasm"))]
+pub use disabled::WasmPlugin;
 
 /// Hard upper bound on Wasmtime fuel per invocation.
 pub const MAX_ALLOWED_WASM_FUEL: u64 = 10_000_000;
@@ -57,6 +68,7 @@ pub const MAX_ALLOWED_STATE_KEYS: usize = 100_000;
 /// Hard upper bound on `WasmProgram::max_value_bytes` (1 MiB).
 pub const MAX_ALLOWED_VALUE_BYTES: usize = 1_048_576;
 
+#[cfg(feature = "wasm")]
 const WASM_MAGIC: &[u8; 4] = b"\0asm";
 
 /// Serializable WebAssembly plugin program definition (`.wat` text or base64 `.wasm` binary).
@@ -109,7 +121,10 @@ impl WasmProgram {
             ..Self::default()
         }
     }
+}
 
+#[cfg(feature = "wasm")]
+impl WasmProgram {
     /// Parse a management API source string containing either `.wat` text or base64 `.wasm`.
     pub fn from_source(source: &str) -> Result<Self, PluginError> {
         if source.len() > MAX_WASM_SOURCE_BYTES {
@@ -235,6 +250,7 @@ pub struct WasmEvalReport {
     pub trapped: bool,
 }
 
+#[cfg(feature = "wasm")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EntrySignature {
     HookIdToCode,
@@ -243,6 +259,7 @@ enum EntrySignature {
 }
 
 /// Fuel-metered, memory-capped WebAssembly plugin implementing [`EmqxPlugin`].
+#[cfg(feature = "wasm")]
 pub struct WasmPlugin {
     manifest: PluginManifest,
     program: WasmProgram,
@@ -258,6 +275,7 @@ pub struct WasmPlugin {
     total_exec_ns: AtomicU64,
 }
 
+#[cfg(feature = "wasm")]
 impl WasmPlugin {
     /// Validate, compile, and construct a [`WasmPlugin`] from a [`WasmProgram`].
     pub fn new(manifest: PluginManifest, program: WasmProgram) -> Result<Self, PluginError> {
@@ -438,6 +456,7 @@ impl WasmPlugin {
     }
 }
 
+#[cfg(feature = "wasm")]
 #[async_trait]
 impl EmqxPlugin for WasmPlugin {
     fn manifest(&self) -> &PluginManifest {
@@ -487,6 +506,7 @@ pub type VmProgram = WasmProgram;
 /// Backward-compatible alias for [`WasmEvalReport`].
 pub type VmEvalReport = WasmEvalReport;
 
+#[cfg(feature = "wasm")]
 fn validate_module_imports(module: &Module) -> Result<(), PluginError> {
     for imp in module.imports() {
         if imp.module() != "env" || !ALLOWED_ENV_IMPORTS.contains(&imp.name()) {
@@ -500,6 +520,7 @@ fn validate_module_imports(module: &Module) -> Result<(), PluginError> {
     Ok(())
 }
 
+#[cfg(feature = "wasm")]
 fn validate_initial_memory(module: &Module, max_memory_bytes: usize) -> Result<(), PluginError> {
     for ext in module.exports() {
         if let Some(mem_ty) = ext.ty().memory() {
@@ -515,6 +536,7 @@ fn validate_initial_memory(module: &Module, max_memory_bytes: usize) -> Result<(
     Ok(())
 }
 
+#[cfg(feature = "wasm")]
 fn detect_entry_signature(module: &Module) -> Result<EntrySignature, PluginError> {
     let Some(ext) = module.get_export("on_hook") else {
         return Err(PluginError::InvalidManifest(
@@ -538,6 +560,7 @@ fn detect_entry_signature(module: &Module) -> Result<EntrySignature, PluginError
     }
 }
 
+#[cfg(feature = "wasm")]
 fn handle_wasm_error(
     err: wasmtime::Error,
     store: &Store<WasmHostState>,
@@ -561,6 +584,7 @@ fn handle_wasm_error(
     })
 }
 
+#[cfg(feature = "wasm")]
 fn apply_return_code(code: i32, effects: &mut EvalEffects) {
     match code {
         1 => {
@@ -582,6 +606,7 @@ fn apply_return_code(code: i32, effects: &mut EvalEffects) {
     }
 }
 
+#[cfg(feature = "wasm")]
 fn hook_point_id(hook: HookPoint) -> i32 {
     hook as i32
 }

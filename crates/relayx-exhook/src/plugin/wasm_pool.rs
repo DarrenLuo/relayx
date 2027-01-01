@@ -4,11 +4,20 @@
 //! `InstancePre::instantiate` call reuses warm OS memory slots without per-invocation
 //! `VirtualAlloc`/`mmap` syscalls while retaining clean linear memory isolation.
 
-use super::wasm::MAX_ALLOWED_WASM_MEMORY_BYTES;
-use super::PluginError;
-use std::sync::OnceLock;
-use std::time::Duration;
-use wasmtime::{Config, Engine, InstanceAllocationStrategy, PoolingAllocationConfig};
+#[cfg(feature = "wasm")]
+use {
+    super::wasm::MAX_ALLOWED_WASM_MEMORY_BYTES,
+    super::PluginError,
+    std::sync::OnceLock,
+    std::time::Duration,
+    wasmtime::{Config, Engine, InstanceAllocationStrategy, PoolingAllocationConfig},
+};
+
+/// Pooling is unavailable without the WebAssembly runtime.
+#[cfg(not(feature = "wasm"))]
+pub fn wasm_pooling_enabled() -> bool {
+    false
+}
 
 /// Default maximum concurrent core WebAssembly instances in the pooling allocator.
 pub const DEFAULT_POOL_MAX_CORE_INSTANCES: u32 = 128;
@@ -28,10 +37,15 @@ pub const DEFAULT_POOL_MAX_TABLES_PER_MODULE: u32 = 4;
 /// Linear memory bytes kept resident per warm slot for fast userspace zeroing on Linux (256 KiB).
 pub const DEFAULT_POOL_KEEP_RESIDENT_BYTES: usize = 256 * 1024;
 
+#[cfg(feature = "wasm")]
 const DEFAULT_POOL_CORE_INSTANCE_BYTES: usize = 64 * 1024;
+#[cfg(feature = "wasm")]
 pub(super) const DEFAULT_POOL_TABLE_ELEMENTS: usize = 4_096;
+#[cfg(feature = "wasm")]
 const DEFAULT_POOL_WARM_SLOTS: u32 = 32;
+#[cfg(feature = "wasm")]
 const DEFAULT_POOL_TABLE_KEEP_RESIDENT_BYTES: usize = 16 * 1024;
+#[cfg(feature = "wasm")]
 const DEFAULT_POOL_GUARD_BYTES: u64 = 64 * 1024;
 
 /// Interval between shared Wasmtime epoch ticks.
@@ -42,14 +56,17 @@ pub const DEFAULT_WASM_TIMEOUT_MS: u64 = 100;
 pub const MAX_ALLOWED_WASM_TIMEOUT_MS: u64 = 1_000;
 
 /// Process-wide shared Wasmtime engine paired with its active allocation mode.
+#[cfg(feature = "wasm")]
 pub(super) struct SharedWasmEngine {
     pub(super) engine: Engine,
     pub(super) pooling_enabled: bool,
 }
 
+#[cfg(feature = "wasm")]
 static SHARED_ENGINE: OnceLock<Result<SharedWasmEngine, String>> = OnceLock::new();
 
 /// Return the shared Wasmtime engine, initializing pooling allocation with graceful fallback.
+#[cfg(feature = "wasm")]
 pub(super) fn shared_wasm_engine() -> Result<&'static SharedWasmEngine, PluginError> {
     let res = SHARED_ENGINE.get_or_init(|| {
         let shared = init_engine_with_fallback(build_pooled_config())?;
@@ -68,6 +85,7 @@ pub(super) fn shared_wasm_engine() -> Result<&'static SharedWasmEngine, PluginEr
 }
 
 /// Return whether the shared Wasmtime plugin runtime is actively using the pooling allocator.
+#[cfg(feature = "wasm")]
 pub fn wasm_pooling_enabled() -> bool {
     shared_wasm_engine()
         .map(|s| s.pooling_enabled)
@@ -75,6 +93,7 @@ pub fn wasm_pooling_enabled() -> bool {
 }
 
 /// Build the default fuel-metered Wasmtime [`Config`] backed by [`PoolingAllocationConfig`].
+#[cfg(feature = "wasm")]
 pub(super) fn build_pooled_config() -> Config {
     let mut pool = PoolingAllocationConfig::default();
     pool.total_component_instances(0)
@@ -101,6 +120,7 @@ pub(super) fn build_pooled_config() -> Config {
 }
 
 /// Build the fallback fuel-metered `OnDemand` Wasmtime [`Config`].
+#[cfg(feature = "wasm")]
 pub(super) fn build_on_demand_config() -> Config {
     let mut cfg = Config::new();
     cfg.consume_fuel(true);
@@ -110,6 +130,7 @@ pub(super) fn build_on_demand_config() -> Config {
 }
 
 /// Attempt to initialize a pooled Wasmtime engine, falling back to `OnDemand` if OS limits reject it.
+#[cfg(feature = "wasm")]
 pub(super) fn init_engine_with_fallback(pooled_cfg: Config) -> Result<SharedWasmEngine, String> {
     match Engine::new(&pooled_cfg) {
         Ok(engine) => {

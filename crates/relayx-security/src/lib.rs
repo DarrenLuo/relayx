@@ -8,6 +8,11 @@
 //!   `emqx_alarm`, and `emqx_audit`.
 //!
 //! All hot-path checks are guarded by lock-free atomics (~1ns bypass when features are idle).
+//!
+//! The default `full` feature includes `external-db` for Redis, PostgreSQL, MySQL,
+//! MongoDB, and LDAP. Without it, [`SecurityEngine::try_new`] rejects active
+//! external database configurations. [`SecurityEngine::new`] logs the error and
+//! denies requests that reach those sources or would use permissive defaults.
 
 pub mod alarms;
 pub mod auth_ext;
@@ -41,7 +46,7 @@ pub use auth_ext::{
     hash_password_sha256, hash_password_with_algo, is_expensive_hash, pbkdf2_hmac_sha256, sign_jwt,
     verify_jwt, verify_password, verify_password_async, DbAclRow, DbAuthOutcome, JwtAclRule,
     JwtAlgorithm, JwtVerifyResult, PasswordHashAlgo, RedisAuthConfig, RedisAuthOutcome,
-    RedisAuthenticator, X509CertIdentity, X509Error,
+    X509CertIdentity, X509Error,
 };
 pub use cache::{AuthzCache, AuthzCacheConfig, AuthzCacheStats};
 pub use chain::{
@@ -62,18 +67,14 @@ pub use jwks::{
     verify_rs256_signature, JwksCache, JwksConfig, JwksStats, JwtAuthenticator, RsaPublicKey,
 };
 pub use ldap_auth::{
-    escape_ldap_dn_value, escape_ldap_filter_value, verify_ldap_password, LdapAuthConfig,
-    LdapAuthMode, LdapAuthProvider, LdapError, LdapPool, LdapPoolStats, LdapSearchEntry,
-    PooledLdapConn, LDAP_PAGED_RESULTS_OID, LDAP_STARTTLS_OID,
+    LdapAuthConfig, LdapAuthMode, LdapError, LdapPoolStats, LdapSearchEntry,
+    LDAP_PAGED_RESULTS_OID, LDAP_STARTTLS_OID,
 };
-pub use mongo_auth::{
-    evaluate_mongo_acl_docs, evaluate_mongo_authn_doc, verify_mongo_password, MongoAuthConfig,
-    MongoAuthProvider,
-};
-pub use mysql_auth::{MysqlAuthConfig, MysqlAuthProvider};
+pub use mongo_auth::MongoAuthConfig;
+pub use mysql_auth::MysqlAuthConfig;
 pub use namespace::{NamespaceConfig, NamespaceError, NamespaceManager, NamespaceMetricsView};
 pub use overload::{OverloadConfig, OverloadDecision, OverloadProtection, OverloadStatus};
-pub use pg_auth::{PgAuthConfig, PgAuthProvider};
+pub use pg_auth::PgAuthConfig;
 pub use plugin_auth::{
     extract_plugin_id_and_config, AuthzRequest, BoxFuture, ExternalPluginAuthHook,
 };
@@ -104,7 +105,21 @@ pub use vault::{
     AWS_KMS_PREFIX_V1, LEGACY_MASTER_KEY_ENV, LEGACY_MASTER_KEY_ID_ENV, MASTER_KEY_ENV,
     MASTER_KEY_ID_ENV, VAULT_PREFIX_V1, VAULT_TRANSIT_PREFIX_V1,
 };
+#[cfg(feature = "external-db")]
+pub use {
+    auth_ext::RedisAuthenticator,
+    ldap_auth::{
+        escape_ldap_dn_value, escape_ldap_filter_value, verify_ldap_password, LdapAuthProvider,
+        LdapPool, PooledLdapConn,
+    },
+    mongo_auth::{
+        evaluate_mongo_acl_docs, evaluate_mongo_authn_doc, verify_mongo_password, MongoAuthProvider,
+    },
+    mysql_auth::MysqlAuthProvider,
+    pg_auth::PgAuthProvider,
+};
 
+#[cfg(feature = "external-db")]
 pub(crate) use engine::action_matches;
 pub use engine::{
     acl_topic_matches, hash_password, ip_matches, normalize_and_validate_acl_rule,

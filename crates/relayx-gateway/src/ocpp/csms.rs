@@ -7,25 +7,31 @@
 
 use super::codec::OcppFrame;
 use serde_json::{json, Value};
-use std::collections::HashMap;
-use tokio::time::Instant;
-use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+#[cfg(feature = "ocpp")]
+use {
+    std::collections::HashMap,
+    tokio::time::Instant,
+    tokio_tungstenite::tungstenite::handshake::server::{Request, Response},
+};
 
 /// Maximum number of concurrent in-flight CSMS reply waiters per ChargePoint connection.
 pub const MAX_PENDING_CSMS_REPLIES: usize = 256;
 
 /// Non-blocking bounded tracker for ChargePoint `CALL` frames awaiting MQTT CSMS replies.
+#[cfg(feature = "ocpp")]
 #[derive(Debug, Default)]
 pub(crate) struct PendingCsmsReplies {
     entries: HashMap<String, PendingEntry>,
 }
 
+#[cfg(feature = "ocpp")]
 #[derive(Debug)]
 struct PendingEntry {
     action: String,
     deadline: Instant,
 }
 
+#[cfg(feature = "ocpp")]
 impl PendingCsmsReplies {
     /// Register a pending uplink `CALL` with an expiration deadline.
     ///
@@ -145,6 +151,7 @@ fn parse_array_reply(unique_id: String, arr: &[Value]) -> Option<OcppFrame> {
 /// Negotiate the first mutually supported WebSocket subprotocol from `Sec-WebSocket-Protocol`.
 ///
 /// Inserts the negotiated token into `resp` and returns it (or `None` when no match exists).
+#[cfg(feature = "ocpp")]
 pub(crate) fn negotiate_subprotocol(
     req: &Request,
     resp: &mut Response,

@@ -8,20 +8,24 @@
 //! - Supports both EMQX per-user ACL documents (`publish`/`subscribe`/`all`/`rules`) and
 //!   row-style ACL rule documents (`permission`, `action`, `topic`/`topics`).
 
-use crate::auth_ext::{verify_password, verify_password_async, DbAuthOutcome, PasswordHashAlgo};
-use crate::pg_auth::ensure_rustls_ring_provider;
-use crate::{
-    acl_topic_matches, action_matches, expand_client_placeholders, AclAction, AuthRequest,
-    ClientSecurityCtx,
-};
-use mongodb::bson::{self, doc, Bson, Document};
-use mongodb::options::ClientOptions;
-use mongodb::Client;
+use crate::auth_ext::PasswordHashAlgo;
 use serde::{Deserialize, Serialize};
-use std::borrow::Cow;
-use std::io;
-use std::time::Duration;
-use tokio::sync::OnceCell;
+#[cfg(feature = "external-db")]
+use {
+    crate::auth_ext::{verify_password, verify_password_async, DbAuthOutcome},
+    crate::pg_auth::ensure_rustls_ring_provider,
+    crate::{
+        acl_topic_matches, action_matches, expand_client_placeholders, AclAction, AuthRequest,
+        ClientSecurityCtx,
+    },
+    mongodb::bson::{self, doc, Bson, Document},
+    mongodb::options::ClientOptions,
+    mongodb::Client,
+    std::borrow::Cow,
+    std::io,
+    std::time::Duration,
+    tokio::sync::OnceCell,
+};
 
 const DEFAULT_MAX_ACL_DOCS: usize = 256;
 
@@ -81,11 +85,13 @@ impl Default for MongoAuthConfig {
 }
 
 /// Async MongoDB AuthN & AuthZ provider backed by `mongodb::Client` (`rustls-tls` + `ring`).
+#[cfg(feature = "external-db")]
 pub struct MongoAuthProvider {
     config: MongoAuthConfig,
     client: OnceCell<Client>,
 }
 
+#[cfg(feature = "external-db")]
 impl std::fmt::Debug for MongoAuthProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MongoAuthProvider")
@@ -97,6 +103,7 @@ impl std::fmt::Debug for MongoAuthProvider {
     }
 }
 
+#[cfg(feature = "external-db")]
 impl MongoAuthProvider {
     /// Construct a new MongoDB AuthN/AuthZ provider with lazy client pool initialization.
     pub fn new(config: MongoAuthConfig) -> Self {
@@ -278,6 +285,7 @@ impl MongoAuthProvider {
 }
 
 /// Evaluate a single MongoDB user document against `password` using [`MongoAuthConfig`].
+#[cfg(feature = "external-db")]
 pub fn evaluate_mongo_authn_doc(
     user_doc: &Document,
     password: &[u8],
@@ -301,6 +309,7 @@ pub fn evaluate_mongo_authn_doc(
 
 /// Constant-time password verifier supporting prefixed (`$sha512$`, `$pbkdf2-sha256$`) and bare
 /// algorithm-configured digests via `subtle::ConstantTimeEq`.
+#[cfg(feature = "external-db")]
 pub fn verify_mongo_password(
     password: &[u8],
     salt: &str,
@@ -310,6 +319,7 @@ pub fn verify_mongo_password(
     verify_password(password, salt, &mongo_digest(stored_hash, algo))
 }
 
+#[cfg(feature = "external-db")]
 fn mongo_digest(hash: &str, algo: PasswordHashAlgo) -> Cow<'_, str> {
     let hash = hash.trim();
     if crate::auth_ext::password::has_digest_prefix(hash) {
@@ -330,6 +340,7 @@ fn mongo_digest(hash: &str, algo: PasswordHashAlgo) -> Cow<'_, str> {
 /// 1. Nested `rules` subdocuments (`[{ permission, action, topic | topics }]`),
 /// 2. Row-style ACL documents (`{ permission, action, topic | topics }`), and
 /// 3. EMQX `emqx_authz_mongodb` action-keyed arrays (`publish`, `subscribe`, `all`).
+#[cfg(feature = "external-db")]
 pub fn evaluate_mongo_acl_docs(
     docs: &[Document],
     ctx: &ClientSecurityCtx,
@@ -345,6 +356,7 @@ pub fn evaluate_mongo_acl_docs(
     None
 }
 
+#[cfg(feature = "external-db")]
 fn evaluate_single_acl_doc(
     acl_doc: &Document,
     ctx: &ClientSecurityCtx,
@@ -379,6 +391,7 @@ fn evaluate_single_acl_doc(
     None
 }
 
+#[cfg(feature = "external-db")]
 fn evaluate_rule_doc(
     rule_doc: &Document,
     ctx: &ClientSecurityCtx,
@@ -396,6 +409,7 @@ fn evaluate_rule_doc(
     matched.then(|| perm.eq_ignore_ascii_case("allow"))
 }
 
+#[cfg(feature = "external-db")]
 fn matches_topic_field(
     doc: &Document,
     field: &str,
@@ -428,6 +442,7 @@ fn matches_topic_field(
     }
 }
 
+#[cfg(feature = "external-db")]
 fn build_authn_filter(config: &MongoAuthConfig, req: &AuthRequest<'_>, username: &str) -> Document {
     if let Some(template) = &config.filter {
         let expanded =
@@ -441,6 +456,7 @@ fn build_authn_filter(config: &MongoAuthConfig, req: &AuthRequest<'_>, username:
     filter
 }
 
+#[cfg(feature = "external-db")]
 fn build_authz_filter(
     config: &MongoAuthConfig,
     ctx: &ClientSecurityCtx,
@@ -467,6 +483,7 @@ fn build_authz_filter(
     doc! { "$or": branches }
 }
 
+#[cfg(feature = "external-db")]
 fn expand_json_placeholders(
     val: &serde_json::Value,
     client_id: &str,
@@ -497,10 +514,12 @@ fn expand_json_placeholders(
     }
 }
 
+#[cfg(feature = "external-db")]
 fn doc_str<'a>(doc: &'a Document, field: &str) -> Option<&'a str> {
     doc.get(field).and_then(Bson::as_str)
 }
 
+#[cfg(feature = "external-db")]
 fn doc_bool(doc: &Document, field: &str) -> bool {
     match doc.get(field) {
         Some(Bson::Boolean(b)) => *b,
@@ -514,9 +533,10 @@ fn doc_bool(doc: &Document, field: &str) -> bool {
     }
 }
 
+#[cfg(feature = "external-db")]
 fn map_mongo_err(err: mongodb::error::Error) -> io::Error {
     io::Error::other(err.to_string())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "external-db"))]
 mod tests;
