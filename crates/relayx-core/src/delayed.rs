@@ -612,6 +612,28 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn full_timer_capacity_is_a_recoverable_publish_rejection() {
+        let broker = Broker::new(Default::default());
+        *broker.delayed.admission.lock() = broker.delayed.max_delayed_messages;
+        let msg = Arc::new(Message {
+            topic: "$delayed/60/jobs".into(),
+            payload: Bytes::new(),
+            qos: QoS::ExactlyOnce,
+            retain: false,
+            sender_session_id: 0,
+            properties: None,
+            created_at: Instant::now(),
+        });
+        assert!(matches!(
+            broker.publish_from_client_checked(msg, "device", None, false),
+            Err(crate::broker::PublishError::RejectAck(
+                relayx_proto::ReasonCode::QuotaExceeded
+            ))
+        ));
+        assert!(broker.delayed.is_empty());
+    }
+
     #[test]
     fn missing_runtime_does_not_admit_timer() {
         let manager = DelayedManager::default();

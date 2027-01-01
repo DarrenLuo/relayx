@@ -55,6 +55,15 @@ pub struct BrokerConfig {
     pub graceful_shutdown_timeout_secs: u64,
     /// Maximum MQTT 5.0 Topic Alias supported by server.
     pub topic_alias_maximum: u16,
+    /// Maximum subscriptions per session. Zero disables this limit.
+    #[serde(default = "default_max_subscriptions")]
+    pub max_subscriptions: usize,
+    /// Maximum filters per SUBSCRIBE. Zero leaves only the protocol decoder limit.
+    #[serde(default = "default_max_subscriptions_per_packet")]
+    pub max_subscriptions_per_packet: usize,
+    /// Check ACLs and authorization hooks for automatic subscriptions.
+    #[serde(default)]
+    pub auto_subscribe_check_acl: bool,
     /// Maximum retained topics. Zero disables the limit.
     pub max_retained_messages: usize,
     /// Maximum retained payload bytes. Zero disables the limit.
@@ -288,6 +297,60 @@ impl BrokerConfig {
     }
 }
 
+fn default_max_subscriptions() -> usize {
+    1024
+}
+
+fn default_max_subscriptions_per_packet() -> usize {
+    128
+}
+
+/// Broker options that may be changed without rebuilding subsystems.
+pub(crate) const HOT_RELOADABLE_CONFIG_KEYS: &[&str] = &[
+    "max_packet_size",
+    "receive_maximum",
+    "max_inflight",
+    "max_mqueue_len",
+    "mqueue_store_qos0",
+    "force_shutdown",
+    "graceful_shutdown_timeout_secs",
+    "topic_alias_maximum",
+    "max_subscriptions",
+    "max_subscriptions_per_packet",
+    "auto_subscribe_check_acl",
+    "write_timeout_secs",
+    "keepalive_multiplier",
+    "retry_interval_secs",
+    "handshake_timeout_secs",
+    "channel_capacity",
+    "tcp_nodelay",
+    "tls_cert_path",
+    "tls_key_path",
+    "tls_ca_cert_path",
+];
+
+/// Validate the runtime limits used by new connections.
+pub(crate) fn validate_hot_config(cfg: &BrokerConfig) -> Result<(), String> {
+    if cfg.max_packet_size < 256 {
+        return Err("max_packet_size must be at least 256".into());
+    }
+    if !cfg.keepalive_multiplier.is_finite() || cfg.keepalive_multiplier <= 0.0 {
+        return Err("keepalive_multiplier must be finite and positive".into());
+    }
+    for (name, zero) in [
+        ("receive_maximum", cfg.receive_maximum == 0),
+        ("max_inflight", cfg.max_inflight == 0),
+        ("retry_interval_secs", cfg.retry_interval_secs == 0),
+        ("handshake_timeout_secs", cfg.handshake_timeout_secs == 0),
+        ("channel_capacity", cfg.channel_capacity == 0),
+    ] {
+        if zero {
+            return Err(format!("{name} must be at least 1"));
+        }
+    }
+    Ok(())
+}
+
 impl Default for BrokerConfig {
     fn default() -> Self {
         Self {
@@ -310,6 +373,9 @@ impl Default for BrokerConfig {
             force_shutdown: ForceShutdownConfig::default(),
             graceful_shutdown_timeout_secs: 30,
             topic_alias_maximum: 1024,
+            max_subscriptions: default_max_subscriptions(),
+            max_subscriptions_per_packet: default_max_subscriptions_per_packet(),
+            auto_subscribe_check_acl: false,
             max_retained_messages: 100_000,
             max_retained_bytes: 256 * 1024 * 1024,
             retainer_expiry_sweep_interval_secs: 30,

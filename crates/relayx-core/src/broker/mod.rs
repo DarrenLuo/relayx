@@ -17,6 +17,7 @@ mod plugin_auth_bridge;
 mod publish;
 mod storage_init;
 
+pub(crate) use publish::PublishError;
 pub use publish::{PublishOrigin, RuleEvalPolicy};
 
 use self::enterprise::ClusterLinkInboundBridge;
@@ -25,7 +26,7 @@ use self::mq_streams::{wire_mq_dlq_callback, MqStreamBridge};
 use self::plugin_auth_bridge::GrpcPluginAuthBridge;
 use self::storage_init::{hydrate_from_all_stores, open_all_durable_stores};
 use crate::cm::ConnectionManager;
-use crate::config::BrokerConfig;
+use crate::config::{validate_hot_config, BrokerConfig, HOT_RELOADABLE_CONFIG_KEYS};
 use crate::delayed::DelayedManager;
 use crate::exclusive::ExclusiveRegistry;
 use crate::listener_mgr::ListenerManager;
@@ -83,12 +84,27 @@ pub(super) struct GatewaySessionState {
     pub(super) subs: DashMap<String, tokio::task::JoinHandle<()>, RandomState>,
 }
 
+/// Applies cluster management credential changes to the local management service.
+pub trait MgmtAuthSyncHook: Send + Sync + 'static {
+    /// Create or replace a dashboard user.
+    fn on_dashboard_user_put(&self, user: relayx_cluster::ReplicatedDashboardUser);
+    /// Delete a dashboard user by login name.
+    fn on_dashboard_user_del(&self, username: &str);
+    /// Revoke a token until its Unix expiry time in seconds.
+    fn on_jwt_revoke(&self, jti: &str, expires_at_secs: u64);
+    /// Create or replace a management API key.
+    fn on_api_key_put(&self, key: relayx_cluster::ReplicatedApiKey);
+    /// Delete an API key by application ID.
+    fn on_api_key_del(&self, app_id: &str);
+}
+
 /// Central MQTT broker instance coordinating routing, sessions, clustering, security,
 /// persistence, SQL rules, data bridges, gateways, ExHook/plugins, and telemetry.
 pub struct Broker {
     /// Static startup configuration snapshot.
     pub config: BrokerConfig,
-    pub(super) runtime_config: RwLock<BrokerConfig>,
+    mgmt_auth_hook: RwLock<Option<Arc<dyn MgmtAuthSyncHook>>>,
+    runtime_config: RwLock<Arc<BrokerConfig>>,
     /// Hybrid exact-map + wildcard trie + shared subscription topic router.
     pub router: Router,
     /// Retained message store with expiry support.
@@ -128,6 +144,8 @@ pub struct Broker {
     pub plugins: Arc<PluginManager>,
     /// Chunked `$file/` MQTT file transfer storage manager.
     pub file_transfer: Arc<FileTransferManager>,
+    /// Bound the number of file commands submitted to the blocking pool.
+    pub(crate) file_io_sem: Arc<tokio::sync::Semaphore>,
     /// Optional trait-object WAL persistence backend.
     pub storage: Option<Arc<dyn StorageBackend>>,
     /// Optional segmented durable storage engine (when `data_dir` is configured).
@@ -194,7 +212,11 @@ impl Broker {
         let otel = OtelTracer::new(config.otel.clone());
 
         let broker = Arc::new(Self {
-            runtime_config: RwLock::new(config.clone()),
+            mgmt_auth_hook: RwLock::new(None),
+            runtime_config: RwLock::new(Arc::new(config.clone())),
+            file_io_sem: Arc::new(tokio::sync::Semaphore::new(
+                config.file_transfer.max_concurrent_transfers.clamp(8, 64),
+            )),
             exhook_notify_sem: Arc::new(tokio::sync::Semaphore::new(
                 config.exhook_notify_concurrency,
             )),
@@ -326,24 +348,58 @@ impl Broker {
         self.lsm_store.clone()
     }
 
-    /// Read current runtime broker configuration (for `/api/v5/configs`).
-    pub fn get_config(&self) -> BrokerConfig {
-        self.runtime_config.read().clone()
+    /// Attach the local management service to replicated credential callbacks.
+    pub fn set_mgmt_auth_sync_hook(&self, hook: Arc<dyn MgmtAuthSyncHook>) {
+        *self.mgmt_auth_hook.write() = Some(hook);
     }
 
-    /// Hot-update runtime configuration fields from JSON patch (for `/api/v5/configs`).
-    pub fn update_config(&self, patch: serde_json::Value) -> Result<BrokerConfig, String> {
-        let mut cfg = self.runtime_config.write();
-        let mut current = serde_json::to_value(&*cfg).map_err(|e| e.to_string())?;
-        if let (Some(dst), Some(src)) = (current.as_object_mut(), patch.as_object()) {
-            for (k, v) in src {
-                dst.insert(k.clone(), v.clone());
+    /// Snapshot the effective runtime configuration without copying its contents.
+    #[inline]
+    pub fn config_snapshot(&self) -> Arc<BrokerConfig> {
+        Arc::clone(&self.runtime_config.read())
+    }
+
+    /// Read current runtime broker configuration (for `/api/v5/configs`).
+    pub fn get_config(&self) -> BrokerConfig {
+        (*self.config_snapshot()).clone()
+    }
+
+    /// Validate a partial or full configuration against the current runtime snapshot.
+    pub fn validate_config_patch(&self, patch: &serde_json::Value) -> Result<BrokerConfig, String> {
+        Self::validated_config(&self.config_snapshot(), patch)
+    }
+
+    fn validated_config(
+        cfg: &BrokerConfig,
+        patch: &serde_json::Value,
+    ) -> Result<BrokerConfig, String> {
+        let src = patch
+            .as_object()
+            .ok_or("config patch must be a JSON object")?;
+        let mut current = serde_json::to_value(cfg).map_err(|e| e.to_string())?;
+        for (key, value) in src {
+            let prev = current
+                .get_mut(key)
+                .ok_or_else(|| format!("unknown config key: {key}"))?;
+            if prev != value {
+                if !HOT_RELOADABLE_CONFIG_KEYS.contains(&key.as_str()) {
+                    return Err(format!("changing {key} requires a restart"));
+                }
+                *prev = value.clone();
             }
-        } else {
-            return Err("config patch must be a JSON object".to_string());
         }
-        let updated: BrokerConfig = serde_json::from_value(current).map_err(|e| e.to_string())?;
-        *cfg = updated.clone();
+        let updated = serde_json::from_value(current).map_err(|e| e.to_string())?;
+        validate_hot_config(&updated)?;
+        Ok(updated)
+    }
+
+    /// Validate and apply a runtime configuration update atomically.
+    pub fn update_config(&self, patch: serde_json::Value) -> Result<BrokerConfig, String> {
+        // Serialize read-modify-write so concurrent partial patches compose.
+        let cfg = self.runtime_config.upgradable_read();
+        let updated = Self::validated_config(&cfg, &patch)?;
+        let next = Arc::new(updated.clone());
+        *parking_lot::RwLockUpgradableReadGuard::upgrade(cfg) = next;
         Ok(updated)
     }
 
@@ -447,26 +503,48 @@ impl Broker {
 
     /// List all active subscriptions on this node (for `/api/v5/subscriptions`).
     pub fn list_subscriptions(&self) -> Vec<SubscriptionView> {
-        let node = &self.cluster.config.node_id;
-        let mut out: Vec<SubscriptionView> = self
-            .subscriptions
-            .iter()
-            .map(|e| {
-                let (cid, filter) = e.key();
-                let opts = *e.value();
-                SubscriptionView {
-                    clientid: cid.as_str().to_string(),
-                    topic: filter.as_str().to_string(),
+        let (mut out, _) = self.list_subscriptions_page(None, None, None, 0, usize::MAX);
+        out.sort_by(|a, b| a.clientid.cmp(&b.clientid).then(a.topic.cmp(&b.topic)));
+        out
+    }
+
+    /// Return a window of matching subscriptions in registry order and the total match count.
+    /// A topic matches an identical filter or any filter that subscribes to the topic.
+    pub fn list_subscriptions_page(
+        &self,
+        topic: Option<&str>,
+        clientid: Option<&str>,
+        qos: Option<u8>,
+        offset: usize,
+        limit: usize,
+    ) -> (Vec<SubscriptionView>, usize) {
+        let mut total = 0;
+        let mut page = Vec::new();
+        for entry in &self.subscriptions {
+            let (cid, filter) = entry.key();
+            let opts = entry.value();
+            if clientid.is_some_and(|c| c != cid.as_str())
+                || qos.is_some_and(|q| q != opts.qos.as_u8())
+                || topic.is_some_and(|t| {
+                    t != filter.as_str() && !relayx_proto::topic_matches(t, filter)
+                })
+            {
+                continue;
+            }
+            if total >= offset && page.len() < limit {
+                page.push(SubscriptionView {
+                    clientid: cid.to_string(),
+                    topic: filter.to_string(),
                     qos: opts.qos.as_u8(),
                     nl: opts.no_local as u8,
                     rap: opts.retain_as_published as u8,
                     rh: opts.retain_handling,
-                    node: node.clone(),
-                }
-            })
-            .collect();
-        out.sort_by(|a, b| a.clientid.cmp(&b.clientid).then(a.topic.cmp(&b.topic)));
-        out
+                    node: self.cluster.config.node_id.clone(),
+                });
+            }
+            total += 1;
+        }
+        (page, total)
     }
 
     /// List active subscriptions for a single `client_id`.
@@ -692,6 +770,98 @@ fn wire_rule_and_bridge_callbacks(broker: &Arc<Broker>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_patches_validate_before_swapping_and_ignore_cluster_restart_keys() {
+        use serde_json::json;
+        let broker = Broker::new(Default::default());
+        let startup = broker.config_snapshot();
+        assert_eq!(
+            (
+                startup.max_subscriptions,
+                startup.max_subscriptions_per_packet
+            ),
+            (1024, 128)
+        );
+        for patch in [
+            json!({"unknown":true}),
+            json!({"listen_addr":"none"}),
+            json!({"security":{}}),
+            json!({"max_packet_size":255}),
+            json!({"receive_maximum":0}),
+            json!({"max_inflight":0}),
+            json!({"keepalive_multiplier":0.0}),
+            json!({"retry_interval_secs":0}),
+            json!({"handshake_timeout_secs":0}),
+            json!({"channel_capacity":0}),
+            json!([]),
+        ] {
+            assert!(broker.validate_config_patch(&patch).is_err());
+            assert!(broker.update_config(patch).is_err());
+        }
+        assert!(Arc::ptr_eq(&startup, &broker.config_snapshot()));
+        let mut full = serde_json::to_value(&*startup).unwrap();
+        full["max_packet_size"] = json!(256);
+        assert_eq!(
+            broker.validate_config_patch(&full).unwrap().max_packet_size,
+            256
+        );
+        assert!(Arc::ptr_eq(&startup, &broker.config_snapshot()));
+        broker.update_config(full).unwrap();
+        assert_eq!(broker.get_config().max_packet_size, 256);
+        assert_eq!(startup.max_packet_size, broker.config.max_packet_size);
+        broker.apply_cluster_config_patch(
+            &[
+                ("max_packet_size".into(), "512".into()),
+                ("listen_addr".into(), "none".into()),
+                ("auto_subscribe_check_acl".into(), "true".into()),
+            ]
+            .into(),
+        );
+        broker.apply_cluster_config_patch(
+            &[
+                ("max_packet_size".into(), "2".into()),
+                ("auto_subscribe_check_acl".into(), "false".into()),
+            ]
+            .into(),
+        );
+        let cfg = broker.config_snapshot();
+        assert_eq!(cfg.max_packet_size, 512);
+        assert!(cfg.auto_subscribe_check_acl);
+        assert_eq!(cfg.listen_addr, startup.listen_addr);
+    }
+
+    #[test]
+    fn subscription_pages_apply_mqtt_and_identity_filters_before_offset() {
+        let broker = Broker::new(Default::default());
+        for (id, filter, qos) in [
+            ("a", "jobs/+", QoS::AtLeastOnce),
+            ("a", "jobs/1", QoS::AtLeastOnce),
+            ("b", "jobs/+", QoS::AtLeastOnce),
+            ("a", "jobs/#", QoS::AtMostOnce),
+            ("a", "other", QoS::AtLeastOnce),
+        ] {
+            broker.subscriptions.insert(
+                (id.into(), filter.into()),
+                SubOptions {
+                    qos,
+                    ..Default::default()
+                },
+            );
+        }
+        let (page, total) =
+            broker.list_subscriptions_page(Some("jobs/1"), Some("a"), Some(1), 1, 1);
+        assert_eq!(total, 2);
+        assert_eq!(page.len(), 1);
+        assert_eq!((page[0].clientid.as_str(), page[0].qos), ("a", 1));
+        assert!(matches!(page[0].topic.as_str(), "jobs/+" | "jobs/1"));
+        assert_eq!(
+            broker
+                .list_subscriptions_page(None, None, None, usize::MAX, 0)
+                .1,
+            5
+        );
+    }
 
     #[tokio::test]
     async fn saturated_exhook_does_not_build_notification() {

@@ -24,10 +24,13 @@ pub(crate) async fn start_listeners_and_gateways(
     }
 
     // 3. Start default plain MQTT TCP listener via dynamic ListenerManager
-    let mut tcp_spec = ListenerSpec::tcp("tcp:default", broker.config.listen_addr.clone());
-    tcp_spec.proxy_protocol = broker.config.proxy_protocol;
-    let tcp_info = broker.listeners.create(tcp_spec).await?;
-    tracing::info!("relayx MQTT TCP listener started on {}", tcp_info.bind);
+    let tcp_addr = broker.config.listen_addr.trim();
+    if !tcp_addr.is_empty() && !tcp_addr.eq_ignore_ascii_case("none") {
+        let mut tcp_spec = ListenerSpec::tcp("tcp:default", tcp_addr);
+        tcp_spec.proxy_protocol = broker.config.proxy_protocol;
+        let tcp_info = broker.listeners.create(tcp_spec).await?;
+        tracing::info!("relayx MQTT TCP listener started on {}", tcp_info.bind);
+    }
 
     // 4. Start TLS / mTLS listener if configured
     if let Some(tls_addr) = broker.config.tls_listen_addr.clone() {
@@ -262,5 +265,25 @@ pub(crate) async fn wait_shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {},
         _ = terminate => {},
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn disabled_plaintext_listener_is_not_bound() {
+        for addr in ["", "   ", " NoNe "] {
+            let broker = Broker::new(relayx_core::BrokerConfig {
+                listen_addr: addr.into(),
+                ..Default::default()
+            });
+            let (_stop, shutdown) = watch::channel(false);
+            start_listeners_and_gateways(&broker, &shutdown)
+                .await
+                .unwrap();
+            assert!(broker.listeners.get("tcp:default").is_none());
+        }
     }
 }

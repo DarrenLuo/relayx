@@ -27,7 +27,7 @@ pub mod session;
 pub mod tls;
 pub mod trace;
 
-pub use broker::{Broker, SubscriptionView};
+pub use broker::{Broker, MgmtAuthSyncHook, SubscriptionView};
 pub use config::{BrokerConfig, ForceShutdownConfig};
 pub use delayed::{DelayedManager, DelayedMessageView};
 pub use exclusive::ExclusiveRegistry;

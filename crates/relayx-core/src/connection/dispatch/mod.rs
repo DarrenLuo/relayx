@@ -2,13 +2,18 @@
 
 mod publish;
 mod subscribe;
+#[cfg(test)]
+mod tests;
 
 use super::loop_runner::LoopState;
 pub(super) use publish::{
     authorization_topic, exhook_publish_decision, handle_publish_async_to_buf,
     prepare_publish_topic,
 };
-pub(super) use subscribe::{handle_subscribe_async_to_buf, pump_replays, PendingReplay};
+pub(super) use subscribe::{
+    authorize_subscribe_async, handle_subscribe_async_to_buf, parse_filter_parts, pump_replays,
+    PendingReplay,
+};
 
 use super::handshake::HandshakeSession;
 use super::SHRINK_THRESHOLD;
@@ -231,15 +236,16 @@ fn dispatch_publish_packet(
             return LoopControl::Continue;
         }
     }
+    let topic = match resolve_publish_topic(hs.topic_alias_maximum, &mut pkt, inbound_topic_aliases)
+    {
+        Ok(topic) => topic,
+        Err(rc) => return close(rc, write_buf),
+    };
     match check_publish_rate_limits(broker, hs, &pkt, write_buf) {
         RateLimitDecision::Allow => {}
         RateLimitDecision::Drop => return LoopControl::Continue,
         RateLimitDecision::Close => return LoopControl::Close,
     }
-    let topic = match resolve_publish_topic(broker, &mut pkt, inbound_topic_aliases) {
-        Ok(topic) => topic,
-        Err(rc) => return close(rc, write_buf),
-    };
     pkt.topic = match prepare_publish_topic(
         broker,
         &hs.sec_ctx,
@@ -260,7 +266,9 @@ fn dispatch_publish_packet(
         }
         Err(rc) => return close(rc, write_buf),
     };
-    if broker.exhook.has_hook(HookPoint::MessagePublish)
+    if (broker.file_transfer.is_enabled()
+        && crate::file_transfer::parse_file_topic(&pkt.topic).is_some())
+        || broker.exhook.has_hook(HookPoint::MessagePublish)
         || broker.exhook.has_hook(HookPoint::ClientAuthorize)
         || broker.security.has_async_authz()
     {
@@ -371,6 +379,15 @@ pub(super) async fn handle_auth_step_to_buf(
     hs.reauth_state = reauth_unboxed.map(Box::new);
     match auth_res {
         Ok(resp_pkt) => {
+            if matches!(
+                resp_pkt,
+                Packet::Auth(AuthPacket {
+                    reason_code: ReasonCode::Success,
+                    ..
+                })
+            ) {
+                hs.session.will_superuser = hs.sec_ctx.is_superuser;
+            }
             encode_packet(&resp_pkt, hs.version, write_buf);
             broker.metrics.packets_sent.fetch_add(1, Ordering::Relaxed);
             true

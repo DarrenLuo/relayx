@@ -5,15 +5,29 @@ use crate::router::Message;
 use async_trait::async_trait;
 use bytes::Bytes;
 use relayx_cluster::{
-    ClusterCallbacks, ForwardedMessage, NodeStatsSummary, ReplicatedAclRule, ReplicatedBanned,
-    ReplicatedRule, ReplicatedUser, SessionTransfer,
+    ClusterCallbacks, ForwardedMessage, NodeStatsSummary, ReplicatedAclRule, ReplicatedApiKey,
+    ReplicatedBanned, ReplicatedDashboardUser, ReplicatedRule, ReplicatedUser, SessionTransfer,
 };
 use relayx_proto::{MqttStr, PublishProperties, QoS};
-use relayx_storage::StoredUser;
+use relayx_storage::{StoredApiKey, StoredDashboardUser, StoredUser, WalOp};
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
+
+impl Broker {
+    fn persist_mgmt_auth(
+        &self,
+        op: impl FnOnce() -> WalOp,
+    ) -> Option<Arc<dyn super::MgmtAuthSyncHook>> {
+        if let Some(storage) = &self.storage {
+            if let Err(err) = storage.append(&op()) {
+                tracing::error!(%err, "Failed to persist replicated management credentials");
+            }
+        }
+        self.mgmt_auth_hook.read().clone()
+    }
+}
 
 #[async_trait]
 impl ClusterCallbacks for Broker {
@@ -90,6 +104,63 @@ impl ClusterCallbacks for Broker {
             messages_received: snap.messages_received,
             messages_sent: snap.messages_sent,
             uptime_secs: self.uptime_secs(),
+        }
+    }
+
+    fn on_remote_dashboard_user_put(&self, user: ReplicatedDashboardUser) {
+        let hook = self.persist_mgmt_auth(|| {
+            WalOp::PutDashboardUser(StoredDashboardUser {
+                username: user.username.clone(),
+                password_hash: user.password_hash.clone(),
+                salt: user.salt.clone(),
+                role: user.role.clone(),
+                description: user.description.clone(),
+                password_version: user.password_version,
+            })
+        });
+        if let Some(hook) = hook {
+            hook.on_dashboard_user_put(user);
+        }
+    }
+
+    fn on_remote_dashboard_user_del(&self, username: &str) {
+        if let Some(hook) = self.persist_mgmt_auth(|| WalOp::DelDashboardUser(username.into())) {
+            hook.on_dashboard_user_del(username);
+        }
+    }
+
+    fn on_remote_jwt_revoke(&self, jti: &str, expires_at_secs: u64) {
+        if let Some(hook) = self.persist_mgmt_auth(|| WalOp::RevokeJwtJti {
+            jti: jti.into(),
+            expires_at_secs,
+        }) {
+            hook.on_jwt_revoke(jti, expires_at_secs);
+        }
+    }
+
+    fn on_remote_api_key_put(&self, key: ReplicatedApiKey) {
+        let hook = self.persist_mgmt_auth(|| {
+            WalOp::PutApiKey(StoredApiKey {
+                name: key.name.clone(),
+                app_id: key.app_id.clone(),
+                secret_hash: key.secret_hash.clone(),
+                salt: key.salt.clone(),
+                rbac_role: key.rbac_role.clone(),
+                permissions_json: key.permissions_json.clone(),
+                enable: key.enable,
+                expired_at: key.expired_at,
+                desc: key.desc.clone(),
+                created_at: key.created_at,
+            })
+        });
+        if let Some(hook) = hook {
+            hook.on_api_key_put(key);
+        }
+    }
+
+    fn on_remote_api_key_del(&self, app_id: &str) {
+        if let Some(hook) = self.persist_mgmt_auth(|| WalOp::DelApiKey(app_id.into())) {
+            hook.on_api_key_del(app_id);
         }
     }
 
@@ -293,4 +364,105 @@ pub(super) fn forwarded_to_msg(fwd: ForwardedMessage) -> Arc<Message> {
         properties,
         created_at: Instant::now(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MgmtAuthSyncHook;
+    use parking_lot::Mutex;
+
+    #[derive(Default)]
+    struct AuthEvents(Mutex<Vec<String>>);
+
+    impl MgmtAuthSyncHook for AuthEvents {
+        fn on_dashboard_user_put(&self, user: ReplicatedDashboardUser) {
+            self.0
+                .lock()
+                .push(format!("put {} {}", user.username, user.password_version));
+        }
+
+        fn on_dashboard_user_del(&self, username: &str) {
+            self.0.lock().push(format!("del {username}"));
+        }
+
+        fn on_jwt_revoke(&self, jti: &str, expires_at_secs: u64) {
+            self.0
+                .lock()
+                .push(format!("revoke {jti} {expires_at_secs}"));
+        }
+
+        fn on_api_key_put(&self, key: ReplicatedApiKey) {
+            self.0
+                .lock()
+                .push(format!("put {} {}", key.app_id, key.rbac_role));
+        }
+
+        fn on_api_key_del(&self, app_id: &str) {
+            self.0.lock().push(format!("del {app_id}"));
+        }
+    }
+
+    #[test]
+    fn replicated_credentials_reach_the_hook_and_survive_wal_reopen() {
+        let root = std::env::temp_dir().join(format!(
+            "relayx-auth-sync-{}-{}",
+            std::process::id(),
+            crate::cm::now_epoch_ms()
+        ));
+        let cfg = crate::BrokerConfig {
+            data_dir: Some(root.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let hook = Arc::new(AuthEvents::default());
+        let broker = Broker::try_new(cfg.clone()).unwrap();
+        broker.set_mgmt_auth_sync_hook(hook.clone());
+        broker.on_remote_dashboard_user_put(ReplicatedDashboardUser {
+            username: "admin".into(),
+            password_hash: "hash".into(),
+            salt: "salt".into(),
+            role: "admin".into(),
+            description: "test".into(),
+            password_version: 2,
+        });
+        broker.on_remote_api_key_put(ReplicatedApiKey {
+            name: "dashboard".into(),
+            app_id: "app".into(),
+            secret_hash: "keyhash".into(),
+            salt: "salt".into(),
+            rbac_role: "reader".into(),
+            permissions_json: "[]".into(),
+            enable: true,
+            expired_at: None,
+            desc: "test".into(),
+            created_at: 10,
+        });
+        broker.on_remote_jwt_revoke("token", 9_999_999_999);
+        drop(broker);
+        let broker = Broker::try_new(cfg.clone()).unwrap();
+        let snap = broker.storage.as_ref().unwrap().load_snapshot().unwrap();
+        assert_eq!(snap.dashboard_users["admin"].password_hash, "hash");
+        assert_eq!(snap.api_keys["app"].secret_hash, "keyhash");
+        assert_eq!(snap.revoked_jtis["token"], 9_999_999_999);
+        broker.set_mgmt_auth_sync_hook(hook.clone());
+        broker.on_remote_dashboard_user_del("admin");
+        broker.on_remote_api_key_del("app");
+        assert_eq!(
+            *hook.0.lock(),
+            [
+                "put admin 2",
+                "put app reader",
+                "revoke token 9999999999",
+                "del admin",
+                "del app"
+            ]
+        );
+        drop(broker);
+        let broker = Broker::try_new(cfg).unwrap();
+        let snap = broker.storage.as_ref().unwrap().load_snapshot().unwrap();
+        assert!(snap.dashboard_users.is_empty());
+        assert!(snap.api_keys.is_empty());
+        drop(broker);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

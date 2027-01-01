@@ -151,32 +151,20 @@ impl Broker {
 
     /// Apply a replicated cluster configuration key-value patch to local runtime config fields.
     ///
-    /// Keys matching top-level [`crate::BrokerConfig`] fields are parsed as JSON (falling back
-    /// to plain string values) and merged cleanly without failing on unknown/cluster-only keys.
+    /// Ignore unrelated cluster settings and options requiring restart.
     pub fn apply_cluster_config_patch(&self, patch: &BTreeMap<String, String>) {
-        if patch.is_empty() {
-            return;
-        }
-        let mut cfg = self.runtime_config.write();
-        let Ok(mut current) = serde_json::to_value(&*cfg) else {
-            return;
-        };
-        let Some(dst) = current.as_object_mut() else {
-            return;
-        };
-        let mut changed = false;
-        for (k, raw) in patch {
-            if !dst.contains_key(k) {
-                continue;
-            }
-            let parsed = serde_json::from_str::<serde_json::Value>(raw)
-                .unwrap_or_else(|_| serde_json::Value::String(raw.clone()));
-            dst.insert(k.clone(), parsed);
-            changed = true;
-        }
-        if changed {
-            if let Ok(updated) = serde_json::from_value(current) {
-                *cfg = updated;
+        let hot: serde_json::Map<_, _> = patch
+            .iter()
+            .filter(|(key, _)| crate::config::HOT_RELOADABLE_CONFIG_KEYS.contains(&key.as_str()))
+            .map(|(key, raw)| {
+                let value = serde_json::from_str(raw)
+                    .unwrap_or_else(|_| serde_json::Value::String(raw.clone()));
+                (key.clone(), value)
+            })
+            .collect();
+        if !hot.is_empty() {
+            if let Err(err) = self.update_config(serde_json::Value::Object(hot)) {
+                tracing::warn!(%err, "Ignoring invalid cluster configuration patch");
             }
         }
     }

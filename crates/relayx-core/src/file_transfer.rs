@@ -223,7 +223,9 @@ pub fn spawn_file_transfer_reaper(
         loop {
             tokio::select! {
                 _ = interval.tick() => {
-                    let reaped = mgr.reap_expired();
+                    let manager = Arc::clone(&mgr);
+                    let reaped = tokio::task::spawn_blocking(move || manager.reap_expired())
+                        .await.expect("file transfer reaper failed");
                     if reaped > 0 {
                         tracing::info!(reaped, "Reaped expired incomplete MQTT file transfers");
                     }

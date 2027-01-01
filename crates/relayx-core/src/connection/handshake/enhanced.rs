@@ -118,7 +118,7 @@ pub(in crate::connection) async fn run_enhanced_auth_ws<S: AsyncRead + AsyncWrit
 ) -> Result<Option<EnhancedAuthResult>, HandshakeErr> {
     run_enhanced_auth_loop(
         broker,
-        &mut WsAuthIo(ws, broker.config.write_timeout_secs),
+        &mut WsAuthIo(ws, broker.config_snapshot().write_timeout_secs),
         read_buf,
         connect_pkt,
         client_id,
@@ -141,9 +141,10 @@ async fn run_enhanced_auth_loop<T: EnhancedAuthIo>(
     else {
         return Ok(None);
     };
+    let cfg = broker.config_snapshot();
     let v5_opts = DecodeOptions {
         protocol_version: ProtocolVersion::V5,
-        max_packet_size: broker.config.max_packet_size,
+        max_packet_size: cfg.max_packet_size,
     };
 
     loop {
@@ -163,11 +164,8 @@ async fn run_enhanced_auth_loop<T: EnhancedAuthIo>(
                     &mut wbuf,
                 );
                 if !matches!(
-                    with_write_timeout(
-                        broker.config.write_timeout_secs,
-                        io.send_packet(broker, &mut wbuf)
-                    )
-                    .await,
+                    with_write_timeout(cfg.write_timeout_secs, io.send_packet(broker, &mut wbuf))
+                        .await,
                     Ok(Ok(()))
                 ) {
                     return Err((ProtocolVersion::V5, ReasonCode::UnspecifiedError));

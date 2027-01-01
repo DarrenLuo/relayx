@@ -136,6 +136,32 @@ impl ListenerSpec {
         let addr: SocketAddr = self.bind_addr.parse().map_err(|e| {
             ListenerError::InvalidConfig(format!("invalid bind_addr '{}': {}", self.bind_addr, e))
         })?;
+        if self.kind == ListenerKind::Quic {
+            if self
+                .tls_ca_cert_path
+                .as_deref()
+                .is_some_and(|p| !p.is_empty())
+            {
+                return Err(ListenerError::InvalidConfig(
+                    "QUIC does not support tls_ca_cert_path".into(),
+                ));
+            }
+            if self.max_conn_rate > 0 || self.proxy_protocol {
+                return Err(ListenerError::InvalidConfig(
+                    "QUIC does not support max_conn_rate or proxy_protocol".into(),
+                ));
+            }
+            let pair_valid = match (&self.tls_cert_path, &self.tls_key_path) {
+                (None, None) => true,
+                (Some(cert), Some(key)) => !cert.trim().is_empty() && !key.trim().is_empty(),
+                _ => false,
+            };
+            if !pair_valid {
+                return Err(ListenerError::InvalidConfig(
+                    "QUIC requires both certificate and key paths when supplied".into(),
+                ));
+            }
+        }
         if self.kind.requires_tls_files()
             && (self.tls_cert_path.as_deref().unwrap_or("").is_empty()
                 || self.tls_key_path.as_deref().unwrap_or("").is_empty())

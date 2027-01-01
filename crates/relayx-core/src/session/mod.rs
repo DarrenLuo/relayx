@@ -290,6 +290,11 @@ impl Session {
             .map(NamespaceSessionLease::name)
     }
 
+    /// Transfer this session's quota slot without releasing it during takeover.
+    pub fn take_namespace_lease(&mut self) -> Option<NamespaceSessionLease> {
+        self.namespace_lease.take()
+    }
+
     /// Attach or replace the RAII namespace session quota lease on this session.
     pub fn set_namespace_lease(&mut self, lease: Option<NamespaceSessionLease>) {
         self.namespace_lease = lease;

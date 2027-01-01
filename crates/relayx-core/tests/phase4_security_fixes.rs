@@ -738,7 +738,7 @@ async fn rapid_takeovers_keep_jwt_policy_and_only_count_real_disconnects() {
 }
 
 #[tokio::test]
-async fn rejected_takeover_releases_security_state_without_flapping() {
+async fn rejected_takeover_preserves_active_security_state_without_flapping() {
     use relayx_security::{AclAction, ClientSecurityCtx};
 
     let mut cfg = BrokerConfig::default();
@@ -775,7 +775,12 @@ async fn rejected_takeover_releases_security_state_without_flapping() {
         peer_ip: "127.0.0.1".into(),
         is_superuser: false,
     };
-    assert!(broker.security.authorize(&ctx, AclAction::Publish, "other"));
+    assert!(!broker.security.authorize(&ctx, AclAction::Publish, "other"));
+    assert_eq!(
+        client.publish_qos1("other").await,
+        ReasonCode::NotAuthorized
+    );
+    assert!(broker.cm.get_client("device").is_some());
     assert_eq!(broker.security.flapping.tracked_clients(), 0);
 }
 

@@ -1,10 +1,10 @@
 //! Inbound MQTT `PUBLISH` rate limiting, topic alias resolution, AuthZ, ExHook, and routing.
 
 use super::{encode_disconnect, encode_publish_ack, hook_client_info};
-use crate::broker::Broker;
+use crate::broker::{Broker, PublishError};
 use crate::cm::now_epoch_ms;
 use crate::connection::handshake::HandshakeSession;
-use crate::file_transfer::{parse_file_topic, scope_file_command};
+use crate::file_transfer::{handle_file_transfer_publish, parse_file_topic, scope_file_command};
 use crate::router::Message;
 use ahash::AHashMap;
 use bytes::{Bytes, BytesMut};
@@ -175,7 +175,7 @@ pub(in crate::connection) async fn handle_publish_async_to_buf(
     let result = if broker.exhook.has_hook(HookPoint::MessagePublish) {
         apply_exhook_message_publish(broker, hs, wire, pkt, write_buf).await
     } else {
-        dispatch_authorized_publish(broker, hs, wire, pkt, write_buf)
+        dispatch_async_publish(broker, hs, wire, pkt, write_buf).await
     };
     if let Err(rc) = result {
         if hs.version.is_v5() {
@@ -256,7 +256,7 @@ async fn apply_exhook_message_publish(
             pkt.payload = Bytes::from(modified.payload);
             pkt.qos = QoS::from_u8(modified.qos).unwrap_or(pkt.qos);
             pkt.retain = modified.retain;
-            return dispatch_authorized_publish(broker, hs, (wire_qos, wire_pid), pkt, write_buf);
+            return dispatch_async_publish(broker, hs, (wire_qos, wire_pid), pkt, write_buf).await;
         }
     }
     broker
@@ -278,6 +278,60 @@ async fn apply_exhook_message_publish(
     Ok(())
 }
 
+async fn dispatch_async_publish(
+    broker: &Broker,
+    hs: &mut HandshakeSession,
+    wire: (QoS, Option<u16>),
+    pkt: PublishPacket,
+    write_buf: &mut BytesMut,
+) -> Result<(), ReasonCode> {
+    // ExHook can rewrite either into or out of the file command namespace.
+    if !broker.file_transfer.is_enabled() || parse_file_topic(&pkt.topic).is_none() {
+        return dispatch_authorized_publish(broker, hs, wire, pkt, write_buf);
+    }
+    let topic = scope_file_command(
+        &pkt.topic,
+        hs.session.mountpoint.as_deref().unwrap_or_default(),
+    )?
+    .unwrap_or(pkt.topic);
+    let permit = broker
+        .file_io_sem
+        .clone()
+        .acquire_owned()
+        .await
+        .expect("file semaphore open");
+    if let (QoS::ExactlyOnce, Some(pid)) = wire {
+        hs.session.track_inbound_qos2(pid)?;
+    }
+    let mgr = Arc::clone(&broker.file_transfer);
+    let client_id = hs.session.client_id.clone();
+    let payload = pkt.payload;
+    let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        handle_file_transfer_publish(&mgr, &topic, &payload, Some(&client_id))
+            .expect("parsed file command")
+    })
+    .await;
+    broker
+        .metrics
+        .messages_received
+        .fetch_add(1, Ordering::Relaxed);
+    let outcome = match result {
+        Ok(Ok(_)) => Ok(ReasonCode::Success),
+        error => {
+            tracing::warn!(?error, "File command failed");
+            broker
+                .metrics
+                .messages_dropped
+                .fetch_add(1, Ordering::Relaxed);
+            Err(PublishError::RejectAck(
+                ReasonCode::ImplementationSpecificError,
+            ))
+        }
+    };
+    finish_publish(broker, hs, wire, outcome, write_buf)
+}
+
 #[inline]
 fn dispatch_authorized_publish(
     broker: &Broker,
@@ -286,15 +340,6 @@ fn dispatch_authorized_publish(
     pkt: PublishPacket,
     write_buf: &mut BytesMut,
 ) -> Result<(), ReasonCode> {
-    let mut pkt = pkt;
-    if broker.file_transfer.is_enabled() && parse_file_topic(&pkt.topic).is_some() {
-        if let Some(scoped) = scope_file_command(
-            &pkt.topic,
-            hs.session.mountpoint.as_deref().unwrap_or_default(),
-        )? {
-            pkt.topic = scoped;
-        }
-    }
     let qos2_id = wire_pid.filter(|_| wire_qos == QoS::ExactlyOnce);
     if let Some(pid) = qos2_id {
         hs.session.track_inbound_qos2(pid)?;
@@ -308,22 +353,40 @@ fn dispatch_authorized_publish(
         properties: pkt.properties,
         created_at: Instant::now(),
     });
-    let res = match broker.publish_from_client_checked(
-        msg,
-        &hs.sec_ctx.client_id,
-        hs.sec_ctx.username.as_deref(),
-        hs.sec_ctx.is_superuser,
-    ) {
-        Ok(res) => res,
-        Err(rc) => {
-            if let Some(pid) = qos2_id {
+    let result = broker
+        .publish_from_client_checked(
+            msg,
+            &hs.sec_ctx.client_id,
+            hs.sec_ctx.username.as_deref(),
+            hs.sec_ctx.is_superuser,
+        )
+        .map(|res| pub_ack_reason(broker, hs.version.is_v5(), res.delivered));
+    finish_publish(broker, hs, (wire_qos, wire_pid), result, write_buf)
+}
+
+#[inline]
+fn finish_publish(
+    broker: &Broker,
+    hs: &mut HandshakeSession,
+    (wire_qos, wire_pid): (QoS, Option<u16>),
+    result: Result<ReasonCode, PublishError>,
+    write_buf: &mut BytesMut,
+) -> Result<(), ReasonCode> {
+    let rc = match result {
+        Ok(rc) => rc,
+        Err(error) => {
+            if let (QoS::ExactlyOnce, Some(pid)) = (wire_qos, wire_pid) {
                 hs.session.on_inbound_pubrel(pid);
             }
-            return Err(rc);
+            match error {
+                PublishError::Disconnect(rc) => return Err(rc),
+                PublishError::RejectAck(_) if wire_qos == QoS::AtMostOnce => return Ok(()),
+                PublishError::RejectAck(rc) if hs.version.is_v5() => rc,
+                PublishError::RejectAck(rc) => return Err(rc),
+            }
         }
     };
     if wire_qos != QoS::AtMostOnce {
-        let rc = pub_ack_reason(broker, hs.version.is_v5(), res.delivered);
         encode_publish_ack(wire_qos, wire_pid, rc, hs.version, write_buf);
         broker.metrics.packets_sent.fetch_add(1, Ordering::Relaxed);
     }
@@ -341,12 +404,12 @@ fn pub_ack_reason(broker: &Broker, is_v5: bool, delivered: usize) -> ReasonCode 
 
 #[inline]
 pub(super) fn resolve_publish_topic(
-    broker: &Broker,
+    topic_alias_maximum: u16,
     pkt: &mut PublishPacket,
     inbound_topic_aliases: &mut AHashMap<u16, MqttStr>,
 ) -> Result<MqttStr, ReasonCode> {
     let resolved = if let Some(alias) = pkt.properties.as_deref().and_then(|p| p.topic_alias) {
-        if alias == 0 || alias > broker.config.topic_alias_maximum {
+        if alias == 0 || alias > topic_alias_maximum {
             return Err(ReasonCode::TopicAliasInvalid);
         }
         if pkt.topic.is_empty() {

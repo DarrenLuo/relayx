@@ -5,8 +5,8 @@ use relayx_bridges::{
     ConnectorPluginRegistry, PluginAuthDecision, PluginAuthRequest, PluginAuthzRequest,
 };
 use relayx_security::{
-    AclAction, AuthRequest, BoxFuture, ClientSecurityCtx, DbAuthOutcome, ExternalPluginAuthHook,
-    SecurityEngine,
+    AclAction, AuthRequest, AuthzRequest, BoxFuture, ClientSecurityCtx, DbAuthOutcome,
+    ExternalPluginAuthHook, SecurityEngine,
 };
 use serde_json::Value;
 use std::sync::{Arc, Weak};
@@ -86,36 +86,68 @@ impl ExternalPluginAuthHook for GrpcPluginAuthBridge {
         action: AclAction,
         topic: &'a str,
     ) -> BoxFuture<'a, Option<bool>> {
+        Box::pin(async move {
+            self.authorize_checked(&AuthzRequest {
+                plugin_id,
+                config,
+                ctx,
+                action,
+                topic,
+            })
+            .await
+            .unwrap_or(Some(false))
+        })
+    }
+
+    fn authorize_checked<'a>(
+        &'a self,
+        req: &'a AuthzRequest<'_>,
+    ) -> BoxFuture<'a, Result<Option<bool>, String>> {
+        let ctx = req.ctx;
         let plugin_req = PluginAuthzRequest {
             client_id: ctx.client_id.clone(),
             username: ctx.username.clone(),
             peer_host: ctx.peer_ip.clone(),
             cert_cn: self.lookup_cert_cn(&ctx.client_id),
-            action: action.as_str().to_string(),
-            topic: topic.to_string(),
+            action: req.action.as_str().to_string(),
+            topic: req.topic.to_string(),
         };
         Box::pin(async move {
-            match self
+            let response = self
                 .registry
-                .authorize(plugin_id, config, &plugin_req)
+                .authorize(req.plugin_id, req.config, &plugin_req)
                 .await
-            {
-                Ok(res) => match res.decision {
-                    PluginAuthDecision::Allow => Some(true),
-                    PluginAuthDecision::Deny => Some(false),
-                    PluginAuthDecision::Ignore => None,
-                },
-                Err(err) => {
-                    tracing::warn!(
-                        plugin_id,
-                        client_id = %plugin_req.client_id,
-                        topic = %plugin_req.topic,
-                        "gRPC plugin Authorize RPC failed: {}",
-                        err
-                    );
-                    None
-                }
-            }
+                .map_err(|err| err.to_string())?;
+            Ok(match response.decision {
+                PluginAuthDecision::Allow => Some(true),
+                PluginAuthDecision::Deny => Some(false),
+                PluginAuthDecision::Ignore => None,
+            })
         })
     }
+}
+
+#[tokio::test]
+async fn failed_plugin_authorization_is_not_a_no_match() {
+    let bridge = GrpcPluginAuthBridge::new(Arc::new(ConnectorPluginRegistry::new()), Weak::new());
+    let ctx = ClientSecurityCtx {
+        client_id: "device".into(),
+        username: None,
+        peer_ip: "127.0.0.1".into(),
+        is_superuser: false,
+    };
+    let req = AuthzRequest {
+        plugin_id: "missing",
+        config: &Value::Null,
+        ctx: &ctx,
+        action: AclAction::Publish,
+        topic: "jobs",
+    };
+    assert!(bridge.authorize_checked(&req).await.is_err());
+    assert_eq!(
+        bridge
+            .authorize(req.plugin_id, req.config, &ctx, req.action, req.topic)
+            .await,
+        Some(false)
+    );
 }

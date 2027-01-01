@@ -32,16 +32,17 @@ impl ConnectionManager {
                 continue;
             }
             let client_id = MqttStr::from(cid.clone());
+            let cfg = broker.config_snapshot();
             let mut sess = Session::new(
                 self.gen_session_id(),
                 client_id.clone(),
-                broker.config.channel_capacity,
-                broker.config.max_inflight,
-                broker.config.max_mqueue_len,
+                cfg.channel_capacity,
+                cfg.max_inflight,
+                cfg.max_mqueue_len,
                 meta.session_expiry_interval,
                 None,
             );
-            sess.mqueue_store_qos0 = broker.config.mqueue_store_qos0;
+            sess.mqueue_store_qos0 = cfg.mqueue_store_qos0;
             sess.owner_username = meta.owner_username;
             sess.import_stored_subs(meta.subscriptions);
             sess.import_inflight_packets(store.load_inflight(&cid));

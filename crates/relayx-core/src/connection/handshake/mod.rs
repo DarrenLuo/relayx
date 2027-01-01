@@ -5,10 +5,12 @@ mod enhanced;
 
 pub(super) use enhanced::{run_enhanced_auth_stream, run_enhanced_auth_ws};
 
+use super::dispatch::{authorize_subscribe_async, parse_filter_parts};
 use crate::broker::Broker;
 use crate::cm::{now_epoch_ms, ClientInfoView, ControlSignal, OpenSessionRequest};
+use crate::config::BrokerConfig;
 use crate::enhanced_auth::EnhancedAuthState;
-use crate::session::{NamespaceSessionLease, Session};
+use crate::session::Session;
 use auth::{authenticate_client, AuthParams, AuthenticatedClient};
 use bytes::{Bytes, BytesMut};
 use relayx_exhook::{HookClientInfo, HookConnInfo, HookPoint};
@@ -55,6 +57,8 @@ pub(super) struct HandshakeSession {
     pub control_rx: tokio::sync::mpsc::Receiver<ControlSignal>,
     pub version: ProtocolVersion,
     pub decode_opts: DecodeOptions,
+    /// Inbound alias limit announced in this connection's CONNACK.
+    pub topic_alias_maximum: u16,
     pub client_max_packet_size: usize,
     pub keep_alive_timeout: Option<Duration>,
     pub sec_ctx: ClientSecurityCtx,
@@ -161,7 +165,8 @@ pub(super) async fn setup_handshake(
 
     let client_meta = client_info(broker, &input, &sec_ctx);
     let (resolved_namespace, mp) = resolve_client_namespace(broker, &sec_ctx, &pending, version)?;
-    let limits = compute_session_limits(broker, &input.connect_pkt);
+    let cfg = broker.config_snapshot();
+    let limits = compute_session_limits(&cfg, &input.connect_pkt);
     let will = validate_and_mount_will(
         broker,
         &sec_ctx,
@@ -177,12 +182,13 @@ pub(super) async fn setup_handshake(
         .open_reserved_session(
             OpenSessionRequest {
                 client_id: input.client_id,
+                namespace: resolved_namespace,
                 is_superuser,
                 clean_start: input.connect_pkt.clean_start,
                 session_expiry_interval: limits.session_expiry_interval,
                 max_inflight: limits.client_receive_max,
-                max_mqueue_len: broker.config.max_mqueue_len,
-                channel_capacity: broker.config.channel_capacity,
+                max_mqueue_len: cfg.max_mqueue_len,
+                channel_capacity: cfg.channel_capacity,
                 will,
                 client_meta: client_meta.clone(),
             },
@@ -192,8 +198,6 @@ pub(super) async fn setup_handshake(
         .await
         .map_err(|reason| (version, reason))?;
 
-    let open = acquire_namespace_quota(broker, open, resolved_namespace, version).await?;
-
     broker
         .security
         .commit_client_security_state(&sec_ctx.client_id, open.conn_id, pending);
@@ -202,6 +206,7 @@ pub(super) async fn setup_handshake(
         open,
         HandshakeFinalizeCtx {
             task,
+            cfg,
             client_meta,
             sec_ctx,
             peer_port: input.peer.port(),
@@ -238,6 +243,7 @@ fn client_info(
 }
 
 struct HandshakeFinalizeCtx {
+    cfg: Arc<BrokerConfig>,
     task: Option<crate::cm::ConnectionTaskGuard>,
     client_meta: ClientInfoView,
     sec_ctx: ClientSecurityCtx,
@@ -257,6 +263,7 @@ async fn finalize_handshake_session(
     ctx: HandshakeFinalizeCtx,
     write_buf: &mut BytesMut,
 ) -> HandshakeSession {
+    let cfg = ctx.cfg;
     broker.metrics.on_connect();
     broker.security.overload.inc_connections();
     broker
@@ -280,6 +287,7 @@ async fn finalize_handshake_session(
 
     encode_connack_packet(
         broker,
+        &cfg,
         ConnAckEncodeCtx {
             version: ctx.version,
             session_present: open.session_present,
@@ -292,14 +300,13 @@ async fn finalize_handshake_session(
 
     let mut session = open.session;
     session.drain_byte_cap =
-        super::backpressure::BackpressureLimits::from_config(&broker.config.force_shutdown)
-            .write_high_water;
+        super::backpressure::BackpressureLimits::from_config(&cfg.force_shutdown).write_high_water;
     session.mountpoint = if ctx.mountpoint.is_empty() {
         None
     } else {
         Some(ctx.mountpoint)
     };
-    apply_auto_subscriptions(broker, &mut session, &ctx.sec_ctx);
+    apply_auto_subscriptions(broker, &cfg, &mut session, &ctx.sec_ctx).await;
     if open.session_present {
         session.replay_on_resume(
             ctx.version,
@@ -315,9 +322,10 @@ async fn finalize_handshake_session(
         session,
         control_rx: open.control_rx,
         version: ctx.version,
+        topic_alias_maximum: cfg.topic_alias_maximum,
         decode_opts: DecodeOptions {
             protocol_version: ctx.version,
-            max_packet_size: broker.config.max_packet_size,
+            max_packet_size: cfg.max_packet_size,
         },
         client_max_packet_size: ctx.limits.client_max_packet_size,
         keep_alive_timeout: ctx.limits.keep_alive_timeout,
@@ -335,7 +343,7 @@ struct SessionLimits {
     keep_alive_timeout: Option<Duration>,
 }
 
-fn compute_session_limits(broker: &Broker, pkt: &ConnectPacket) -> SessionLimits {
+fn compute_session_limits(cfg: &BrokerConfig, pkt: &ConnectPacket) -> SessionLimits {
     let props = pkt.properties.as_deref();
     let session_expiry_interval = if pkt.protocol_version.is_v5() {
         props.and_then(|p| p.session_expiry_interval).unwrap_or(0)
@@ -346,16 +354,16 @@ fn compute_session_limits(broker: &Broker, pkt: &ConnectPacket) -> SessionLimits
     };
     let client_receive_max = props
         .and_then(|p| p.receive_maximum)
-        .unwrap_or(broker.config.max_inflight)
-        .min(broker.config.max_inflight);
+        .unwrap_or(cfg.max_inflight)
+        .min(cfg.max_inflight);
     let client_max_packet_size = props
         .and_then(|p| p.maximum_packet_size)
         .map(|v| v as usize)
-        .unwrap_or(broker.config.max_packet_size)
-        .min(broker.config.max_packet_size);
+        .unwrap_or(cfg.max_packet_size)
+        .min(cfg.max_packet_size);
     let keep_alive_timeout = if pkt.keep_alive > 0 {
         Some(Duration::from_secs_f64(
-            (pkt.keep_alive as f64) * broker.config.keepalive_multiplier,
+            (pkt.keep_alive as f64) * cfg.keepalive_multiplier,
         ))
     } else {
         None
@@ -470,45 +478,6 @@ async fn validate_and_mount_will(
     Ok(Some(will_msg))
 }
 
-async fn acquire_namespace_quota(
-    broker: &Arc<Broker>,
-    mut open: crate::cm::OpenSessionResult,
-    resolved_namespace: Option<String>,
-    version: ProtocolVersion,
-) -> Result<crate::cm::OpenSessionResult, HandshakeErr> {
-    let Some(ns_name) = resolved_namespace else {
-        open.session.set_namespace_lease(None);
-        return Ok(open);
-    };
-    if open.session.namespace() == Some(ns_name.as_str()) {
-        return Ok(open);
-    }
-    if let Err(err) = broker.security.namespaces.try_acquire_session(&ns_name) {
-        broker
-            .security
-            .discard_client_security_state(open.session.client_id.as_str(), open.conn_id);
-        open.session.will = None;
-        if !open.session_present {
-            open.session.session_expiry_interval = 0;
-        }
-        broker
-            .cm
-            .close_after_loop(open.conn_id, open.session, false, open.control_rx, broker)
-            .await;
-        let rc = match err {
-            relayx_security::NamespaceError::Disabled(_) => ReasonCode::NotAuthorized,
-            _ => ReasonCode::QuotaExceeded,
-        };
-        return Err((version, rc));
-    }
-    open.session
-        .set_namespace_lease(Some(NamespaceSessionLease::new(
-            ns_name,
-            Arc::clone(&broker.security),
-        )));
-    Ok(open)
-}
-
 struct ConnAckEncodeCtx {
     version: ProtocolVersion,
     session_present: bool,
@@ -517,16 +486,21 @@ struct ConnAckEncodeCtx {
     auth_final_data: Option<Bytes>,
 }
 
-fn encode_connack_packet(broker: &Broker, ctx: ConnAckEncodeCtx, write_buf: &mut BytesMut) {
+fn encode_connack_packet(
+    broker: &Broker,
+    cfg: &BrokerConfig,
+    ctx: ConnAckEncodeCtx,
+    write_buf: &mut BytesMut,
+) {
     let connack_props = if ctx.version.is_v5() {
         Some(Box::new(ConnAckProperties {
-            receive_maximum: Some(broker.config.receive_maximum),
+            receive_maximum: Some(cfg.receive_maximum),
             // MQTT 5 §3.2.2.3.4 signals support for QoS 2 by omission.
             maximum_qos: None,
             retain_available: Some(true),
-            maximum_packet_size: Some(broker.config.max_packet_size as u32),
+            maximum_packet_size: Some(cfg.max_packet_size as u32),
             assigned_client_identifier: ctx.assigned_client_id,
-            topic_alias_maximum: Some(broker.config.topic_alias_maximum),
+            topic_alias_maximum: Some(cfg.topic_alias_maximum),
             wildcard_subscription_available: Some(true),
             subscription_identifier_available: Some(true),
             shared_subscription_available: Some(true),
@@ -588,7 +562,12 @@ async fn fire_post_connect_hooks(
     }
 }
 
-fn apply_auto_subscriptions(broker: &Broker, session: &mut Session, sec_ctx: &ClientSecurityCtx) {
+async fn apply_auto_subscriptions(
+    broker: &Broker,
+    cfg: &BrokerConfig,
+    session: &mut Session,
+    sec_ctx: &ClientSecurityCtx,
+) {
     if !broker.security.auto_subscribe.has_rules() {
         return;
     }
@@ -609,6 +588,18 @@ fn apply_auto_subscriptions(broker: &Broker, session: &mut Session, sec_ctx: &Cl
         };
         if is_valid_topic_filter(&mounted) {
             let f = MqttStr::from(mounted);
+            if cfg.max_subscriptions > 0
+                && session.subscriptions.len() >= cfg.max_subscriptions
+                && !session.subscriptions.contains_key(&f)
+            {
+                continue;
+            }
+            if cfg.auto_subscribe_check_acl {
+                let (_, raw_topic, _) = parse_filter_parts(&f);
+                if !authorize_subscribe_async(broker, sec_ctx, raw_topic, true).await {
+                    continue;
+                }
+            }
             let opts = relayx_proto::SubOptions {
                 qos: QoS::from_u8(asub.qos).unwrap_or(QoS::AtMostOnce),
                 no_local: asub.nl,
@@ -690,9 +681,12 @@ pub(super) async fn send_connack_reject<W: AsyncWrite + Unpin>(
         version,
         &mut buf,
     );
-    let _ = super::backpressure::with_write_timeout(broker.config.write_timeout_secs, async {
-        stream.write_all(&buf).await?;
-        stream.flush().await
-    })
+    let _ = super::backpressure::with_write_timeout(
+        broker.config_snapshot().write_timeout_secs,
+        async {
+            stream.write_all(&buf).await?;
+            stream.flush().await
+        },
+    )
     .await;
 }

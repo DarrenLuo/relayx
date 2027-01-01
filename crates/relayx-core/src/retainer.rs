@@ -25,6 +25,17 @@ pub struct RetainedMessageView {
     pub size: usize,
 }
 
+impl RetainedMessageView {
+    fn from_message(msg: &Message) -> Self {
+        Self {
+            topic: msg.topic.to_string(),
+            payload: String::from_utf8_lossy(&msg.payload).into_owned(),
+            qos: msg.qos.as_u8(),
+            size: msg.payload.len(),
+        }
+    }
+}
+
 struct RetainedEntry {
     msg: Arc<Message>,
     expires_at: Option<Instant>,
@@ -287,14 +298,7 @@ impl Retainer {
 
         let now = Instant::now();
         if !topic_has_wildcard(filter) {
-            if let Some(entry) = self.messages.get(filter) {
-                if !entry.is_expired(now) {
-                    return vec![entry.msg.clone()];
-                }
-                drop(entry);
-                self.remove_expired(filter, now);
-            }
-            return Vec::new();
+            return self.live_message(filter, now).into_iter().collect();
         }
 
         let mut matched = Vec::new();
@@ -306,23 +310,61 @@ impl Retainer {
         matched
     }
 
+    fn live_message(&self, topic: &str, now: Instant) -> Option<Arc<Message>> {
+        let entry = self.messages.get(topic)?;
+        if !entry.is_expired(now) {
+            return Some(Arc::clone(&entry.msg));
+        }
+        drop(entry);
+        self.remove_expired(topic, now);
+        None
+    }
+
+    /// Look up an exact retained topic in constant time, lazily removing expired messages.
+    pub fn get(&self, topic: &str) -> Option<RetainedMessageView> {
+        self.live_message(topic, Instant::now())
+            .map(|msg| RetainedMessageView::from_message(&msg))
+    }
+
+    /// Return a topic-ordered page and total live matches, decoding only payloads in the page.
+    pub fn list_retained_page(
+        &self,
+        filter: Option<&str>,
+        offset: usize,
+        limit: usize,
+    ) -> (Vec<RetainedMessageView>, usize) {
+        if let Some(topic) = filter.filter(|topic| !topic_has_wildcard(topic)) {
+            if offset != 0 || limit == 0 {
+                return (
+                    Vec::new(),
+                    usize::from(self.live_message(topic, Instant::now()).is_some()),
+                );
+            }
+            let row = self.get(topic);
+            let total = usize::from(row.is_some());
+            return (row.into_iter().collect(), total);
+        }
+        let now = Instant::now();
+        let mut matches: Vec<_> = self
+            .messages
+            .iter()
+            .filter(|e| !e.is_expired(now) && filter.is_none_or(|f| topic_matches(e.key(), f)))
+            .map(|e| (e.key().clone(), Arc::clone(&e.msg)))
+            .collect();
+        let total = matches.len();
+        matches.sort_unstable_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+        let page = matches
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|(_, msg)| RetainedMessageView::from_message(&msg))
+            .collect();
+        (page, total)
+    }
+
     /// List all non-expired retained messages (for `/api/v5/retainer/messages`).
     pub fn list_retained(&self) -> Vec<RetainedMessageView> {
-        let now = Instant::now();
-        let mut out = Vec::new();
-        for entry in self.messages.iter() {
-            if !entry.is_expired(now) {
-                let m = &entry.msg;
-                out.push(RetainedMessageView {
-                    topic: m.topic.as_str().to_string(),
-                    payload: String::from_utf8_lossy(&m.payload).into_owned(),
-                    qos: m.qos.as_u8(),
-                    size: m.payload.len(),
-                });
-            }
-        }
-        out.sort_by(|a, b| a.topic.cmp(&b.topic));
-        out
+        self.list_retained_page(None, 0, usize::MAX).0
     }
 
     pub(crate) fn to_stored(msg: &Message) -> StoredRetained {
@@ -419,6 +461,30 @@ mod tests {
         assert_eq!(store.try_store(delete), Ok(0));
         assert_eq!(store.total_bytes.load(Ordering::Relaxed), 0);
         assert_eq!(store.expiring_count.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn retained_pages_filter_sort_and_expire_exact_matches() {
+        let store = Retainer::new();
+        for name in ["b/2", "b/1", "a/1"] {
+            store.store(retained(name, None));
+        }
+        store.store(retained("gone", Some(0)));
+        assert!(store.get("gone").is_none());
+        assert_eq!(store.len(), 3);
+        assert_eq!(store.get("a/1").unwrap().size, 4);
+        let (rows, total) = store.list_retained_page(Some("b/+"), 1, 1);
+        assert_eq!(total, 2);
+        assert_eq!(rows[0].topic, "b/2");
+        assert_eq!(store.list_retained_page(None, 0, 1).0[0].topic, "a/1");
+        assert_eq!(
+            store.list_retained_page(Some("a/1"), 0, 1).0[0].topic,
+            "a/1"
+        );
+        let (rows, total) = store.list_retained_page(Some("a/1"), 1, usize::MAX);
+        assert!(rows.is_empty());
+        assert_eq!(total, 1);
+        assert_eq!(store.list_retained_page(Some("missing"), 0, 1).1, 0);
     }
 
     #[tokio::test]

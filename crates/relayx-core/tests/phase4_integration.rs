@@ -257,7 +257,7 @@ async fn test_phase4_mqtt_file_transfer_e2e() {
     let bad_fin = format!("$file/fw-bad/fin/7/{}", "0".repeat(64));
     assert_eq!(
         client.publish_qos1(&bad_fin, b"").await,
-        ReasonCode::NoMatchingSubscribers
+        ReasonCode::ImplementationSpecificError
     );
     assert_eq!(broker.file_transfer_stats().failed_transfers, 1);
 
@@ -528,7 +528,8 @@ async fn test_phase5_cluster_config_and_file_transfer_sys_hook() {
     );
     let runtime = broker.get_config();
     assert_eq!(runtime.max_packet_size, 131_072);
-    assert_eq!(runtime.sys_interval_secs, 15);
+    assert_eq!(stored["sys_interval_secs"], "15");
+    assert_eq!(runtime.sys_interval_secs, broker.config.sys_interval_secs);
 
     // 2. Completing a `$file/` upload emits `$SYS/brokers/{node}/file_transfer/completed`.
     let mut sub = TestMqttClient::connect(addr, "ft-sys-listener").await;

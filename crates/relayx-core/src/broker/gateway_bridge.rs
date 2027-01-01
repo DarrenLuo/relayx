@@ -107,7 +107,7 @@ impl GatewayBridge for Broker {
             .clone();
 
         let (del_tx, mut del_rx) =
-            mpsc::channel::<Delivery>(self.config.channel_capacity.clamp(64, 1024));
+            mpsc::channel::<Delivery>(self.config_snapshot().channel_capacity.clamp(64, 1024));
         let cid = MqttStr::from(client_id);
         let mfilter = MqttStr::from(filter);
         let opts = SubOptions {
