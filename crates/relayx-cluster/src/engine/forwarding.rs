@@ -1,7 +1,7 @@
 //! Hot-path subscribe/publish forwarding, global client ownership, Session Takeover, and RouteSyncer.
 
 use super::replication::op_to_rlog;
-use super::{ClusterEngine, PeerLink};
+use super::{ClusterEngine, PeerLink, PendingRpc, RpcResponseKind};
 use crate::protocol::{
     ClusterFrame, ForwardedMessage, NodeRole, RlogEntry, RouteOp, SessionTransfer,
 };
@@ -13,14 +13,59 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
 
+impl RpcResponseKind {
+    fn for_request(frame: &ClusterFrame) -> Self {
+        match frame {
+            ClusterFrame::RegisterClientReq { .. } => Self::RegisterClient,
+            ClusterFrame::TakeoverReq { .. } => Self::Takeover,
+            ClusterFrame::KickClientReq { .. } => Self::KickClient,
+            ClusterFrame::EvictSessionReq { .. } => Self::EvictSession,
+            ClusterFrame::RaftRpcReq { .. } => Self::Raft,
+            ClusterFrame::DsAppendReq { .. } | ClusterFrame::DsAckReq { .. } => Self::DsWrite,
+            ClusterFrame::DsReadReq { .. } | ClusterFrame::DsTimeRangeReq { .. } => Self::DsRead,
+            ClusterFrame::ConfigPatchReq { .. } => Self::ConfigPatch,
+            _ => unreachable!("rpc_call requires a request frame"),
+        }
+    }
+
+    fn matches(&self, frame: &ClusterFrame) -> bool {
+        matches!(
+            (self, frame),
+            (
+                Self::RegisterClient,
+                ClusterFrame::RegisterClientResp { .. }
+            ) | (Self::Takeover, ClusterFrame::TakeoverResp { .. })
+                | (Self::KickClient, ClusterFrame::KickClientResp { .. })
+                | (Self::EvictSession, ClusterFrame::EvictSessionResp { .. })
+                | (Self::Raft, ClusterFrame::RaftRpcResp { .. })
+                | (Self::DsWrite, ClusterFrame::DsWriteResp { .. })
+                | (Self::DsRead, ClusterFrame::DsReadResp { .. })
+                | (Self::ConfigPatch, ClusterFrame::ConfigPatchResp { .. })
+        )
+    }
+}
+
+impl PeerLink {
+    pub(super) fn complete_rpc(&self, req_id: u64, frame: ClusterFrame) {
+        if let Some((_, pending)) = self
+            .pending_rpcs
+            .remove_if(&req_id, |_, p| p.expected.matches(&frame))
+        {
+            let _ = pending.tx.send(frame);
+        } else if self.pending_rpcs.contains_key(&req_id) {
+            tracing::warn!(peer = %self.info.node_id, req_id, "Ignoring mismatched RPC response");
+        }
+    }
+}
+
 struct PendingRpcGuard<'a> {
-    engine: &'a ClusterEngine,
+    link: &'a PeerLink,
     req_id: u64,
 }
 
 impl Drop for PendingRpcGuard<'_> {
     fn drop(&mut self) {
-        self.engine.pending_rpcs.remove(&self.req_id);
+        self.link.pending_rpcs.remove(&self.req_id);
     }
 }
 
@@ -365,17 +410,24 @@ impl ClusterEngine {
         timeout: Duration,
     ) -> Option<ClusterFrame> {
         let deadline = tokio::time::Instant::now() + timeout;
-        let (tx, rx) = oneshot::channel();
-        self.pending_rpcs.insert(req_id, tx);
-        let _guard = PendingRpcGuard {
-            engine: self,
-            req_id,
-        };
-        tokio::time::timeout_at(deadline, link.ctrl_tx.send(frame))
-            .await
-            .ok()?
-            .ok()?;
-        tokio::time::timeout_at(deadline, rx).await.ok()?.ok()
+        let (tx, mut rx) = oneshot::channel();
+        let expected = RpcResponseKind::for_request(&frame);
+        link.pending_rpcs
+            .insert(req_id, PendingRpc { expected, tx });
+        let _guard = PendingRpcGuard { link, req_id };
+        if link.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        // Closing the link also wakes calls queued behind a full control channel.
+        tokio::time::timeout_at(deadline, async {
+            tokio::select! {
+                result = link.ctrl_tx.send(frame) => result.ok()?,
+                result = &mut rx => return result.ok(),
+            }
+            rx.await.ok()
+        })
+        .await
+        .ok()?
     }
 
     pub(super) async fn run_route_syncer(

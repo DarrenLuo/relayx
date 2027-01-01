@@ -15,6 +15,9 @@ use crate::properties::AckProperties;
 use crate::types::{PacketType, ProtocolVersion, QoS, ReasonCode, SubOptions};
 use bytes::{Buf, BytesMut};
 
+/// Maximum number of topic filters in one SUBSCRIBE or UNSUBSCRIBE.
+pub const MAX_FILTERS_PER_PACKET: usize = 1024;
+
 /// Attempt to decode a single MQTT control packet from `src`.
 ///
 /// Returns `Ok(None)` without consuming bytes when additional bytes are needed.
@@ -400,6 +403,9 @@ fn decode_subscribe(flags: u8, r: &mut SliceReader, is_v5: bool) -> Result<Packe
 
     let mut filters = Vec::new();
     while r.remaining() > 0 {
+        if filters.len() == MAX_FILTERS_PER_PACKET {
+            return Err(CodecError::ProtocolError("too many filters in packet"));
+        }
         let filter = r.read_str()?;
         let mut opts = SubOptions::from_byte(r.read_u8()?, is_v5)
             .map_err(|_| CodecError::MalformedPacket("invalid SUBSCRIBE options byte"))?;
@@ -460,6 +466,9 @@ fn decode_unsubscribe(flags: u8, r: &mut SliceReader, is_v5: bool) -> Result<Pac
     };
     let mut filters = Vec::new();
     while r.remaining() > 0 {
+        if filters.len() == MAX_FILTERS_PER_PACKET {
+            return Err(CodecError::ProtocolError("too many filters in packet"));
+        }
         filters.push(r.read_str()?);
     }
     if filters.is_empty() {

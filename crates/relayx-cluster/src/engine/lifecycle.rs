@@ -272,10 +272,15 @@ impl ClusterEngine {
                 tokio::select! {
                     res = listener.accept() => {
                         match res {
-                            Ok((stream, _peer)) => {
+                            Ok((stream, peer)) => {
+                                let Ok(permit) = Arc::clone(&engine_accept.handshake_sem).try_acquire_owned() else {
+                                    tracing::warn!(%peer, "Cluster handshake overload");
+                                    continue;
+                                };
                                 let _ = stream.set_nodelay(true);
                                 let eng = Arc::clone(&engine_accept);
                                 tokio::spawn(async move {
+                                    let _permit = permit;
                                     if let Err(e) = eng.handle_inbound_connection(stream).await {
                                         tracing::debug!("Inbound peer connection closed: {}", e);
                                     }

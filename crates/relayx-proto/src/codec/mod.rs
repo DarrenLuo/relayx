@@ -11,7 +11,7 @@ mod props;
 #[cfg(test)]
 mod tests;
 
-pub use decode::decode_packet;
+pub use decode::{decode_packet, MAX_FILTERS_PER_PACKET};
 pub use encode::{
     encode_packet, encode_publish_frame, try_encode_packet, try_encode_publish_frame,
     try_encode_publish_frame_with_overrides,

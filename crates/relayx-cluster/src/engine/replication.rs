@@ -2,11 +2,12 @@
 
 use super::route_sync::maybe_compress_rlog_frame;
 use super::{ClusterEngine, PeerLink};
-use crate::bpapi::{filter_rlog_for_peer, CapabilityFlags};
+use crate::bpapi::{filter_rlog_for_peer, required_capability_for_rlog, CapabilityFlags};
 use crate::mq::{MQ_WATERMARK_CONSUMER, QUEUE_DS_PREFIX};
 use crate::protocol::{
     ClusterFrame, ClusterSnapshot, ForwardedMessage, NodeRole, RlogEntry, RouteOp,
 };
+use crate::raft::state_machine::record_revocation;
 use crate::raft::{ApplyOutcome, CoreStateMachine, OpenRaftRpcReq, OpenRaftRpcResp, RaftCommand};
 use crate::streams::STREAM_DS_PREFIX;
 use std::collections::{HashMap, HashSet};
@@ -235,6 +236,14 @@ impl ClusterEngine {
             } => {
                 let origin = origin_node.unwrap_or_else(|| self.config.node_id.clone());
                 for entry in entries {
+                    if !leader_link
+                        .negotiation
+                        .negotiated_capabilities
+                        .contains(required_capability_for_rlog(&entry))
+                    {
+                        tracing::warn!(peer = %leader_link.info.node_id, "Leader lacks required metadata capability");
+                        continue;
+                    }
                     if leader_link
                         .ctrl_tx
                         .send(ClusterFrame::MetadataWrite {
@@ -412,7 +421,13 @@ impl ClusterEngine {
             return;
         }
         for entry in entries {
-            self.apply_rlog_locally(&entry, true);
+            if link
+                .negotiation
+                .negotiated_capabilities
+                .contains(required_capability_for_rlog(&entry))
+            {
+                self.apply_rlog_locally(&entry, true);
+            }
         }
         self.rlog_seq.store(seq, Ordering::Release);
         state.source = Some((
@@ -462,7 +477,62 @@ impl ClusterEngine {
                     }
                 }
             }
+            RlogEntry::DashboardUserPut(_)
+            | RlogEntry::DashboardUserDel(_)
+            | RlogEntry::ApiKeyPut(_)
+            | RlogEntry::ApiKeyDel(_)
+            | RlogEntry::JwtRevoke { .. } => self.apply_management_rlog(entry, invoke_callbacks),
             _ => self.apply_security_and_config_rlog(entry, invoke_callbacks),
+        }
+    }
+
+    fn apply_management_rlog(&self, entry: &RlogEntry, invoke_callbacks: bool) {
+        let cb = if invoke_callbacks {
+            self.get_callbacks()
+        } else {
+            None
+        };
+        match entry {
+            RlogEntry::DashboardUserPut(user) => {
+                self.replicated_dashboard_users
+                    .insert(user.username.clone(), user.clone());
+                if let Some(c) = cb {
+                    c.on_remote_dashboard_user_put(user.clone());
+                }
+            }
+            RlogEntry::DashboardUserDel(username) => {
+                self.replicated_dashboard_users.remove(username);
+                if let Some(c) = cb {
+                    c.on_remote_dashboard_user_del(username);
+                }
+            }
+            RlogEntry::ApiKeyPut(key) => {
+                self.replicated_api_keys
+                    .insert(key.app_id.clone(), key.clone());
+                if let Some(c) = cb {
+                    c.on_remote_api_key_put(key.clone());
+                }
+            }
+            RlogEntry::ApiKeyDel(app_id) => {
+                self.replicated_api_keys.remove(app_id);
+                if let Some(c) = cb {
+                    c.on_remote_api_key_del(app_id);
+                }
+            }
+            RlogEntry::JwtRevoke {
+                jti,
+                expires_at_secs,
+            } => {
+                record_revocation(
+                    &mut self.replicated_revoked_jtis.write(),
+                    jti,
+                    *expires_at_secs,
+                );
+                if let Some(c) = cb {
+                    c.on_remote_jwt_revoke(jti, *expires_at_secs);
+                }
+            }
+            _ => unreachable!(),
         }
     }
 
@@ -571,6 +641,9 @@ impl ClusterEngine {
             .map(|e| e.value().clone())
             .collect();
         let mut snap = self.routes.export_snapshot(seq, retained);
+        snap.dashboard_users = self.list_replicated_dashboard_users();
+        snap.revoked_jtis = self.list_replicated_revoked_jtis();
+        snap.api_keys = self.list_replicated_api_keys();
         snap.users = self.list_replicated_users();
         snap.acl_rules = self.list_replicated_acl_rules();
         snap.banned = self.list_replicated_banned();
@@ -602,6 +675,9 @@ impl ClusterEngine {
     ) {
         let seq = snap.seq;
         self.routes.apply_snapshot(&snap);
+        if caps.contains(CapabilityFlags::MGMT_AUTH_SYNC) {
+            self.replace_management_auth(&snap);
+        }
         *self.shared_strategy.write() = snap.shared_strategy;
         let cb = self.get_callbacks();
         replace_map(
@@ -647,8 +723,33 @@ impl ClusterEngine {
         if self.config.role == NodeRole::Replicant {
             self.replace_stream_definitions(&snap, caps);
         }
-        self.notify_snapshot(snap, acl_present);
+        self.notify_snapshot(snap, acl_present, caps);
         self.rlog_seq.store(seq, Ordering::Release);
+    }
+
+    fn replace_management_auth(&self, snap: &ClusterSnapshot) {
+        let cb = self.get_callbacks();
+        replace_map(
+            &self.replicated_dashboard_users,
+            snap.dashboard_users
+                .iter()
+                .map(|user| (&user.username, user)),
+            |username| {
+                if let Some(cb) = &cb {
+                    cb.on_remote_dashboard_user_del(&username);
+                }
+            },
+        );
+        replace_map(
+            &self.replicated_api_keys,
+            snap.api_keys.iter().map(|key| (&key.app_id, key)),
+            |app_id| {
+                if let Some(cb) = &cb {
+                    cb.on_remote_api_key_del(&app_id);
+                }
+            },
+        );
+        *self.replicated_revoked_jtis.write() = snap.revoked_jtis.iter().cloned().collect();
     }
 
     // Core hydration restores DS contents too. A Replicant receives only the
@@ -679,11 +780,22 @@ impl ClusterEngine {
     }
 
     pub(super) fn replay_state_to_callbacks(&self) {
-        self.notify_snapshot(self.mirror_snapshot(), true);
+        self.notify_snapshot(self.mirror_snapshot(), true, CapabilityFlags::ALL_CURRENT);
     }
 
-    fn notify_snapshot(&self, snap: ClusterSnapshot, acl_present: bool) {
+    fn notify_snapshot(&self, snap: ClusterSnapshot, acl_present: bool, caps: CapabilityFlags) {
         if let Some(cb) = self.get_callbacks() {
+            if caps.contains(CapabilityFlags::MGMT_AUTH_SYNC) {
+                for user in snap.dashboard_users {
+                    cb.on_remote_dashboard_user_put(user);
+                }
+                for (jti, expiry) in snap.revoked_jtis {
+                    cb.on_remote_jwt_revoke(&jti, expiry);
+                }
+                for key in snap.api_keys {
+                    cb.on_remote_api_key_put(key);
+                }
+            }
             for msg in snap.retained {
                 cb.on_remote_retained_put(msg);
             }
@@ -742,6 +854,7 @@ impl ClusterEngine {
         let caps = link.negotiation.negotiated_capabilities
             & (CapabilityFlags::MQ_QUEUES
                 | CapabilityFlags::STREAMS
+                | CapabilityFlags::MGMT_AUTH_SYNC
                 | CapabilityFlags::COMPRESSED_SYNC);
         let frame = cache.entry(caps).or_insert_with(|| {
             maybe_compress_rlog_frame(

@@ -416,3 +416,17 @@ fn hydrate_multiple_pages_and_fully_pruned_sequences() {
     assert!(state.queues["test"].ready.is_empty());
     assert_eq!(state.ds.next_seq(&id), 2104);
 }
+
+#[test]
+fn ready_check_tracks_leases_and_requeues() {
+    let mq = MessageQueueManager::new();
+    assert!(!mq.has_ready_messages("jobs"));
+    mq.create_queue(test_queue_cfg("jobs", "jobs")).unwrap();
+    assert!(!mq.has_ready_messages("jobs"));
+    mq.enqueue_for_topic("jobs", vec![1], 1, BTreeMap::new());
+    assert!(mq.has_ready_messages("jobs"));
+    let id = mq.poll_lease("jobs", "a", 10000).unwrap().unwrap().msg_id;
+    assert!(!mq.has_ready_messages("jobs"));
+    mq.nack_for_consumer("jobs", id, "a").unwrap();
+    assert!(mq.has_ready_messages("jobs"));
+}

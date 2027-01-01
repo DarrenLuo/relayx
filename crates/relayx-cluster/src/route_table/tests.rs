@@ -230,3 +230,67 @@ fn unified_candidates_include_local_exactly_once_for_all_strategies() {
     assert_ne!(pick(HashTopic, "jobs/1"), pick(HashTopic, "jobs/2"));
     assert!(nodes.contains(&pick(Random, "jobs/1")));
 }
+
+#[test]
+fn pages_count_unique_regular_routes_through_snapshot_and_purge() {
+    let table = ClusterRouteTable::new("local".into());
+    assert!(table.is_empty());
+    table.on_local_subscribe("z");
+    let route = RlogEntry::RouteAdd {
+        filter: "a".into(),
+        node_id: "peer".into(),
+    };
+    table.apply_entry(&route);
+    table.apply_entry(&route);
+    assert_eq!(table.len(), 2);
+    table.apply_entry(&RlogEntry::RouteDel {
+        filter: "a".into(),
+        node_id: "peer".into(),
+    });
+    assert_eq!(table.len(), 1);
+    table.apply_snapshot(&ClusterSnapshot {
+        routes: vec![
+            ("b".into(), vec!["p".into()]),
+            ("a".into(), vec!["q".into(), "p".into()]),
+        ],
+        ..Default::default()
+    });
+    let all = table.list_routes();
+    assert_eq!(table.len(), 4);
+    assert_eq!(all.len(), 4);
+    assert!(all.windows(2).all(|pair| pair[0] < pair[1]));
+    for offset in 0..=5 {
+        for limit in [0, 1, 3, usize::MAX] {
+            let expected = all
+                .iter()
+                .skip(offset)
+                .take(limit)
+                .cloned()
+                .collect::<Vec<_>>();
+            assert_eq!(table.list_routes_page(offset, limit), (expected, 4));
+        }
+    }
+    table.apply_entry(&RlogEntry::PurgeNode("p".into()));
+    assert_eq!(table.len(), 2);
+    table.clear_remote_routes();
+    assert_eq!(table.len(), 1);
+    table.on_local_unsubscribe("z");
+    assert!(table.is_empty());
+}
+
+#[test]
+fn last_shared_member_releases_group_cursor() {
+    let table = ClusterRouteTable::new("a".into());
+    table.on_local_subscribe("$share/g/t");
+    table.pick_shared_node_with_strategy(
+        SharedDispatchStrategy::RoundRobinPerGroup,
+        "g",
+        "t",
+        "t",
+        None,
+        &["a".into()],
+    );
+    assert_eq!(table.shared_group_cursors.len(), 1);
+    table.on_local_unsubscribe("$share/g/t");
+    assert!(table.shared_group_cursors.is_empty());
+}

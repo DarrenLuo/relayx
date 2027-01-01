@@ -4,6 +4,7 @@ mod channels;
 mod frames;
 
 use super::{ClusterEngine, PeerLink, MAX_CLUSTER_FRAME_SIZE};
+use crate::bpapi::CapabilityFlags;
 use crate::discovery::discover_peer_addrs;
 use crate::protocol::{ClusterFrame, LegacyHelloFrame, NodeInfo, NodeRole};
 use crate::raft::{ClusterMember, RaftCommand};
@@ -200,20 +201,44 @@ pub(in super::super) async fn write_frame<W: AsyncWriteExt + Unpin>(
     w: &mut W,
     frame: &ClusterFrame,
 ) -> io::Result<()> {
-    write_encoded_frame(w, &encode_frame(frame)?).await
+    write_encoded_frame(w, &encode_frame(frame, CapabilityFlags::ALL_CURRENT)?).await
 }
 
-fn encode_frame(frame: &ClusterFrame) -> io::Result<Vec<u8>> {
+pub(super) fn encode_frame(frame: &ClusterFrame, caps: CapabilityFlags) -> io::Result<Vec<u8>> {
     // Match bincode::serialize's fixed integers. Size checking happens before
     // payload allocation and before any part of the header hits the socket.
-    bincode::DefaultOptions::new()
+    let codec = bincode::DefaultOptions::new()
         .with_fixint_encoding()
-        .with_limit(MAX_CLUSTER_FRAME_SIZE as u64)
-        .serialize(frame)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+        .with_limit(MAX_CLUSTER_FRAME_SIZE as u64);
+    let encoded = match frame {
+        // Bincode embeds snapshots inline. Even three empty vectors would shift
+        // the protocol range and capabilities for a down-level reader.
+        ClusterFrame::HelloAck {
+            node,
+            peers,
+            snapshot: Some(snapshot),
+            compressed_snapshot,
+            protocol_min,
+            protocol_max,
+            capabilities,
+            session_token,
+        } if !caps.contains(CapabilityFlags::MGMT_AUTH_SYNC) => codec.serialize(&(
+            1_u32, // HelloAck discriminant
+            node,
+            peers,
+            Some(crate::protocol::types::LegacySnapshotRef(snapshot)),
+            compressed_snapshot,
+            protocol_min,
+            protocol_max,
+            capabilities,
+            session_token,
+        )),
+        _ => codec.serialize(frame),
+    };
+    encoded.map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
-async fn write_encoded_frame<W: AsyncWriteExt + Unpin>(
+pub(super) async fn write_encoded_frame<W: AsyncWriteExt + Unpin>(
     w: &mut W,
     payload: &[u8],
 ) -> io::Result<()> {
@@ -241,10 +266,41 @@ pub(in super::super) async fn read_frame<R: AsyncReadExt + Unpin>(
     r.read_exact(&mut payload).await?;
     match bincode::deserialize::<ClusterFrame>(&payload) {
         Ok(frame) => Ok(frame),
-        Err(primary_err) => bincode::deserialize::<LegacyHelloFrame>(&payload)
-            .map(ClusterFrame::from)
+        Err(primary_err) => decode_legacy_hello(&payload)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, primary_err)),
     }
+}
+
+// Older bpapi peers included the negotiated fields but no session token.
+// Read the optional suffix separately so compressed snapshots are not lost.
+fn decode_legacy_hello(mut payload: &[u8]) -> bincode::Result<ClusterFrame> {
+    let codec = bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .with_limit(payload.len() as u64);
+    let legacy: LegacyHelloFrame = codec.deserialize_from(&mut payload)?;
+    let mut frame = ClusterFrame::from(legacy);
+    if !payload.is_empty() {
+        if let ClusterFrame::HelloAck {
+            compressed_snapshot,
+            protocol_min,
+            protocol_max,
+            capabilities,
+            session_token,
+            ..
+        } = &mut frame
+        {
+            (
+                *compressed_snapshot,
+                *protocol_min,
+                *protocol_max,
+                *capabilities,
+            ) = codec.deserialize_from(&mut payload)?;
+            if !payload.is_empty() {
+                *session_token = codec.deserialize(payload)?;
+            }
+        }
+    }
+    Ok(frame)
 }
 
 #[tokio::test]

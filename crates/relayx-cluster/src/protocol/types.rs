@@ -271,6 +271,48 @@ pub struct ReplicatedRule {
     pub description: String,
 }
 
+/// Dashboard account with a salted password hash and token invalidation version.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReplicatedDashboardUser {
+    /// Unique login name.
+    pub username: String,
+    /// Salted password hash.
+    pub password_hash: String,
+    /// Password hashing salt.
+    pub salt: String,
+    /// Dashboard access role.
+    pub role: String,
+    /// Operator-provided account description.
+    pub description: String,
+    /// Version checked against the JWT `pver` claim.
+    pub password_version: u64,
+}
+
+/// Management API credential containing only the hashed secret.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReplicatedApiKey {
+    /// Display name.
+    pub name: String,
+    /// Unique application identifier.
+    pub app_id: String,
+    /// Salted API secret hash.
+    pub secret_hash: String,
+    /// Secret hashing salt.
+    pub salt: String,
+    /// Role used for access control.
+    pub rbac_role: String,
+    /// Serialized permission list.
+    pub permissions_json: String,
+    /// Whether this key can be used.
+    pub enable: bool,
+    /// Configured expiration timestamp, if any.
+    pub expired_at: Option<u64>,
+    /// Operator-provided key description.
+    pub desc: String,
+    /// Creation timestamp.
+    pub created_at: u64,
+}
+
 /// Aggregated per-node route update pushed from a node to Core.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RouteOp {
@@ -376,6 +418,21 @@ pub enum RlogEntry {
     StreamPut(StreamConfig),
     /// Delete an MQTT Stream (`$s/`) definition by name.
     StreamDel(String),
+    /// Create or replace a dashboard account.
+    DashboardUserPut(ReplicatedDashboardUser),
+    /// Delete a dashboard account by username.
+    DashboardUserDel(String),
+    /// Revoke a dashboard token.
+    JwtRevoke {
+        /// JWT identifier.
+        jti: String,
+        /// Token expiration in Unix seconds.
+        expires_at_secs: u64,
+    },
+    /// Create or replace a management API key.
+    ApiKeyPut(ReplicatedApiKey),
+    /// Delete a management API key by application ID.
+    ApiKeyDel(String),
 }
 
 /// Full metadata snapshot sent by Core when a Replicant joins or reconnects.
@@ -408,4 +465,47 @@ pub struct ClusterSnapshot {
     /// Replicated MQTT Stream (`$s/`) definitions.
     #[serde(default)]
     pub streams: Vec<StreamConfig>,
+    /// Dashboard accounts for peers with management authentication sync.
+    #[serde(default)]
+    pub dashboard_users: Vec<ReplicatedDashboardUser>,
+    /// Revoked JWT identifiers and expiration times in Unix seconds.
+    #[serde(default)]
+    pub revoked_jtis: Vec<(String, u64)>,
+    /// Management API credentials for peers with management authentication sync.
+    #[serde(default)]
+    pub api_keys: Vec<ReplicatedApiKey>,
 }
+
+// Bincode places the remaining HelloAck fields immediately after this layout.
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "ClusterSnapshot")]
+struct SnapshotBeforeAuth {
+    seq: u64,
+    routes: Vec<(String, Vec<String>)>,
+    shared_routes: Vec<(String, String, Vec<String>)>,
+    retained: Vec<ForwardedMessage>,
+    users: Vec<ReplicatedUser>,
+    acl_rules: Vec<ReplicatedAclRule>,
+    banned: Vec<(String, ReplicatedBanned)>,
+    rules: Vec<ReplicatedRule>,
+    shared_strategy: SharedDispatchStrategy,
+    cluster_config: BTreeMap<String, String>,
+    queues: Vec<QueueConfig>,
+    streams: Vec<StreamConfig>,
+    #[serde(skip)]
+    dashboard_users: Vec<ReplicatedDashboardUser>,
+    #[serde(skip)]
+    revoked_jtis: Vec<(String, u64)>,
+    #[serde(skip)]
+    api_keys: Vec<ReplicatedApiKey>,
+}
+
+/// Wire snapshot without the management authentication sections.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct LegacySnapshot(#[serde(with = "SnapshotBeforeAuth")] pub(crate) ClusterSnapshot);
+
+/// Borrowed wire snapshot for encoding the pre-management layout.
+#[derive(Serialize)]
+pub(crate) struct LegacySnapshotRef<'a>(
+    #[serde(with = "SnapshotBeforeAuth")] pub(crate) &'a ClusterSnapshot,
+);

@@ -316,6 +316,48 @@ impl StreamCursor {
     }
 }
 
+/// Dashboard account with a salted password hash and token invalidation version.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StoredDashboardUser {
+    /// Unique login name.
+    pub username: String,
+    /// Salted password hash.
+    pub password_hash: String,
+    /// Password hashing salt.
+    pub salt: String,
+    /// Dashboard access role.
+    pub role: String,
+    /// Operator-provided account description.
+    pub description: String,
+    /// Version checked against the JWT `pver` claim.
+    pub password_version: u64,
+}
+
+/// Management API credential containing only the hashed secret.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StoredApiKey {
+    /// Display name.
+    pub name: String,
+    /// Unique application identifier.
+    pub app_id: String,
+    /// Salted API secret hash.
+    pub secret_hash: String,
+    /// Secret hashing salt.
+    pub salt: String,
+    /// Role used for access control.
+    pub rbac_role: String,
+    /// Serialized permission list.
+    pub permissions_json: String,
+    /// Whether this key can be used.
+    pub enable: bool,
+    /// Configured expiration timestamp, if any.
+    pub expired_at: Option<u64>,
+    /// Operator-provided key description.
+    pub desc: String,
+    /// Creation timestamp.
+    pub created_at: u64,
+}
+
 /// Complete durable point-in-time snapshot of broker metadata and state.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StorageSnapshot {
@@ -358,6 +400,15 @@ pub struct StorageSnapshot {
     /// Durable stream cursor checkpoints keyed by [`StreamCursor::key`].
     #[serde(default)]
     pub stream_cursors: HashMap<String, StreamCursor>,
+    /// Dashboard accounts keyed by username.
+    #[serde(default)]
+    pub dashboard_users: HashMap<String, StoredDashboardUser>,
+    /// Revoked JWT identifiers and expiration times in Unix seconds.
+    #[serde(default)]
+    pub revoked_jtis: HashMap<String, u64>,
+    /// Management API keys keyed by application ID.
+    #[serde(default)]
+    pub api_keys: HashMap<String, StoredApiKey>,
 }
 
 impl StorageSnapshot {
@@ -430,6 +481,21 @@ pub enum WalOp {
     PutStreamCursor(StreamCursor),
     /// Delete a durable stream cursor checkpoint by composite key.
     DelStreamCursor(String),
+    /// Create or replace a dashboard account.
+    PutDashboardUser(StoredDashboardUser),
+    /// Delete a dashboard account by username.
+    DelDashboardUser(String),
+    /// Record a revoked dashboard token.
+    RevokeJwtJti {
+        /// JWT identifier.
+        jti: String,
+        /// Token expiration in Unix seconds.
+        expires_at_secs: u64,
+    },
+    /// Create or replace a management API key.
+    PutApiKey(StoredApiKey),
+    /// Delete a management API key by application ID.
+    DelApiKey(String),
 }
 
 /// Apply a single [`WalOp`] to a mutable [`StorageSnapshot`].
@@ -446,6 +512,22 @@ pub fn apply_wal_op(snap: &mut StorageSnapshot, op: WalOp) {
         }
         WalOp::DelSession(cid) => {
             snap.sessions.remove(&cid);
+        }
+        WalOp::PutDashboardUser(user) => {
+            snap.dashboard_users.insert(user.username.clone(), user);
+        }
+        WalOp::DelDashboardUser(username) => {
+            snap.dashboard_users.remove(&username);
+        }
+        WalOp::RevokeJwtJti {
+            jti,
+            expires_at_secs,
+        } => record_revocation(&mut snap.revoked_jtis, jti, expires_at_secs),
+        WalOp::PutApiKey(key) => {
+            snap.api_keys.insert(key.app_id.clone(), key);
+        }
+        WalOp::DelApiKey(app_id) => {
+            snap.api_keys.remove(&app_id);
         }
         WalOp::PutUser(u) => {
             snap.users.insert(u.username.clone(), u);
@@ -513,14 +595,26 @@ pub fn apply_wal_op(snap: &mut StorageSnapshot, op: WalOp) {
             let key = StreamCursor::key(&cursor.session_id, &cursor.topic_filter);
             snap.stream_cursors.insert(key, cursor);
         }
-        WalOp::DelStreamCursor(key) => {
-            if snap.stream_cursors.remove(&key).is_none() && key.contains("::") {
-                // Legacy WAL deletes stored only the ambiguous delimiter-based key.
-                snap.stream_cursors.retain(|_, cursor| {
-                    format!("{}::{}", cursor.session_id, cursor.topic_filter) != key
-                });
-            }
-        }
+        WalOp::DelStreamCursor(key) => delete_stream_cursor(snap, &key),
+    }
+}
+
+fn record_revocation(revoked: &mut HashMap<String, u64>, jti: String, expires_at_secs: u64) {
+    revoked.insert(jti, expires_at_secs);
+    if revoked.len() > 10_000 {
+        let (oldest, _) = revoked
+            .iter()
+            .min_by_key(|(id, expiry)| (*expiry, *id))
+            .unwrap();
+        revoked.remove(&oldest.clone());
+    }
+}
+
+fn delete_stream_cursor(snap: &mut StorageSnapshot, key: &str) {
+    if snap.stream_cursors.remove(key).is_none() && key.contains("::") {
+        // Legacy WAL deletes stored only the ambiguous delimiter-based key.
+        snap.stream_cursors
+            .retain(|_, cursor| format!("{}::{}", cursor.session_id, cursor.topic_filter) != key);
     }
 }
 
@@ -534,5 +628,79 @@ fn deactivate_alarm_in_snapshot(snap: &mut StorageSnapshot, name: &str, deactiva
     if snap.alarm_history.len() > MAX_ALARM_HISTORY {
         let excess = snap.alarm_history.len() - MAX_ALARM_HISTORY;
         snap.alarm_history.drain(0..excess);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn management_auth_wal_and_snapshot_round_trip() {
+        let user = StoredDashboardUser {
+            username: "admin".into(),
+            password_hash: "hash".into(),
+            salt: "salt".into(),
+            role: "administrator".into(),
+            description: "ops".into(),
+            password_version: 42,
+        };
+        let key = StoredApiKey {
+            name: "agent".into(),
+            app_id: "app".into(),
+            secret_hash: "digest".into(),
+            salt: "salt".into(),
+            rbac_role: "viewer".into(),
+            permissions_json: "[]".into(),
+            enable: true,
+            expired_at: Some(99),
+            desc: "automation".into(),
+            created_at: 1,
+        };
+
+        let mut snap = StorageSnapshot::default();
+        let replay = |snap: &mut StorageSnapshot, op: WalOp| {
+            let bytes = serde_json::to_vec(&op).unwrap();
+            apply_wal_op(snap, serde_json::from_slice(&bytes).unwrap());
+        };
+        replay(&mut snap, WalOp::PutDashboardUser(user.clone()));
+        replay(&mut snap, WalOp::PutApiKey(key.clone()));
+        replay(
+            &mut snap,
+            WalOp::RevokeJwtJti {
+                jti: "jwt".into(),
+                expires_at_secs: 99,
+            },
+        );
+        let mut snap: StorageSnapshot =
+            serde_json::from_slice(&serde_json::to_vec(&snap).unwrap()).unwrap();
+        assert_eq!(snap.dashboard_users["admin"], user);
+        assert_eq!(snap.api_keys["app"], key);
+        assert_eq!(snap.revoked_jtis["jwt"], 99);
+        assert!(snap.users.is_empty());
+        replay(&mut snap, WalOp::DelDashboardUser("admin".into()));
+        replay(&mut snap, WalOp::DelApiKey("app".into()));
+        assert!(snap.dashboard_users.is_empty() && snap.api_keys.is_empty());
+    }
+
+    #[test]
+    fn wal_revocation_cap_orders_by_expiry_then_identifier() {
+        let mut snap = StorageSnapshot::default();
+        for i in 0..9999 {
+            snap.revoked_jtis.insert(i.to_string(), 20);
+        }
+        for id in ["b", "a", "c"] {
+            apply_wal_op(
+                &mut snap,
+                WalOp::RevokeJwtJti {
+                    jti: id.into(),
+                    expires_at_secs: 10,
+                },
+            );
+        }
+        assert_eq!(snap.revoked_jtis.len(), 10_000);
+        assert!(!snap.revoked_jtis.contains_key("a"));
+        assert!(!snap.revoked_jtis.contains_key("b"));
+        assert_eq!(snap.revoked_jtis["c"], 10);
     }
 }

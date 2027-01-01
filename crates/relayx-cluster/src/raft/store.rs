@@ -10,8 +10,7 @@ use super::state_machine::CoreStateMachine;
 use super::types::{ApplyOutcome, CoreSnapshot, EmqxRaftNode, EmqxTypeConfig, SnapshotCursor};
 use crate::protocol::SharedDispatchStrategy;
 use crate::raft_storage::{
-    deserialize_bounded, RaftHardState, RaftStorage, RecoveredRaftState, StoredSnapshot,
-    MAX_SNAPSHOT_BYTES,
+    RaftHardState, RaftStorage, RecoveredRaftState, StoredSnapshot, MAX_SNAPSHOT_BYTES,
 };
 use bincode::Options;
 use openraft::storage::{LogFlushed, RaftLogStorage, RaftStateMachine};
@@ -352,7 +351,7 @@ impl SharedCoreState {
         let Some(stored) = snapshot else {
             return Ok(Self::new(initial_strategy));
         };
-        let mut decoded: CoreSnapshot = deserialize_bounded(&stored.data, MAX_SNAPSHOT_BYTES)?;
+        let mut decoded = decode_core_snapshot(&stored.data)?;
         sync_snapshot_state(&mut decoded);
         Ok(Arc::new(Self {
             inner: RwLock::new(SmInner {
@@ -559,14 +558,13 @@ impl RaftStateMachine<EmqxTypeConfig> for EmqxStateMachine {
         snapshot: Box<SnapshotCursor>,
     ) -> Result<(), StorageError<u64>> {
         let data = snapshot.into_inner();
-        let mut decoded: CoreSnapshot =
-            deserialize_bounded(&data, MAX_SNAPSHOT_BYTES).map_err(|e| {
-                StorageError::from_io_error(
-                    ErrorSubject::Snapshot(Some(meta.signature())),
-                    ErrorVerb::Read,
-                    e,
-                )
-            })?;
+        let mut decoded = decode_core_snapshot(&data).map_err(|e| {
+            StorageError::from_io_error(
+                ErrorSubject::Snapshot(Some(meta.signature())),
+                ErrorVerb::Read,
+                e,
+            )
+        })?;
         sync_snapshot_state(&mut decoded);
 
         let stored = StoredSnapshot {
@@ -607,6 +605,28 @@ impl RaftStateMachine<EmqxTypeConfig> for EmqxStateMachine {
     }
 }
 
+fn decode_core_snapshot(bytes: &[u8]) -> io::Result<CoreSnapshot> {
+    #[derive(serde::Deserialize)]
+    struct LegacySnapshot {
+        #[serde(with = "super::state_machine::LegacyState")]
+        state: CoreStateMachine,
+        cluster_config: BTreeMap<String, String>,
+    }
+
+    let codec = bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .with_limit(MAX_SNAPSHOT_BYTES.min(bytes.len()) as u64);
+    codec.deserialize(bytes).or_else(|err| {
+        let old: LegacySnapshot = codec
+            .deserialize(bytes)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        Ok(CoreSnapshot {
+            state: old.state,
+            cluster_config: old.cluster_config,
+        })
+    })
+}
+
 fn sync_snapshot_state(snap: &mut CoreSnapshot) {
     for (k, v) in &snap.cluster_config {
         snap.state
@@ -643,4 +663,20 @@ async fn durable_worker_is_fifo_and_joins_on_last_drop() {
     assert_eq!(Arc::strong_count(&disk), 1);
     drop(disk);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn restores_raft_snapshot_written_before_management_auth() {
+    let mut state = CoreStateMachine::default();
+    state.cluster_config.insert("limit".into(), "3".into());
+    state.clients.insert("client".into(), "peer".into());
+    // Each of the three new empty maps encodes as one fixed-width length.
+    let mut old = bincode::serialize(&state).unwrap();
+    old.truncate(old.len() - 3 * size_of::<u64>());
+    old.extend(bincode::serialize(&state.cluster_config).unwrap());
+    let restored = decode_core_snapshot(&old).unwrap();
+    assert_eq!(restored.cluster_config, state.cluster_config);
+    assert_eq!(restored.state, state);
+    old.pop();
+    assert!(decode_core_snapshot(&old).is_err());
 }

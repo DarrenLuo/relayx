@@ -198,12 +198,16 @@ impl ClusterEngine {
     ) {
         let eng = Arc::clone(self);
         let link_c = Arc::clone(link);
-        tokio::spawn(async move {
-            let resp = eng
-                .execute_or_forward_config_patch(req_id, &link_c.info, patch)
-                .await;
-            let _ = link_c.ctrl_tx.try_send(resp);
-        });
+        self.spawn_general_rpc(
+            link,
+            || Some(cfg_err_resp(req_id, "cluster RPC overload".into())),
+            async move {
+                let resp = eng
+                    .execute_or_forward_config_patch(req_id, &link_c.info, patch)
+                    .await;
+                let _ = link_c.ctrl_tx.try_send(resp);
+            },
+        );
     }
 
     pub(super) fn pick_core_link(&self) -> Option<Arc<PeerLink>> {

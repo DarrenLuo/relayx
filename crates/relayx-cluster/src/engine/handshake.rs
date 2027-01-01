@@ -1,6 +1,6 @@
 //! `bpapi` peer handshake, protocol capability negotiation, and cluster capability queries.
 
-use super::peer::{read_frame, write_frame};
+use super::peer::{encode_frame, read_frame, write_encoded_frame, write_frame};
 use super::replication::{PendingCommit, ReplicationState};
 use super::route_sync::{decode_compressed_snapshot, SnapshotRx};
 use super::{ClusterEngine, PeerLink};
@@ -16,6 +16,20 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio::sync::broadcast::{error::TryRecvError, Receiver};
+
+fn new_session_token() -> io::Result<u64> {
+    let random = relayx_common::tls::ring_provider().secure_random;
+    loop {
+        let mut bytes = [0; 8];
+        random
+            .fill(&mut bytes)
+            .map_err(|_| io::Error::other("session token generation failed"))?;
+        let token = u64::from_ne_bytes(bytes);
+        if token != 0 {
+            return Ok(token);
+        }
+    }
+}
 
 struct JoiningFeed {
     cut: u64,
@@ -78,6 +92,7 @@ impl ClusterEngine {
             protocol_min,
             protocol_max,
             capabilities,
+            session_token,
         } = ack
         else {
             return Err(io::Error::new(
@@ -108,8 +123,16 @@ impl ClusterEngine {
             ));
         }
         self.ingest_discovered_peers(&remote_info, &peers);
-        let snap = self.decode_snapshot(snapshot, compressed_snapshot)?;
-        self.attach_primary(&remote_info, negotiation, stream, true, snap, None);
+        let snap = self.decode_snapshot(snapshot.map(|s| *s), compressed_snapshot)?;
+        self.attach_primary(
+            &remote_info,
+            negotiation,
+            stream,
+            true,
+            session_token,
+            snap,
+            None,
+        );
         self.maybe_propose_member_added(&remote_info);
         Ok(remote_info)
     }
@@ -135,10 +158,11 @@ impl ClusterEngine {
             }
             ClusterFrame::DataChannelHello {
                 node_id,
+                link_id,
                 channel_id,
                 ..
             } => {
-                self.handle_inbound_data_channel(node_id, channel_id, stream)
+                self.handle_inbound_data_channel(node_id, link_id, channel_id, stream)
                     .await
             }
             _ => Err(io::Error::new(
@@ -199,12 +223,26 @@ impl ClusterEngine {
             } else {
                 (None, None)
             };
-        let (ack, chunks) = self.snapshot_ack(snap, negotiated_caps, self.collect_known_peers())?;
+        let session_token = new_session_token()?;
+        let (ack, chunks) = self.snapshot_ack(
+            snap,
+            negotiated_caps,
+            self.collect_known_peers(),
+            session_token,
+        )?;
         if let Some(feed) = &mut joining {
             feed.chunks = chunks;
         }
-        write_frame(&mut stream, &ack).await?;
-        self.attach_primary(&remote_info, negotiation, stream, false, None, joining);
+        write_encoded_frame(&mut stream, &encode_frame(&ack, negotiated_caps)?).await?;
+        self.attach_primary(
+            &remote_info,
+            negotiation,
+            stream,
+            false,
+            session_token,
+            None,
+            joining,
+        );
         self.maybe_propose_member_added(&remote_info);
         Ok(())
     }
@@ -214,6 +252,7 @@ impl ClusterEngine {
         snap: Option<ClusterSnapshot>,
         caps: CapabilityFlags,
         peers: Vec<NodeInfo>,
+        session_token: u64,
     ) -> io::Result<(ClusterFrame, Vec<ClusterFrame>)> {
         let bp = &self.options.bpapi;
         let mut ack = ClusterFrame::HelloAck {
@@ -224,6 +263,7 @@ impl ClusterEngine {
             protocol_min: bp.protocol_min,
             protocol_max: bp.protocol_max,
             capabilities: bp.capabilities,
+            session_token,
         };
         let chunks = match snap {
             Some(snap) => {
@@ -240,6 +280,7 @@ impl ClusterEngine {
         negotiation: PeerNegotiation,
         stream: ClusterStream,
         outbound: bool,
+        session_token: u64,
         snapshot: Option<ClusterSnapshot>,
         joining: Option<JoiningFeed>,
     ) {
@@ -248,7 +289,8 @@ impl ClusterEngine {
             return;
         }
         let existing = self.links.get(&remote.node_id).map(|l| l.link_id);
-        let link = self.attach_peer_stream(remote.clone(), negotiation, stream, outbound);
+        let link =
+            self.attach_peer_stream(remote.clone(), negotiation, stream, outbound, session_token);
         if existing == Some(link.link_id) {
             return; // Lost the simultaneous-dial tie. Ignore its snapshot too.
         }
@@ -304,6 +346,7 @@ impl ClusterEngine {
             Some(snap),
             link.negotiation.negotiated_capabilities,
             Vec::new(),
+            0,
         ) else {
             link.require_resnapshot("metadata snapshot exceeds negotiated limit");
             return;

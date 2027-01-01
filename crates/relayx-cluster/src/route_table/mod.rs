@@ -16,6 +16,7 @@ use ahash::{AHashMap, AHashSet, RandomState};
 use dashmap::DashMap;
 use parking_lot::RwLock;
 use relayx_proto::{parse_shared_filter, topic_has_wildcard, ParsedFilter};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use trie::{
     insert_remote_trie_regular, insert_remote_trie_shared, match_remote_trie,
@@ -37,7 +38,8 @@ pub struct RemoteRouteMatch {
 pub struct ClusterRouteTable {
     self_node_id: String,
     local_counts: DashMap<String, usize, RandomState>,
-    all_routes: DashMap<String, AHashSet<String>, RandomState>,
+    all_routes: RwLock<BTreeMap<String, BTreeSet<String>>>,
+    total_route_entries: AtomicUsize,
     all_shared: DashMap<(String, String), AHashSet<String>, RandomState>,
     snapshot_gate: RwLock<()>,
     remote_exact: DashMap<String, Vec<String>, RandomState>,
@@ -59,7 +61,8 @@ impl ClusterRouteTable {
         Self {
             self_node_id,
             local_counts: DashMap::with_hasher(RandomState::new()),
-            all_routes: DashMap::with_hasher(RandomState::new()),
+            all_routes: RwLock::default(),
+            total_route_entries: AtomicUsize::new(0),
             all_shared: DashMap::with_hasher(RandomState::new()),
             snapshot_gate: RwLock::new(()),
             remote_exact: DashMap::with_hasher(RandomState::new()),
@@ -193,8 +196,9 @@ impl ClusterRouteTable {
     pub fn export_snapshot(&self, seq: u64, retained: Vec<ForwardedMessage>) -> ClusterSnapshot {
         let routes = self
             .all_routes
+            .read()
             .iter()
-            .map(|e| (e.key().clone(), e.value().iter().cloned().collect()))
+            .map(|(filter, nodes)| (filter.clone(), nodes.iter().cloned().collect()))
             .collect();
         let shared_routes = self
             .all_shared
@@ -241,12 +245,12 @@ impl ClusterRouteTable {
             }
         }
         let mut deleted = Vec::new();
-        for entry in &self.all_routes {
-            let members = regular.get(entry.key());
-            for node_id in entry.value() {
+        for (filter, nodes) in self.all_routes.read().iter() {
+            let members = regular.get(filter);
+            for node_id in nodes {
                 if node_id != &self.self_node_id && !members.is_some_and(|m| m.contains(node_id)) {
                     deleted.push(RlogEntry::RouteDel {
-                        filter: entry.key().clone(),
+                        filter: filter.clone(),
                         node_id: node_id.clone(),
                     });
                 }
@@ -285,12 +289,17 @@ impl ClusterRouteTable {
     fn apply_entry_inner(&self, entry: &RlogEntry) {
         match entry {
             RlogEntry::RouteAdd { filter, node_id } => {
-                let inserted = self
-                    .all_routes
+                let mut routes = self.all_routes.write();
+                if !routes
                     .entry(filter.clone())
                     .or_default()
-                    .insert(node_id.clone());
-                if inserted && node_id != &self.self_node_id {
+                    .insert(node_id.clone())
+                {
+                    return;
+                }
+                self.total_route_entries.fetch_add(1, Ordering::Relaxed);
+                drop(routes);
+                if node_id != &self.self_node_id {
                     self.insert_remote_regular(filter, node_id);
                 }
             }
@@ -319,15 +328,33 @@ impl ClusterRouteTable {
         }
     }
 
-    /// List all cluster routes `(topic_filter, node_id)` for `/api/v5/routes`.
+    /// Number of regular (filter, node) pairs, including local routes.
+    pub fn len(&self) -> usize {
+        self.total_route_entries.load(Ordering::Relaxed)
+    }
+
+    /// Whether there are no regular routes.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// List all cluster routes in filter and node ID order.
     pub fn list_routes(&self) -> Vec<(String, String)> {
-        let mut out = Vec::new();
-        for entry in self.all_routes.iter() {
-            for node in entry.value().iter() {
-                out.push((entry.key().clone(), node.clone()));
-            }
-        }
-        out
+        self.list_routes_page(0, usize::MAX).0
+    }
+
+    /// Return a page in the same order as [Self::list_routes] and the total route count.
+    pub fn list_routes_page(&self, offset: usize, limit: usize) -> (Vec<(String, String)>, usize) {
+        let routes = self.all_routes.read();
+        let total = self.len();
+        let page = routes
+            .iter()
+            .flat_map(|(filter, nodes)| nodes.iter().map(move |node| (filter, node)))
+            .skip(offset)
+            .take(limit)
+            .map(|(filter, node)| (filter.clone(), node.clone()))
+            .collect();
+        (page, total)
     }
 
     /// Match a published topic against remote nodes (fast-path zero-alloc when no remote routes).
@@ -529,16 +556,19 @@ impl ClusterRouteTable {
     }
 
     fn apply_route_del(&self, filter: &str, node_id: &str) {
-        let mut remove_key = false;
-        let mut removed = false;
-        if let Some(mut set) = self.all_routes.get_mut(filter) {
-            removed = set.remove(node_id);
-            remove_key = set.is_empty();
+        let mut routes = self.all_routes.write();
+        let Some(nodes) = routes.get_mut(filter) else {
+            return;
+        };
+        if !nodes.remove(node_id) {
+            return;
         }
-        if remove_key {
-            self.all_routes.remove_if(filter, |_, v| v.is_empty());
+        self.total_route_entries.fetch_sub(1, Ordering::Relaxed);
+        if nodes.is_empty() {
+            routes.remove(filter);
         }
-        if removed && node_id != self.self_node_id {
+        drop(routes);
+        if node_id != self.self_node_id {
             self.remove_remote_regular(filter, node_id);
         }
     }
@@ -551,8 +581,13 @@ impl ClusterRouteTable {
             removed = set.remove(node_id);
             remove_key = set.is_empty();
         }
-        if remove_key {
-            self.all_shared.remove_if(&key, |_, v| v.is_empty());
+        if remove_key
+            && self
+                .all_shared
+                .remove_if(&key, |_, v| v.is_empty())
+                .is_some()
+        {
+            self.shared_group_cursors.remove(&key);
         }
         if removed && node_id != self.self_node_id {
             self.remove_remote_shared(group, filter, node_id);
@@ -562,9 +597,10 @@ impl ClusterRouteTable {
     fn purge_node(&self, dead_node: &str) {
         let filters: Vec<String> = self
             .all_routes
+            .read()
             .iter()
-            .filter(|e| e.value().contains(dead_node))
-            .map(|e| e.key().clone())
+            .filter(|(_, nodes)| nodes.contains(dead_node))
+            .map(|(filter, _)| filter.clone())
             .collect();
         for f in filters {
             self.apply_route_del(&f, dead_node);

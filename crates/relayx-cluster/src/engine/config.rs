@@ -3,8 +3,9 @@
 use crate::bpapi::{BpapiConfig, ClusterCapabilitiesView};
 use crate::discovery::{DiscoveryStrategy, EvictionStatus};
 use crate::protocol::{
-    ForwardedMessage, NodeRole, NodeStatsSummary, ReplicatedAclRule, ReplicatedBanned,
-    ReplicatedRule, ReplicatedUser, SessionTransfer, SharedDispatchStrategy,
+    ForwardedMessage, NodeRole, NodeStatsSummary, ReplicatedAclRule, ReplicatedApiKey,
+    ReplicatedBanned, ReplicatedDashboardUser, ReplicatedRule, ReplicatedUser, SessionTransfer,
+    SharedDispatchStrategy,
 };
 use crate::raft::{RaftConfig, RaftStatus};
 use crate::replicated_ds::DEFAULT_DS_SHARDS;
@@ -184,6 +185,17 @@ pub trait ClusterCallbacks: Send + Sync + 'static {
     async fn on_remote_kick(&self, client_id: String) -> bool;
     /// Collect local node statistics for cluster heartbeat aggregation.
     fn collect_local_stats(&self) -> NodeStatsSummary;
+
+    /// Create or replace a dashboard account received from Core.
+    fn on_remote_dashboard_user_put(&self, _user: ReplicatedDashboardUser) {}
+    /// Remove a dashboard account by username.
+    fn on_remote_dashboard_user_del(&self, _username: &str) {}
+    /// Revoke a dashboard token until its expiration in Unix seconds.
+    fn on_remote_jwt_revoke(&self, _jti: &str, _expires_at_secs: u64) {}
+    /// Create or replace a management API key received from Core.
+    fn on_remote_api_key_put(&self, _key: ReplicatedApiKey) {}
+    /// Remove a management API key by application ID.
+    fn on_remote_api_key_del(&self, _app_id: &str) {}
 
     /// Apply a replicated AuthN user upsert received from Core.
     fn on_remote_user_put(&self, _user: ReplicatedUser) {}

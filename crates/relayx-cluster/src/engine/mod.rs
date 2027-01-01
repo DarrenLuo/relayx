@@ -50,11 +50,29 @@ use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Instant;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch, Semaphore};
 
 pub(super) const MAX_CLUSTER_FRAME_SIZE: usize = 32 * 1024 * 1024;
 
+pub(super) struct PendingRpc {
+    expected: RpcResponseKind,
+    tx: oneshot::Sender<ClusterFrame>,
+}
+
+enum RpcResponseKind {
+    RegisterClient,
+    Takeover,
+    KickClient,
+    EvictSession,
+    Raft,
+    DsWrite,
+    DsRead,
+    ConfigPatch,
+}
+
 pub(super) struct PeerLink {
+    pub(super) pending_rpcs: DashMap<u64, PendingRpc, RandomState>,
+    pub(super) data_session_token: u64,
     pub(super) link_id: u64,
     pub(super) info: NodeInfo,
     pub(super) negotiation: PeerNegotiation,
@@ -70,6 +88,7 @@ pub(super) struct PeerLink {
 impl PeerLink {
     pub(super) fn close(&self) {
         self.closed.store(true, Ordering::Release);
+        self.pending_rpcs.clear();
         let _ = self.close_tx.send(true);
         self.pool.close_all();
     }
@@ -121,6 +140,9 @@ pub struct ClusterEngine {
     pub(super) core_clients: DashMap<String, String, RandomState>,
     /// Core authoritative retained messages mirror (for snapshot bootstrap).
     pub(super) core_retained: DashMap<String, ForwardedMessage, RandomState>,
+    replicated_dashboard_users: DashMap<String, ReplicatedDashboardUser, RandomState>,
+    replicated_revoked_jtis: parking_lot::RwLock<BTreeMap<String, u64>>,
+    replicated_api_keys: DashMap<String, ReplicatedApiKey, RandomState>,
     /// Replicated AuthN users mirror.
     pub(super) replicated_users: DashMap<String, ReplicatedUser, RandomState>,
     /// Replicated AuthZ ACL rules mirror.
@@ -143,8 +165,9 @@ pub struct ClusterEngine {
     raft_write_dropped: AtomicU64,
     pub(super) raft_write_tx: mpsc::Sender<RaftCommand>,
     pub(super) raft_write_rx: parking_lot::Mutex<Option<mpsc::Receiver<RaftCommand>>>,
-    /// Pending request/response RPC waiters keyed by `req_id`.
-    pub(super) pending_rpcs: DashMap<u64, oneshot::Sender<ClusterFrame>, RandomState>,
+    handshake_sem: Arc<Semaphore>,
+    raft_rpc_sem: Arc<Semaphore>,
+    general_rpc_sem: Arc<Semaphore>,
     #[cfg(test)]
     snapshot_inline_limit: AtomicU64,
     pub(super) next_req_id: AtomicU64,
@@ -376,6 +399,9 @@ impl ClusterEngine {
             replication: parking_lot::Mutex::default(),
             core_clients: DashMap::with_hasher(RandomState::new()),
             core_retained: DashMap::with_hasher(RandomState::new()),
+            replicated_dashboard_users: DashMap::with_hasher(RandomState::new()),
+            replicated_revoked_jtis: parking_lot::RwLock::default(),
+            replicated_api_keys: DashMap::with_hasher(RandomState::new()),
             replicated_users: DashMap::with_hasher(RandomState::new()),
             replicated_acl: parking_lot::RwLock::new(Vec::new()),
             replicated_banned: DashMap::with_hasher(RandomState::new()),
@@ -388,7 +414,9 @@ impl ClusterEngine {
             raft_write_dropped: AtomicU64::new(0),
             raft_write_tx,
             raft_write_rx: parking_lot::Mutex::new(Some(raft_write_rx)),
-            pending_rpcs: DashMap::with_hasher(RandomState::new()),
+            handshake_sem: Arc::new(Semaphore::new(128)),
+            raft_rpc_sem: Arc::new(Semaphore::new(256)),
+            general_rpc_sem: Arc::new(Semaphore::new(512)),
             #[cfg(test)]
             snapshot_inline_limit: AtomicU64::new(route_sync::MAX_DECOMPRESSED_FRAME_SIZE as u64),
             next_req_id: AtomicU64::new(1),
