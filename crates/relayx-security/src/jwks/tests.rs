@@ -364,13 +364,13 @@ async fn failed_and_throttled_refresh_obey_stale_limits() {
     let addr = spawn_mock_jwks_server(body, Arc::new(AtomicUsize::new(0))).await;
     let cache = JwksCache::new(JwksConfig {
         jwks_endpoint: Some(format!("http://{addr}/jwks")),
-        refresh_interval_secs: 1,
+        refresh_interval_secs: 5,
         max_stale_secs: 10,
         min_refresh_gap_secs: 30,
         ..Default::default()
     });
     cache.load_jwks_json(&old).unwrap();
-    for (age, expected) in [(4, 1), (20, 0)] {
+    for (age, expected) in [(4, 1), (12, 1), (20, 0)] {
         {
             let mut st = cache.state.write();
             st.last_refresh = Some(Instant::now() - Duration::from_secs(age));

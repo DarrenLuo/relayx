@@ -37,11 +37,11 @@ export function Panel({
     <section className={`bg-surface border border-line rounded-lg p-5 min-w-0 ${className}`.trim()}>
       {title ? (
         <div className="flex flex-wrap items-start justify-between gap-3 mb-4">
-          <div className="min-w-0">
+          <div className="min-w-[12rem] flex-1">
             <h2 className="t-heading font-semibold text-ink-1">{title}</h2>
             {subtitle ? <p className="t-sm text-ink-2 mt-0.5 max-w-[96ch]">{subtitle}</p> : null}
           </div>
-          {actions ? <div className="flex flex-wrap items-center gap-2">{actions}</div> : null}
+          {actions ? <div className="flex flex-wrap items-center gap-2 shrink-0">{actions}</div> : null}
         </div>
       ) : null}
       {children}

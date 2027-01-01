@@ -66,6 +66,7 @@ function ConsoleApp({ syncAuth }: { syncAuth: () => void }) {
     conns: Array<number>(HISTORY_LEN).fill(0),
   }));
   const prevSampleRef = useRef<{ ts: number; mIn: number; mOut: number } | null>(null);
+  const statsRef = useRef<BrokerStats | null>(null);
 
   const showLogin =
     loginHash || (authState.mode === 'none' && (status?.auth_enforced !== false || !devGuest));
@@ -144,6 +145,7 @@ function ConsoleApp({ syncAuth }: { syncAuth: () => void }) {
     const probe = st.ready === false ? await apiProbe<ReadyProbe>('/readyz', signal) : null;
     if (signal.aborted) return;
     setStatus(st);
+    statsRef.current = sta;
     setStats(sta);
     setReadyInfo({
       ok: st.ready !== false,
@@ -163,7 +165,7 @@ function ConsoleApp({ syncAuth }: { syncAuth: () => void }) {
     setMetrics(met); setCluster(clu);
     setMonitor(mon); setRaft(raf); setLinks(lnk.data);
 
-    const conns = Number(mon?.connections ?? stats?.['connections.count'] ?? 0);
+    const conns = Number(mon?.connections ?? statsRef.current?.['connections.count'] ?? 0);
     const mIn = Number(met['messages.received'] ?? 0);
     const mOut = Number(met['messages.sent'] ?? 0);
     const now = performance.now();
@@ -183,7 +185,7 @@ function ConsoleApp({ syncAuth }: { syncAuth: () => void }) {
       outRate: [...prev.outRate.slice(-(HISTORY_LEN - 1)), outRate],
       conns: [...prev.conns.slice(-(HISTORY_LEN - 1)), conns],
     }));
-  }, [stats]);
+  }, []);
 
   const triggerTopbarPoll = usePoll(loadTopbar, pollMs, !showLogin);
   const triggerOverviewPoll = usePoll(loadOverview, pollMs, !showLogin && activeTab === 'overview');

@@ -422,7 +422,7 @@ fn verify_response<'a>(
     for issuer in issuers {
         let mut matches = basic.tbs_response_data.responses.iter().filter(|single| {
             let id = &single.cert_id;
-            if id.serial_number.as_bytes() != expected {
+            if normalize_serial(id.serial_number.as_bytes()) != expected {
                 return false;
             }
             let (name, key): (&[u8], &[u8]) = match id.hash_algorithm.oid {

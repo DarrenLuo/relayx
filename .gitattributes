@@ -1,1 +1,2 @@
 *.sh text eol=lf
+crates/relayx-mgmt/src/dashboard/dist/** text eol=lf

@@ -443,6 +443,36 @@ fn direct_responder_requires_signature_both_hashes_and_freshness() {
 }
 
 #[test]
+fn ocsp_verifies_high_msb_serials_with_asn1_sign_byte() {
+    let ca = issuer("Issuer");
+    let now = now_epoch_ms();
+    let short_high: &[u8] = &[0x80, 0x01, 0x02, 0x03];
+    let long_high = [0x80u8; 20];
+
+    let good_raw = signed(
+        response(&ca, short_high, RevocationStatus::Good),
+        &ca.key_pair,
+    );
+    assert_eq!(
+        verify_ocsp_response_der(&good_raw, &ca.cert.pem(), short_high, now)
+            .unwrap()
+            .status,
+        RevocationStatus::Good
+    );
+
+    let revoked_raw = signed(
+        response(&ca, &long_high, RevocationStatus::Revoked),
+        &ca.key_pair,
+    );
+    assert_eq!(
+        verify_ocsp_response_der(&revoked_raw, &ca.cert.pem(), &long_high, now)
+            .unwrap()
+            .status,
+        RevocationStatus::Revoked
+    );
+}
+
+#[test]
 fn delegated_responder_requires_issuer_signature_and_signing_eku() {
     let ca = issuer("Issuer");
     let other = issuer("Issuer");

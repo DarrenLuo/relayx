@@ -267,16 +267,17 @@ impl JwksCache {
             remote && (!known || stale) && gap_ok
         };
 
+        let stale_limit = ttl.as_secs().saturating_add(self.config.max_stale_secs);
         let max_age = if needs_refresh {
             match self.refresh().await {
                 Ok(_) => None,
                 Err(error) => {
                     tracing::debug!(%error, "JWKS refresh failed, checking cached key age");
-                    Some(self.config.max_stale_secs)
+                    Some(stale_limit)
                 }
             }
         } else {
-            remote.then(|| ttl.as_secs().saturating_add(self.config.max_stale_secs))
+            remote.then_some(stale_limit)
         };
 
         // Read only the current generation, even if another refresh completed during I/O.
