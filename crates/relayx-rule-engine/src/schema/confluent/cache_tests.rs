@@ -55,6 +55,7 @@ async fn shared_subject_and_id_reuse_compiled_schema() {
     assert!(client.inflight_by_subject.is_empty());
 }
 
+#[cfg(feature = "schema-binary")]
 #[tokio::test]
 async fn concurrent_id_misses_share_one_fetch_and_support_primitive_avro() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -144,4 +145,52 @@ fn eviction_sweeps_expired_then_removes_only_cold_batch() {
     assert!(!client.by_id.contains_key(&2));
     assert!(client.by_id.contains_key(&(cap + 1)));
     assert!((MAX_CACHED_SCHEMAS / 2..MAX_CACHED_SCHEMAS).contains(&client.cache_len()));
+}
+
+#[cfg(not(feature = "schema-binary"))]
+#[tokio::test]
+async fn binary_schemas_are_rejected_before_decoding_or_caching() {
+    use crate::schema::*;
+
+    let manager = SchemaValidationManager::new();
+    for schema_type in [SchemaType::Avro, SchemaType::Protobuf] {
+        let def = serde_json::from_value(json!({
+            "name": "binary", "type": schema_type, "source": "invalid"
+        }))
+        .unwrap();
+        assert!(manager
+            .upsert_schema(def)
+            .unwrap_err()
+            .contains("schema-binary"));
+        let errors = manager
+            .decode_payload_as_type("binary", schema_type, &[], None)
+            .unwrap_err();
+        assert!(errors[0].message.contains("schema-binary"));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = client(format!("http://{}", listener.local_addr().unwrap()));
+        let response = json!({"schemaType":schema_type, "schema":"invalid"});
+        let wire = encode_confluent_wire_envelope(42, &[]);
+        let (decoded, ()) = tokio::join!(
+            client.decode_wire_payload(&wire, None),
+            serve_one(listener, "/schemas/ids/42", response)
+        );
+        assert!(
+            matches!(decoded, Err(ConfluentRegistryError::Config(msg)) if msg.contains("schema-binary"))
+        );
+        assert_eq!(client.cache_len(), 0);
+    }
+    assert!(parse_proto_schema("")
+        .unwrap_err()
+        .contains("schema-binary"));
+    assert!(parse_avro_schema("").unwrap_err().contains("schema-binary"));
+    let meta = serde_json::from_value(json!({"messages":[]})).unwrap();
+    for errors in [
+        decode_protobuf_to_json(&meta, &[], None).unwrap_err(),
+        validate_protobuf_binary(&meta, &[], None).unwrap_err(),
+        decode_avro_to_json(&Value::Null, &[]).unwrap_err(),
+        validate_avro_binary(&Value::Null, &[]).unwrap_err(),
+    ] {
+        assert!(errors[0].message.contains("schema-binary"));
+    }
 }

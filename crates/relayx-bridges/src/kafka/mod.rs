@@ -1,5 +1,5 @@
 //! Production-grade pure-Rust Kafka / Redpanda Produce Sink & Consumer Group Source
-//! (`emqx_bridge_kafka`) powered by [`kafka_protocol`] and [`mod@crc32c`].
+//! (`emqx_bridge_kafka`) powered by `kafka_protocol` and `crc32c`.
 //!
 //! Zero C dependencies! Supports dynamic Cluster Metadata v1 leader routing, optional TLS/mTLS
 //! (`tokio-rustls`), SASL PLAIN & SCRAM-SHA-256, Snappy RecordBatch v2 compression,
@@ -8,20 +8,31 @@
 //! and atomic local disk offset checkpoints.
 
 mod consumer;
+#[cfg(feature = "mq")]
 mod consumer_wire;
+#[cfg(feature = "mq")]
 mod group;
+#[cfg(feature = "mq")]
 mod group_session;
+#[cfg(feature = "mq")]
 mod sink;
+#[cfg(feature = "mq")]
 mod transport;
+#[cfg(feature = "mq")]
 mod wire;
 
-pub use consumer::{KafkaOffsetReset, KafkaSource, KafkaSourceConfig};
+#[cfg(feature = "mq")]
+pub use consumer::KafkaSource;
+pub use consumer::{KafkaOffsetReset, KafkaSourceConfig};
+#[cfg(feature = "mq")]
 pub use consumer_wire::{
     decode_fetch_response_v4, decode_list_offsets_response_v1, decode_record_batch_v2,
     encode_fetch_request_v4, encode_list_offsets_request_v1, FetchRequestParams,
     KafkaConsumedRecord, KafkaFetchPartitionResult, KafkaListOffsetResult,
 };
+#[cfg(feature = "mq")]
 pub use crc32c::crc32c;
+#[cfg(feature = "mq")]
 pub use group::{
     decode_consumer_protocol_assignment, decode_find_coordinator_response_v1,
     decode_heartbeat_response_v1, decode_join_group_response_v2, decode_offset_commit_response_v2,
@@ -33,7 +44,9 @@ pub use group::{
     KafkaOffsetCommitResult, KafkaOffsetFetchResult, KafkaSyncGroupResult, OffsetCheckpointStore,
     OffsetCommitRequestParams, SyncGroupRequestParams,
 };
+#[cfg(feature = "mq")]
 pub use sink::KafkaSink;
+#[cfg(feature = "mq")]
 pub use wire::{
     decode_metadata_response_v1, decode_produce_response_v3, decode_sasl_authenticate_response_v1,
     decode_sasl_handshake_response_v1, encode_api_versions_request_v0, encode_metadata_request_v1,
@@ -44,11 +57,16 @@ pub use wire::{
 use crate::auth_tls::ClientTlsConfig;
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "mq")]
 pub(super) const MAX_KAFKA_FRAME_BYTES: usize = 32 * 1024 * 1024;
 
+#[cfg(feature = "mq")]
 pub(super) const ERR_UNKNOWN_TOPIC_OR_PARTITION: i16 = 3;
+#[cfg(feature = "mq")]
 pub(super) const ERR_LEADER_NOT_AVAILABLE: i16 = 5;
+#[cfg(feature = "mq")]
 pub(super) const ERR_NOT_LEADER_FOR_PARTITION: i16 = 6;
+#[cfg(feature = "mq")]
 pub(super) const ERR_FENCED_LEADER_EPOCH: i16 = 74;
 
 /// A `(topic, &[(partition, record_batch_bytes)])` slice item for Produce requests.
@@ -99,7 +117,7 @@ pub struct KafkaSaslConfig {
     pub password: String,
 }
 
-/// Configuration for [`KafkaSink`].
+/// Configuration for `KafkaSink`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KafkaSinkConfig {
     /// Primary Kafka / Redpanda broker `host:port` (e.g. `127.0.0.1:9092`).

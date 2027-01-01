@@ -52,6 +52,15 @@ pub enum BridgeError {
     Stopped,
 }
 
+#[cfg(not(all(feature = "db", feature = "mq", feature = "grpc")))]
+impl BridgeError {
+    pub(crate) fn missing_feature(component: &str, feature: &str) -> Self {
+        Self::Config(format!(
+            "{component} requires the `{feature}` feature on `relayx-bridges`"
+        ))
+    }
+}
+
 impl From<relayx_common::scram::ScramError> for BridgeError {
     fn from(err: relayx_common::scram::ScramError) -> Self {
         BridgeError::Protocol(err.to_string())
@@ -272,6 +281,7 @@ impl BridgeMessage {
 pub type IngressCallback = Arc<dyn Fn(BridgeMessage) + Send + Sync>;
 
 /// A synchronous callback returning normally is the ingress handoff boundary.
+#[cfg(any(feature = "mq", feature = "grpc"))]
 pub(crate) fn handoff(
     cb: &IngressCallback,
     msg: BridgeMessage,

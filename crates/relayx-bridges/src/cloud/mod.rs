@@ -21,10 +21,13 @@ pub use gcp_azure::{
     AzureEventHubsSink, AzureEventHubsSinkConfig, GcpPubSubSink, GcpPubSubSinkConfig,
 };
 pub use mq_enterprise::{
-    PulsarMode, PulsarSink, PulsarSinkConfig, RocketMqMessage, RocketMqProtocol, RocketMqResource,
-    RocketMqSendEntry, RocketMqSendRequest, RocketMqSendResponse, RocketMqSink, RocketMqSinkConfig,
-    RocketMqStatus, RocketMqSystemProps, ROCKETMQ_GRPC_SEND_PATH, ROCKETMQ_STATUS_MULTIPLE_RESULTS,
-    ROCKETMQ_STATUS_OK,
+    PulsarMode, PulsarSink, PulsarSinkConfig, RocketMqProtocol, RocketMqSink, RocketMqSinkConfig,
+};
+#[cfg(feature = "grpc")]
+pub use mq_enterprise::{
+    RocketMqMessage, RocketMqResource, RocketMqSendEntry, RocketMqSendRequest,
+    RocketMqSendResponse, RocketMqStatus, RocketMqSystemProps, ROCKETMQ_GRPC_SEND_PATH,
+    ROCKETMQ_STATUS_MULTIPLE_RESULTS, ROCKETMQ_STATUS_OK,
 };
 pub use olap::{
     DorisSink, DorisSinkConfig, GreptimeDbSink, GreptimeDbSinkConfig, GreptimeMode, IoTdbSink,

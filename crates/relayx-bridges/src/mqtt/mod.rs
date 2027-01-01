@@ -1,23 +1,27 @@
-//! Pure-Rust Bidirectional MQTT Bridge (`emqx_bridge_mqtt`) powered by [`rumqttc`].
+//! Pure-Rust Bidirectional MQTT Bridge (`emqx_bridge_mqtt`) powered by `rumqttc`.
 //!
 //! Supports:
 //! - Egress: forwarding local messages to a remote MQTT 3.1.1 / 5.0 broker (QoS 0/1/2)
 //! - Ingress: subscribing to remote MQTT topics and injecting received messages into the local broker
 //! - Keep-alive `PINGREQ`/`PINGRESP`, clean `DISCONNECT`, and zero locks across `.await`
 
-use crate::auth_tls::{install_rustls_ring_provider, split_host_port};
-use crate::template::MessageRenderCtx;
-use crate::types::{
-    BridgeError, BridgeHealth, BridgeMessage, Connector, IngressCallback, Sink, Source,
-};
-use async_trait::async_trait;
-use parking_lot::RwLock;
-use relayx_proto::topic_matches;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
-use tokio::sync::{oneshot, watch, Notify};
+
+#[cfg(feature = "mq")]
+use {
+    crate::auth_tls::{install_rustls_ring_provider, split_host_port},
+    crate::template::MessageRenderCtx,
+    crate::types::{
+        BridgeError, BridgeHealth, BridgeMessage, Connector, IngressCallback, Sink, Source,
+    },
+    async_trait::async_trait,
+    parking_lot::RwLock,
+    relayx_proto::topic_matches,
+    std::sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    std::sync::Arc,
+    std::time::Duration,
+    tokio::sync::{oneshot, watch, Notify},
+};
 
 /// Remote subscription rule forwarding remote MQTT publishes into the local broker.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -32,7 +36,7 @@ pub struct MqttIngressRule {
     pub local_topic_template: Option<String>,
 }
 
-/// Configuration for [`MqttBridge`].
+/// Configuration for `MqttBridge`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MqttBridgeConfig {
     /// Remote broker `host:port` (e.g. `127.0.0.1:1883`).
@@ -91,12 +95,14 @@ fn default_timeout_ms() -> u64 {
     5_000
 }
 
+#[cfg(feature = "mq")]
 #[derive(Clone)]
 enum MqttClientHandle {
     V4(rumqttc::AsyncClient),
     V5(rumqttc::v5::AsyncClient),
 }
 
+#[cfg(feature = "mq")]
 struct AckTracker {
     sent: AtomicU64,
     acked: AtomicU64,
@@ -104,6 +110,7 @@ struct AckTracker {
     notify: Notify,
 }
 
+#[cfg(feature = "mq")]
 impl AckTracker {
     fn new() -> Self {
         Self {
@@ -143,12 +150,14 @@ impl AckTracker {
     }
 }
 
+#[cfg(feature = "mq")]
 struct ActiveSession {
     client: MqttClientHandle,
     acks: Arc<AckTracker>,
     stop_tx: watch::Sender<bool>,
 }
 
+#[cfg(feature = "mq")]
 struct SessionRuntime {
     ingress_rules: Vec<MqttIngressRule>,
     ingress_cb: Arc<RwLock<Option<IngressCallback>>>,
@@ -156,7 +165,8 @@ struct SessionRuntime {
     acks: Arc<AckTracker>,
 }
 
-/// Bidirectional MQTT 3.1.1 / 5.0 bridge powered by [`rumqttc`],
+#[cfg(feature = "mq")]
+/// Bidirectional MQTT 3.1.1 / 5.0 bridge powered by `rumqttc`,
 /// implementing [`Connector`], [`Sink`], and [`Source`].
 pub struct MqttBridge {
     name: String,
@@ -169,8 +179,9 @@ pub struct MqttBridge {
     health: Arc<RwLock<BridgeHealth>>,
 }
 
+#[cfg(feature = "mq")]
 impl MqttBridge {
-    /// Validate configuration and build an [`MqttBridge`].
+    /// Validate configuration and build an `MqttBridge`.
     pub fn new(name: impl Into<String>, config: MqttBridgeConfig) -> Result<Self, BridgeError> {
         let (host, port) = split_host_port(&config.server, 1883).map_err(|_| {
             BridgeError::Config("mqtt bridge server cannot be empty or invalid".into())
@@ -219,6 +230,7 @@ impl MqttBridge {
     }
 }
 
+#[cfg(feature = "mq")]
 fn dispatch_inbound_publish(
     rt: &SessionRuntime,
     topic: &str,
@@ -244,6 +256,7 @@ fn dispatch_inbound_publish(
     }
 }
 
+#[cfg(feature = "mq")]
 fn to_v4_qos(qos: u8) -> rumqttc::QoS {
     match qos {
         1 => rumqttc::QoS::AtLeastOnce,
@@ -252,6 +265,7 @@ fn to_v4_qos(qos: u8) -> rumqttc::QoS {
     }
 }
 
+#[cfg(feature = "mq")]
 fn to_v5_qos(qos: u8) -> rumqttc::v5::mqttbytes::QoS {
     match qos {
         1 => rumqttc::v5::mqttbytes::QoS::AtLeastOnce,
@@ -260,6 +274,7 @@ fn to_v5_qos(qos: u8) -> rumqttc::v5::mqttbytes::QoS {
     }
 }
 
+#[cfg(feature = "mq")]
 async fn run_v4_loop(
     mut eventloop: rumqttc::EventLoop,
     client: rumqttc::AsyncClient,
@@ -325,6 +340,7 @@ async fn run_v4_loop(
     rt.acks.mark_closed();
 }
 
+#[cfg(feature = "mq")]
 async fn run_v5_loop(
     mut eventloop: rumqttc::v5::EventLoop,
     client: rumqttc::v5::AsyncClient,
@@ -393,6 +409,7 @@ async fn run_v5_loop(
     rt.acks.mark_closed();
 }
 
+#[cfg(feature = "mq")]
 #[async_trait]
 impl Connector for MqttBridge {
     fn name(&self) -> &str {
@@ -493,6 +510,7 @@ impl Connector for MqttBridge {
     }
 }
 
+#[cfg(feature = "mq")]
 #[async_trait]
 impl Sink for MqttBridge {
     async fn send_batch(&self, batch: &[BridgeMessage]) -> Result<(), BridgeError> {
@@ -535,6 +553,7 @@ impl Sink for MqttBridge {
     }
 }
 
+#[cfg(feature = "mq")]
 #[async_trait]
 impl Source for MqttBridge {
     async fn start_ingress(

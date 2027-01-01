@@ -1,23 +1,26 @@
-//! Pure-Rust MySQL Sink (`emqx_bridge_mysql`) powered by [`mysql_async`].
+//! Pure-Rust MySQL Sink (`emqx_bridge_mysql`) powered by `mysql_async`.
 //!
 //! Zero C dependencies! Supports TLS/mTLS (`rustls` + `ring`), `mysql_native_password` and
 //! `caching_sha2_password`, connection pooling, and parameterized prepared-statement batch inserts.
 
-use crate::auth_tls::{
-    build_tls_client_config, install_rustls_ring_provider, split_host_port, ClientTlsConfig,
-};
-use crate::template::{insert_chunk_size, MessageRenderCtx};
-use crate::types::{BridgeError, BridgeHealth, BridgeMessage, Connector, Sink};
-use async_trait::async_trait;
-use mysql_async::prelude::Queryable as _;
-use mysql_async::{
-    ClientIdentity, Opts, OptsBuilder, Params, Pool, PoolConstraints, PoolOpts, SslOpts,
-    Value as MysqlValue,
-};
+use crate::auth_tls::ClientTlsConfig;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
-use std::time::Duration;
-use tokio::sync::Mutex;
+
+#[cfg(feature = "db")]
+use {
+    crate::auth_tls::{build_tls_client_config, install_rustls_ring_provider, split_host_port},
+    crate::template::{insert_chunk_size, MessageRenderCtx},
+    crate::types::{BridgeError, BridgeHealth, BridgeMessage, Connector, Sink},
+    async_trait::async_trait,
+    mysql_async::prelude::Queryable as _,
+    mysql_async::{
+        ClientIdentity, Opts, OptsBuilder, Params, Pool, PoolConstraints, PoolOpts, SslOpts,
+        Value as MysqlValue,
+    },
+    std::path::PathBuf,
+    std::time::Duration,
+    tokio::sync::Mutex,
+};
 
 /// SSL/TLS negotiation mode for MySQL connections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -32,7 +35,7 @@ pub enum MysqlSslMode {
     Require,
 }
 
-/// Configuration for [`MysqlSink`].
+/// Configuration for `MysqlSink`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MysqlSinkConfig {
     /// MySQL server `host:port` (e.g. `127.0.0.1:3306`).
@@ -74,7 +77,8 @@ fn default_timeout_ms() -> u64 {
     5_000
 }
 
-/// Pure-Rust MySQL Sink powered by [`mysql_async`], implementing [`Connector`] and [`Sink`].
+#[cfg(feature = "db")]
+/// Pure-Rust MySQL Sink powered by `mysql_async`, implementing [`Connector`] and [`Sink`].
 pub struct MysqlSink {
     name: String,
     config: MysqlSinkConfig,
@@ -84,8 +88,9 @@ pub struct MysqlSink {
     pool: Mutex<Option<Pool>>,
 }
 
+#[cfg(feature = "db")]
 impl MysqlSink {
-    /// Validate configuration and build a [`MysqlSink`].
+    /// Validate configuration and build a `MysqlSink`.
     pub fn new(name: impl Into<String>, config: MysqlSinkConfig) -> Result<Self, BridgeError> {
         if config.server.trim().is_empty() || config.database.trim().is_empty() {
             return Err(BridgeError::Config(
@@ -147,6 +152,7 @@ impl MysqlSink {
     }
 }
 
+#[cfg(feature = "db")]
 fn build_mysql_ssl_opts(config: &MysqlSinkConfig) -> Result<Option<SslOpts>, BridgeError> {
     let tls_cfg = match config.ssl_mode {
         MysqlSslMode::Disable => return Ok(None),
@@ -190,6 +196,7 @@ fn build_mysql_ssl_opts(config: &MysqlSinkConfig) -> Result<Option<SslOpts>, Bri
     Ok(Some(ssl))
 }
 
+#[cfg(feature = "db")]
 fn map_mysql_error(err: mysql_async::Error) -> BridgeError {
     match err {
         mysql_async::Error::Server(srv) => BridgeError::Protocol(format!("MySQL error: {}", srv)),
@@ -197,6 +204,7 @@ fn map_mysql_error(err: mysql_async::Error) -> BridgeError {
     }
 }
 
+#[cfg(feature = "db")]
 fn resolve_mysql_statement(cfg: &MysqlSinkConfig) -> Result<(String, Vec<String>), BridgeError> {
     if let Some(sql) = &cfg.sql {
         if sql.trim().is_empty() {
@@ -237,6 +245,7 @@ fn resolve_mysql_statement(cfg: &MysqlSinkConfig) -> Result<(String, Vec<String>
     Ok((sql, tpls))
 }
 
+#[cfg(feature = "db")]
 fn validate_mysql_ident(ident: &str) -> Result<(), BridgeError> {
     if ident.is_empty()
         || !ident
@@ -251,6 +260,7 @@ fn validate_mysql_ident(ident: &str) -> Result<(), BridgeError> {
     Ok(())
 }
 
+#[cfg(feature = "db")]
 #[async_trait]
 impl Connector for MysqlSink {
     fn name(&self) -> &str {
@@ -301,6 +311,7 @@ impl Connector for MysqlSink {
     }
 }
 
+#[cfg(feature = "db")]
 #[async_trait]
 impl Sink for MysqlSink {
     async fn send_batch(&self, batch: &[BridgeMessage]) -> Result<(), BridgeError> {

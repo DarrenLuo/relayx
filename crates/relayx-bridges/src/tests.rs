@@ -1,4 +1,5 @@
 use super::*;
+#[cfg(any(feature = "db", feature = "mq"))]
 use bytes::{BufMut, BytesMut};
 use std::sync::Arc;
 use std::time::Duration;
@@ -135,7 +136,7 @@ fn test_hybrid_buffer_overflow_policies_and_requeue() {
 }
 
 #[test]
-fn test_redis_command_builder_and_config_validation() {
+fn test_redis_command_builder() {
     let mut msg = BridgeMessage::new("sensors/room1", br#"{"temp":24.5}"#.to_vec());
     msg.client_id = "dev-7".into();
 
@@ -174,7 +175,11 @@ fn test_redis_command_builder_and_config_validation() {
             b"24.5".to_vec(),
         ]
     );
+}
 
+#[cfg(feature = "db")]
+#[test]
+fn redis_sink_rejects_invalid_config() {
     assert!(RedisSink::new(
         "empty-server",
         RedisSinkConfig {
@@ -210,6 +215,7 @@ fn test_redis_command_builder_and_config_validation() {
     .is_err());
 }
 
+#[cfg(feature = "mq")]
 #[test]
 fn test_kafka_crc32c_record_batch_and_produce_codec() {
     // Official Castagnoli CRC32C check value for "123456789"
@@ -401,6 +407,7 @@ fn test_s3_sigv4_signing_and_calendar() {
     assert_eq!(signed.content_sha256.len(), 64);
 }
 
+#[cfg(feature = "mq")]
 fn spawn_mock_kafka_single_produce(listener: TcpListener) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let (mut sock, _) = listener.accept().await.unwrap();
@@ -434,6 +441,7 @@ fn spawn_mock_kafka_single_produce(listener: TcpListener) -> tokio::task::JoinHa
     })
 }
 
+#[cfg(feature = "db")]
 async fn read_mock_resp_command(
     reader: &mut tokio::io::BufReader<tokio::net::TcpStream>,
 ) -> Option<Vec<String>> {
@@ -455,8 +463,9 @@ async fn read_mock_resp_command(
     Some(parts)
 }
 
+#[cfg(feature = "db")]
 #[tokio::test]
-async fn test_redis_and_kafka_loopback_sinks() {
+async fn test_redis_loopback_sink() {
     // 1. Mock Redis server verifying pipelined SET commands from `redis` crate
     let redis_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let redis_addr = redis_listener.local_addr().unwrap().to_string();
@@ -509,8 +518,12 @@ async fn test_redis_and_kafka_loopback_sinks() {
     assert_eq!(cmds.len(), 2);
     assert_eq!(cmds[0], vec!["SET", "dev:c1", "21", "EX", "30"]);
     assert_eq!(cmds[1], vec!["SET", "dev:c2", "22", "EX", "30"]);
+}
 
-    // 2. Mock Kafka broker verifying Produce v3 framing + ProduceResponse v3
+#[cfg(feature = "mq")]
+#[tokio::test]
+async fn test_kafka_loopback_sink() {
+    // Mock Kafka broker verifying Produce v3 framing + ProduceResponse v3
     let kafka_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let kafka_addr = kafka_listener.local_addr().unwrap().to_string();
     let kafka_srv = spawn_mock_kafka_single_produce(kafka_listener);
@@ -546,6 +559,7 @@ async fn test_redis_and_kafka_loopback_sinks() {
     kafka_srv.await.unwrap();
 }
 
+#[cfg(feature = "mq")]
 fn spawn_mock_remote_mqtt_broker(
     listener: TcpListener,
 ) -> tokio::task::JoinHandle<Option<relayx_proto::PublishPacket>> {
@@ -637,6 +651,7 @@ fn spawn_mock_remote_mqtt_broker(
     })
 }
 
+#[cfg(feature = "mq")]
 #[tokio::test]
 async fn test_mqtt_bridge_bidirectional_loopback() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -931,6 +946,7 @@ async fn test_sink_worker_batching_retries_and_circuit_breaker() {
     assert!(snap.retried >= 2);
 }
 
+#[cfg(feature = "mq")]
 #[test]
 fn test_kafka_record_batch_snappy_roundtrip_and_corruption_guards() {
     let rep = br#"{"sensor":"room-1","temp":23.5,"status":"ok"}"#.repeat(20);
@@ -967,6 +983,7 @@ fn test_kafka_record_batch_snappy_roundtrip_and_corruption_guards() {
     assert!(decode_record_batch_v2(&[0u8; 8]).is_err());
 }
 
+#[cfg(feature = "mq")]
 fn spawn_mock_kafka_redirect_follower(
     listener: TcpListener,
     leader_port: i32,
@@ -1027,6 +1044,7 @@ fn spawn_mock_kafka_redirect_follower(
     })
 }
 
+#[cfg(feature = "mq")]
 fn spawn_mock_kafka_snappy_leader(listener: TcpListener) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let (mut sock, _) = listener.accept().await.unwrap();
@@ -1071,6 +1089,7 @@ fn spawn_mock_kafka_snappy_leader(listener: TcpListener) -> tokio::task::JoinHan
     })
 }
 
+#[cfg(feature = "mq")]
 #[tokio::test]
 async fn test_kafka_metadata_leader_redirect_and_snappy_batch() {
     let leader_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1122,6 +1141,7 @@ async fn test_kafka_metadata_leader_redirect_and_snappy_batch() {
     leader_srv.await.unwrap();
 }
 
+#[cfg(any(feature = "db", feature = "mq"))]
 fn build_self_signed_tls_acceptor() -> (String, tokio_rustls::TlsAcceptor) {
     let certified =
         rcgen::generate_simple_self_signed(vec!["localhost".to_string(), "127.0.0.1".to_string()])
@@ -1143,6 +1163,7 @@ fn build_self_signed_tls_acceptor() -> (String, tokio_rustls::TlsAcceptor) {
     )
 }
 
+#[cfg(feature = "mq")]
 fn spawn_mock_kafka_tls_plain_server(
     listener: TcpListener,
     acceptor: tokio_rustls::TlsAcceptor,
@@ -1195,6 +1216,7 @@ fn spawn_mock_kafka_tls_plain_server(
     })
 }
 
+#[cfg(feature = "mq")]
 fn verify_kafka_scram_client_final(
     cfin: &str,
     client_first_bare: &str,
@@ -1221,6 +1243,7 @@ fn verify_kafka_scram_client_final(
     )
 }
 
+#[cfg(feature = "mq")]
 fn spawn_mock_kafka_scram_server(listener: TcpListener) -> tokio::task::JoinHandle<()> {
     use base64::Engine as _;
     tokio::spawn(async move {
@@ -1318,6 +1341,7 @@ fn spawn_mock_kafka_scram_server(listener: TcpListener) -> tokio::task::JoinHand
     })
 }
 
+#[cfg(feature = "mq")]
 #[tokio::test]
 async fn test_kafka_sasl_plain_scram_sha256_and_tls_loopback() {
     let (ca_pem, acceptor) = build_self_signed_tls_acceptor();
@@ -1401,6 +1425,7 @@ async fn test_kafka_sasl_plain_scram_sha256_and_tls_loopback() {
     scram_srv.await.unwrap();
 }
 
+#[cfg(feature = "db")]
 async fn send_pg_backend_msg<W: AsyncWriteExt + Unpin>(w: &mut W, tag: u8, body: &[u8]) {
     let mut b = BytesMut::with_capacity(5 + body.len());
     b.put_u8(tag);
@@ -1410,6 +1435,7 @@ async fn send_pg_backend_msg<W: AsyncWriteExt + Unpin>(w: &mut W, tag: u8, body:
     w.flush().await.unwrap();
 }
 
+#[cfg(feature = "db")]
 async fn serve_pg_scram_auth(sock: &mut tokio::net::TcpStream) {
     use base64::Engine as _;
     let mut lb = [0u8; 4];
@@ -1490,6 +1516,7 @@ async fn serve_pg_scram_auth(sock: &mut tokio::net::TcpStream) {
     send_pg_backend_msg(sock, b'Z', b"I").await;
 }
 
+#[cfg(feature = "db")]
 fn spawn_mock_pg_scram_server(
     listener: TcpListener,
 ) -> tokio::task::JoinHandle<(String, Vec<String>)> {
@@ -1586,6 +1613,7 @@ fn spawn_mock_pg_scram_server(
     })
 }
 
+#[cfg(feature = "db")]
 fn spawn_mock_pg_tls_auth_server(
     listener: TcpListener,
     acceptor: tokio_rustls::TlsAcceptor,
@@ -1659,6 +1687,7 @@ fn spawn_mock_pg_tls_auth_server(
     })
 }
 
+#[cfg(feature = "db")]
 #[tokio::test]
 async fn pg_wire_timeout_closes_the_cached_connection() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1692,6 +1721,7 @@ async fn pg_wire_timeout_closes_the_cached_connection() {
         .unwrap();
 }
 
+#[cfg(feature = "db")]
 #[tokio::test]
 async fn test_pg_wire_scram_sha256_tls_and_extended_query() {
     let pg_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2161,4 +2191,116 @@ fn leased_memory_does_not_pin_an_unleased_disk_head() {
     lease.commit_lease().unwrap();
     assert_eq!(topics(&buf.pop_batch(2)), ["c"]);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(not(feature = "full"))]
+#[tokio::test]
+async fn disabled_bridges_deserialize_but_reject_runtime_operations() {
+    use connector::probe::probe_connector_live;
+    use serde_json::json;
+    use ConnectorKind::*;
+
+    let manager = BridgeManager::new();
+
+    // An unavailable token endpoint must never precede a feature error.
+    let oauth2 = OAuth2TokenProvider::new(serde_json::from_value(json!({
+        "token_url":"http://127.0.0.1:1/token", "client_id":"test", "client_secret":"secret", "timeout_ms":200
+    })).unwrap()).unwrap();
+    let db = ("db", cfg!(feature = "db"));
+    let mq = ("mq", cfg!(feature = "mq"));
+    let grpc = ("grpc", cfg!(feature = "grpc"));
+    let cases = [
+        (
+            db,
+            Redis,
+            json!({"type":"redis","server":"cache","command":{"cmd":"raw","args":["PING"]}}),
+        ),
+        (
+            db,
+            Mysql,
+            json!({"type":"mysql","server":"db","database":"test","username":"user"}),
+        ),
+        (
+            db,
+            MongoDb,
+            json!({"type":"mongodb","uri":"mongodb://db","database":"test","collection":"events"}),
+        ),
+        (
+            db,
+            Postgres,
+            json!({"type":"timescaledb","mode":"wire","endpoint":"db","table":"events"}),
+        ),
+        (mq, Mqtt, json!({"type":"mqtt","server":"broker"})),
+        (mq, Kafka, json!({"type":"kafka","broker":"k","topic":"t"})),
+        (
+            mq,
+            Kafka,
+            json!({"type":"kafka_source","broker":"k","topic":"t"}),
+        ),
+        (mq, RabbitMq, json!({"type":"rabbitmq","server":"r"})),
+        (
+            mq,
+            RabbitMq,
+            json!({"type":"rabbitmq_source","server":"r","queue":"events"}),
+        ),
+        (
+            mq,
+            Nats,
+            json!({"type":"nats","server":"n","subject_template":"events"}),
+        ),
+        (
+            mq,
+            Pulsar,
+            json!({"type":"pulsar","endpoint":"ws://broker","topic":"t"}),
+        ),
+        (
+            grpc,
+            RocketMq,
+            json!({"type":"rocketmq","endpoint":"http://broker","topic":"t"}),
+        ),
+        (
+            grpc,
+            GrpcPlugin,
+            json!({"type":"grpc_plugin","plugin_id":"plugin"}),
+        ),
+        (
+            grpc,
+            GrpcPlugin,
+            json!({"type":"grpc_plugin_source","plugin_id":"plugin"}),
+        ),
+    ];
+    for ((feature, enabled), kind, config) in cases {
+        let spec: BridgeSpec =
+            serde_json::from_value(json!({"id":"b","name":"bridge","config":config})).unwrap();
+        if enabled {
+            continue;
+        }
+        let expected = format!("requires the `{feature}` feature on `relayx-bridges`");
+        let err = manager.create_or_update(spec).unwrap_err();
+        assert!(
+            matches!(&err, BridgeError::Config(message) if message.contains(&expected)),
+            "{err}"
+        );
+        let result = probe_connector_live("bridge", kind, &config, Some(&oauth2)).await;
+        assert!(
+            !result.ok && result.message.contains(&expected),
+            "{result:?}"
+        );
+    }
+    assert_eq!(oauth2.fetch_count(), 0);
+    assert!(manager.list().is_empty());
+}
+
+#[cfg(not(feature = "grpc"))]
+#[tokio::test]
+async fn disabled_plugin_registry_stays_empty() {
+    use serde_json::json;
+    let registry = ConnectorPluginRegistry::new();
+    let spec = serde_json::from_value(json!({"endpoint":"http://plugin"})).unwrap();
+    assert!(matches!(registry.register(spec).await,
+            Err(BridgeError::Config(message)) if message.contains("`grpc` feature")));
+    assert!(registry.is_empty());
+    assert!(registry.list().is_empty());
+    assert!(registry.get("plugin").is_none());
+    assert!(!registry.unregister("plugin"));
 }

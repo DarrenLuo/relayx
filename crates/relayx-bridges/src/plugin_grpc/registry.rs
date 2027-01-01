@@ -1,17 +1,23 @@
 //! Concurrent registry of external gRPC connector plugins discovered via `Describe()`.
 
-use super::client::GrpcPluginClient;
 use super::proto::{
-    ConnectorPluginInfo, ConnectorPluginSpec, DescribeResponse, PluginAuthRequest,
-    PluginAuthResult, PluginAuthzRequest, PluginAuthzResult, PluginBatchOutcome, PluginCapability,
-    PluginProbeOutcome, SourceMessage,
+    ConnectorPluginInfo, ConnectorPluginSpec, PluginAuthRequest, PluginAuthResult,
+    PluginAuthzRequest, PluginAuthzResult, PluginBatchOutcome, PluginProbeOutcome,
 };
-use crate::types::{now_ms, BridgeError, BridgeMessage};
-use dashmap::DashMap;
-use parking_lot::RwLock;
+use crate::types::{BridgeError, BridgeMessage};
 use serde_json::Value;
-use std::sync::Arc;
 
+#[cfg(feature = "grpc")]
+use {
+    super::client::GrpcPluginClient,
+    super::proto::{DescribeResponse, PluginCapability, SourceMessage},
+    crate::types::now_ms,
+    dashmap::DashMap,
+    parking_lot::RwLock,
+    std::sync::Arc,
+};
+
+#[cfg(feature = "grpc")]
 struct RegisteredPlugin {
     client: Arc<GrpcPluginClient>,
     info: RwLock<ConnectorPluginInfo>,
@@ -19,6 +25,7 @@ struct RegisteredPlugin {
 
 /// Thread-safe registry of external `relayx.connector.v1.ConnectorPlugin` gRPC services.
 pub struct ConnectorPluginRegistry {
+    #[cfg(feature = "grpc")]
     plugins: DashMap<String, Arc<RegisteredPlugin>>,
 }
 
@@ -28,6 +35,7 @@ impl Default for ConnectorPluginRegistry {
     }
 }
 
+#[cfg(feature = "grpc")]
 impl ConnectorPluginRegistry {
     /// Construct an empty [`ConnectorPluginRegistry`].
     pub fn new() -> Self {
@@ -228,6 +236,7 @@ impl ConnectorPluginRegistry {
     }
 }
 
+#[cfg(feature = "grpc")]
 fn parse_describe_response(
     desc: DescribeResponse,
     endpoint: &str,
@@ -287,4 +296,91 @@ fn parse_describe_response(
         registered_at_ms,
         last_error: None,
     })
+}
+
+#[cfg(not(feature = "grpc"))]
+impl ConnectorPluginRegistry {
+    fn disabled() -> BridgeError {
+        BridgeError::missing_feature("gRPC connector plugin support", "grpc")
+    }
+
+    pub fn new() -> Self {
+        Self {}
+    }
+
+    pub fn len(&self) -> usize {
+        0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        true
+    }
+
+    pub async fn register(
+        &self,
+        _spec: ConnectorPluginSpec,
+    ) -> Result<ConnectorPluginInfo, BridgeError> {
+        Err(Self::disabled())
+    }
+
+    pub async fn refresh(&self, _plugin_id: &str) -> Result<ConnectorPluginInfo, BridgeError> {
+        Err(Self::disabled())
+    }
+
+    pub fn unregister(&self, _plugin_id: &str) -> bool {
+        false
+    }
+
+    pub fn list(&self) -> Vec<ConnectorPluginInfo> {
+        Vec::new()
+    }
+
+    pub fn get(&self, _plugin_id: &str) -> Option<ConnectorPluginInfo> {
+        None
+    }
+
+    pub async fn probe(
+        &self,
+        _plugin_id: &str,
+        _config_json: &Value,
+    ) -> Result<PluginProbeOutcome, BridgeError> {
+        Err(Self::disabled())
+    }
+
+    pub async fn probe_named(
+        &self,
+        _plugin_id: &str,
+        _connector_name: &str,
+        _config_json: &Value,
+    ) -> Result<PluginProbeOutcome, BridgeError> {
+        Err(Self::disabled())
+    }
+
+    pub async fn send_batch(
+        &self,
+        _plugin_id: &str,
+        _connector_name: &str,
+        _config_json: &Value,
+        _batch: &[BridgeMessage],
+    ) -> Result<PluginBatchOutcome, BridgeError> {
+        Err(Self::disabled())
+    }
+
+    pub async fn authenticate(
+        &self,
+        _plugin_id: &str,
+        _config_json: &Value,
+        _req: &PluginAuthRequest,
+    ) -> Result<PluginAuthResult, BridgeError> {
+        Err(Self::disabled())
+    }
+
+    pub async fn authorize(
+        &self,
+        _plugin_id: &str,
+        _config_json: &Value,
+        _req: &PluginAuthzRequest,
+    ) -> Result<PluginAuthzResult, BridgeError> {
+        Err(Self::disabled())
+    }
 }

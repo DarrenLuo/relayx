@@ -144,6 +144,7 @@ fn validation_errors_bound_paths_count_and_bytes_and_redact_values() {
     let errors =
         validate_json_schema(&json!({"additionalProperties":false}), &json!({key:1})).unwrap_err();
     assert_bounded(&errors);
+    #[cfg(feature = "schema-binary")]
     for (schema_type, source) in [
         (
             SchemaType::Protobuf,

@@ -4,38 +4,48 @@
 //! and Apache RocketMQ 5.x (real `tonic`/`prost` HTTP/2 gRPC & HTTP fallback).
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+#[cfg(feature = "mq")]
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::Mutex;
 use relayx_bridges::{
-    azure_sas_token, json_to_dynamodb_attr, message_to_bson_doc, redact_mongo_uri, ActionConfig,
-    AzureEventHubsSink, AzureEventHubsSinkConfig, BridgeConfig, BridgeError, BridgeHealth,
-    BridgeManager, BridgeMessage, Connector, ConnectorConfig, ConnectorKind, ConnectorStatus,
-    DorisSink, DorisSinkConfig, DynamoDbSink, DynamoDbSinkConfig, DynamoDbWriteMode, GcpPubSubSink,
+    azure_sas_token, json_to_dynamodb_attr, redact_mongo_uri, ActionConfig, AzureEventHubsSink,
+    AzureEventHubsSinkConfig, BridgeConfig, BridgeError, BridgeHealth, BridgeManager,
+    BridgeMessage, Connector, ConnectorConfig, ConnectorKind, ConnectorStatus, DorisSink,
+    DorisSinkConfig, DynamoDbSink, DynamoDbSinkConfig, DynamoDbWriteMode, GcpPubSubSink,
     GcpPubSubSinkConfig, GreptimeDbSink, GreptimeDbSinkConfig, GreptimeMode, IoTdbSink,
-    IoTdbSinkConfig, KinesisSink, KinesisSinkConfig, MongoSink, MongoSinkConfig, OAuth2Config,
-    PulsarMode, PulsarSink, PulsarSinkConfig, ResourceRegistry, RocketMqProtocol,
-    RocketMqSendEntry, RocketMqSendRequest, RocketMqSendResponse, RocketMqSink, RocketMqSinkConfig,
-    RocketMqStatus, Sink, ROCKETMQ_GRPC_SEND_PATH, ROCKETMQ_STATUS_MULTIPLE_RESULTS,
-    ROCKETMQ_STATUS_OK,
+    IoTdbSinkConfig, KinesisSink, KinesisSinkConfig, MongoSinkConfig, OAuth2Config, PulsarMode,
+    PulsarSink, PulsarSinkConfig, ResourceRegistry, RocketMqProtocol, RocketMqSink,
+    RocketMqSinkConfig, Sink,
 };
+#[cfg(feature = "db")]
+use relayx_bridges::{message_to_bson_doc, MongoSink};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::convert::Infallible;
-use std::future::Future;
 use std::net::SocketAddr;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+#[cfg(feature = "mq")]
 use tokio_tungstenite::tungstenite::Message as WsMessage;
-use tonic::body::BoxBody;
-use tonic::codec::ProstCodec;
-use tonic::codegen::{http as tonic_http, Service};
-use tonic::server::{Grpc, NamedService, UnaryService};
-use tonic::transport::server::TcpIncoming;
-use tonic::transport::Server;
-use tonic::{Request, Response, Status};
+
+#[cfg(feature = "grpc")]
+use {
+    relayx_bridges::{
+        RocketMqSendEntry, RocketMqSendRequest, RocketMqSendResponse, RocketMqStatus,
+        ROCKETMQ_GRPC_SEND_PATH, ROCKETMQ_STATUS_MULTIPLE_RESULTS, ROCKETMQ_STATUS_OK,
+    },
+    std::convert::Infallible,
+    std::future::Future,
+    std::pin::Pin,
+    std::task::{Context, Poll},
+    tonic::body::BoxBody,
+    tonic::codec::ProstCodec,
+    tonic::codegen::{http as tonic_http, Service},
+    tonic::server::{Grpc, NamedService, UnaryService},
+    tonic::transport::server::TcpIncoming,
+    tonic::transport::Server,
+    tonic::{Request, Response, Status},
+};
 
 #[derive(Debug, Clone)]
 struct CapturedReq {
@@ -223,17 +233,22 @@ async fn test_mongodb_bson_conversion_validation_and_registry_probe() {
         ordered: false,
     };
     assert!(!format!("{cfg:?}").contains("topsecret"));
+    #[cfg(feature = "db")]
     let _sink = MongoSink::new("mongo-1", cfg).unwrap();
 
-    let json_msg = sample_msg("sensors/s1", "dev-1", br#"{"temp":24.5,"ok":true}"#);
-    let doc = message_to_bson_doc(&json_msg, true);
-    assert_eq!(doc.get_f64("temp").unwrap(), 24.5);
-    assert!(doc.get_bool("ok").unwrap());
-    assert_eq!(doc.get_str("_mqtt_topic").unwrap(), "sensors/s1");
+    #[cfg(feature = "db")]
+    {
+        let json_msg = sample_msg("sensors/s1", "dev-1", br#"{"temp":24.5,"ok":true}"#);
+        let doc = message_to_bson_doc(&json_msg, true);
+        assert_eq!(doc.get_f64("temp").unwrap(), 24.5);
+        assert!(doc.get_bool("ok").unwrap());
+        assert_eq!(doc.get_str("_mqtt_topic").unwrap(), "sensors/s1");
 
-    let bin_doc = message_to_bson_doc(&sample_msg("raw/bin", "dev-2", &[0xFF, 0x00, 0xAB]), false);
-    assert!(bin_doc.get_binary_generic("payload").is_ok());
-    assert!(bin_doc.get("_mqtt_topic").is_none());
+        let bin_doc =
+            message_to_bson_doc(&sample_msg("raw/bin", "dev-2", &[0xFF, 0x00, 0xAB]), false);
+        assert!(bin_doc.get_binary_generic("payload").is_ok());
+        assert!(bin_doc.get("_mqtt_topic").is_none());
+    }
 
     let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let closed_addr = closed.local_addr().unwrap();
@@ -748,8 +763,10 @@ async fn pubsub_limits_count_and_encoded_request_bytes() {
     }
 }
 
+#[cfg(feature = "grpc")]
 struct UnaryFn<F>(F);
 
+#[cfg(feature = "grpc")]
 impl<Req, Resp, F, Fut> UnaryService<Req> for UnaryFn<F>
 where
     F: Fn(Request<Req>) -> Fut + Send + 'static,
@@ -763,17 +780,21 @@ where
     }
 }
 
+#[cfg(feature = "grpc")]
 type ReceivedRocketMq = Arc<Mutex<Vec<(Option<String>, RocketMqSendRequest)>>>;
 
+#[cfg(feature = "grpc")]
 #[derive(Clone)]
 struct MockRocketMqGrpc {
     received: ReceivedRocketMq,
 }
 
+#[cfg(feature = "grpc")]
 impl NamedService for MockRocketMqGrpc {
     const NAME: &'static str = "apache.rocketmq.v2.MessagingService";
 }
 
+#[cfg(feature = "grpc")]
 impl Service<tonic_http::Request<BoxBody>> for MockRocketMqGrpc {
     type Response = tonic_http::Response<BoxBody>;
     type Error = Infallible;
@@ -842,8 +863,9 @@ impl Service<tonic_http::Request<BoxBody>> for MockRocketMqGrpc {
     }
 }
 
+#[cfg(feature = "mq")]
 #[tokio::test]
-async fn test_pulsar_websocket_and_http_loopback() {
+async fn test_pulsar_websocket_loopback() {
     let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ws_addr = ws_listener.local_addr().unwrap();
     let ws_frames = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
@@ -906,7 +928,10 @@ async fn test_pulsar_websocket_and_http_loopback() {
     let frame_json: Value = serde_json::from_str(&frames[0].1).unwrap();
     assert_eq!(frame_json["payload"], BASE64.encode(b"pulsar-msg"));
     assert_eq!(frame_json["key"], "p-dev");
+}
 
+#[tokio::test]
+async fn test_pulsar_http_loopback() {
     let (http_addr, _) = spawn_http_mock(|req| match (req.method.as_str(), req.path.as_str()) {
         ("POST", "/topics/persistent/public/default/telemetry")
         | ("GET", "/admin/v2/brokers/health") => ("200 OK", r#"{"ok":true}"#.into()),
@@ -937,6 +962,7 @@ async fn test_pulsar_websocket_and_http_loopback() {
     assert_eq!(pulsar_http.health_check().await, BridgeHealth::Connected);
 }
 
+#[cfg(feature = "grpc")]
 async fn rocketmq_grpc_fixture() -> (RocketMqSink, ReceivedRocketMq) {
     let grpc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let grpc_addr = grpc_listener.local_addr().unwrap();
@@ -971,6 +997,7 @@ async fn rocketmq_grpc_fixture() -> (RocketMqSink, ReceivedRocketMq) {
     (rmq_grpc, grpc_received)
 }
 
+#[cfg(feature = "grpc")]
 #[tokio::test]
 async fn rocketmq_multiple_results_retries_only_failed_entries() {
     let (sink, received) = rocketmq_grpc_fixture().await;
@@ -989,8 +1016,9 @@ async fn rocketmq_multiple_results_retries_only_failed_entries() {
     assert_eq!(requests[1].1.messages[0].body, b"retry");
 }
 
+#[cfg(feature = "grpc")]
 #[tokio::test]
-async fn test_rocketmq_grpc_and_http_fallback_loopback() {
+async fn test_rocketmq_grpc_loopback() {
     let (rmq_grpc, grpc_received) = rocketmq_grpc_fixture().await;
     rmq_grpc
         .send_batch(&[sample_msg("iot/r1", "r-dev", b"rocketmq-grpc-body")])
@@ -1004,7 +1032,10 @@ async fn test_rocketmq_grpc_and_http_fallback_loopback() {
         rec[0].1.messages[0].topic.as_ref().unwrap().name,
         "iot_events"
     );
+}
 
+#[tokio::test]
+async fn test_rocketmq_http_loopback() {
     let (http_addr, http_log) =
         spawn_http_mock(|req| match (req.method.as_str(), req.path.as_str()) {
             ("POST", "/v5/messages") | ("GET", "/health") => ("200 OK", r#"{"ok":true}"#.into()),
@@ -1063,6 +1094,7 @@ async fn test_rocketmq_grpc_and_http_fallback_loopback() {
     assert!(http_log.lock().iter().any(|r| r.path == "/v5/messages"));
 }
 
+#[cfg(feature = "mq")]
 #[tokio::test]
 async fn pulsar_control_frames_require_a_matching_producer_ack() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

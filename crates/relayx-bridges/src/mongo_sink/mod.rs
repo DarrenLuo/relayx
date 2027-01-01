@@ -1,20 +1,25 @@
-//! Pure-Rust MongoDB Sink (`emqx_bridge_mongodb`) powered by official [`mongodb`] (`rustls-tls` + `ring`).
+//! Pure-Rust MongoDB Sink (`emqx_bridge_mongodb`) powered by official `mongodb` (`rustls-tls` + `ring`).
 //!
-//! Converts MQTT JSON/UTF-8/binary payloads into BSON [`Document`]s with optional MQTT metadata
+//! Converts MQTT JSON/UTF-8/binary payloads into BSON `Document`s with optional MQTT metadata
 //! (`_mqtt_topic`, `_mqtt_client_id`, `_mqtt_qos`, `_mqtt_retain`, `_mqtt_timestamp_ms`, `_mqtt_msg_id`),
 //! batches writes via `Collection::insert_many`, and implements live `{ ping: 1 }` health probes.
 
-use crate::auth_tls::install_rustls_ring_provider;
-use crate::types::{BridgeError, BridgeHealth, BridgeMessage, Connector, Sink};
-use async_trait::async_trait;
-use mongodb::bson::{self, doc, spec::BinarySubtype, Binary, Bson, Document};
-use mongodb::options::ClientOptions;
-use mongodb::Client;
+use crate::types::BridgeError;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::fmt;
-use std::time::Duration;
-use tokio::sync::RwLock;
+
+#[cfg(feature = "db")]
+use {
+    crate::auth_tls::install_rustls_ring_provider,
+    crate::types::{BridgeHealth, BridgeMessage, Connector, Sink},
+    async_trait::async_trait,
+    mongodb::bson::{self, doc, spec::BinarySubtype, Binary, Bson, Document},
+    mongodb::options::ClientOptions,
+    mongodb::Client,
+    serde_json::Value,
+    std::time::Duration,
+    tokio::sync::RwLock,
+};
 
 fn default_true() -> bool {
     true
@@ -24,7 +29,7 @@ fn default_timeout_ms() -> u64 {
     5_000
 }
 
-/// Configuration for [`MongoSink`].
+/// Configuration for `MongoSink`.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct MongoSinkConfig {
     /// MongoDB connection URI (`mongodb://...` or `mongodb+srv://...`).
@@ -91,7 +96,8 @@ pub fn redact_mongo_uri(uri: &str) -> String {
     }
 }
 
-/// Convert a [`BridgeMessage`] into a MongoDB BSON [`Document`].
+#[cfg(feature = "db")]
+/// Convert a [`BridgeMessage`] into a MongoDB BSON `Document`.
 ///
 /// JSON object payloads are unpacked as top-level document fields; non-object JSON values are
 /// stored under `"payload"`; valid UTF-8 text is stored as a BSON string; arbitrary binary bytes
@@ -132,6 +138,7 @@ pub fn message_to_bson_doc(msg: &BridgeMessage, include_metadata: bool) -> Docum
     doc
 }
 
+#[cfg(feature = "db")]
 /// Pure-Rust MongoDB egress sink backed by official [`mongodb::Client`].
 pub struct MongoSink {
     name: String,
@@ -139,8 +146,9 @@ pub struct MongoSink {
     client: RwLock<Option<Client>>,
 }
 
+#[cfg(feature = "db")]
 impl MongoSink {
-    /// Validate configuration and construct a [`MongoSink`] (connects lazily on first send/probe).
+    /// Validate configuration and construct a `MongoSink` (connects lazily on first send/probe).
     pub fn new(name: impl Into<String>, config: MongoSinkConfig) -> Result<Self, BridgeError> {
         config.validate()?;
         install_rustls_ring_provider();
@@ -190,6 +198,7 @@ impl MongoSink {
     }
 }
 
+#[cfg(feature = "db")]
 #[async_trait]
 impl Connector for MongoSink {
     fn name(&self) -> &str {
@@ -220,6 +229,7 @@ impl Connector for MongoSink {
     }
 }
 
+#[cfg(feature = "db")]
 #[async_trait]
 impl Sink for MongoSink {
     async fn send_batch(&self, batch: &[BridgeMessage]) -> Result<(), BridgeError> {

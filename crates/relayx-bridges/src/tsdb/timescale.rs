@@ -1,7 +1,9 @@
 //! TimescaleDB / PostgreSQL HTTP (PostgREST / HTTP-SQL) and Native Wire v3 Sink.
 
 use super::{default_timeout_ms, validate_sql_ident};
-use crate::pg_wire::{PgSslMode, PgWireConfig, PgWireSink};
+use crate::pg_wire::PgWireConfig;
+#[cfg(feature = "db")]
+use crate::pg_wire::{PgSslMode, PgWireSink};
 use crate::template::MessageRenderCtx;
 use crate::types::{
     read_http_error_body, BridgeError, BridgeHealth, BridgeMessage, Connector, Sink,
@@ -56,6 +58,7 @@ pub struct TimescaleDbSink {
     name: String,
     config: TimescaleDbSinkConfig,
     client: reqwest::Client,
+    #[cfg(feature = "db")]
     wire_sink: Option<PgWireSink>,
 }
 
@@ -65,6 +68,13 @@ impl TimescaleDbSink {
         name: impl Into<String>,
         config: TimescaleDbSinkConfig,
     ) -> Result<Self, BridgeError> {
+        #[cfg(not(feature = "db"))]
+        if config.mode == TimescaleMode::Wire {
+            return Err(BridgeError::missing_feature(
+                "PostgreSQL/TimescaleDB wire transport",
+                "db",
+            ));
+        }
         let name = name.into();
         if config.mode != TimescaleMode::Wire
             && (config.endpoint.trim().is_empty() || config.table.trim().is_empty())
@@ -79,6 +89,7 @@ impl TimescaleDbSink {
         for (col, _) in &config.columns {
             validate_sql_ident(col)?;
         }
+        #[cfg(feature = "db")]
         let wire_sink = if config.mode == TimescaleMode::Wire {
             let wire_cfg = match &config.wire {
                 Some(w) => w.clone(),
@@ -108,6 +119,7 @@ impl TimescaleDbSink {
             name,
             config,
             client,
+            #[cfg(feature = "db")]
             wire_sink,
         })
     }
@@ -192,6 +204,7 @@ impl Connector for TimescaleDbSink {
     }
 
     async fn connect(&self) -> Result<(), BridgeError> {
+        #[cfg(feature = "db")]
         if let Some(ws) = &self.wire_sink {
             return ws.connect().await;
         }
@@ -199,6 +212,7 @@ impl Connector for TimescaleDbSink {
     }
 
     async fn disconnect(&self) -> Result<(), BridgeError> {
+        #[cfg(feature = "db")]
         if let Some(ws) = &self.wire_sink {
             return ws.disconnect().await;
         }
@@ -206,6 +220,7 @@ impl Connector for TimescaleDbSink {
     }
 
     async fn health_check(&self) -> BridgeHealth {
+        #[cfg(feature = "db")]
         if let Some(ws) = &self.wire_sink {
             return ws.health_check().await;
         }
@@ -224,6 +239,7 @@ impl Sink for TimescaleDbSink {
         if batch.is_empty() {
             return Ok(());
         }
+        #[cfg(feature = "db")]
         if let Some(ws) = &self.wire_sink {
             return ws.send_batch(batch).await;
         }

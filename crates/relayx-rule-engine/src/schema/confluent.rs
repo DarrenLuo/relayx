@@ -7,11 +7,13 @@
 //!   encoding, parsing, and auto-decoding for Avro, Protobuf (including Confluent message-index
 //!   array prefix), and JSON schemas.
 
-use super::protobuf::decode_protobuf_by_indexes;
+#[cfg(feature = "schema-binary")]
 use super::{
-    avro::decode_avro_with_schema, decode_protobuf_to_json, json_schema::CompiledJsonSchema,
-    parse_proto_schema, ProtoSchemaMeta, SchemaType, SchemaValidationError,
+    avro::decode_avro_with_schema, decode_protobuf_to_json, parse_proto_schema,
+    protobuf::decode_protobuf_by_indexes, ProtoSchemaMeta,
 };
+use super::{json_schema::CompiledJsonSchema, SchemaType, SchemaValidationError};
+#[cfg(feature = "schema-binary")]
 use apache_avro::Schema as AvroSchema;
 use base64::Engine as _;
 use dashmap::{mapref::entry::Entry, DashMap};
@@ -216,7 +218,9 @@ fn read_zigzag_varint_i32(src: &mut &[u8]) -> Result<i32, ConfluentRegistryError
 }
 
 enum CompiledConfluentSchema {
+    #[cfg(feature = "schema-binary")]
     Avro(Box<AvroSchema>),
+    #[cfg(feature = "schema-binary")]
     Protobuf(Box<ProtoSchemaMeta>),
     Json(Box<CompiledJsonSchema>),
 }
@@ -224,21 +228,28 @@ enum CompiledConfluentSchema {
 impl CompiledConfluentSchema {
     fn compile(record: &ConfluentSchemaRecord) -> Result<Self, ConfluentRegistryError> {
         use ConfluentRegistryError::Protocol;
+        #[cfg(not(feature = "schema-binary"))]
+        if record.schema_type != SchemaType::Json {
+            return Err(ConfluentRegistryError::Config(
+                super::BINARY_DISABLED.into(),
+            ));
+        }
+        #[cfg(feature = "schema-binary")]
         if record.schema_type == SchemaType::Protobuf {
             let meta = parse_proto_schema(&record.schema).map_err(Protocol)?;
             return Ok(Self::Protobuf(Box::new(meta)));
         }
         let root: Value = serde_json::from_str(&record.schema)
             .map_err(|e| Protocol(format!("invalid schema document: {e}")))?;
+        #[cfg(feature = "schema-binary")]
         if record.schema_type == SchemaType::Avro {
             let schema = AvroSchema::parse(&root)
                 .map_err(|e| Protocol(format!("invalid Avro schema: {e}")))?;
-            Ok(Self::Avro(Box::new(schema)))
-        } else {
-            Ok(Self::Json(Box::new(
-                CompiledJsonSchema::new(root).map_err(Protocol)?,
-            )))
+            return Ok(Self::Avro(Box::new(schema)));
         }
+        Ok(Self::Json(Box::new(
+            CompiledJsonSchema::new(root).map_err(Protocol)?,
+        )))
     }
 }
 
@@ -591,16 +602,18 @@ fn parse_registry_response(
 fn decode_compiled(
     compiled: &CompiledConfluentSchema,
     inner: &[u8],
-    message_type: Option<&str>,
+    _message_type: Option<&str>,
 ) -> Result<Value, ConfluentRegistryError> {
     match compiled {
+        #[cfg(feature = "schema-binary")]
         CompiledConfluentSchema::Avro(schema) => {
             decode_avro_with_schema(schema, inner).map_err(join_validation_errs)
         }
+        #[cfg(feature = "schema-binary")]
         CompiledConfluentSchema::Protobuf(meta) => {
             let (indexes, proto_bytes) = strip_confluent_proto_message_indexes(inner)?;
-            if message_type.is_some() {
-                decode_protobuf_to_json(meta, proto_bytes, message_type)
+            if _message_type.is_some() {
+                decode_protobuf_to_json(meta, proto_bytes, _message_type)
             } else {
                 decode_protobuf_by_indexes(meta, proto_bytes, &indexes)
             }
@@ -620,6 +633,7 @@ fn join_validation_errs(errs: Vec<SchemaValidationError>) -> ConfluentRegistryEr
     ConfluentRegistryError::Decode(super::join_schema_errors(errs))
 }
 
+#[cfg(feature = "schema-binary")]
 #[test]
 fn protobuf_message_indexes_follow_the_descriptor_tree() {
     let record = ConfluentSchemaRecord {

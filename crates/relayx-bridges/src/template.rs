@@ -168,6 +168,7 @@ fn value_text(value: &Value) -> Cow<'_, str> {
 }
 
 // Limit the number of distinct INSERT statements cached per connection.
+#[cfg(any(feature = "db", test))]
 pub(crate) fn insert_chunk_size(remaining: usize, columns: usize, limit: usize) -> usize {
     [128, 64, 32, 16, 8, 4, 2, 1]
         .into_iter()

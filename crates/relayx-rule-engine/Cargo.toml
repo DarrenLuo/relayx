@@ -5,18 +5,25 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = ["full"]
+full = ["schema-binary"]
+schema-binary = [
+    "dep:apache-avro",
+    "dep:protox",
+    "dep:prost-reflect",
+]
+
 [dependencies]
-apache-avro.workspace = true
+apache-avro = { workspace = true, optional = true }
 base64.workspace = true
 bytes.workspace = true
 dashmap.workspace = true
 hex.workspace = true
 md-5.workspace = true
 parking_lot.workspace = true
-prost.workspace = true
-prost-reflect.workspace = true
-prost-types.workspace = true
-protox.workspace = true
+prost-reflect = { workspace = true, optional = true }
+protox = { workspace = true, optional = true }
 regex-automata.workspace = true
 reqwest.workspace = true
 relayx-common = { workspace = true, features = ["http"] }

@@ -1,14 +1,25 @@
 //! EMQX-compatible Schema Registry & Schema Validation (`emqx_schema_registry` + `emqx_schema_validation`).
+//!
+//! The default `full` feature enables `schema-binary` for Avro and Protobuf.
+//! Without it, binary schema operations report the missing feature. JSON schemas,
+//! metadata types, and Confluent wire envelopes remain available.
 
+#[cfg(feature = "schema-binary")]
 mod avro;
+#[cfg(not(feature = "schema-binary"))]
+mod binary_disabled;
+#[cfg(not(feature = "schema-binary"))]
+pub use binary_disabled::*;
 mod errors;
 use errors::{child_path, ValidationErrorCollector};
 pub mod confluent;
 mod json_schema;
+#[cfg(feature = "schema-binary")]
 mod protobuf;
 mod types;
 pub mod validation;
 
+#[cfg(feature = "schema-binary")]
 pub use avro::{decode_avro_to_json, parse_avro_schema, validate_avro_binary};
 pub use confluent::{
     encode_confluent_wire_envelope, parse_confluent_wire_envelope,
@@ -16,6 +27,7 @@ pub use confluent::{
     ConfluentSchemaRecord, ConfluentSchemaRegistryClient, CONFLUENT_MAGIC_BYTE,
 };
 pub use json_schema::{regex_is_match, validate_json_schema};
+#[cfg(feature = "schema-binary")]
 pub use protobuf::{decode_protobuf_to_json, parse_proto_schema, validate_protobuf_binary};
 pub use types::{
     AvroFieldDesc, AvroSchemaMeta, ParsedSchemaMeta, ProtoEnumDesc, ProtoFieldDesc,
@@ -30,18 +42,23 @@ pub use validation::{
 
 use crate::sql::{eval_sql_predicate_ref, parse_emqx_sql, Expr, SqlCompiledCache};
 use crate::topic_index::OrderedIndex;
+#[cfg(feature = "schema-binary")]
 use apache_avro::Schema as AvroSchema;
+#[cfg(feature = "schema-binary")]
 use avro::{compile_avro_schema, decode_avro_with_schema, validate_avro_json};
 use dashmap::DashMap;
 use json_schema::CompiledJsonSchema;
 use parking_lot::{Mutex, RwLock};
+#[cfg(feature = "schema-binary")]
 use protobuf::validate_protobuf_json_object;
 use serde_json::Value;
 use std::cell::OnceCell;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
+#[cfg(feature = "schema-binary")]
 pub(super) const MAX_WIRE_DEPTH: usize = 32;
+#[cfg(feature = "schema-binary")]
 pub(super) const MAX_WIRE_BYTES: usize = 16 * 1024 * 1024;
 
 impl SchemaValidationError {
@@ -58,9 +75,9 @@ enum CompiledSchema {
         root: Arc<CompiledJsonSchema>,
         meta: ParsedSchemaMeta,
     },
-    Protobuf {
-        meta: ProtoSchemaMeta,
-    },
+    #[cfg(feature = "schema-binary")]
+    Protobuf { meta: ProtoSchemaMeta },
+    #[cfg(feature = "schema-binary")]
     Avro {
         parsed: Box<AvroSchema>,
         meta: AvroSchemaMeta,
@@ -105,6 +122,7 @@ impl<'a> LazyValidationPayload<'a> {
             .as_ref()
     }
 
+    #[cfg(feature = "schema-binary")]
     fn object(&self) -> Option<&Value> {
         if self.raw.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{') {
             return self.json().ok();
@@ -201,7 +219,7 @@ impl SchemaValidationManager {
         &self,
         schema_name: &str,
         payload: &[u8],
-        message_type: Option<&str>,
+        _message_type: Option<&str>,
     ) -> Result<Value, Vec<SchemaValidationError>> {
         let Some(entry) = self.schemas.get(schema_name).map(|e| Arc::clone(e.value())) else {
             return Err(vec![SchemaValidationError {
@@ -220,6 +238,7 @@ impl SchemaValidationManager {
                 root.validate(&instance)?;
                 Ok(instance)
             }
+            #[cfg(feature = "schema-binary")]
             CompiledSchema::Avro { parsed, .. } => {
                 if payload.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{') {
                     if let Ok(instance @ Value::Object(_)) =
@@ -231,16 +250,17 @@ impl SchemaValidationManager {
                 }
                 decode_avro_with_schema(parsed, payload)
             }
+            #[cfg(feature = "schema-binary")]
             CompiledSchema::Protobuf { meta } => {
                 if payload.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{') {
                     if let Ok(instance @ Value::Object(_)) =
                         serde_json::from_slice::<Value>(payload)
                     {
-                        validate_protobuf_json_object(meta, &instance, message_type)?;
+                        validate_protobuf_json_object(meta, &instance, _message_type)?;
                         return Ok(instance);
                     }
                 }
-                decode_protobuf_to_json(meta, payload, message_type)
+                decode_protobuf_to_json(meta, payload, _message_type)
             }
         }
     }
@@ -253,6 +273,10 @@ impl SchemaValidationManager {
         payload: &[u8],
         message_type: Option<&str>,
     ) -> Result<Value, Vec<SchemaValidationError>> {
+        #[cfg(not(feature = "schema-binary"))]
+        if matches!(expected_type, SchemaType::Protobuf | SchemaType::Avro) {
+            return Err(vec![SchemaValidationError::new("", BINARY_DISABLED)]);
+        }
         let Some(entry) = self.schemas.get(schema_name) else {
             return Err(vec![SchemaValidationError {
                 path: String::new(),
@@ -413,7 +437,7 @@ impl SchemaValidationManager {
         match check {
             ValidationCheck::Schema {
                 schema_name,
-                message_type,
+                message_type: _message_type,
             } => {
                 let entry = self
                     .schemas
@@ -426,16 +450,20 @@ impl SchemaValidationManager {
                             .json()
                             .map_err(|e| format!("payload is not valid JSON: {e}"))?,
                     ),
+                    #[cfg(feature = "schema-binary")]
                     CompiledSchema::Avro { parsed, .. } => match payload.object() {
                         Some(instance) => validate_avro_json(parsed, instance),
                         None => decode_avro_with_schema(parsed, payload.raw).map(drop),
                     },
+                    #[cfg(feature = "schema-binary")]
                     CompiledSchema::Protobuf { meta } => match payload.object() {
                         Some(instance) => {
-                            validate_protobuf_json_object(meta, instance, message_type.as_deref())
+                            validate_protobuf_json_object(meta, instance, _message_type.as_deref())
                         }
-                        None => decode_protobuf_to_json(meta, payload.raw, message_type.as_deref())
-                            .map(drop),
+                        None => {
+                            decode_protobuf_to_json(meta, payload.raw, _message_type.as_deref())
+                                .map(drop)
+                        }
                     },
                 }
                 .map_err(join_schema_errors)
@@ -520,6 +548,8 @@ fn join_schema_errors(errs: Vec<SchemaValidationError>) -> String {
 
 fn compile_schema(def: &SchemaDefinition) -> Result<CompiledSchema, String> {
     match def.schema_type {
+        #[cfg(not(feature = "schema-binary"))]
+        SchemaType::Avro | SchemaType::Protobuf => Err(BINARY_DISABLED.into()),
         SchemaType::Json => {
             let root: Value = serde_json::from_str(&def.source)
                 .map_err(|e| format!("invalid JSON schema document: {}", e))?;
@@ -536,10 +566,12 @@ fn compile_schema(def: &SchemaDefinition) -> Result<CompiledSchema, String> {
                 meta: ParsedSchemaMeta::Json { title, root_type },
             })
         }
+        #[cfg(feature = "schema-binary")]
         SchemaType::Protobuf => {
             let meta = parse_proto_schema(&def.source)?;
             Ok(CompiledSchema::Protobuf { meta })
         }
+        #[cfg(feature = "schema-binary")]
         SchemaType::Avro => {
             let (parsed, meta) = compile_avro_schema(&def.source)?;
             Ok(CompiledSchema::Avro {
@@ -553,7 +585,9 @@ fn compile_schema(def: &SchemaDefinition) -> Result<CompiledSchema, String> {
 fn schema_to_view(entry: &StoredSchemaEntry) -> SchemaView {
     let metadata = match &entry.compiled {
         CompiledSchema::Json { meta, .. } => meta.clone(),
+        #[cfg(feature = "schema-binary")]
         CompiledSchema::Protobuf { meta } => ParsedSchemaMeta::Protobuf(meta.clone()),
+        #[cfg(feature = "schema-binary")]
         CompiledSchema::Avro { meta, .. } => ParsedSchemaMeta::Avro(meta.clone()),
     };
     SchemaView {

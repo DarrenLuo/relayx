@@ -1,9 +1,11 @@
 //! Zero-`protoc` `prost::Message` wire definitions matching `proto/relayx_connector_plugin.proto`
 //! 1:1, plus strongly typed Rust domain & API views for [`super::ConnectorPluginRegistry`].
 
+#[cfg(feature = "grpc")]
 use prost::Message as ProstMessage;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+#[cfg(feature = "grpc")]
 use std::collections::HashMap;
 use std::fmt;
 
@@ -225,10 +227,12 @@ pub struct PluginAuthzResult {
 // ============================================================================
 
 /// Wire message for `relayx.connector.v1.DescribeRequest`.
+#[cfg(feature = "grpc")]
 #[derive(Clone, PartialEq, ProstMessage)]
 pub struct DescribeRequest {}
 
 /// Wire message for `relayx.connector.v1.DescribeResponse`.
+#[cfg(feature = "grpc")]
 #[derive(Clone, PartialEq, ProstMessage)]
 pub struct DescribeResponse {
     /// Stable unique plugin identifier.
@@ -252,6 +256,7 @@ pub struct DescribeResponse {
 }
 
 /// Wire message for `relayx.connector.v1.ProbeRequest`.
+#[cfg(feature = "grpc")]
 #[derive(Clone, PartialEq, ProstMessage)]
 pub struct ProbeRequest {
     /// Connector resource name.
@@ -263,6 +268,7 @@ pub struct ProbeRequest {
 }
 
 /// Wire message for `relayx.connector.v1.ProbeResponse`.
+#[cfg(feature = "grpc")]
 #[derive(Clone, PartialEq, ProstMessage)]
 pub struct ProbeResponse {
     /// Whether the probe succeeded.
@@ -277,6 +283,7 @@ pub struct ProbeResponse {
 }
 
 /// Wire message for `relayx.connector.v1.PluginBridgeMessage`.
+#[cfg(feature = "grpc")]
 #[derive(Clone, PartialEq, ProstMessage)]
 pub struct PluginBridgeMessage {
     /// Unique message identifier.
@@ -309,6 +316,7 @@ pub struct PluginBridgeMessage {
 }
 
 /// Wire message for `relayx.connector.v1.SendBatchRequest`.
+#[cfg(feature = "grpc")]
 #[derive(Clone, PartialEq, ProstMessage)]
 pub struct SendBatchRequest {
     /// Connector resource name.
@@ -323,6 +331,7 @@ pub struct SendBatchRequest {
 }
 
 /// Wire message for `relayx.connector.v1.SendBatchResponse`.
+#[cfg(feature = "grpc")]
 #[derive(Clone, PartialEq, ProstMessage)]
 pub struct SendBatchResponse {
     /// Count of accepted messages.
@@ -337,6 +346,7 @@ pub struct SendBatchResponse {
 }
 
 /// Wire message for `relayx.connector.v1.SubscribeRequest`.
+#[cfg(feature = "grpc")]
 #[derive(Clone, PartialEq, ProstMessage)]
 pub struct SubscribeRequest {
     /// Ingress source resource name.
@@ -348,6 +358,7 @@ pub struct SubscribeRequest {
 }
 
 /// Wire message for `relayx.connector.v1.SourceMessage`.
+#[cfg(feature = "grpc")]
 #[derive(Clone, PartialEq, ProstMessage)]
 pub struct SourceMessage {
     /// Unique message identifier.
@@ -374,6 +385,7 @@ pub struct SourceMessage {
 }
 
 /// Wire message for `relayx.connector.v1.AuthenticateRequest`.
+#[cfg(feature = "grpc")]
 #[derive(Clone, PartialEq, ProstMessage)]
 pub struct AuthenticateRequest {
     /// Connector/auth configuration JSON string.
@@ -397,6 +409,7 @@ pub struct AuthenticateRequest {
 }
 
 /// Wire message for `relayx.connector.v1.AuthenticateResponse`.
+#[cfg(feature = "grpc")]
 #[derive(Clone, PartialEq, ProstMessage)]
 pub struct AuthenticateResponse {
     /// Proto3 `AuthDecision` (`0=IGNORE, 1=ALLOW, 2=DENY`).
@@ -411,6 +424,7 @@ pub struct AuthenticateResponse {
 }
 
 /// Wire message for `relayx.connector.v1.AuthorizeRequest`.
+#[cfg(feature = "grpc")]
 #[derive(Clone, PartialEq, ProstMessage)]
 pub struct AuthorizeRequest {
     /// Connector/authz configuration JSON string.
@@ -437,6 +451,7 @@ pub struct AuthorizeRequest {
 }
 
 /// Wire message for `relayx.connector.v1.AuthorizeResponse`.
+#[cfg(feature = "grpc")]
 #[derive(Clone, PartialEq, ProstMessage)]
 pub struct AuthorizeResponse {
     /// Proto3 `AuthDecision` (`0=IGNORE, 1=ALLOW, 2=DENY`).

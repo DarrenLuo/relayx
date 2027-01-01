@@ -10,19 +10,23 @@ use crate::cloud::{
     RocketMqSink, RocketMqSinkConfig,
 };
 use crate::elasticsearch::EsAuth;
-use crate::kafka::{KafkaSink, KafkaSinkConfig, KafkaSourceConfig};
-use crate::mongo_sink::{MongoSink, MongoSinkConfig};
-use crate::mqtt::{MqttBridge, MqttBridgeConfig};
-use crate::mysql_sink::{MysqlSink, MysqlSinkConfig};
-use crate::nats::{NatsSink, NatsSinkConfig};
-use crate::pg_wire::{PgWireConfig, PgWireSink};
-use crate::plugin_grpc::{
-    ConnectorPluginRegistry, GrpcPluginSink, GrpcPluginSinkConfig, GrpcPluginSourceConfig,
-};
-use crate::rabbitmq::{RabbitMqSink, RabbitMqSinkConfig, RabbitMqSourceConfig};
-use crate::redis::{RedisSink, RedisSinkConfig};
 use crate::tsdb::{TimescaleDbSinkConfig, TimescaleMode};
 use crate::types::{BridgeConfig, BridgeError, BridgeHealth, Connector};
+use crate::{
+    ConnectorPluginRegistry, GrpcPluginSourceConfig, KafkaSourceConfig, PgWireConfig,
+    RabbitMqSourceConfig,
+};
+#[cfg(feature = "grpc")]
+use crate::{GrpcPluginSink, GrpcPluginSinkConfig};
+#[cfg(feature = "mq")]
+use crate::{
+    KafkaSink, KafkaSinkConfig, MqttBridge, MqttBridgeConfig, NatsSink, NatsSinkConfig,
+    RabbitMqSink, RabbitMqSinkConfig,
+};
+#[cfg(feature = "db")]
+use crate::{
+    MongoSink, MongoSinkConfig, MysqlSink, MysqlSinkConfig, PgWireSink, RedisSink, RedisSinkConfig,
+};
 use serde_json::{json, Map, Value};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -150,6 +154,27 @@ pub async fn probe_connector_live_with_plugins(
     plugins: Option<&Arc<ConnectorPluginRegistry>>,
 ) -> ProbeResult {
     let started = Instant::now();
+    // An unavailable transport must fail before any OAuth2 network request.
+    #[cfg(not(all(feature = "db", feature = "mq", feature = "grpc")))]
+    let oauth2 = match kind {
+        #[cfg(not(feature = "db"))]
+        ConnectorKind::Redis
+        | ConnectorKind::Postgres
+        | ConnectorKind::Mysql
+        | ConnectorKind::MongoDb => None,
+        #[cfg(not(feature = "mq"))]
+        ConnectorKind::RabbitMq
+        | ConnectorKind::Nats
+        | ConnectorKind::Kafka
+        | ConnectorKind::Mqtt => None,
+        #[cfg(not(feature = "mq"))]
+        ConnectorKind::Pulsar if config["mode"] != "http" => None,
+        #[cfg(not(feature = "grpc"))]
+        ConnectorKind::GrpcPlugin => None,
+        #[cfg(not(feature = "grpc"))]
+        ConnectorKind::RocketMq if config["protocol"] != "http" => None,
+        _ => oauth2,
+    };
     let auth_header = if let Some(provider) = oauth2 {
         match provider.get_authorization_header().await {
             Ok(hdr) => Some(hdr),
@@ -227,6 +252,16 @@ async fn execute_kind_probe(
     }
 }
 
+#[cfg(not(feature = "grpc"))]
+async fn probe_grpc_plugin(
+    _name: &str,
+    _cfg: &Value,
+    _plugins: Option<&Arc<ConnectorPluginRegistry>>,
+) -> Result<String, String> {
+    Err("gRPC probe requires the `grpc` feature on `relayx-bridges`".into())
+}
+
+#[cfg(feature = "grpc")]
 async fn probe_grpc_plugin(
     name: &str,
     cfg: &Value,
@@ -253,6 +288,12 @@ async fn probe_grpc_plugin(
     health_to_probe(sink.health_check().await, "gRPC plugin probe succeeded")
 }
 
+#[cfg(not(feature = "db"))]
+async fn probe_mongodb(_name: &str, _cfg: &Value) -> Result<String, String> {
+    Err("MongoDB probe requires the `db` feature on `relayx-bridges`".into())
+}
+
+#[cfg(feature = "db")]
 async fn probe_mongodb(name: &str, cfg: &Value) -> Result<String, String> {
     let patched = with_defaults(
         cfg,
@@ -379,6 +420,12 @@ fn strip_bearer_prefix(auth_header: Option<&str>) -> Option<&str> {
     )
 }
 
+#[cfg(not(feature = "db"))]
+async fn probe_redis(_name: &str, _cfg: &Value) -> Result<String, String> {
+    Err("Redis probe requires the `db` feature on `relayx-bridges`".into())
+}
+
+#[cfg(feature = "db")]
 async fn probe_redis(name: &str, cfg: &Value) -> Result<String, String> {
     let patched = with_defaults(cfg, &[("command", json!({"cmd": "raw", "args": ["PING"]}))]);
     let parsed: RedisSinkConfig = parse_cfg(patched, "redis").map_err(|e| e.to_string())?;
@@ -386,6 +433,12 @@ async fn probe_redis(name: &str, cfg: &Value) -> Result<String, String> {
     health_to_probe(sink.health_check().await, "Redis PING succeeded")
 }
 
+#[cfg(not(feature = "db"))]
+async fn probe_postgres(_name: &str, _cfg: &Value) -> Result<String, String> {
+    Err("PostgreSQL probe requires the `db` feature on `relayx-bridges`".into())
+}
+
+#[cfg(feature = "db")]
 async fn probe_postgres(name: &str, cfg: &Value) -> Result<String, String> {
     let patched = with_defaults(cfg, &[("table", json!("_probe"))]);
     let parsed: PgWireConfig = parse_cfg(patched, "postgres").map_err(|e| e.to_string())?;
@@ -395,6 +448,12 @@ async fn probe_postgres(name: &str, cfg: &Value) -> Result<String, String> {
     health_to_probe(health, "PostgreSQL SELECT 1 succeeded")
 }
 
+#[cfg(not(feature = "db"))]
+async fn probe_mysql(_name: &str, _cfg: &Value) -> Result<String, String> {
+    Err("MySQL probe requires the `db` feature on `relayx-bridges`".into())
+}
+
+#[cfg(feature = "db")]
 async fn probe_mysql(name: &str, cfg: &Value) -> Result<String, String> {
     let patched = with_defaults(
         cfg,
@@ -411,6 +470,12 @@ async fn probe_mysql(name: &str, cfg: &Value) -> Result<String, String> {
     health_to_probe(health, "MySQL PING succeeded")
 }
 
+#[cfg(not(feature = "mq"))]
+async fn probe_rabbitmq(_name: &str, _cfg: &Value) -> Result<String, String> {
+    Err("RabbitMQ probe requires the `mq` feature on `relayx-bridges`".into())
+}
+
+#[cfg(feature = "mq")]
 async fn probe_rabbitmq(name: &str, cfg: &Value) -> Result<String, String> {
     let patched = with_defaults(cfg, &[("publisher_confirms", json!(false))]);
     let parsed: RabbitMqSinkConfig = parse_cfg(patched, "rabbitmq").map_err(|e| e.to_string())?;
@@ -420,6 +485,12 @@ async fn probe_rabbitmq(name: &str, cfg: &Value) -> Result<String, String> {
     health_to_probe(health, "RabbitMQ AMQP 0-9-1 handshake succeeded")
 }
 
+#[cfg(not(feature = "mq"))]
+async fn probe_nats(_name: &str, _cfg: &Value) -> Result<String, String> {
+    Err("NATS probe requires the `mq` feature on `relayx-bridges`".into())
+}
+
+#[cfg(feature = "mq")]
 async fn probe_nats(name: &str, cfg: &Value) -> Result<String, String> {
     let patched = with_defaults(cfg, &[("subject_template", json!("_probe"))]);
     let parsed: NatsSinkConfig = parse_cfg(patched, "nats").map_err(|e| e.to_string())?;
@@ -429,6 +500,12 @@ async fn probe_nats(name: &str, cfg: &Value) -> Result<String, String> {
     health_to_probe(health, "NATS handshake and flush succeeded")
 }
 
+#[cfg(not(feature = "mq"))]
+async fn probe_kafka(_name: &str, _cfg: &Value) -> Result<String, String> {
+    Err("Kafka probe requires the `mq` feature on `relayx-bridges`".into())
+}
+
+#[cfg(feature = "mq")]
 async fn probe_kafka(name: &str, cfg: &Value) -> Result<String, String> {
     let patched = with_defaults(cfg, &[("topic", json!("_probe"))]);
     let parsed: KafkaSinkConfig = parse_cfg(patched, "kafka").map_err(|e| e.to_string())?;
@@ -438,6 +515,12 @@ async fn probe_kafka(name: &str, cfg: &Value) -> Result<String, String> {
     health_to_probe(health, "Kafka ApiVersions probe succeeded")
 }
 
+#[cfg(not(feature = "mq"))]
+async fn probe_mqtt(_name: &str, _cfg: &Value) -> Result<String, String> {
+    Err("MQTT probe requires the `mq` feature on `relayx-bridges`".into())
+}
+
+#[cfg(feature = "mq")]
 async fn probe_mqtt(name: &str, cfg: &Value) -> Result<String, String> {
     let parsed: MqttBridgeConfig = parse_cfg(cfg.clone(), "mqtt").map_err(|e| e.to_string())?;
     let bridge = MqttBridge::new(name, parsed).map_err(|e| e.to_string())?;

@@ -1,17 +1,21 @@
-//! `BridgeManager` egress [`GrpcPluginSink`] and ingress [`GrpcPluginSource`] implementations
-//! backed by [`ConnectorPluginRegistry`] (or a direct [`GrpcPluginClient`]).
+//! `BridgeManager` egress `GrpcPluginSink` and ingress `GrpcPluginSource` implementations
+//! backed by `ConnectorPluginRegistry` (or a direct `GrpcPluginClient`).
 
-use super::client::GrpcPluginClient;
-use super::proto::{ConnectorPluginSpec, SourceMessage};
-use super::registry::ConnectorPluginRegistry;
-use crate::types::{
-    now_ms, BridgeError, BridgeHealth, BridgeMessage, Connector, IngressCallback, Sink, Source,
-};
-use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::sync::Arc;
-use tokio::sync::watch;
+
+#[cfg(feature = "grpc")]
+use {
+    super::client::GrpcPluginClient,
+    super::proto::{ConnectorPluginSpec, SourceMessage},
+    super::registry::ConnectorPluginRegistry,
+    crate::types::{
+        now_ms, BridgeError, BridgeHealth, BridgeMessage, Connector, IngressCallback, Sink, Source,
+    },
+    async_trait::async_trait,
+    std::sync::Arc,
+    tokio::sync::watch,
+};
 
 fn default_timeout_ms() -> u64 {
     10_000
@@ -21,10 +25,10 @@ fn default_empty_object() -> Value {
     json!({})
 }
 
-/// Configuration for [`GrpcPluginSink`] and [`GrpcPluginSource`].
+/// Configuration for `GrpcPluginSink` and `GrpcPluginSource`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GrpcPluginSinkConfig {
-    /// Registered plugin ID in [`ConnectorPluginRegistry`].
+    /// Registered plugin ID in `ConnectorPluginRegistry`.
     pub plugin_id: String,
     /// Plugin-specific JSON configuration object validated against `config_schema_json`.
     #[serde(default = "default_empty_object")]
@@ -40,14 +44,16 @@ pub struct GrpcPluginSinkConfig {
     pub timeout_ms: u64,
 }
 
-/// Configuration alias for [`GrpcPluginSource`] (shares identical plugin binding fields).
+/// Configuration alias for `GrpcPluginSource` (shares identical plugin binding fields).
 pub type GrpcPluginSourceConfig = GrpcPluginSinkConfig;
 
+#[cfg(feature = "grpc")]
 enum PluginBackend {
     Registry(Arc<ConnectorPluginRegistry>),
     Direct(Arc<GrpcPluginClient>),
 }
 
+#[cfg(feature = "grpc")]
 /// Egress [`Sink`] delegating `Probe` and `SendBatch` to an external gRPC `ConnectorPlugin`.
 pub struct GrpcPluginSink {
     name: String,
@@ -55,8 +61,9 @@ pub struct GrpcPluginSink {
     backend: PluginBackend,
 }
 
+#[cfg(feature = "grpc")]
 impl GrpcPluginSink {
-    /// Construct a [`GrpcPluginSink`] resolved via a shared [`ConnectorPluginRegistry`].
+    /// Construct a `GrpcPluginSink` resolved via a shared `ConnectorPluginRegistry`.
     pub fn with_registry(
         name: impl Into<String>,
         cfg: GrpcPluginSinkConfig,
@@ -70,7 +77,7 @@ impl GrpcPluginSink {
         })
     }
 
-    /// Construct a standalone [`GrpcPluginSink`] bound directly to `cfg.endpoint`.
+    /// Construct a standalone `GrpcPluginSink` bound directly to `cfg.endpoint`.
     pub fn new(name: impl Into<String>, cfg: GrpcPluginSinkConfig) -> Result<Self, BridgeError> {
         validate_sink_config(&cfg)?;
         let endpoint = cfg.endpoint.clone().ok_or_else(|| {
@@ -91,6 +98,7 @@ impl GrpcPluginSink {
     }
 }
 
+#[cfg(feature = "grpc")]
 #[async_trait]
 impl Connector for GrpcPluginSink {
     fn name(&self) -> &str {
@@ -132,6 +140,7 @@ impl Connector for GrpcPluginSink {
     }
 }
 
+#[cfg(feature = "grpc")]
 #[async_trait]
 impl Sink for GrpcPluginSink {
     async fn send_batch(&self, batch: &[BridgeMessage]) -> Result<(), BridgeError> {
@@ -165,6 +174,7 @@ impl Sink for GrpcPluginSink {
     }
 }
 
+#[cfg(feature = "grpc")]
 /// Ingress [`Source`] streaming `Subscribe` messages from an external gRPC `ConnectorPlugin`.
 pub struct GrpcPluginSource {
     name: String,
@@ -172,8 +182,9 @@ pub struct GrpcPluginSource {
     backend: PluginBackend,
 }
 
+#[cfg(feature = "grpc")]
 impl GrpcPluginSource {
-    /// Construct a [`GrpcPluginSource`] resolved via a shared [`ConnectorPluginRegistry`].
+    /// Construct a `GrpcPluginSource` resolved via a shared `ConnectorPluginRegistry`.
     pub fn with_registry(
         name: impl Into<String>,
         cfg: GrpcPluginSourceConfig,
@@ -187,7 +198,7 @@ impl GrpcPluginSource {
         })
     }
 
-    /// Construct a standalone [`GrpcPluginSource`] bound directly to `cfg.endpoint`.
+    /// Construct a standalone `GrpcPluginSource` bound directly to `cfg.endpoint`.
     pub fn new(name: impl Into<String>, cfg: GrpcPluginSourceConfig) -> Result<Self, BridgeError> {
         validate_sink_config(&cfg)?;
         let endpoint = cfg.endpoint.clone().ok_or_else(|| {
@@ -208,6 +219,7 @@ impl GrpcPluginSource {
     }
 }
 
+#[cfg(feature = "grpc")]
 #[async_trait]
 impl Connector for GrpcPluginSource {
     fn name(&self) -> &str {
@@ -249,6 +261,7 @@ impl Connector for GrpcPluginSource {
     }
 }
 
+#[cfg(feature = "grpc")]
 #[async_trait]
 impl Source for GrpcPluginSource {
     async fn start_ingress(
@@ -296,6 +309,7 @@ impl Source for GrpcPluginSource {
     }
 }
 
+#[cfg(feature = "grpc")]
 fn validate_sink_config(cfg: &GrpcPluginSinkConfig) -> Result<(), BridgeError> {
     if cfg.plugin_id.trim().is_empty() {
         return Err(BridgeError::Config(
@@ -305,6 +319,7 @@ fn validate_sink_config(cfg: &GrpcPluginSinkConfig) -> Result<(), BridgeError> {
     Ok(())
 }
 
+#[cfg(feature = "grpc")]
 fn source_msg_to_bridge(m: SourceMessage) -> BridgeMessage {
     let ts = if m.timestamp_ms > 0 {
         m.timestamp_ms
