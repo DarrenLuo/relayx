@@ -219,7 +219,7 @@ else
   docker run -d --cidfile "$TMP_DIR/$CORE_NAME.cid" --name "$CORE_NAME" --hostname "$CORE_NAME" --network "$NETWORK" \
     --cpus="$CPUS_PER_NODE" --memory="$MEM_PER_NODE" \
     "$BENCH_IMAGE" \
-    --listen 0.0.0.0:1883 --stats-addr 0.0.0.0:18083 --workers "$WORKERS" --max-inflight 32 \
+    --listen 0.0.0.0:1883 --stats-addr 127.0.0.1:18083 --workers "$WORKERS" --max-inflight 32 \
     --cluster --node-id "relayx@${CORE_NAME}" --role core \
     --cluster-bind 0.0.0.0:5369 --cluster-advertise "${CORE_NAME}:5369" --log-level warn >/dev/null
 
@@ -227,7 +227,7 @@ else
     docker run -d --cidfile "$TMP_DIR/$rn.cid" --name "$rn" --hostname "$rn" --network "$NETWORK" \
       --cpus="$CPUS_PER_NODE" --memory="$MEM_PER_NODE" \
       "$BENCH_IMAGE" \
-      --listen 0.0.0.0:1883 --stats-addr 0.0.0.0:18083 --workers "$WORKERS" --max-inflight 32 \
+      --listen 0.0.0.0:1883 --stats-addr 127.0.0.1:18083 --workers "$WORKERS" --max-inflight 32 \
       --cluster --node-id "relayx@${rn}" --role replicant \
       --cluster-bind 0.0.0.0:5369 --cluster-advertise "${rn}:5369" \
       --seeds "${CORE_NAME}:5369" --log-level warn >/dev/null

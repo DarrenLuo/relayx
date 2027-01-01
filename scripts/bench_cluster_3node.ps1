@@ -131,7 +131,7 @@ try {
         Start-BenchContainer --name $coreName --hostname $coreName --network $Network `
             --cpus=$CpusPerNode --memory=$MemPerNode `
             relayx:latest `
-            --listen 0.0.0.0:1883 --stats-addr 0.0.0.0:18083 --workers $workers --max-inflight 32 `
+            --listen 0.0.0.0:1883 --stats-addr 127.0.0.1:18083 --workers $workers --max-inflight 32 `
             --cluster --node-id "relayx@${coreName}" --role core `
             --cluster-bind 0.0.0.0:5369 --cluster-advertise "${coreName}:5369" --log-level warn
 
@@ -139,7 +139,7 @@ try {
             Start-BenchContainer --name $rn --hostname $rn --network $Network `
                 --cpus=$CpusPerNode --memory=$MemPerNode `
                 relayx:latest `
-                --listen 0.0.0.0:1883 --stats-addr 0.0.0.0:18083 --workers $workers --max-inflight 32 `
+                --listen 0.0.0.0:1883 --stats-addr 127.0.0.1:18083 --workers $workers --max-inflight 32 `
                 --cluster --node-id "relayx@${rn}" --role replicant `
                 --cluster-bind 0.0.0.0:5369 --cluster-advertise "${rn}:5369" `
                 --seeds "${coreName}:5369" --log-level warn
