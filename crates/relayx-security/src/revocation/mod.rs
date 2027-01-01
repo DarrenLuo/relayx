@@ -7,17 +7,19 @@
 
 pub mod crl;
 pub mod ocsp;
+mod signature;
 
 #[cfg(test)]
 mod tests;
 
 pub use crl::{
     extract_cert_revocation_info_der, extract_cert_serial_der, normalize_serial, parse_crl_auto,
-    parse_crl_der, parse_crl_pem, CertRevocationInfo, CrlCache, ParsedCrl, RevocationError,
+    parse_crl_der, parse_crl_pem, CertRevocationInfo, CrlCache, CrlLoadState, ParsedCrl,
+    RevocationError,
 };
 pub use ocsp::{
     encode_ocsp_request_der, parse_ocsp_response_der, parse_ocsp_response_der_for_issuer,
-    OcspChecker, OcspConfig, RevocationStatus,
+    verify_ocsp_response_der, OcspChecker, OcspConfig, RevocationStatus, VerifiedOcspStatus,
 };
 
 use serde::{Deserialize, Serialize};
@@ -34,6 +36,9 @@ pub struct RevocationConfig {
     pub crl_path: Option<String>,
     /// Optional inline PEM CRL string loaded at startup.
     pub crl_pem: Option<String>,
+    /// Trusted CRL signers. Defaults to the OCSP issuer bundle when omitted.
+    #[serde(default)]
+    pub crl_issuer_cert_pem: Option<String>,
     /// Optional HTTP OCSP responder configuration.
     pub ocsp: OcspConfig,
     /// Reject certificates whose status is [`RevocationStatus::Unknown`] when `true`.
@@ -60,16 +65,31 @@ impl RevocationChecker {
     /// Build a [`RevocationChecker`] and hydrate any configured inline or file-backed CRL.
     pub fn new(config: RevocationConfig) -> Self {
         let crl = CrlCache::new();
+        let mut failed = false;
+        if let Some(pem) = config
+            .crl_issuer_cert_pem
+            .as_deref()
+            .or(config.ocsp.issuer_cert_pem.as_deref())
+        {
+            if let Err(error) = crl.set_issuer_pem(pem) {
+                tracing::warn!(%error, "invalid CRL signer configuration");
+                failed = true;
+            }
+        }
         if let Some(pem) = config.crl_pem.as_deref() {
             if let Err(err) = crl.load_pem(pem) {
+                failed = true;
                 tracing::warn!("failed to load inline CRL PEM: {}", err);
             }
         }
         if let Some(path) = config.crl_path.as_deref() {
             if let Err(err) = crl.load_file(Path::new(path)) {
+                failed = true;
                 tracing::warn!("failed to load CRL file '{}': {}", path, err);
-                crl.set_path(Path::new(path).to_path_buf());
             }
+        }
+        if failed {
+            crl.mark_load_failed();
         }
         let active = config.enabled
             || config.ocsp.enabled
@@ -118,14 +138,10 @@ impl RevocationChecker {
         if !self.is_enabled() {
             return RevocationStatus::Good;
         }
-        let Ok(serial) = extract_cert_serial_der(der) else {
+        let Ok(info) = extract_cert_revocation_info_der(der) else {
             return RevocationStatus::Unknown;
         };
-        if self.crl.is_revoked(&serial) {
-            RevocationStatus::Revoked
-        } else {
-            RevocationStatus::Good
-        }
+        self.crl.check_cert(&info)
     }
 
     /// Full async revocation check on raw DER peer certificate bytes (CRL first, then OCSP).
@@ -136,12 +152,13 @@ impl RevocationChecker {
         let Ok(info) = extract_cert_revocation_info_der(der) else {
             return RevocationStatus::Unknown;
         };
-        if self.crl.is_revoked(&info.serial) {
+        let crl_status = self.crl.check_cert(&info);
+        if crl_status == RevocationStatus::Revoked {
             return RevocationStatus::Revoked;
         }
         if self.ocsp.is_enabled() {
             return self.ocsp.check_cert(&info).await;
         }
-        RevocationStatus::Good
+        crl_status
     }
 }

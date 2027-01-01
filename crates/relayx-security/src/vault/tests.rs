@@ -581,3 +581,87 @@ async fn kms_clients_reject_redirects_and_oversized_responses() {
         }
     }
 }
+
+#[test]
+fn kms_reuses_secrets_only_for_the_same_origin_and_identity() {
+    let mut state = KmsState::default();
+    let base = KmsConfig {
+        provider: KmsProvider::Vault,
+        vault_addr: Some("http://localhost:80".into()),
+        vault_namespace: Some("tenant".into()),
+        vault_key_name: Some("relayx".into()),
+        ..Default::default()
+    };
+    state
+        .apply_config(KmsConfig {
+            vault_token: Some("private".into()),
+            ..base.clone()
+        })
+        .unwrap();
+    state
+        .apply_config(KmsConfig {
+            vault_addr: Some("http://LOCALHOST/".into()),
+            ..base.clone()
+        })
+        .unwrap();
+    for cfg in [
+        KmsConfig {
+            vault_addr: Some("https://localhost".into()),
+            ..base.clone()
+        },
+        KmsConfig {
+            vault_addr: Some("http://127.0.0.1:8080".into()),
+            ..base.clone()
+        },
+        KmsConfig {
+            vault_namespace: Some("other".into()),
+            ..base
+        },
+    ] {
+        assert!(state.apply_config(cfg).is_err());
+    }
+    let aws = KmsConfig {
+        provider: KmsProvider::AwsKms,
+        aws_region: Some("us-east-1".into()),
+        aws_key_id: Some("alias/relayx".into()),
+        access_key_id: Some("id".into()),
+        ..Default::default()
+    };
+    state
+        .apply_config(KmsConfig {
+            secret_access_key: Some("secret".into()),
+            session_token: Some("session".into()),
+            ..aws.clone()
+        })
+        .unwrap();
+    state
+        .apply_config(KmsConfig {
+            aws_endpoint: Some("https://kms.us-east-1.amazonaws.com:443".into()),
+            ..aws.clone()
+        })
+        .unwrap();
+    for cfg in [
+        KmsConfig {
+            aws_region: Some("us-east-2".into()),
+            ..aws.clone()
+        },
+        KmsConfig {
+            access_key_id: Some("other".into()),
+            ..aws.clone()
+        },
+        KmsConfig {
+            aws_endpoint: Some("http://127.0.0.1:9000".into()),
+            ..aws.clone()
+        },
+    ] {
+        assert!(state.apply_config(cfg).is_err());
+    }
+    state
+        .apply_config(KmsConfig {
+            secret_access_key: Some("new".into()),
+            aws_endpoint: Some("http://127.0.0.1:9000".into()),
+            ..aws
+        })
+        .unwrap();
+    assert!(state.aws_kms.unwrap().config().session_token.is_none());
+}

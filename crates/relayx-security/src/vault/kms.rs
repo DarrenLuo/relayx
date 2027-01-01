@@ -52,7 +52,7 @@ pub struct KmsConfig {
     pub vault_key_name: Option<String>,
     /// Optional HashiCorp Vault Enterprise namespace (`X-Vault-Namespace`).
     pub vault_namespace: Option<String>,
-    /// HashiCorp Vault auth token (`X-Vault-Token`); blank preserves existing stored token.
+    /// HashiCorp Vault auth token (`X-Vault-Token`); blank preserves the token for the same origin and namespace.
     pub vault_token: Option<String>,
     /// AWS region (e.g., `"us-east-1"`).
     pub aws_region: Option<String>,
@@ -63,7 +63,7 @@ pub struct KmsConfig {
     /// AWS IAM access key ID; blank preserves existing stored credentials.
     #[serde(alias = "aws_access_key_id")]
     pub access_key_id: Option<String>,
-    /// AWS IAM secret access key; blank preserves existing stored secret.
+    /// AWS IAM secret access key; blank preserves the secret only for the same origin, region and access key.
     #[serde(alias = "aws_secret_access_key")]
     pub secret_access_key: Option<String>,
     /// Optional AWS temporary STS session token (`X-Amz-Security-Token`).
@@ -197,14 +197,16 @@ impl KmsState {
                     .ok_or_else(|| VaultError::KmsConfig("vault_addr is required".into()))?;
                 let key_name = pick_non_empty(cfg.vault_key_name, prev.map(|p| p.key_name.clone()))
                     .ok_or_else(|| VaultError::KmsConfig("vault_key_name is required".into()))?;
-                let token = pick_non_empty(cfg.vault_token, prev.map(|p| p.token.clone()))
-                    .ok_or_else(|| VaultError::KmsConfig("vault_token is required".into()))?;
                 let mount = pick_non_empty(cfg.vault_mount, prev.map(|p| p.mount.clone()))
                     .unwrap_or_else(|| "transit".to_string());
                 let namespace = cfg
                     .vault_namespace
-                    .filter(|s| !s.trim().is_empty())
-                    .or_else(|| prev.and_then(|p| p.namespace.clone()));
+                    .or_else(|| prev.and_then(|p| p.namespace.clone()))
+                    .filter(|s| !s.trim().is_empty());
+                let trusted =
+                    prev.filter(|p| p.namespace == namespace && same_origin(&addr, &p.addr));
+                let token = pick_non_empty(cfg.vault_token, trusted.map(|p| p.token.clone()))
+                    .ok_or_else(|| VaultError::KmsConfig("vault_token is required".into()))?;
                 let timeout_ms = cfg
                     .timeout_ms
                     .or_else(|| prev.map(|p| p.timeout_ms))
@@ -231,19 +233,28 @@ impl KmsState {
                 let access_key_id =
                     pick_non_empty(cfg.access_key_id, prev.map(|p| p.access_key_id.clone()))
                         .ok_or_else(|| VaultError::KmsConfig("access_key_id is required".into()))?;
-                let secret_access_key = pick_non_empty(
-                    cfg.secret_access_key,
-                    prev.map(|p| p.secret_access_key.clone()),
-                )
-                .ok_or_else(|| VaultError::KmsConfig("secret_access_key is required".into()))?;
                 let endpoint = cfg
                     .aws_endpoint
-                    .filter(|s| !s.trim().is_empty())
-                    .or_else(|| prev.and_then(|p| p.endpoint.clone()));
+                    .or_else(|| prev.and_then(|p| p.endpoint.clone()))
+                    .filter(|s| !s.trim().is_empty());
+                let trusted = prev.filter(|p| {
+                    p.region == region && p.access_key_id == access_key_id && {
+                        let default_endpoint = format!("https://kms.{region}.amazonaws.com");
+                        same_origin(
+                            p.endpoint.as_deref().unwrap_or(&default_endpoint),
+                            endpoint.as_deref().unwrap_or(&default_endpoint),
+                        )
+                    }
+                });
+                let secret_access_key = pick_non_empty(
+                    cfg.secret_access_key,
+                    trusted.map(|p| p.secret_access_key.clone()),
+                )
+                .ok_or_else(|| VaultError::KmsConfig("secret_access_key is required".into()))?;
                 let session_token = cfg
                     .session_token
                     .filter(|s| !s.trim().is_empty())
-                    .or_else(|| prev.and_then(|p| p.session_token.clone()));
+                    .or_else(|| trusted.and_then(|p| p.session_token.clone()));
                 let cache_ttl_secs = cfg
                     .cache_ttl_secs
                     .or_else(|| prev.map(|p| p.cache_ttl_secs))
@@ -315,4 +326,8 @@ fn pick_non_empty(preferred: Option<String>, fallback: Option<String>) -> Option
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .or_else(|| fallback.filter(|s| !s.trim().is_empty()))
+}
+
+fn same_origin(a: &str, b: &str) -> bool {
+    matches!((reqwest::Url::parse(a),reqwest::Url::parse(b)), (Ok(a), Ok(b)) if a.origin() == b.origin())
 }

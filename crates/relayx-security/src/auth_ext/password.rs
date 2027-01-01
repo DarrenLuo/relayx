@@ -33,7 +33,7 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && bool::from(a.ct_eq(b))
 }
 
-const MAX_ITERATIONS: u32 = 10_000_000;
+const MAX_ITERATIONS: u32 = 1_000_000;
 
 /// Password hashing algorithm selected for built-in user accounts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,7 +44,7 @@ pub enum PasswordHashAlgo {
     Sha512,
     /// RFC 2898 PBKDF2-HMAC-SHA256 prefixed with `$pbkdf2-sha256$i=<N>$`.
     Pbkdf2Sha256 {
-        /// PBKDF2 iteration count (bounded to 1..=10_000_000).
+        /// PBKDF2 iteration count (bounded to 1..=1_000_000).
         iterations: u32,
     },
 }
@@ -115,29 +115,20 @@ pub(crate) fn has_digest_prefix(raw: &str) -> bool {
     .any(|prefix| raw.starts_with(prefix))
 }
 
-enum DigestValue<'a> {
-    Hash(PasswordHashAlgo, Vec<u8>),
-    Plain(&'a str),
-}
-
 pub(crate) struct ParsedDigest<'a> {
     pub(crate) salt: &'a str,
-    value: DigestValue<'a>,
+    algo: PasswordHashAlgo,
+    bytes: Vec<u8>,
 }
 
 impl ParsedDigest<'_> {
     pub(crate) fn canonical(&self) -> String {
-        match &self.value {
-            DigestValue::Plain(text) => format!("$plain${text}"),
-            DigestValue::Hash(algo, bytes) => {
-                let digest = hex::encode(bytes);
-                match algo {
-                    PasswordHashAlgo::Sha256 => format!("$sha256${digest}"),
-                    PasswordHashAlgo::Sha512 => format!("$sha512${digest}"),
-                    PasswordHashAlgo::Pbkdf2Sha256 { iterations } => {
-                        format!("$pbkdf2-sha256$i={iterations}${digest}")
-                    }
-                }
+        let digest = hex::encode(&self.bytes);
+        match self.algo {
+            PasswordHashAlgo::Sha256 => format!("$sha256${digest}"),
+            PasswordHashAlgo::Sha512 => format!("$sha512${digest}"),
+            PasswordHashAlgo::Pbkdf2Sha256 { iterations } => {
+                format!("$pbkdf2-sha256$i={iterations}${digest}")
             }
         }
     }
@@ -148,7 +139,7 @@ fn parse_iterations(value: &str) -> Result<PasswordHashAlgo, String> {
         .parse::<u32>()
         .ok()
         .filter(|n| (1..=MAX_ITERATIONS).contains(n) && value.bytes().all(|b| b.is_ascii_digit()))
-        .ok_or("invalid PBKDF2 iteration count (expected 1..=10000000)")?;
+        .ok_or("invalid PBKDF2 iteration count (expected 1..=1000000)")?;
     Ok(PasswordHashAlgo::Pbkdf2Sha256 { iterations })
 }
 
@@ -169,15 +160,7 @@ pub(crate) fn parse_digest<'a>(
     separate: &'a str,
 ) -> Result<ParsedDigest<'a>, String> {
     use PasswordHashAlgo::{Sha256, Sha512};
-    let (algo, salt, encoded) = if let Some(text) = raw.strip_prefix("$plain$") {
-        if text.is_empty() {
-            return Err("empty plaintext password".into());
-        }
-        return Ok(ParsedDigest {
-            salt: separate,
-            value: DigestValue::Plain(text),
-        });
-    } else if let Some(hex) = raw.strip_prefix("$sha256$") {
+    let (algo, salt, encoded) = if let Some(hex) = raw.strip_prefix("$sha256$") {
         (Sha256, separate, hex)
     } else if let Some(hex) = raw.strip_prefix("$sha512$") {
         (Sha512, separate, hex)
@@ -209,37 +192,70 @@ pub(crate) fn parse_digest<'a>(
     let valid_length = match algo {
         Sha256 => encoded.len() == 64,
         Sha512 => encoded.len() == 128,
-        PasswordHashAlgo::Pbkdf2Sha256 { .. } => (2..=256).contains(&encoded.len()),
+        PasswordHashAlgo::Pbkdf2Sha256 { .. } => {
+            (32..=256).contains(&encoded.len()) && encoded.len() % 2 == 0
+        }
     };
     if !valid_length {
         return Err("invalid password digest length".into());
     }
     let bytes = hex::decode(encoded).map_err(|_| "invalid hex in password digest")?;
-    Ok(ParsedDigest {
-        salt,
-        value: DigestValue::Hash(algo, bytes),
-    })
+    Ok(ParsedDigest { salt, algo, bytes })
 }
 
 /// Verify canonical, legacy bare SHA-256 and colon-delimited migration digests.
 pub fn verify_password(password: &[u8], salt: &str, stored_hash: &str) -> bool {
-    let Ok(ParsedDigest { salt, value }) = parse_digest(stored_hash, salt) else {
+    if password.is_empty() {
+        return false;
+    }
+    let Ok(ParsedDigest { salt, algo, bytes }) = parse_digest(stored_hash, salt) else {
         return false;
     };
-    match value {
-        DigestValue::Plain(plain) => ct_eq(password, plain.as_bytes()),
-        DigestValue::Hash(PasswordHashAlgo::Pbkdf2Sha256 { iterations }, expected) => {
-            let computed =
-                pbkdf2_hmac_sha256(password, salt.as_bytes(), iterations, expected.len());
-            ct_eq(&computed, &expected)
+    match algo {
+        PasswordHashAlgo::Pbkdf2Sha256 { iterations } => {
+            let computed = pbkdf2_hmac_sha256(password, salt.as_bytes(), iterations, bytes.len());
+            ct_eq(&computed, &bytes)
         }
-        DigestValue::Hash(PasswordHashAlgo::Sha256, expected) => {
-            verify_sha::<Sha256>(password, salt, &expected)
-        }
-        DigestValue::Hash(PasswordHashAlgo::Sha512, expected) => {
-            verify_sha::<Sha512>(password, salt, &expected)
-        }
+        PasswordHashAlgo::Sha256 => verify_sha::<Sha256>(password, salt, &bytes),
+        PasswordHashAlgo::Sha512 => verify_sha::<Sha512>(password, salt, &bytes),
     }
+}
+
+/// Whether a digest uses a CPU-intensive password derivation algorithm.
+pub fn is_expensive_hash(stored_hash: &str) -> bool {
+    stored_hash.starts_with("$pbkdf2-sha256$") || stored_hash.starts_with("pbkdf2_sha256:")
+}
+
+pub(crate) async fn run_password_work<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    use std::sync::{Arc, LazyLock};
+    use tokio::sync::Semaphore;
+    static SLOTS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
+        let cpus = std::thread::available_parallelism().map_or(2, usize::from);
+        Arc::new(Semaphore::new(cpus.clamp(2, 32)))
+    });
+    let permit = SLOTS
+        .clone()
+        .acquire_owned()
+        .await
+        .expect("password semaphore never closes");
+    tokio::task::spawn_blocking(move || {
+        // Keep the slot even when the awaiting request is cancelled.
+        let _permit = permit;
+        work()
+    })
+    .await
+    .expect("password worker panicked")
+}
+
+/// Verify SHA digests inline and run PBKDF2 on a bounded blocking pool.
+pub async fn verify_password_async(password: &[u8], salt: &str, stored_hash: &str) -> bool {
+    if !is_expensive_hash(stored_hash) || password.is_empty() {
+        return verify_password(password, salt, stored_hash);
+    }
+    let (password, salt, hash) = (password.to_vec(), salt.to_owned(), stored_hash.to_owned());
+    run_password_work(move || verify_password(&password, &salt, &hash)).await
 }
 
 fn verify_sha<D: Digest>(password: &[u8], salt: &str, expected: &[u8]) -> bool {

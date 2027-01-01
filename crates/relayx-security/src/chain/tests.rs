@@ -292,12 +292,11 @@ fn invalid_hashed_rows_are_rejected_before_upsert() {
     let csv = "username,password_hash,salt\na,sha256:bad,s\n# comment\nb,md5:ab,s\nc,$sha512$abcd,s\nd,pbkdf2_sha256:0:s:ff,\ne,$plain$valid,";
     let mut users = Vec::new();
     let report = import_users_csv_with(csv, Default::default(), |user| users.push(user));
-    assert_eq!(users.len(), 1);
-    assert_eq!(users[0].username, "e");
-    assert_eq!(report.failed, 4);
+    assert!(users.is_empty());
+    assert_eq!(report.failed, 5);
     assert_eq!(
         report.errors.iter().map(|e| e.line).collect::<Vec<_>>(),
-        [2, 4, 5, 6]
+        [2, 4, 5, 6, 7]
     );
 }
 

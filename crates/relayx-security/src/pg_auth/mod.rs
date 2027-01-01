@@ -5,7 +5,7 @@
 //! `ring`, parameterized Extended Query statements (`$1`, `$2`), bounded connection pooling,
 //! and EMQX AuthN/AuthZ row evaluation.
 
-use crate::auth_ext::{verify_password, DbAclRow, DbAuthOutcome};
+use crate::auth_ext::{verify_password_async, DbAclRow, DbAuthOutcome};
 use crate::{acl_topic_matches, action_matches, AclAction};
 use parking_lot::Mutex;
 use relayx_common::tls::{
@@ -293,7 +293,7 @@ impl PgAuthProvider {
                 return DbAuthOutcome::Ignore;
             }
         };
-        evaluate_db_authn_rows(&rows, password)
+        evaluate_db_authn_rows(&rows, password).await
     }
 
     /// Fetch per-client ACL rows via parameterized PostgreSQL query (`$1 = username, $2 = client_id`).
@@ -321,17 +321,31 @@ impl PgAuthProvider {
         action: AclAction,
         topic: &str,
     ) -> Option<bool> {
+        self.authorize_strict(client_id, username, peer_ip, cert_cn, action, topic)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "pg authorization failed");
+                None
+            })
+    }
+
+    /// Authorize while preserving backend errors separately from unmatched requests.
+    pub async fn authorize_strict(
+        &self,
+        client_id: &str,
+        username: Option<&str>,
+        peer_ip: &str,
+        cert_cn: Option<&str>,
+        action: AclAction,
+        topic: &str,
+    ) -> io::Result<Option<bool>> {
         if !self.config.enabled || self.config.authz_query.is_none() {
-            return None;
+            return Ok(None);
         }
-        let rules = match self.fetch_acl_rules(client_id, username).await {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::debug!("PG AuthZ query failed for {}: {}", client_id, e);
-                return None;
-            }
-        };
-        evaluate_db_acl_rows(&rules, client_id, username, peer_ip, cert_cn, action, topic)
+        let rules = self.fetch_acl_rules(client_id, username).await?;
+        Ok(evaluate_db_acl_rows(
+            &rules, client_id, username, peer_ip, cert_cn, action, topic,
+        ))
     }
 }
 
@@ -399,13 +413,16 @@ fn map_pg_err(err: tokio_postgres::Error) -> io::Error {
 }
 
 /// Evaluate the first `(password_hash, salt, is_superuser)` row returned by a DB AuthN query.
-pub(crate) fn evaluate_db_authn_rows(
+pub(crate) async fn evaluate_db_authn_rows(
     rows: &[Vec<Option<String>>],
     password: &[u8],
 ) -> DbAuthOutcome {
     let Some(row) = rows.first() else {
         return DbAuthOutcome::Ignore;
     };
+    if password.is_empty() {
+        return DbAuthOutcome::Deny;
+    }
     let Some(Some(hash_str)) = row.first() else {
         return DbAuthOutcome::Ignore;
     };
@@ -415,7 +432,7 @@ pub(crate) fn evaluate_db_authn_rows(
         .and_then(|v| v.as_deref())
         .is_some_and(parse_db_bool);
 
-    if verify_password(password, salt_str, hash_str) {
+    if verify_password_async(password, salt_str, hash_str).await {
         DbAuthOutcome::Allow {
             is_superuser: is_super,
         }

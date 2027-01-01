@@ -16,8 +16,8 @@ pub use jwt::{
     extract_jwt_acl_claims, sign_jwt, verify_jwt, JwtAclRule, JwtAlgorithm, JwtVerifyResult,
 };
 pub use password::{
-    generate_salt, hash_password_sha256, hash_password_with_algo, pbkdf2_hmac_sha256,
-    verify_password, PasswordHashAlgo,
+    generate_salt, hash_password_sha256, hash_password_with_algo, is_expensive_hash,
+    pbkdf2_hmac_sha256, verify_password, verify_password_async, PasswordHashAlgo,
 };
 pub use redis::{RedisAuthConfig, RedisAuthOutcome, RedisAuthenticator};
 pub use x509::{extract_x509_identity_der, extract_x509_identity_pem, X509CertIdentity, X509Error};

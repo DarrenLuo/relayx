@@ -169,7 +169,7 @@ impl MysqlAuthProvider {
                 return DbAuthOutcome::Ignore;
             }
         };
-        evaluate_db_authn_rows(&rows, password)
+        evaluate_db_authn_rows(&rows, password).await
     }
 
     /// Fetch per-client ACL rows via parameterized MySQL prepared statement (`?` = username, `?` = client_id).
@@ -196,17 +196,31 @@ impl MysqlAuthProvider {
         action: AclAction,
         topic: &str,
     ) -> Option<bool> {
+        self.authorize_strict(client_id, username, peer_ip, cert_cn, action, topic)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "mysql authorization failed");
+                None
+            })
+    }
+
+    /// Authorize while preserving backend errors separately from unmatched requests.
+    pub async fn authorize_strict(
+        &self,
+        client_id: &str,
+        username: Option<&str>,
+        peer_ip: &str,
+        cert_cn: Option<&str>,
+        action: AclAction,
+        topic: &str,
+    ) -> io::Result<Option<bool>> {
         if !self.config.enabled || self.config.authz_query.is_none() {
-            return None;
+            return Ok(None);
         }
-        let rules = match self.fetch_acl_rules(client_id, username).await {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::debug!("MySQL AuthZ query failed for {}: {}", client_id, e);
-                return None;
-            }
-        };
-        evaluate_db_acl_rows(&rules, client_id, username, peer_ip, cert_cn, action, topic)
+        let rules = self.fetch_acl_rules(client_id, username).await?;
+        Ok(evaluate_db_acl_rows(
+            &rules, client_id, username, peer_ip, cert_cn, action, topic,
+        ))
     }
 }
 

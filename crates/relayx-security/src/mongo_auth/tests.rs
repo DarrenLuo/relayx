@@ -1,4 +1,5 @@
 use super::*;
+use crate::hash_password_with_algo;
 use crate::{
     AuthRequest, AuthResult, SecurityConfig, SecurityEngine, AUTHN_SRC_MONGODB, AUTHZ_SRC_MONGODB,
 };

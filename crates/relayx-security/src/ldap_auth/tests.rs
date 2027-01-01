@@ -815,11 +815,12 @@ fn ldap_verifies_canonical_and_migration_digests() {
         format!("$sha512${sha512}"),
         format!("pbkdf2_sha256:2:salt:{derived}"),
         pb,
-        "$plain$pw".into(),
     ] {
         assert!(verify_ldap_password(b"pw", &digest));
         assert!(!verify_ldap_password(b"wrong", &digest));
         assert!(!verify_ldap_password(digest.as_bytes(), &digest));
     }
+    assert!(!verify_ldap_password(b"pw", "$plain$pw"));
+    assert!(!verify_ldap_password(b"$plain$pw", "$plain$pw"));
     assert!(!verify_ldap_password(b"$sha256$bad", "$sha256$bad"));
 }

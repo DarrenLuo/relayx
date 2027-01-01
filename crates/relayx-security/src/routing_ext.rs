@@ -13,31 +13,78 @@ use regex_automata::util::captures::Captures;
 use relayx_proto::topic_matches;
 use relayx_storage::{StorageBackend, StoredAutoSubscribeRule, StoredTopicRewriteRule, WalOp};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 /// Expand standard EMQX client placeholders (`${clientid}`, `${username}`, `${peerhost}`, `${cert_cn}`).
-pub fn expand_client_placeholders(
-    template: &str,
+pub fn expand_client_placeholders<'a>(
+    template: &'a str,
     client_id: &str,
     username: Option<&str>,
     peer_ip: &str,
     cert_cn: Option<&str>,
-) -> String {
+) -> Cow<'a, str> {
     if !template.contains("${") {
-        return template.to_string();
+        return Cow::Borrowed(template);
     }
-    let mut s = template.replace("${clientid}", client_id);
-    if s.contains("${username}") {
-        s = s.replace("${username}", username.unwrap_or(""));
+    Cow::Owned(
+        expand_values(template, client_id, username, peer_ip, cert_cn, |value| {
+            Some(value)
+        })
+        .expect("unrestricted substitution"),
+    )
+}
+
+/// Expand a configured subscription filter only when each referenced identity is
+/// a single nonempty MQTT topic level. Literal administrator wildcards are preserved.
+pub fn expand_auto_subscribe_placeholders(
+    template: &str,
+    client_id: &str,
+    username: Option<&str>,
+    peer_ip: Option<&str>,
+    cert_cn: Option<&str>,
+) -> Option<String> {
+    expand_values(
+        template,
+        client_id,
+        username,
+        peer_ip.unwrap_or(""),
+        cert_cn,
+        |value| (!value.is_empty() && !value.contains(['+', '#', '/', '\0'])).then_some(value),
+    )
+}
+
+// Walk the original template once. A substituted identity is never a template itself.
+fn expand_values(
+    mut rest: &str,
+    client_id: &str,
+    username: Option<&str>,
+    peer_ip: &str,
+    cert_cn: Option<&str>,
+    check: impl Fn(&str) -> Option<&str>,
+) -> Option<String> {
+    let mut result = String::with_capacity(rest.len());
+    while let Some((prefix, after)) = rest.split_once("${") {
+        result.push_str(prefix);
+        let (value, tail) = if let Some(tail) = after.strip_prefix("clientid}") {
+            (client_id, tail)
+        } else if let Some(tail) = after.strip_prefix("username}") {
+            (username.unwrap_or(""), tail)
+        } else if let Some(tail) = after.strip_prefix("peerhost}") {
+            (peer_ip, tail)
+        } else if let Some(tail) = after.strip_prefix("cert_cn}") {
+            (cert_cn.unwrap_or(""), tail)
+        } else {
+            result.push_str("${");
+            rest = after;
+            continue;
+        };
+        result.push_str(check(value)?);
+        rest = tail;
     }
-    if s.contains("${peerhost}") {
-        s = s.replace("${peerhost}", peer_ip);
-    }
-    if s.contains("${cert_cn}") {
-        s = s.replace("${cert_cn}", cert_cn.unwrap_or(""));
-    }
-    s
+    result.push_str(rest);
+    Some(result)
 }
 
 // ============================================================================
@@ -142,7 +189,15 @@ impl AutoSubscribeManager {
         let rules = self.rules.read();
         let mut out = Vec::with_capacity(rules.len());
         for r in rules.iter() {
-            let topic = expand_client_placeholders(&r.topic, client_id, username, peer_ip, cert_cn);
+            let Some(topic) = expand_auto_subscribe_placeholders(
+                &r.topic,
+                client_id,
+                username,
+                Some(peer_ip),
+                cert_cn,
+            ) else {
+                continue;
+            };
             if !topic.is_empty() {
                 out.push(ExpandedAutoSub {
                     topic,
@@ -295,7 +350,8 @@ impl TopicRewriteEngine {
             }
 
             let mut dest =
-                expand_client_placeholders(&rule.raw.dest_topic, client_id, username, "", None);
+                expand_client_placeholders(&rule.raw.dest_topic, client_id, username, "", None)
+                    .into_owned();
             // Substitute capture groups $1..$9 (and $0 for whole match)
             for idx in (0..caps.group_len().min(10)).rev() {
                 let placeholder = format!("${}", idx);
@@ -334,7 +390,7 @@ impl MountpointEngine {
         if template.is_empty() {
             return String::new();
         }
-        expand_client_placeholders(template, client_id, username, peer_ip, cert_cn)
+        expand_client_placeholders(template, client_id, username, peer_ip, cert_cn).into_owned()
     }
 
     /// Prepend `prefix` to an inbound PUBLISH topic or SUBSCRIBE filter.

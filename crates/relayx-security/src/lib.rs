@@ -38,10 +38,10 @@ pub use alarms::{
 };
 pub use auth_ext::{
     extract_jwt_acl_claims, extract_x509_identity_der, extract_x509_identity_pem, generate_salt,
-    hash_password_sha256, hash_password_with_algo, pbkdf2_hmac_sha256, sign_jwt, verify_jwt,
-    verify_password, DbAclRow, DbAuthOutcome, JwtAclRule, JwtAlgorithm, JwtVerifyResult,
-    PasswordHashAlgo, RedisAuthConfig, RedisAuthOutcome, RedisAuthenticator, X509CertIdentity,
-    X509Error,
+    hash_password_sha256, hash_password_with_algo, is_expensive_hash, pbkdf2_hmac_sha256, sign_jwt,
+    verify_jwt, verify_password, verify_password_async, DbAclRow, DbAuthOutcome, JwtAclRule,
+    JwtAlgorithm, JwtVerifyResult, PasswordHashAlgo, RedisAuthConfig, RedisAuthOutcome,
+    RedisAuthenticator, X509CertIdentity, X509Error,
 };
 pub use cache::{AuthzCache, AuthzCacheConfig, AuthzCacheStats};
 pub use chain::{
@@ -74,7 +74,9 @@ pub use mysql_auth::{MysqlAuthConfig, MysqlAuthProvider};
 pub use namespace::{NamespaceConfig, NamespaceError, NamespaceManager, NamespaceMetricsView};
 pub use overload::{OverloadConfig, OverloadDecision, OverloadProtection, OverloadStatus};
 pub use pg_auth::{PgAuthConfig, PgAuthProvider};
-pub use plugin_auth::{extract_plugin_id_and_config, BoxFuture, ExternalPluginAuthHook};
+pub use plugin_auth::{
+    extract_plugin_id_and_config, AuthzRequest, BoxFuture, ExternalPluginAuthHook,
+};
 pub use ratelimit::{
     ClientLimiter, ClientLimiterConfig, ListenerLimiter, ListenerLimiterConfig, RateLimitConfig,
     RateLimitDecision, RateLimiter, RateLimiterStats,
@@ -82,12 +84,13 @@ pub use ratelimit::{
 pub use revocation::{
     encode_ocsp_request_der, extract_cert_revocation_info_der, extract_cert_serial_der,
     normalize_serial, parse_crl_auto, parse_crl_der, parse_crl_pem, parse_ocsp_response_der,
-    parse_ocsp_response_der_for_issuer, CertRevocationInfo, CrlCache, OcspChecker, OcspConfig,
-    ParsedCrl, RevocationChecker, RevocationConfig, RevocationError, RevocationStatus,
+    parse_ocsp_response_der_for_issuer, verify_ocsp_response_der, CertRevocationInfo, CrlCache,
+    CrlLoadState, OcspChecker, OcspConfig, ParsedCrl, RevocationChecker, RevocationConfig,
+    RevocationError, RevocationStatus, VerifiedOcspStatus,
 };
 pub use routing_ext::{
-    expand_client_placeholders, AutoSubscribeManager, ExpandedAutoSub, MountpointEngine,
-    TopicRewriteEngine,
+    expand_auto_subscribe_placeholders, expand_client_placeholders, AutoSubscribeManager,
+    ExpandedAutoSub, MountpointEngine, TopicRewriteEngine,
 };
 pub use scram::{
     ScramClientState, ScramCredential, ScramError, ScramServerState, ScramStepResult,
@@ -104,9 +107,10 @@ pub use vault::{
 
 pub(crate) use engine::action_matches;
 pub use engine::{
-    acl_topic_matches, hash_password, ip_matches, sign_hs256_jwt, verify_hs256_jwt, AclAction,
-    AuthRequest, AuthResult, ClientJwtPolicy, ClientRateLimiter, ClientSecurityCtx,
-    PendingClientSecurityState, SecurityConfig, SecurityEngine, StagedAuthOutcome,
+    acl_topic_matches, hash_password, ip_matches, normalize_and_validate_acl_rule,
+    normalize_and_validate_ban, sign_hs256_jwt, verify_hs256_jwt, AclAction, AuthRequest,
+    AuthResult, ClientJwtPolicy, ClientRateLimiter, ClientSecurityCtx, PendingClientSecurityState,
+    SecurityAdminError, SecurityConfig, SecurityEngine, SecurityInitError, StagedAuthOutcome,
 };
 
 /// Alias for [SecurityEngine] for callers referencing SecurityManager.

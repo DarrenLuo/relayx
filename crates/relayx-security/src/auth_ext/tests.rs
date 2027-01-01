@@ -185,7 +185,7 @@ async fn test_redis_resp_authn_backend() {
     let hash_clone = stored_hash.clone();
 
     tokio::spawn(async move {
-        while let Ok((socket, _)) = listener.accept().await {
+        if let Ok((socket, _)) = listener.accept().await {
             let hc = hash_clone.clone();
             tokio::spawn(async move {
                 let (r, mut w) = socket.into_split();
@@ -231,9 +231,14 @@ async fn test_redis_resp_authn_backend() {
         RedisAuthOutcome::Allow { is_superuser: true }
     );
     assert_eq!(
-        auth.authenticate("alice", b"wrong").await,
+        auth.clone().authenticate("alice", b"wrong").await,
         RedisAuthOutcome::Deny
     );
+    assert_eq!(
+        auth.authenticate("alice", b"").await,
+        RedisAuthOutcome::Deny
+    );
+    assert!(!format!("{auth:?}").contains("secret"));
     assert_eq!(
         auth.authenticate("ghost", b"any").await,
         RedisAuthOutcome::Ignore
@@ -244,9 +249,9 @@ async fn test_redis_resp_authn_backend() {
 fn migration_digests_require_exact_lengths_and_bounded_iterations() {
     use super::password::parse_digest;
     let hex = "00".repeat(32);
-    assert!(parse_digest(&format!("$pbkdf2-sha256$i=10000000${hex}"), "s").is_ok());
+    assert!(parse_digest(&format!("$pbkdf2-sha256$i=1000000${hex}"), "s").is_ok());
     for bad in [
-        format!("$pbkdf2-sha256$i=10000001${hex}"),
+        format!("$pbkdf2-sha256$i=1000001${hex}"),
         format!("pbkdf2_sha256:0:s:{hex}"),
         format!("pbkdf2_sha256:+1:s:{hex}"),
         format!("pbkdf2_sha256:2:{hex}"),
@@ -256,6 +261,7 @@ fn migration_digests_require_exact_lengths_and_bounded_iterations() {
         "$pbkdf2-sha256$i=2$".into(),
         "$pbkdf2-sha256$2$aaa".into(),
         format!("$pbkdf2-sha256$i=2${}", "aa".repeat(129)),
+        format!("$pbkdf2-sha256$i=2${}", "aa".repeat(15)),
     ] {
         assert!(parse_digest(&bad, "").is_err());
         assert!(!verify_password(b"pw", "", &bad));
@@ -265,7 +271,7 @@ fn migration_digests_require_exact_lengths_and_bounded_iterations() {
 
 #[test]
 fn pbkdf2_supports_legacy_iterations_and_variable_key_sizes() {
-    for len in [1, 20, 32, 128] {
+    for len in [16, 20, 32, 128] {
         let hex = hex::encode(pbkdf2_hmac_sha256(b"pw", b"s", 1000, len));
         for stored in [
             format!("$pbkdf2-sha256$1000${hex}"),
@@ -276,4 +282,28 @@ fn pbkdf2_supports_legacy_iterations_and_variable_key_sizes() {
             assert!(!verify_password(b"wrong", "s", &stored));
         }
     }
+}
+
+#[tokio::test]
+async fn empty_credentials_and_plain_digests_are_denied_by_both_verifiers() {
+    for algo in [
+        PasswordHashAlgo::Sha256,
+        PasswordHashAlgo::Sha512,
+        PasswordHashAlgo::Pbkdf2Sha256 { iterations: 2 },
+    ] {
+        let hash = hash_password_with_algo(b"", "salt", algo);
+        assert!(!verify_password(b"", "salt", &hash));
+        assert!(!verify_password_async(b"", "salt", &hash).await);
+        assert_eq!(
+            is_expensive_hash(&hash),
+            matches!(algo, PasswordHashAlgo::Pbkdf2Sha256 { .. })
+        );
+    }
+    assert!(!verify_password(b"secret", "", "$plain$secret"));
+    assert!(is_expensive_hash("pbkdf2_sha256:2:s:abcd"));
+    let current = std::thread::current().id();
+    assert_ne!(
+        password::run_password_work(|| std::thread::current().id()).await,
+        current
+    );
 }

@@ -3,32 +3,77 @@ use super::*;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
 use der::asn1::{BitString, Null, ObjectIdentifier, OctetString};
-use der::{DateTime, Encode};
+use der::{DateTime, Decode, Encode};
+use rcgen::{CertificateParams, CertifiedKey, DnType, ExtendedKeyUsagePurpose, KeyPair};
+use relayx_common::time::now_epoch_ms;
+use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use x509_cert::crl::{CertificateList, RevokedCert, TbsCertList};
 use x509_cert::name::Name;
 use x509_cert::spki::AlgorithmIdentifierOwned;
 use x509_cert::time::Time;
+use x509_cert::Certificate;
 use x509_cert::Version as CertVersion;
 use x509_ocsp::{
     BasicOcspResponse, CertId, CertStatus, OcspGeneralizedTime, OcspResponse, ResponderId,
     ResponseData, RevokedInfo, SingleResponse, Version as OcspVersion,
 };
 
-fn build_mock_crl_der(revoked_serials: &[&[u8]]) -> Vec<u8> {
-    let alg = AlgorithmIdentifierOwned {
-        oid: ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.11"),
-        parameters: Some(Null.into()),
+fn issuer(cn: &str) -> CertifiedKey {
+    let mut params = CertificateParams::default();
+    params.distinguished_name.push(DnType::CommonName, cn);
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let key_pair = KeyPair::generate().unwrap();
+    let cert = params.self_signed(&key_pair).unwrap();
+    CertifiedKey { cert, key_pair }
+}
+
+fn leaf(ca: &CertifiedKey, dns: &str) -> rcgen::Certificate {
+    CertificateParams::new(vec![dns.into()])
+        .unwrap()
+        .signed_by(&KeyPair::generate().unwrap(), &ca.cert, &ca.key_pair)
+        .unwrap()
+}
+
+fn subject(signer: &CertifiedKey) -> Name {
+    Certificate::from_der(signer.cert.der())
+        .unwrap()
+        .tbs_certificate
+        .subject
+}
+
+fn sign(key: &KeyPair, tbs: &impl Encode) -> BitString {
+    use ring::{
+        rand::SystemRandom,
+        signature::{EcdsaKeyPair, ECDSA_P256_SHA256_ASN1_SIGNING},
     };
-    let this_update = Time::GeneralTime(der::asn1::GeneralizedTime::from_date_time(
-        DateTime::new(2026, 1, 1, 0, 0, 0).unwrap(),
-    ));
-    let next_update = Time::GeneralTime(der::asn1::GeneralizedTime::from_date_time(
-        DateTime::new(2027, 1, 1, 0, 0, 0).unwrap(),
-    ));
+    let rng = SystemRandom::new();
+    let pair =
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &key.serialize_der(), &rng)
+            .unwrap();
+    let sig = pair.sign(&rng, &tbs.to_der().unwrap()).unwrap();
+    BitString::from_bytes(sig.as_ref()).unwrap()
+}
+
+fn ecdsa() -> AlgorithmIdentifierOwned {
+    AlgorithmIdentifierOwned {
+        oid: ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.2"),
+        parameters: None,
+    }
+}
+
+fn at(ms: u64) -> OcspGeneralizedTime {
+    OcspGeneralizedTime::from(DateTime::from_unix_duration(Duration::from_secs(ms / 1000)).unwrap())
+}
+
+fn build_mock_crl_der(ca: &CertifiedKey, revoked_serials: &[&[u8]]) -> Vec<u8> {
+    let alg = ecdsa();
+    let this_update = Time::GeneralTime(at(now_epoch_ms() - 60_000).0);
+    let next_update = Time::GeneralTime(at(now_epoch_ms() + 3_600_000).0);
     let revoked_date = Time::GeneralTime(der::asn1::GeneralizedTime::from_date_time(
         DateTime::new(2026, 1, 2, 0, 0, 0).unwrap(),
     ));
@@ -42,11 +87,11 @@ fn build_mock_crl_der(revoked_serials: &[&[u8]]) -> Vec<u8> {
         })
         .collect();
 
-    let crl = CertificateList {
+    let mut crl = CertificateList {
         tbs_cert_list: TbsCertList {
             version: CertVersion::V2,
             signature: alg.clone(),
-            issuer: Name::default(),
+            issuer: subject(ca),
             this_update,
             next_update: Some(next_update),
             revoked_certificates: Some(revoked),
@@ -55,15 +100,13 @@ fn build_mock_crl_der(revoked_serials: &[&[u8]]) -> Vec<u8> {
         signature_algorithm: alg,
         signature: BitString::from_bytes(&[0xAA, 0xBB]).expect("sig bits"),
     };
+    crl.signature = sign(&ca.key_pair, &crl.tbs_cert_list);
     crl.to_der().expect("encode CRL DER")
 }
 
-fn build_mock_ocsp_response_der(
-    issuer_name_hash: &[u8; 32],
-    serial: &[u8],
-    status: RevocationStatus,
-) -> Vec<u8> {
-    let produced_at = OcspGeneralizedTime::from(DateTime::new(2026, 1, 1, 0, 0, 0).unwrap());
+fn response(ca: &CertifiedKey, serial: &[u8], status: RevocationStatus) -> BasicOcspResponse {
+    let issuer_name_hash = Sha256::digest(subject(ca).to_der().unwrap());
+    let produced_at = at(now_epoch_ms());
     let revoked_at = OcspGeneralizedTime::from(DateTime::new(2026, 1, 2, 0, 0, 0).unwrap());
     let cert_status = match status {
         RevocationStatus::Good => CertStatus::good(),
@@ -79,8 +122,9 @@ fn build_mock_ocsp_response_der(
                 oid: OID_SHA256,
                 parameters: Some(Null.into()),
             },
-            issuer_name_hash: OctetString::new(issuer_name_hash.as_slice()).expect("name hash"),
-            issuer_key_hash: OctetString::new(&[0u8; 32][..]).expect("key hash"),
+            issuer_name_hash: OctetString::new(&issuer_name_hash[..]).expect("name hash"),
+            issuer_key_hash: OctetString::new(&Sha256::digest(ca.key_pair.public_key_raw())[..])
+                .expect("key hash"),
             serial_number: serial_number_from_bytes(serial).expect("serial"),
         },
         cert_status,
@@ -88,21 +132,22 @@ fn build_mock_ocsp_response_der(
         next_update: None,
         single_extensions: None,
     };
-    let basic = BasicOcspResponse {
+    BasicOcspResponse {
         tbs_response_data: ResponseData {
             version: OcspVersion::V1,
-            responder_id: ResponderId::ByKey(OctetString::new(&[1u8, 2, 3, 4][..]).expect("key")),
+            responder_id: ResponderId::ByName(subject(ca)),
             produced_at,
             responses: vec![single],
             response_extensions: None,
         },
-        signature_algorithm: AlgorithmIdentifierOwned {
-            oid: ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.11"),
-            parameters: Some(Null.into()),
-        },
-        signature: BitString::from_bytes(&[0xAA, 0xBB]).expect("sig"),
+        signature_algorithm: ecdsa(),
+        signature: BitString::from_bytes(&[]).unwrap(),
         certs: None,
-    };
+    }
+}
+
+fn signed(mut basic: BasicOcspResponse, key: &KeyPair) -> Vec<u8> {
+    basic.signature = sign(key, &basic.tbs_response_data);
     OcspResponse::successful(basic)
         .expect("build OCSP response")
         .to_der()
@@ -111,18 +156,17 @@ fn build_mock_ocsp_response_der(
 
 #[test]
 fn test_crl_pem_der_parsing_lookup_and_reload() {
-    let revoked_cert =
-        rcgen::generate_simple_self_signed(vec!["revoked.local".to_string()]).expect("cert1");
-    let good_cert =
-        rcgen::generate_simple_self_signed(vec!["good.local".to_string()]).expect("cert2");
-    let revoked_der = revoked_cert.cert.der().as_ref();
-    let good_der = good_cert.cert.der().as_ref();
+    let ca = issuer("CRL authority");
+    let revoked_cert = leaf(&ca, "revoked.local");
+    let good_cert = leaf(&ca, "good.local");
+    let revoked_der = revoked_cert.der().as_ref();
+    let good_der = good_cert.der().as_ref();
 
     let revoked_serial = extract_cert_serial_der(revoked_der).expect("extract serial 1");
     let good_serial = extract_cert_serial_der(good_der).expect("extract serial 2");
     assert_ne!(revoked_serial, good_serial);
 
-    let crl_der = build_mock_crl_der(&[&revoked_serial]);
+    let crl_der = build_mock_crl_der(&ca, &[&revoked_serial]);
     let crl_pem = format!(
         "-----BEGIN X509 CRL-----\n{}\n-----END X509 CRL-----\n",
         BASE64_STD.encode(&crl_der)
@@ -132,12 +176,13 @@ fn test_crl_pem_der_parsing_lookup_and_reload() {
         "relayx_crl_test_{}",
         relayx_common::time::now_epoch_ms()
     ));
-    let _ = std::fs::create_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
     let crl_file = tmp_dir.join("ca.crl.pem");
     std::fs::write(&crl_file, &crl_pem).expect("write crl");
 
     let checker = RevocationChecker::new(RevocationConfig {
         enabled: true,
+        crl_issuer_cert_pem: Some(ca.cert.pem()),
         crl_path: Some(crl_file.to_string_lossy().into_owned()),
         ..Default::default()
     });
@@ -151,34 +196,28 @@ fn test_crl_pem_der_parsing_lookup_and_reload() {
     assert!(!checker.is_permitted(RevocationStatus::Revoked));
     assert!(checker.is_permitted(RevocationStatus::Good));
 
-    let updated_crl = build_mock_crl_der(&[&revoked_serial, &good_serial]);
+    let updated_crl = build_mock_crl_der(&ca, &[&revoked_serial, &good_serial]);
     std::fs::write(&crl_file, &updated_crl).expect("update crl");
     assert_eq!(checker.reload_crl().expect("reload"), 2);
     assert_eq!(checker.check_crl_der(good_der), RevocationStatus::Revoked);
 
-    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::remove_dir_all(&tmp_dir).unwrap();
 }
 
 #[tokio::test]
 async fn test_mock_http_ocsp_checker_cache_and_fail_closed() {
-    use sha2::{Digest, Sha256};
-
-    let cert_good =
-        rcgen::generate_simple_self_signed(vec!["ocsp-good.local".to_string()]).expect("good");
-    let cert_revoked =
-        rcgen::generate_simple_self_signed(vec!["ocsp-revoked.local".to_string()]).expect("rev");
-    let good_info = extract_cert_revocation_info_der(cert_good.cert.der().as_ref()).expect("info1");
-    let rev_info =
-        extract_cert_revocation_info_der(cert_revoked.cert.der().as_ref()).expect("info2");
-    let good_issuer_hash: [u8; 32] = Sha256::digest(&good_info.issuer_der).into();
-    let rev_issuer_hash: [u8; 32] = Sha256::digest(&rev_info.issuer_der).into();
-
-    let good_resp =
-        build_mock_ocsp_response_der(&good_issuer_hash, &good_info.serial, RevocationStatus::Good);
-    let rev_resp = build_mock_ocsp_response_der(
-        &rev_issuer_hash,
-        &rev_info.serial,
-        RevocationStatus::Revoked,
+    let ca = issuer("OCSP authority");
+    let cert_good = leaf(&ca, "ocsp-good.local");
+    let cert_revoked = leaf(&ca, "ocsp-revoked.local");
+    let good_info = extract_cert_revocation_info_der(cert_good.der()).unwrap();
+    let rev_info = extract_cert_revocation_info_der(cert_revoked.der()).unwrap();
+    let good_resp = signed(
+        response(&ca, &good_info.serial, RevocationStatus::Good),
+        &ca.key_pair,
+    );
+    let rev_resp = signed(
+        response(&ca, &rev_info.serial, RevocationStatus::Revoked),
+        &ca.key_pair,
     );
 
     assert_eq!(
@@ -223,6 +262,7 @@ async fn test_mock_http_ocsp_checker_cache_and_fail_closed() {
         enabled: true,
         ocsp: OcspConfig {
             enabled: true,
+            issuer_cert_pem: Some(ca.cert.pem()),
             responder_url: Some(format!("http://{addr}/ocsp")),
             cache_ttl_secs: 60,
             fail_closed: true,
@@ -233,23 +273,17 @@ async fn test_mock_http_ocsp_checker_cache_and_fail_closed() {
     });
 
     assert_eq!(
-        checker
-            .check_peer_cert_der(cert_good.cert.der().as_ref())
-            .await,
+        checker.check_peer_cert_der(cert_good.der()).await,
         RevocationStatus::Good
     );
     assert_eq!(
-        checker
-            .check_peer_cert_der(cert_good.cert.der().as_ref())
-            .await,
+        checker.check_peer_cert_der(cert_good.der()).await,
         RevocationStatus::Good
     );
     assert_eq!(hits.load(Ordering::Relaxed), 1);
 
     assert_eq!(
-        checker
-            .check_peer_cert_der(cert_revoked.cert.der().as_ref())
-            .await,
+        checker.check_peer_cert_der(cert_revoked.der()).await,
         RevocationStatus::Revoked
     );
     assert_eq!(hits.load(Ordering::Relaxed), 2);
@@ -268,23 +302,28 @@ async fn test_mock_http_ocsp_checker_cache_and_fail_closed() {
 
 #[tokio::test]
 async fn test_ocsp_multi_ca_cache_isolation_and_aia_scheme_validation() {
-    use sha2::{Digest, Sha256};
-
+    let ca_a = issuer("CA-A");
+    let ca_b = issuer("CA-B");
     let shared_serial = vec![0x01, 0x02, 0x03, 0x04];
     let ca_a_info = CertRevocationInfo {
         serial: shared_serial.clone(),
-        issuer_der: b"CN=CA-A".to_vec(),
+        issuer_der: subject(&ca_a).to_der().unwrap(),
         ocsp_urls: vec![],
     };
     let ca_b_info = CertRevocationInfo {
         serial: shared_serial.clone(),
-        issuer_der: b"CN=CA-B".to_vec(),
+        issuer_der: subject(&ca_b).to_der().unwrap(),
         ocsp_urls: vec![],
     };
-    let hash_a: [u8; 32] = Sha256::digest(&ca_a_info.issuer_der).into();
     let hash_b: [u8; 32] = Sha256::digest(&ca_b_info.issuer_der).into();
-    let resp_a = build_mock_ocsp_response_der(&hash_a, &shared_serial, RevocationStatus::Good);
-    let resp_b = build_mock_ocsp_response_der(&hash_b, &shared_serial, RevocationStatus::Revoked);
+    let resp_a = signed(
+        response(&ca_a, &shared_serial, RevocationStatus::Good),
+        &ca_a.key_pair,
+    );
+    let resp_b = signed(
+        response(&ca_b, &shared_serial, RevocationStatus::Revoked),
+        &ca_b.key_pair,
+    );
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
@@ -310,6 +349,7 @@ async fn test_ocsp_multi_ca_cache_isolation_and_aia_scheme_validation() {
     });
 
     let checker = OcspChecker::new(OcspConfig {
+        issuer_cert_pem: Some(format!("{}{}", ca_a.cert.pem(), ca_b.cert.pem())),
         enabled: true,
         responder_url: Some(format!("http://{addr}/ocsp")),
         cache_ttl_secs: 60,
@@ -325,11 +365,12 @@ async fn test_ocsp_multi_ca_cache_isolation_and_aia_scheme_validation() {
     let aia_checker = OcspChecker::new(OcspConfig {
         enabled: true,
         responder_url: None,
+        issuer_cert_pem: Some(ca_a.cert.pem()),
         ..Default::default()
     });
     let bad_aia = CertRevocationInfo {
         serial: vec![0x42],
-        issuer_der: b"CN=Untrusted".to_vec(),
+        issuer_der: ca_a_info.issuer_der.clone(),
         ocsp_urls: vec!["file:///etc/passwd".to_string()],
     };
     assert_eq!(
@@ -372,4 +413,151 @@ async fn read_http_request(sock: &mut tokio::net::TcpStream) -> Vec<u8> {
         }
     }
     data
+}
+
+#[test]
+fn direct_responder_requires_signature_both_hashes_and_freshness() {
+    let ca = issuer("Issuer");
+    let now = now_epoch_ms();
+    let mut basic = response(&ca, &[7], RevocationStatus::Good);
+    let verify = |raw: Vec<u8>, ms| verify_ocsp_response_der(&raw, &ca.cert.pem(), &[7], ms);
+    assert_eq!(
+        verify(signed(basic.clone(), &ca.key_pair), now)
+            .unwrap()
+            .status,
+        RevocationStatus::Good
+    );
+    assert!(verify(signed(basic.clone(), &KeyPair::generate().unwrap()), now).is_err());
+    assert!(verify(signed(basic.clone(), &ca.key_pair), now + 86_401_000).is_err());
+    assert!(verify(signed(basic.clone(), &ca.key_pair), now - 301_000).is_err());
+    basic.tbs_response_data.responses[0].next_update = Some(at(now + 60_000));
+    let raw = signed(basic.clone(), &ca.key_pair);
+    assert_eq!(
+        verify(raw.clone(), now).unwrap().next_update_ms,
+        Some((now / 1000 + 60) * 1000)
+    );
+    assert!(verify(raw, now + 361_000).is_err());
+    basic.tbs_response_data.responses[0].cert_id.issuer_key_hash =
+        OctetString::new(vec![1; 32]).unwrap();
+    assert!(verify(signed(basic, &ca.key_pair), now).is_err());
+}
+
+#[test]
+fn delegated_responder_requires_issuer_signature_and_signing_eku() {
+    let ca = issuer("Issuer");
+    let other = issuer("Issuer");
+    for (signer, eku, authorized) in [
+        (&ca, true, true),
+        (&ca, false, false),
+        (&other, true, false),
+    ] {
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::default();
+        if eku {
+            params
+                .extended_key_usages
+                .push(ExtendedKeyUsagePurpose::OcspSigning);
+        }
+        let delegate = params
+            .signed_by(&key, &signer.cert, &signer.key_pair)
+            .unwrap();
+        let mut basic = response(&ca, &[9], RevocationStatus::Good);
+        basic.certs = Some(vec![Certificate::from_der(delegate.der()).unwrap()]);
+        let sha1 = |data: &[u8]| OctetString::new(sha1::Sha1::digest(data).to_vec()).unwrap();
+        basic.tbs_response_data.responder_id = ResponderId::ByKey(sha1(key.public_key_raw()));
+        let id = &mut basic.tbs_response_data.responses[0].cert_id;
+        id.hash_algorithm.oid = ObjectIdentifier::new_unwrap("1.3.14.3.2.26");
+        id.issuer_name_hash = sha1(&subject(&ca).to_der().unwrap());
+        id.issuer_key_hash = sha1(ca.key_pair.public_key_raw());
+        let result =
+            verify_ocsp_response_der(&signed(basic, &key), &ca.cert.pem(), &[9], now_epoch_ms());
+        assert_eq!(result.is_ok(), authorized, "{result:?}");
+    }
+}
+
+#[test]
+fn crl_enforces_issuer_signature_coverage_and_dates() {
+    let a = issuer("a");
+    let b = issuer("b");
+    let info = |ca: &CertifiedKey| CertRevocationInfo {
+        serial: vec![1],
+        issuer_der: subject(ca).to_der().unwrap(),
+        ocsp_urls: vec![],
+    };
+    let cache = CrlCache::new();
+    assert_eq!(cache.check_cert(&info(&a)), RevocationStatus::Unknown);
+    cache
+        .set_issuer_pem(&format!("{}{}", a.cert.pem(), b.cert.pem()))
+        .unwrap();
+    let der = build_mock_crl_der(&a, &[&[1]]);
+    cache.load_der(&der).unwrap();
+    assert_eq!(cache.check_cert(&info(&b)), RevocationStatus::Unknown);
+    let pem = |data: &[u8]| {
+        format!(
+            "-----BEGIN X509 CRL-----\n{}\n-----END X509 CRL-----\n",
+            BASE64_STD.encode(data)
+        )
+    };
+    cache
+        .load_pem(&(pem(&der) + &pem(&build_mock_crl_der(&b, &[&[2]]))))
+        .unwrap();
+    assert_eq!(cache.check_cert(&info(&a)), RevocationStatus::Revoked);
+    assert_eq!(cache.check_cert(&info(&b)), RevocationStatus::Good);
+    assert!(cache
+        .load_der(&build_mock_crl_der(&issuer("a"), &[]))
+        .is_err());
+    assert_eq!(cache.load_state(), CrlLoadState::LoadFailed);
+    assert_eq!(cache.check_cert(&info(&b)), RevocationStatus::Unknown);
+    let now = now_epoch_ms();
+    for (start, end) in [
+        (now - 10_000, None),
+        (now - 10_000, Some(now - 5000)),
+        (now + 30_000, Some(now + 60_000)),
+    ] {
+        let mut list = CertificateList::from_der(&der).unwrap();
+        list.tbs_cert_list.this_update = Time::GeneralTime(at(start).0);
+        list.tbs_cert_list.next_update = end.map(|t| Time::GeneralTime(at(t).0));
+        list.signature = sign(&a.key_pair, &list.tbs_cert_list);
+        cache.load_der(&list.to_der().unwrap()).unwrap();
+        assert_eq!(cache.check_cert(&info(&a)), RevocationStatus::Unknown);
+    }
+}
+
+#[tokio::test]
+async fn oversized_or_broken_crl_cannot_authorize_a_peer() {
+    let path = std::env::temp_dir().join(format!("relayx-oversize-{}.crl", std::process::id()));
+    std::fs::File::create(&path)
+        .unwrap()
+        .set_len(16 * 1024 * 1024 + 1)
+        .unwrap();
+    let checker = RevocationChecker::new(RevocationConfig {
+        crl_path: Some(path.to_string_lossy().into_owned()),
+        fail_closed: true,
+        ..Default::default()
+    });
+    assert!(checker
+        .reload_crl()
+        .unwrap_err()
+        .to_string()
+        .contains("16 MiB"));
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(checker.crl.load_state(), CrlLoadState::LoadFailed);
+    let ca = issuer("test");
+    let status = checker.check_peer_cert_der(ca.cert.der()).await;
+    assert_eq!(status, RevocationStatus::Unknown);
+    assert!(!checker.is_permitted(status));
+    let bad = RevocationChecker::new(RevocationConfig {
+        crl_pem: Some("invalid".into()),
+        ..Default::default()
+    });
+    assert_eq!(bad.check_crl_der(ca.cert.der()), RevocationStatus::Unknown);
+    let ocsp = OcspChecker::new(OcspConfig {
+        enabled: true,
+        ..Default::default()
+    });
+    assert_eq!(
+        ocsp.check_cert(&extract_cert_revocation_info_der(ca.cert.der()).unwrap())
+            .await,
+        RevocationStatus::Unknown
+    );
 }
