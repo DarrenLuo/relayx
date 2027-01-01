@@ -24,13 +24,38 @@ use crate::{
 use dashmap::DashMap;
 use parking_lot::{Mutex, RwLock};
 use relayx_common::time::now_epoch_ms;
-use relayx_storage::{StorageBackend, StoredAclRule, StoredBanned, StoredUser};
+use relayx_storage::{StorageBackend, StorageSnapshot, StoredBanned, StoredUser};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use admin::CompiledAclRule;
+pub use admin::{normalize_and_validate_acl_rule, normalize_and_validate_ban};
 pub(crate) use authz::action_matches;
+
+/// Failure to initialize the security engine from its configured trust and storage inputs.
+#[derive(Debug, thiserror::Error)]
+pub enum SecurityInitError {
+    /// Invalid vault configuration.
+    #[error(transparent)]
+    Vault(#[from] VaultError),
+    /// Cannot read the durable security state.
+    #[error("security snapshot: {0}")]
+    Storage(#[from] std::io::Error),
+}
+
+/// Failure to admit or persist a security administration change.
+#[derive(Debug, thiserror::Error)]
+pub enum SecurityAdminError {
+    /// A submitted record is invalid.
+    #[error("invalid security input: {0}")]
+    InvalidInput(String),
+    /// The write-ahead log rejected a change.
+    #[error("security storage: {0}")]
+    Storage(#[from] std::io::Error),
+}
+
 pub use authz::{acl_topic_matches, ip_matches};
 
 /// Top-level security, authentication, authorization, and governance configuration.
@@ -273,7 +298,10 @@ pub struct SecurityEngine {
     pub config: SecurityConfig,
     pub(super) users: DashMap<String, StoredUser>,
     pub(super) scram_users: DashMap<String, ScramCredential>,
-    pub(super) acl_rules: RwLock<Vec<StoredAclRule>>,
+    acl_rules: RwLock<Arc<[CompiledAclRule]>>,
+    acl_write_lock: Mutex<()>,
+    admin_write_lock: Mutex<()>,
+    storage_write_errors: AtomicU64,
     pub(super) banned: DashMap<String, StoredBanned>,
     pub(super) jwt_acls: DashMap<String, ClientJwtPolicy>,
     pub(super) client_certs: DashMap<String, X509CertIdentity>,
@@ -347,32 +375,50 @@ impl SecurityEngine {
             tracing::error!(%error, "Invalid vault configuration, starting with encryption disabled");
             SecretVault::disabled()
         });
-        Self::with_vault(config, storage, vault)
+        let snap = Self::load_security_snapshot(storage.as_deref()).unwrap_or_else(|error| {
+            tracing::error!(%error, "Cannot load security snapshot, starting without persisted state");
+            Default::default()
+        });
+        Self::with_vault(config, storage, vault, snap)
     }
 
-    /// Construct the engine, rejecting an invalid configured vault master key.
+    /// Initialize the engine, rejecting an invalid master key or unreadable snapshot.
     pub fn try_new(
         config: SecurityConfig,
         storage: Option<Arc<dyn StorageBackend>>,
-    ) -> Result<Arc<Self>, VaultError> {
-        Ok(Self::with_vault(config, storage, SecretVault::from_env()?))
+    ) -> Result<Arc<Self>, SecurityInitError> {
+        let vault = SecretVault::from_env()?;
+        let snap =
+            Self::load_security_snapshot(storage.as_deref()).map_err(SecurityInitError::Storage)?;
+        Ok(Self::with_vault(config, storage, vault, snap))
+    }
+
+    fn load_security_snapshot(
+        storage: Option<&dyn StorageBackend>,
+    ) -> std::io::Result<(StorageSnapshot, Arc<[CompiledAclRule]>)> {
+        let Some(st) = storage else {
+            return Ok(Default::default());
+        };
+        let mut snap = st.load_snapshot()?;
+        let rules = std::mem::take(&mut snap.acl_rules)
+            .into_iter()
+            .map(CompiledAclRule::compile)
+            .collect::<Result<_, _>>()
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        Ok((snap, rules))
     }
 
     fn with_vault(
         config: SecurityConfig,
         storage: Option<Arc<dyn StorageBackend>>,
         vault: SecretVault,
+        (snap, rules): (StorageSnapshot, Arc<[CompiledAclRule]>),
     ) -> Arc<Self> {
-        let snap = storage
-            .as_ref()
-            .and_then(|st| st.load_snapshot().ok())
-            .unwrap_or_default();
-
         let users = DashMap::new();
         for (u, rec) in snap.users {
             users.insert(u, rec);
         }
-        let has_acl = !snap.acl_rules.is_empty();
+        let has_acl = !rules.is_empty();
         let authz_cache = AuthzCache::new(config.authz_cache.clone());
         let authz_chain =
             seed_authz_chain(&config).with_cache_generation(Arc::clone(&authz_cache.generation));
@@ -415,7 +461,10 @@ impl SecurityEngine {
             config,
             users,
             scram_users: DashMap::new(),
-            acl_rules: RwLock::new(snap.acl_rules),
+            acl_rules: RwLock::new(rules),
+            acl_write_lock: Mutex::new(()),
+            admin_write_lock: Mutex::new(()),
+            storage_write_errors: AtomicU64::new(0),
             banned: DashMap::new(),
             jwt_acls: DashMap::new(),
             client_certs: DashMap::new(),
@@ -645,7 +694,7 @@ impl SecurityEngine {
             ev.reason.clone(),
             Some(ev.ban_until_ms),
         );
-        self.alarms.activate(
+        self.alarms.activate_with_ttl(
             format!("flapping_detected:{}", ev.client_id),
             ev.reason.clone(),
             serde_json::json!({
@@ -654,6 +703,7 @@ impl SecurityEngine {
                 "window_secs": ev.window_time_secs,
                 "ban_time_secs": ev.ban_time_secs,
             }),
+            ev.ban_until_ms,
         );
         self.audit.record(
             "system:flapping",

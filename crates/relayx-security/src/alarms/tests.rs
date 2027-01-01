@@ -589,3 +589,56 @@ async fn webhook_reports_redirect_without_forwarding_batch() {
     assert_eq!(result.webhook_ok, Some(false));
     assert!(result.error.unwrap().contains("307"));
 }
+
+#[test]
+fn transient_alarm_expiry_overflow_and_pages_preserve_permanent_alarms() {
+    let alarms = AlarmManager::new("test", HashMap::new(), vec![], None);
+    alarms.activate("disk", "full", serde_json::Value::Null);
+    alarms.activate_with_ttl("expired", "expired", serde_json::Value::Null, now_ms() - 1);
+    assert_eq!(alarms.active_count(), 1);
+    assert_eq!(alarms.list_page(Some(false), 0, 1).0[0].name, "expired");
+    for i in 0..(MAX_TRANSIENT_ALARMS + 10) {
+        alarms.activate_with_ttl(
+            format!("flapping_detected:{i}"),
+            "transient",
+            serde_json::Value::Null,
+            now_ms() + 60_000,
+        );
+    }
+    let (first, total) = alarms.list_page(None, 0, 1);
+    assert_eq!(first[0].name, "flapping_detected");
+    assert_eq!(total, MAX_TRANSIENT_ALARMS + 2);
+    assert_eq!(
+        alarms.list_page(Some(true), MAX_TRANSIENT_ALARMS, 1).0[0].name,
+        "disk"
+    );
+    assert_eq!(alarms.list_page(None, total, 1).0.len(), 0);
+}
+
+#[test]
+fn audit_pages_filter_before_slicing_and_ring_enforces_byte_budget() {
+    let audit = AuditLogger::new(vec![], None);
+    for actor in ["alice", "bob", "alice", "alice"] {
+        audit.record(
+            actor,
+            "login",
+            "mqtt",
+            "success",
+            None,
+            serde_json::Value::Null,
+        );
+    }
+    let filter = AuditFilter {
+        actor: Some("alice".into()),
+        ..Default::default()
+    };
+    let (page, total) = audit.query_page(&filter, 1, 1);
+    assert_eq!(total, 3);
+    assert_eq!(page[0].id, 3);
+    assert!(audit.query_page(&filter, 0, 0).0.is_empty());
+    let mut entry = page[0].clone();
+    entry.resource = "x".repeat(1024 * 1024);
+    let restored = AuditLogger::new(vec![entry; 33], None);
+    assert!(restored.len() < 32);
+    assert!(restored.entries.read().bytes <= DEFAULT_MAX_AUDIT_BYTES);
+}

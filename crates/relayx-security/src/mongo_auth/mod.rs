@@ -8,7 +8,7 @@
 //! - Supports both EMQX per-user ACL documents (`publish`/`subscribe`/`all`/`rules`) and
 //!   row-style ACL rule documents (`permission`, `action`, `topic`/`topics`).
 
-use crate::auth_ext::{hash_password_with_algo, verify_password, DbAuthOutcome, PasswordHashAlgo};
+use crate::auth_ext::{verify_password, verify_password_async, DbAuthOutcome, PasswordHashAlgo};
 use crate::pg_auth::ensure_rustls_ring_provider;
 use crate::{
     acl_topic_matches, action_matches, expand_client_placeholders, AclAction, AuthRequest,
@@ -18,9 +18,9 @@ use mongodb::bson::{self, doc, Bson, Document};
 use mongodb::options::ClientOptions;
 use mongodb::Client;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::io;
 use std::time::Duration;
-use subtle::ConstantTimeEq;
 use tokio::sync::OnceCell;
 
 const DEFAULT_MAX_ACL_DOCS: usize = 256;
@@ -151,7 +151,23 @@ impl MongoAuthProvider {
         let password = req.password.unwrap_or(&[]);
         let filter = build_authn_filter(&self.config, req, username);
         match self.find_user_doc(filter).await {
-            Ok(Some(user_doc)) => evaluate_mongo_authn_doc(&user_doc, password, &self.config),
+            Ok(Some(user_doc)) => {
+                if password.is_empty() {
+                    return DbAuthOutcome::Deny;
+                }
+                let Some(hash) = doc_str(&user_doc, &self.config.password_hash_field) else {
+                    return DbAuthOutcome::Ignore;
+                };
+                let hash = mongo_digest(hash, self.config.hash_algorithm);
+                let salt = doc_str(&user_doc, &self.config.salt_field).unwrap_or("");
+                if verify_password_async(password, salt, &hash).await {
+                    DbAuthOutcome::Allow {
+                        is_superuser: doc_bool(&user_doc, &self.config.is_superuser_field),
+                    }
+                } else {
+                    DbAuthOutcome::Deny
+                }
+            }
             Ok(None) => DbAuthOutcome::Ignore,
             Err(err) => {
                 tracing::debug!("MongoDB AuthN query failed for {}: {}", username, err);
@@ -178,18 +194,28 @@ impl MongoAuthProvider {
         action: AclAction,
         topic: &str,
     ) -> Option<bool> {
+        self.authorize_strict(ctx, cert_cn, action, topic)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "MongoDB authorization failed");
+                None
+            })
+    }
+
+    /// Evaluate ACLs while distinguishing backend failures from no match.
+    pub async fn authorize_strict(
+        &self,
+        ctx: &ClientSecurityCtx,
+        cert_cn: Option<&str>,
+        action: AclAction,
+        topic: &str,
+    ) -> io::Result<Option<bool>> {
         if !self.has_authz() {
-            return None;
+            return Ok(None);
         }
         let filter = build_authz_filter(&self.config, ctx, cert_cn);
-        let docs = match self.find_acl_docs(filter).await {
-            Ok(d) => d,
-            Err(err) => {
-                tracing::debug!("MongoDB AuthZ query failed for {}: {}", ctx.client_id, err);
-                return None;
-            }
-        };
-        evaluate_mongo_acl_docs(&docs, ctx, cert_cn, action, topic)
+        let docs = self.find_acl_docs(filter).await?;
+        Ok(evaluate_mongo_acl_docs(&docs, ctx, cert_cn, action, topic))
     }
 
     async fn get_or_init_client(&self, timeout: Duration) -> io::Result<&Client> {
@@ -257,6 +283,9 @@ pub fn evaluate_mongo_authn_doc(
     password: &[u8],
     config: &MongoAuthConfig,
 ) -> DbAuthOutcome {
+    if password.is_empty() {
+        return DbAuthOutcome::Deny;
+    }
     let Some(stored_hash) = doc_str(user_doc, &config.password_hash_field) else {
         return DbAuthOutcome::Ignore;
     };
@@ -278,18 +307,21 @@ pub fn verify_mongo_password(
     stored_hash: &str,
     algo: PasswordHashAlgo,
 ) -> bool {
-    let trimmed = stored_hash.trim();
-    if trimmed.is_empty() {
-        return false;
+    verify_password(password, salt, &mongo_digest(stored_hash, algo))
+}
+
+fn mongo_digest(hash: &str, algo: PasswordHashAlgo) -> Cow<'_, str> {
+    let hash = hash.trim();
+    if crate::auth_ext::password::has_digest_prefix(hash) {
+        return Cow::Borrowed(hash);
     }
-    if trimmed.starts_with("$sha512$") || trimmed.starts_with("$pbkdf2-sha256$") {
-        return verify_password(password, salt, trimmed);
+    match algo {
+        PasswordHashAlgo::Sha256 => Cow::Borrowed(hash),
+        PasswordHashAlgo::Sha512 => Cow::Owned(format!("$sha512${hash}")),
+        PasswordHashAlgo::Pbkdf2Sha256 { iterations } => {
+            Cow::Owned(format!("$pbkdf2-sha256$i={iterations}${hash}"))
+        }
     }
-    let expected = hash_password_with_algo(password, salt, algo);
-    let expected_bare = expected.rsplit('$').next().unwrap_or(&expected);
-    let stored_lower = trimmed.to_ascii_lowercase();
-    ct_eq_bytes(stored_lower.as_bytes(), expected.as_bytes())
-        || ct_eq_bytes(stored_lower.as_bytes(), expected_bare.as_bytes())
 }
 
 /// Evaluate MongoDB ACL documents against the client context, action, and concrete topic.
@@ -443,9 +475,9 @@ fn expand_json_placeholders(
     cert_cn: Option<&str>,
 ) -> serde_json::Value {
     match val {
-        serde_json::Value::String(s) => serde_json::Value::String(expand_client_placeholders(
-            s, client_id, username, peer_ip, cert_cn,
-        )),
+        serde_json::Value::String(s) => serde_json::Value::String(
+            expand_client_placeholders(s, client_id, username, peer_ip, cert_cn).into_owned(),
+        ),
         serde_json::Value::Array(arr) => serde_json::Value::Array(
             arr.iter()
                 .map(|v| expand_json_placeholders(v, client_id, username, peer_ip, cert_cn))
@@ -480,11 +512,6 @@ fn doc_bool(doc: &Document, field: &str) -> bool {
         ),
         _ => false,
     }
-}
-
-#[inline]
-fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && bool::from(a.ct_eq(b))
 }
 
 fn map_mongo_err(err: mongodb::error::Error) -> io::Error {

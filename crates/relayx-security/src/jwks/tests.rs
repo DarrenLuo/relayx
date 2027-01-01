@@ -12,7 +12,7 @@ use tokio::net::TcpListener;
 /// Deterministic 2048-bit RSA PKCS#8 keypair #1 (test-only fixture).
 const TEST_RSA_K1_N_B64: &str = "u-q10JDFCd884OwZ6_JeyZV5EbOrsaejXdaRsy1iCnA-sVP8BZA7EiVlMxWgQrX9Vj-rNim6Eu_e9hnV8gXwbgptg2j3xpg7b2jGZRNE7JEWQCuZ-kEJx_l7JvbQXzA-BlzY_c17Sx5XRX-JTk3Rjr9dfEsXK6lqvRTSTnn7rbbXn9xxa4XEns7TuDIP6HsulpqRSnZd3t1h1YrikTZS-QV1kGOJVZcdbiLjcKXhjlc5GhxAqTGh1fG-_eCSdzFHj-_vRzwsdEVauts-AEZ8Yohs-oF6P0DONY_d6fZdQk7ur2Ly9ez1vTucuXyxn1WcsBSXYUoRADZddlr4L2Bi_w";
 const TEST_RSA_K1_E_B64: &str = "AQAB";
-const TEST_RSA_K1_PKCS8_B64: &str = concat!(
+pub(crate) const TEST_RSA_K1_PKCS8_B64: &str = concat!(
     "MIIEvwIBADANBgkqhkiG9w0BAQEFAASCBKkwggSlAgEAAoIBAQC76rXQkMUJ3zzg",
     "7Bnr8l7JlXkRs6uxp6Nd1pGzLWIKcD6xU/wFkDsSJWUzFaBCtf1WP6s2KboS7972",
     "GdXyBfBuCm2DaPfGmDtvaMZlE0TskRZAK5n6QQnH+Xsm9tBfMD4GXNj9zXtLHldF",
@@ -281,6 +281,7 @@ async fn test_jwks_kid_lookup_auto_rotation_and_negative_cache_throttling() {
             min_refresh_gap_secs: 0,
             request_timeout_ms: 2000,
             max_jwks_bytes: 1024 * 1024,
+            ..Default::default()
         }),
     );
 
@@ -334,4 +335,50 @@ async fn test_jwks_kid_lookup_auto_rotation_and_negative_cache_throttling() {
         "negative cache must throttle repeated unknown kid fetches"
     );
     assert!(auth.jwks.as_ref().unwrap().stats().negative_cache_hits >= 10);
+}
+
+#[tokio::test]
+async fn successful_rotation_never_revives_a_removed_key() {
+    let old = jwks_json_for_keys(&[("removed", TEST_RSA_K1_N_B64, TEST_RSA_K1_E_B64)]);
+    let body = Arc::new(RwLock::new(jwks_json_for_keys(&[])));
+    let addr = spawn_mock_jwks_server(body, Arc::new(AtomicUsize::new(0))).await;
+    let cache = JwksCache::new(JwksConfig {
+        jwks_endpoint: Some(format!("http://{addr}/jwks")),
+        refresh_interval_secs: 1,
+        min_refresh_gap_secs: 0,
+        ..Default::default()
+    });
+    cache.load_jwks_json(&old).unwrap();
+    cache.state.write().last_refresh = Some(Instant::now() - Duration::from_secs(3));
+    assert!(cache.resolve_keys(Some("removed")).await.is_empty());
+    assert!(cache.resolve_keys(Some("removed")).await.is_empty());
+    assert_eq!(cache.stats().negative_cache_hits, 1);
+    assert_eq!(cache.stats().key_count, 0);
+    assert!(cache.resolve_keys(None).await.is_empty());
+}
+
+#[tokio::test]
+async fn failed_and_throttled_refresh_obey_stale_limits() {
+    let old = jwks_json_for_keys(&[("k", TEST_RSA_K1_N_B64, TEST_RSA_K1_E_B64)]);
+    let body = Arc::new(RwLock::new("not json".into()));
+    let addr = spawn_mock_jwks_server(body, Arc::new(AtomicUsize::new(0))).await;
+    let cache = JwksCache::new(JwksConfig {
+        jwks_endpoint: Some(format!("http://{addr}/jwks")),
+        refresh_interval_secs: 1,
+        max_stale_secs: 10,
+        min_refresh_gap_secs: 30,
+        ..Default::default()
+    });
+    cache.load_jwks_json(&old).unwrap();
+    for (age, expected) in [(4, 1), (20, 0)] {
+        {
+            let mut st = cache.state.write();
+            st.last_refresh = Some(Instant::now() - Duration::from_secs(age));
+            st.last_fetch_attempt = None;
+        }
+        assert_eq!(cache.resolve_keys(Some("k")).await.len(), expected);
+        assert_eq!(cache.resolve_keys(None).await.len(), expected);
+        assert!(cache.stats().stale_age_secs.unwrap() >= age);
+    }
+    assert_eq!(cache.stats().fetch_errors, 2);
 }

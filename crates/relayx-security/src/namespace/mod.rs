@@ -295,9 +295,16 @@ impl NamespaceManager {
         out
     }
 
+    /// Whether a namespace exists and currently accepts clients.
+    pub fn is_namespace_enabled(&self, namespace: &str) -> bool {
+        self.namespaces
+            .get(namespace)
+            .is_some_and(|slot| slot.is_enabled())
+    }
+
     fn resolve_enabled_name(&self, candidate: &str) -> Option<String> {
-        let slot = self.namespaces.get(candidate)?;
-        slot.is_enabled().then(|| candidate.to_string())
+        self.is_namespace_enabled(candidate)
+            .then(|| candidate.to_string())
     }
 
     fn resolve_prefix_candidate(&self, raw: &str) -> Option<String> {

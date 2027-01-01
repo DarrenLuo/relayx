@@ -395,7 +395,7 @@ impl SecretVault {
     }
 
     /// Encrypt matching string fields at any depth. Nested AAD uses dotted
-    /// paths and array indices, for example connector:wh_prod:headers[0].api_key.
+    /// paths and array indices, for example `connector:wh_prod:headers[0].api_key`.
     pub async fn encrypt_json_fields_async(
         &self,
         obj: &mut serde_json::Value,

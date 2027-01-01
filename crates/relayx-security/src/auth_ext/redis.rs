@@ -1,14 +1,17 @@
 //! Async Redis RESP2/RESP3 Authentication backend backed by the `redis` crate
 //! (mirrors `emqx_auth_redis`, supporting plaintext TCP and `rediss://` TLS via `rustls`).
 
-use super::password::verify_password;
+use super::password::verify_password_async;
+use redis::aio::{ConnectionManager, ConnectionManagerConfig};
 use redis::{ConnectionAddr, ConnectionInfo, RedisConnectionInfo};
 use serde::{Deserialize, Serialize};
 use std::io;
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::OnceCell;
 
 /// Configuration for the Redis AuthN backend.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RedisAuthConfig {
     /// Redis server address `host:port` (e.g. `127.0.0.1:6379`).
@@ -29,6 +32,16 @@ pub struct RedisAuthConfig {
     pub is_superuser_field: String,
     /// End-to-end Redis authentication timeout in milliseconds.
     pub timeout_ms: u64,
+}
+
+impl std::fmt::Debug for RedisAuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RedisAuthConfig")
+            .field("server", &self.server)
+            .field("database", &self.database)
+            .field("use_tls", &self.use_tls)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for RedisAuthConfig {
@@ -156,16 +169,28 @@ pub enum RedisAuthOutcome {
 }
 
 /// Async Redis Authenticator backed by `redis::Client`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RedisAuthenticator {
+    manager: Arc<OnceCell<ConnectionManager>>,
     /// Active Redis connection and hash-field mapping configuration.
     pub config: RedisAuthConfig,
+}
+
+impl std::fmt::Debug for RedisAuthenticator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RedisAuthenticator")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
 }
 
 impl RedisAuthenticator {
     /// Construct a new [`RedisAuthenticator`] from `config`.
     pub fn new(config: RedisAuthConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            manager: Arc::new(OnceCell::new()),
+        }
     }
 
     /// Authenticate `username` and `password` against Redis within `timeout_ms`.
@@ -201,14 +226,23 @@ impl RedisAuthenticator {
         username: &str,
         password: &[u8],
     ) -> io::Result<RedisAuthOutcome> {
-        crate::pg_auth::ensure_rustls_ring_provider();
-        let conn_info = self.config.to_connection_info()?;
-        let client = redis::Client::open(conn_info)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-        let mut conn = client
-            .get_multiplexed_async_connection()
-            .await
-            .map_err(map_redis_err)?;
+        let mut conn = self
+            .manager
+            .get_or_try_init(|| async {
+                crate::pg_auth::ensure_rustls_ring_provider();
+                let client = redis::Client::open(self.config.to_connection_info()?)
+                    .map_err(map_redis_err)?;
+                let timeout = Duration::from_millis(self.config.timeout_ms.max(100));
+                let cfg = ConnectionManagerConfig::new()
+                    .set_connection_timeout(timeout)
+                    .set_response_timeout(timeout)
+                    .set_number_of_retries(0);
+                ConnectionManager::new_with_config(client, cfg)
+                    .await
+                    .map_err(map_redis_err)
+            })
+            .await?
+            .clone();
 
         let key = format!("{}{}", self.config.key_prefix, username);
         let items: Vec<Option<String>> = redis::cmd("HMGET")
@@ -220,6 +254,9 @@ impl RedisAuthenticator {
             .await
             .map_err(map_redis_err)?;
 
+        if password.is_empty() && items.iter().any(Option::is_some) {
+            return Ok(RedisAuthOutcome::Deny);
+        }
         let Some(Some(hash_str)) = items.first() else {
             return Ok(RedisAuthOutcome::Ignore);
         };
@@ -229,7 +266,7 @@ impl RedisAuthenticator {
             .and_then(|v| v.as_deref())
             .is_some_and(|s| s == "1" || s.eq_ignore_ascii_case("true"));
 
-        if verify_password(password, salt_str, hash_str) {
+        if verify_password_async(password, salt_str, hash_str).await {
             Ok(RedisAuthOutcome::Allow {
                 is_superuser: is_super,
             })

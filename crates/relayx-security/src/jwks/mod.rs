@@ -8,7 +8,7 @@
 
 mod rsa;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use rsa::{verify_rs256_signature, RsaPublicKey};
 
@@ -30,6 +30,10 @@ const MAX_NEGATIVE_CACHE_ENTRIES: usize = 4096;
 // 3. Remote JWKS Auto-Rotation Cache + Negative-Cache Throttling
 // ============================================================================
 
+fn default_max_stale_secs() -> u64 {
+    3600
+}
+
 /// Configuration for remote JWKS loading, caching, and unknown-`kid` DoS throttling.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -38,6 +42,9 @@ pub struct JwksConfig {
     pub jwks_endpoint: Option<String>,
     /// Periodic TTL refresh interval for cached JWKS keys (seconds).
     pub refresh_interval_secs: u64,
+    /// Maximum age in seconds of cached keys usable after refresh failure.
+    #[serde(default = "default_max_stale_secs")]
+    pub max_stale_secs: u64,
     /// Negative-cache TTL for unknown `kid` values to prevent DoS against the JWKS server.
     pub negative_cache_ttl_secs: u64,
     /// Minimum interval between forced HTTP refetches triggered by unknown `kid` misses (seconds).
@@ -53,6 +60,7 @@ impl Default for JwksConfig {
         Self {
             jwks_endpoint: None,
             refresh_interval_secs: 300,
+            max_stale_secs: default_max_stale_secs(),
             negative_cache_ttl_secs: 30,
             min_refresh_gap_secs: 5,
             request_timeout_ms: 3000,
@@ -72,6 +80,9 @@ pub struct JwksStats {
     pub fetch_errors: u64,
     /// Total unknown-`kid` lookups short-circuited by negative caching.
     pub negative_cache_hits: u64,
+    /// Seconds since the last successful key load.
+    #[serde(default)]
+    pub stale_age_secs: Option<u64>,
 }
 
 #[derive(Default)]
@@ -233,73 +244,74 @@ impl JwksCache {
         let neg_ttl = Duration::from_secs(self.config.negative_cache_ttl_secs);
         let min_gap = Duration::from_secs(self.config.min_refresh_gap_secs);
 
-        let (cached, needs_refresh, neg_hit) = {
+        let remote = self.config.jwks_endpoint.is_some();
+        let needs_refresh = {
             let st = self.state.read();
+            let known = match kid {
+                Some(k)
+                    if st
+                        .negative_kids
+                        .get(k)
+                        .is_some_and(|t| now.duration_since(*t) < neg_ttl) =>
+                {
+                    self.negative_cache_hits.fetch_add(1, Ordering::Relaxed);
+                    return Vec::new();
+                }
+                Some(k) => st.keys_by_kid.contains_key(k),
+                None => !st.all_keys.is_empty(),
+            };
             let stale = st.last_refresh.is_none_or(|t| now.duration_since(t) >= ttl);
             let gap_ok = st
                 .last_fetch_attempt
                 .is_none_or(|t| now.duration_since(t) >= min_gap);
-
-            if let Some(k) = kid {
-                if let Some(found) = st.keys_by_kid.get(k) {
-                    (vec![found.clone()], stale && gap_ok, false)
-                } else {
-                    let is_neg = st
-                        .negative_kids
-                        .get(k)
-                        .is_some_and(|t| now.duration_since(*t) < neg_ttl);
-                    if is_neg {
-                        (Vec::new(), false, true)
-                    } else {
-                        (Vec::new(), gap_ok, false)
-                    }
-                }
-            } else {
-                let keys = st.all_keys.clone();
-                let need = (keys.is_empty() || stale) && gap_ok;
-                (keys, need, false)
-            }
+            remote && (!known || stale) && gap_ok
         };
 
-        if neg_hit {
-            self.negative_cache_hits.fetch_add(1, Ordering::Relaxed);
+        let max_age = if needs_refresh {
+            match self.refresh().await {
+                Ok(_) => None,
+                Err(error) => {
+                    tracing::debug!(%error, "JWKS refresh failed, checking cached key age");
+                    Some(self.config.max_stale_secs)
+                }
+            }
+        } else {
+            remote.then(|| ttl.as_secs().saturating_add(self.config.max_stale_secs))
+        };
+
+        // Read only the current generation, even if another refresh completed during I/O.
+        let st = self.state.read();
+        if max_age.is_some_and(|age| {
+            st.last_refresh
+                .is_some_and(|t| t.elapsed() > Duration::from_secs(age))
+        }) {
             return Vec::new();
         }
-
-        // If we already have a non-stale key hit, return immediately without network I/O
-        if !cached.is_empty() && !needs_refresh {
-            return cached;
+        let Some(k) = kid else {
+            return st.all_keys.clone();
+        };
+        if let Some(found) = st.keys_by_kid.get(k) {
+            return vec![found.clone()];
         }
+        drop(st);
+        self.record_miss(k, neg_ttl);
+        Vec::new()
+    }
 
-        if needs_refresh && self.config.jwks_endpoint.is_some() {
-            let _ = self.refresh().await;
-            let st = self.state.read();
-            if let Some(k) = kid {
-                if let Some(found) = st.keys_by_kid.get(k) {
-                    return vec![found.clone()];
-                }
-            } else if !st.all_keys.is_empty() {
-                return st.all_keys.clone();
+    fn record_miss(&self, k: &str, neg_ttl: Duration) {
+        let mut st = self.state.write();
+        if st.keys_by_kid.contains_key(k) {
+            return;
+        }
+        if st.negative_kids.len() >= MAX_NEGATIVE_CACHE_ENTRIES {
+            let cutoff = Instant::now();
+            st.negative_kids
+                .retain(|_, ts| cutoff.duration_since(*ts) < neg_ttl);
+            if st.negative_kids.len() >= MAX_NEGATIVE_CACHE_ENTRIES {
+                st.negative_kids.clear();
             }
         }
-
-        // Record negative cache entry if specific `kid` was still missing after refresh attempt
-        if cached.is_empty() {
-            if let Some(k) = kid {
-                let mut st = self.state.write();
-                if st.negative_kids.len() >= MAX_NEGATIVE_CACHE_ENTRIES {
-                    let cutoff = Instant::now();
-                    st.negative_kids
-                        .retain(|_, ts| cutoff.duration_since(*ts) < neg_ttl);
-                    if st.negative_kids.len() >= MAX_NEGATIVE_CACHE_ENTRIES {
-                        st.negative_kids.clear();
-                    }
-                }
-                st.negative_kids.insert(k.to_string(), Instant::now());
-            }
-        }
-
-        cached
+        st.negative_kids.insert(k.to_string(), Instant::now());
     }
 
     /// Verify a compact RS256 JWT (`header.payload.sig`), checking `alg == "RS256"`,
@@ -328,8 +340,10 @@ impl JwksCache {
 
     /// Return a snapshot of JWKS cache key count, fetches, errors, and negative-cache hits.
     pub fn stats(&self) -> JwksStats {
+        let state = self.state.read();
         JwksStats {
-            key_count: self.state.read().all_keys.len(),
+            key_count: state.all_keys.len(),
+            stale_age_secs: state.last_refresh.map(|t| t.elapsed().as_secs()),
             fetch_count: self.fetch_count.load(Ordering::Relaxed),
             fetch_errors: self.fetch_errors.load(Ordering::Relaxed),
             negative_cache_hits: self.negative_cache_hits.load(Ordering::Relaxed),

@@ -13,6 +13,20 @@ use std::pin::Pin;
 /// Heap-allocated `Send` future returned by [`ExternalPluginAuthHook`] methods.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// Borrowed parameters for one plugin authorization decision.
+pub struct AuthzRequest<'a> {
+    /// Target connector plugin.
+    pub plugin_id: &'a str,
+    /// Parameters for this chain entry.
+    pub config: &'a Value,
+    /// Connected client identity.
+    pub ctx: &'a ClientSecurityCtx,
+    /// Requested MQTT operation.
+    pub action: AclAction,
+    /// Requested topic or subscription filter.
+    pub topic: &'a str,
+}
+
 /// Async callback implemented by external plugin registries (e.g., gRPC connector plugins)
 /// to participate in [`crate::SecurityEngine`] AuthN and AuthZ chain evaluation.
 pub trait ExternalPluginAuthHook: Send + Sync {
@@ -35,6 +49,18 @@ pub trait ExternalPluginAuthHook: Send + Sync {
         action: AclAction,
         topic: &'a str,
     ) -> BoxFuture<'a, Option<bool>>;
+
+    /// Report backend failures separately from explicit no-match decisions.
+    fn authorize_checked<'a>(
+        &'a self,
+        req: &'a AuthzRequest<'_>,
+    ) -> BoxFuture<'a, Result<Option<bool>, String>> {
+        Box::pin(async move {
+            Ok(self
+                .authorize(req.plugin_id, req.config, req.ctx, req.action, req.topic)
+                .await)
+        })
+    }
 }
 
 /// Extract `(plugin_id, plugin_config)` from an AuthN/AuthZ chain source's `id` and `config`.
@@ -108,6 +134,20 @@ mod tests {
                     (Some("alice"), _) => DbAuthOutcome::Deny,
                     _ => DbAuthOutcome::Ignore,
                 }
+            })
+        }
+
+        fn authorize_checked<'a>(
+            &'a self,
+            req: &'a AuthzRequest<'_>,
+        ) -> BoxFuture<'a, Result<Option<bool>, String>> {
+            Box::pin(async move {
+                if req.topic == "outage" {
+                    return Err("unavailable".into());
+                }
+                Ok(self
+                    .authorize(req.plugin_id, req.config, req.ctx, req.action, req.topic)
+                    .await)
             })
         }
 
@@ -239,6 +279,21 @@ mod tests {
         assert_eq!(authz_m.nomatch, 1);
         assert_eq!(hook.authn_calls.load(Ordering::Relaxed), 2);
         assert_eq!(hook.authz_calls.load(Ordering::Relaxed), 3);
+
+        sec.authz_cache.set_enabled(true);
+        for _ in 0..2 {
+            assert!(
+                !sec.authorize_async(&ctx, AclAction::Publish, "outage")
+                    .await
+            );
+        }
+        assert_eq!(
+            sec.authz_chain
+                .metrics(AUTHZ_SRC_GRPC_PLUGIN)
+                .unwrap()
+                .failed,
+            2
+        );
 
         // Disabling the source restores zero-overhead fast-path immediately
         sec.authz_chain

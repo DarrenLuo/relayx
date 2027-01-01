@@ -298,8 +298,26 @@ impl LdapAuthProvider {
         action: AclAction,
         topic: &str,
     ) -> Option<bool> {
+        self.authorize_strict(client_id, username, peer_ip, cert_cn, action, topic)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "ldap authorization failed");
+                None
+            })
+    }
+
+    /// Authorize while preserving backend errors separately from unmatched requests.
+    pub async fn authorize_strict(
+        &self,
+        client_id: &str,
+        username: Option<&str>,
+        peer_ip: &str,
+        cert_cn: Option<&str>,
+        action: AclAction,
+        topic: &str,
+    ) -> Result<Option<bool>, LdapError> {
         if !self.has_authz() {
-            return None;
+            return Ok(None);
         }
         let filter_tmpl = self
             .config
@@ -322,14 +340,7 @@ impl LdapAuthProvider {
             attrs.push(acl_attr);
         }
 
-        let entries = match self.service_search(base_dn, &filter, &attrs).await {
-            Ok(e) => e,
-            Err(err) => {
-                tracing::warn!("LDAP AuthZ search failed: {}", err);
-                return None;
-            }
-        };
-
+        let entries = self.service_search(base_dn, &filter, &attrs).await?;
         let ctx = LdapAuthzCtx {
             client_id,
             username,
@@ -340,10 +351,10 @@ impl LdapAuthProvider {
         };
         for entry in &entries {
             if let Some(decision) = self.evaluate_entry_authz(entry, &ctx) {
-                return Some(decision);
+                return Ok(Some(decision));
             }
         }
-        None
+        Ok(None)
     }
 
     async fn authenticate_bind_mode(&self, username: &str, password: &[u8]) -> DbAuthOutcome {
@@ -410,19 +421,19 @@ impl LdapAuthProvider {
             return DbAuthOutcome::Ignore;
         };
         let pw_values = entry.attr_values(&self.config.password_attribute);
-        if pw_values.is_empty() {
-            return DbAuthOutcome::Deny;
-        }
-        let verified = pw_values
-            .iter()
-            .any(|stored| verify_ldap_password(password, stored));
-        if verified {
-            DbAuthOutcome::Allow {
-                is_superuser: self.extract_is_superuser(entry),
+        for stored in pw_values {
+            let valid = if crate::is_expensive_hash(stored) {
+                crate::verify_password_async(password, "", stored).await
+            } else {
+                verify_ldap_password(password, stored)
+            };
+            if valid {
+                return DbAuthOutcome::Allow {
+                    is_superuser: self.extract_is_superuser(entry),
+                };
             }
-        } else {
-            DbAuthOutcome::Deny
         }
+        DbAuthOutcome::Deny
     }
 
     async fn service_search(
@@ -538,6 +549,9 @@ struct LdapAuthzCtx<'a> {
 /// Verify an LDAP `userPassword` value supporting `{SHA256}`, `{SSHA256}`, `{PLAIN}`,
 /// RelayX dollar-delimited digests, EMQX `sha256:`/`sha512:`/`pbkdf2_sha256:` hashes, and constant-time raw comparison.
 pub fn verify_ldap_password(password: &[u8], stored: &str) -> bool {
+    if password.is_empty() || stored.starts_with("$plain$") {
+        return false;
+    }
     if let Some(b64) = stored.strip_prefix("{SHA256}") {
         let Ok(expected) = BASE64_STD.decode(b64.trim()) else {
             return false;
@@ -563,7 +577,7 @@ pub fn verify_ldap_password(password: &[u8], stored: &str) -> bool {
         let b = plain.as_bytes();
         return b.len() == password.len() && bool::from(b.ct_eq(password));
     }
-    if stored.starts_with("$plain$") || crate::auth_ext::password::has_digest_prefix(stored) {
+    if crate::auth_ext::password::has_digest_prefix(stored) {
         return verify_password(password, "", stored);
     }
     let b = stored.as_bytes();

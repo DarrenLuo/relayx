@@ -6,7 +6,7 @@ use super::{
     PendingClientSecurityState, SecurityEngine, StagedAuthOutcome,
 };
 use crate::{
-    extract_plugin_id_and_config, extract_x509_identity_der, verify_password, AuthnSource,
+    extract_plugin_id_and_config, extract_x509_identity_der, verify_password_async, AuthnSource,
     CinfoAuthenticator, CinfoDecision, DbAuthOutcome, LdapAuthProvider, MongoAuthProvider,
     RedisAuthOutcome, ScramCredential, ScramError, ScramServerState, ScramStepResult,
     SourceDecision, X509CertIdentity, AUTHN_SRC_BUILTIN, AUTHN_SRC_CINFO, AUTHN_SRC_HTTP,
@@ -135,7 +135,7 @@ impl SecurityEngine {
             let mut policy = None;
             let outcome = match src.id.as_str() {
                 AUTHN_SRC_CINFO => self.try_cinfo_auth(req, candidate_cert),
-                AUTHN_SRC_BUILTIN => self.try_builtin_auth(req),
+                AUTHN_SRC_BUILTIN => self.try_builtin_auth(req).await,
                 AUTHN_SRC_JWT => self.try_jwt_auth(req).await.map(|(result, jwt_policy)| {
                     policy = jwt_policy;
                     result
@@ -226,14 +226,14 @@ impl SecurityEngine {
         }
     }
 
-    fn try_builtin_auth(&self, req: &AuthRequest<'_>) -> Option<AuthResult> {
+    async fn try_builtin_auth(&self, req: &AuthRequest<'_>) -> Option<AuthResult> {
         if self.users.is_empty() {
             return None;
         }
         let username = req.username?;
         let user = self.users.get(username).map(|u| u.value().clone())?;
         let pw = req.password.unwrap_or(&[]);
-        if verify_password(pw, &user.salt, &user.password_hash) {
+        if verify_password_async(pw, &user.salt, &user.password_hash).await {
             Some(AuthResult::Allow {
                 is_superuser: user.is_superuser,
             })

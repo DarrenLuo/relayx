@@ -1,5 +1,6 @@
 use super::*;
 use crate::{Position, AUTHZ_SRC_BUILTIN, AUTHZ_SRC_HTTP, AUTHZ_SRC_JWT, MASTER_KEY_ENV};
+use relayx_storage::StoredAclRule;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -430,7 +431,7 @@ fn strict_engine_rejects_invalid_master_key() {
     if std::env::var(MASTER_KEY_ENV).as_deref() == Ok("invalid-test-key") {
         assert!(matches!(
             SecurityEngine::try_new(SecurityConfig::default(), None),
-            Err(VaultError::InvalidKey(_))
+            Err(SecurityInitError::Vault(VaultError::InvalidKey(_)))
         ));
         return;
     }
@@ -543,4 +544,330 @@ fn concurrent_removals_and_replacements_keep_exact_identity_and_ban_counts() {
     assert_eq!(engine.banned_count.load(Ordering::Acquire), 8);
     assert_eq!(engine.jwt_acl_count.load(Ordering::Acquire), 8);
     assert_eq!(engine.cert_count.load(Ordering::Acquire), 8);
+}
+
+#[derive(Default)]
+struct TestStorage {
+    fail: AtomicBool,
+    writes: AtomicUsize,
+}
+
+impl StorageBackend for TestStorage {
+    fn load_snapshot(&self) -> std::io::Result<StorageSnapshot> {
+        if self.fail.load(Ordering::Relaxed) {
+            return Err(std::io::Error::other("broken snapshot"));
+        }
+        Ok(StorageSnapshot::default())
+    }
+
+    fn append(&self, _: &relayx_storage::WalOp) -> std::io::Result<()> {
+        self.writes.fetch_add(1, Ordering::Relaxed);
+        if self.fail.load(Ordering::Relaxed) {
+            return Err(std::io::Error::other("broken WAL"));
+        }
+        Ok(())
+    }
+
+    fn compact(&self, _: &StorageSnapshot) -> std::io::Result<()> {
+        unreachable!()
+    }
+}
+
+#[tokio::test]
+async fn snapshot_and_wal_failures_leave_admin_state_unchanged() {
+    let storage = Arc::new(TestStorage::default());
+    storage.fail.store(true, Ordering::Relaxed);
+    assert!(matches!(
+        SecurityEngine::try_new(SecurityConfig::default(), Some(storage.clone())),
+        Err(SecurityInitError::Storage(_))
+    ));
+    storage.fail.store(false, Ordering::Relaxed);
+    let engine = SecurityEngine::try_new(SecurityConfig::default(), Some(storage.clone())).unwrap();
+    engine.try_add_user("alice".into(), "pw", true).unwrap();
+    engine.try_add_acl_rule(rule("deny")).unwrap();
+    engine
+        .try_ban("username".into(), "tom".into(), "test".into(), None)
+        .unwrap();
+    storage.fail.store(true, Ordering::Relaxed);
+    let generation = engine.authz_cache.generation();
+    assert!(matches!(
+        engine.try_remove_user("alice"),
+        Err(SecurityAdminError::Storage(_))
+    ));
+    assert!(engine.try_remove_acl_rule("test").is_err());
+    assert!(engine.try_replace_acl_rules(vec![]).is_err());
+    assert!(engine.try_unban("username", "tom").is_err());
+    engine.add_user("alice".into(), "new", false);
+    engine.add_acl_rule(rule("allow"));
+    engine.ban("username".into(), "bob".into(), "test".into(), None);
+    assert_eq!(engine.storage_write_errors(), 7);
+    assert!(engine.get_stored_user("alice").unwrap().is_superuser);
+    assert_eq!(engine.list_acl_rules()[0].permission, "deny");
+    assert_eq!(engine.authz_cache.generation(), generation);
+    assert_eq!(engine.list_banned().len(), 1);
+    let (report, accepted) = engine
+        .import_users_csv_with_users_async("username,password\nu,pw".into())
+        .await
+        .unwrap();
+    assert_eq!((report.failed, report.imported), (1, 0));
+    assert!(accepted.is_empty());
+    assert!(engine.get_stored_user("u").is_none());
+    engine.alarms.activate("test", "notice", Value::Null);
+    engine.alarms.deactivate("test");
+    engine.alarms.clear_history();
+    engine
+        .audit
+        .record("user", "test", "test", "failure", None, Value::Null);
+    assert_eq!(engine.alarms.storage_errors(), 3);
+    assert_eq!(engine.audit.storage_errors(), 1);
+}
+
+#[tokio::test]
+async fn async_csv_returns_replicable_users_and_empty_credentials_are_denied() {
+    let engine = SecurityEngine::new(
+        SecurityConfig {
+            default_hash_algo: PasswordHashAlgo::Pbkdf2Sha256 { iterations: 100 },
+            ..Default::default()
+        },
+        None,
+    );
+    engine.add_user("empty".into(), "", false);
+    assert!(engine.get_stored_user("empty").is_none());
+    assert!(engine.try_add_user("".into(), "pw", false).is_err());
+    let (report, users) = engine
+        .import_users_csv_with_users_async("username,password\nalice,secret\nbad,".into())
+        .await
+        .unwrap();
+    assert_eq!((report.imported, report.failed), (1, 1));
+    assert_eq!(users.len(), 1);
+    assert!(crate::is_expensive_hash(&users[0].password_hash));
+    assert_eq!(
+        users[0].password_hash,
+        engine.get_stored_user("alice").unwrap().password_hash
+    );
+    for password in [None, Some(&b""[..])] {
+        let req = AuthRequest {
+            username: Some("alice"),
+            password,
+            ..request()
+        };
+        assert_eq!(engine.authenticate(&req).await, AuthResult::Deny);
+    }
+    assert!(engine
+        .try_upsert_stored_user(StoredUser {
+            password_hash: "$plain$secret".into(),
+            ..users[0].clone()
+        })
+        .is_err());
+    let req = AuthRequest {
+        username: Some("alice"),
+        password: Some(b"secret"),
+        ..request()
+    };
+    assert_eq!(
+        engine.authenticate(&req).await,
+        AuthResult::Allow {
+            is_superuser: false
+        }
+    );
+}
+
+#[test]
+fn batch_acl_merges_once_validates_atomically_and_preserves_old_snapshot() {
+    let storage = Arc::new(TestStorage::default());
+    let engine = SecurityEngine::new(SecurityConfig::default(), Some(storage.clone()));
+    engine.add_acl_rule(rule("allow"));
+    let before = engine.acl_rules.read().clone();
+    let generation = engine.authz_cache.generation();
+    let replacement = StoredAclRule {
+        ipaddr: Some("127.0.0.0/8".into()),
+        topic: "eq ${clientid}/+".into(),
+        ..rule("DENY")
+    };
+    let other = StoredAclRule {
+        id: "other".into(),
+        ipaddr: Some("10.0.0.1".into()),
+        ..rule("deny")
+    };
+    engine
+        .try_upsert_acl_rules_batch(vec![rule("allow"), other, replacement])
+        .unwrap();
+    assert_eq!(storage.writes.load(Ordering::Relaxed), 2);
+    assert_eq!(engine.authz_cache.generation(), generation + 1);
+    assert!(before[0].allow);
+    let rules = engine.list_acl_rules();
+    assert_eq!(rules.len(), 2);
+    assert_eq!(rules[1].permission, "deny");
+    assert_eq!(rules[1].action, "pub");
+    assert!(!engine.authorize(&context(), AclAction::Publish, "device/+"));
+    assert!(engine.authorize(&context(), AclAction::Publish, "device/test"));
+    assert!(engine.authorize(&context(), AclAction::Subscribe, "device/+"));
+    for bad in [
+        rule("invalid"),
+        StoredAclRule {
+            action: "bad".into(),
+            ..rule("deny")
+        },
+        StoredAclRule {
+            ipaddr: Some("10.0.0.1/60".into()),
+            ..rule("allow")
+        },
+        StoredAclRule {
+            id: String::new(),
+            ..rule("allow")
+        },
+        StoredAclRule {
+            topic: String::new(),
+            ..rule("allow")
+        },
+    ] {
+        assert!(engine
+            .try_upsert_acl_rules_batch(vec![rule("allow"), bad])
+            .is_err());
+    }
+    assert_eq!(storage.writes.load(Ordering::Relaxed), 2);
+    assert_eq!(engine.authz_cache.generation(), generation + 1);
+}
+
+#[test]
+fn admin_admits_only_valid_targets_and_configured_chain_ids() {
+    let engine = SecurityEngine::new(SecurityConfig::default(), None);
+    for (kind, value) in [
+        ("unknown", "user"),
+        ("username", ""),
+        ("peerhost", "localhost"),
+        ("peerhost_net", "10.1.1.2"),
+        ("peerhost", "bad/24"),
+    ] {
+        assert!(normalize_and_validate_ban(kind, value).is_err());
+    }
+    assert_eq!(
+        normalize_and_validate_ban("peerhost", "10.1.2.3/8")
+            .unwrap()
+            .1,
+        "10.0.0.0/8"
+    );
+    let mut n = engine.authn_chain.list()[0].source.clone();
+    let mut z = engine
+        .authz_chain
+        .list()
+        .into_iter()
+        .find(|v| v.source.id == AUTHZ_SRC_BUILTIN)
+        .unwrap()
+        .source;
+    engine.validate_authn_source(&n).unwrap();
+    engine.validate_authz_source(&z).unwrap();
+    for id in [
+        "custom",
+        crate::AUTHN_SRC_REDIS,
+        crate::AUTHN_SRC_HTTP,
+        crate::AUTHN_SRC_JWT,
+    ] {
+        n.id = id.into();
+        assert!(engine.validate_authn_source(&n).is_err());
+    }
+    for id in [
+        "custom",
+        crate::AUTHZ_SRC_LDAP,
+        AUTHZ_SRC_HTTP,
+        AUTHZ_SRC_JWT,
+    ] {
+        z.id = id.into();
+        assert!(engine.validate_authz_source(&z).is_err());
+    }
+    let backed = SecurityEngine::new(
+        SecurityConfig {
+            http_auth_url: Some("http://127.0.0.1/authn".into()),
+            http_authz_url: Some("http://127.0.0.1/authz".into()),
+            jwt_secret: Some("local".into()),
+            ..Default::default()
+        },
+        None,
+    );
+    for entry in backed.authn_chain.list() {
+        backed.validate_authn_source(&entry.source).unwrap();
+    }
+    for entry in backed.authz_chain.list() {
+        backed.validate_authz_source(&entry.source).unwrap();
+    }
+    n.id = "grpc_plugin:test".into();
+    z.id = "grpc_plugin:test".into();
+    engine.validate_authn_source(&n).unwrap();
+    engine.validate_authz_source(&z).unwrap();
+}
+
+#[tokio::test]
+async fn unavailable_external_sources_fail_closed_without_caching() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let port = addr.port();
+    drop(listener);
+    let configs = [
+        (
+            crate::AUTHZ_SRC_POSTGRESQL,
+            SecurityConfig {
+                pg_auth: Some(PgAuthConfig {
+                    enabled: true,
+                    host: "127.0.0.1".into(),
+                    port,
+                    timeout_ms: 100,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        ),
+        (
+            crate::AUTHZ_SRC_MYSQL,
+            SecurityConfig {
+                mysql_auth: Some(MysqlAuthConfig {
+                    enabled: true,
+                    host: "127.0.0.1".into(),
+                    port,
+                    timeout_ms: 100,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        ),
+        (
+            crate::AUTHZ_SRC_MONGODB,
+            SecurityConfig {
+                mongo_auth: Some(MongoAuthConfig {
+                    enabled: true,
+                    uri: "invalid://".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        ),
+        (
+            crate::AUTHZ_SRC_LDAP,
+            SecurityConfig {
+                ldap_auth: Some(LdapAuthConfig {
+                    enabled: true,
+                    authz_enabled: true,
+                    server: addr.to_string(),
+                    timeout_ms: 100,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        ),
+    ];
+    for (id, cfg) in configs {
+        let engine = SecurityEngine::new(cfg, None);
+        engine
+            .validate_authz_source(&engine.authz_chain.get(id).unwrap().source)
+            .unwrap();
+        engine.authz_cache.set_enabled(true);
+        for _ in 0..2 {
+            assert!(
+                !engine
+                    .authorize_async(&context(), AclAction::Publish, "topic")
+                    .await,
+                "{id}"
+            );
+        }
+        assert_eq!(engine.authz_chain.metrics(id).unwrap().failed, 2, "{id}");
+    }
 }

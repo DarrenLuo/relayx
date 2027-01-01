@@ -568,3 +568,56 @@ async fn test_security_engine_rate_limiter_integration() {
     sec.on_client_disconnected("c1");
     assert_eq!(sec.rate_limiter.client.tracked_clients(), 0);
 }
+
+#[test]
+fn subscription_identity_values_cannot_inject_levels_or_wildcards() {
+    assert!(matches!(
+        expand_client_placeholders("fixed/#", "", None, "", None),
+        std::borrow::Cow::Borrowed("fixed/#")
+    ));
+    for value in ["", "bad/level", "abc+", "bad#", "a\0b"] {
+        assert_eq!(
+            expand_auto_subscribe_placeholders("${clientid}/#", value, None, None, None),
+            None
+        );
+        assert_eq!(
+            expand_auto_subscribe_placeholders("${username}/+", "id", Some(value), None, None),
+            None
+        );
+        assert_eq!(
+            expand_auto_subscribe_placeholders("${cert_cn}", "id", None, None, Some(value)),
+            None
+        );
+        assert_eq!(
+            expand_auto_subscribe_placeholders("${peerhost}", "id", None, Some(value), None),
+            None
+        );
+    }
+    let manager = AutoSubscribeManager::new(
+        vec![
+            relayx_storage::StoredAutoSubscribeRule {
+                topic: "devices/${clientid}/+/#".into(),
+                qos: 1,
+                rh: 0,
+                rap: false,
+                nl: false,
+            },
+            relayx_storage::StoredAutoSubscribeRule {
+                topic: "${username}/#".into(),
+                qos: 1,
+                rh: 0,
+                rap: false,
+                nl: false,
+            },
+        ],
+        None,
+    );
+    let topics = manager.expand_for_client("id", Some("#"), "invalid/ip", None);
+    assert_eq!(topics.len(), 1);
+    assert_eq!(topics[0].topic, "devices/id/+/#");
+    assert_eq!(
+        expand_auto_subscribe_placeholders("${clientid}", "${username}", Some("#"), None, None)
+            .as_deref(),
+        Some("${username}")
+    );
+}

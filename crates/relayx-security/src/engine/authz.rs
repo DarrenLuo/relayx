@@ -271,8 +271,8 @@ impl SecurityEngine {
                 self.local_decision(&src.id, ctx, action, topic, cert_cn)
             }
             AUTHZ_SRC_POSTGRESQL => match &self.pg_auth {
-                Some(pg) => {
-                    pg.authorize(
+                Some(pg) => pg
+                    .authorize_strict(
                         &ctx.client_id,
                         username,
                         &ctx.peer_ip,
@@ -281,31 +281,12 @@ impl SecurityEngine {
                         topic,
                     )
                     .await
-                }
+                    .map_err(|_| ())?,
                 None => None,
             },
             AUTHZ_SRC_MYSQL => match &self.mysql_auth {
-                Some(mysql) => {
-                    mysql
-                        .authorize(
-                            &ctx.client_id,
-                            username,
-                            &ctx.peer_ip,
-                            cert_cn,
-                            action,
-                            topic,
-                        )
-                        .await
-                }
-                None => None,
-            },
-            AUTHZ_SRC_MONGODB => match &self.mongo_auth {
-                Some(mongo) => mongo.authorize_with_cert(ctx, cert_cn, action, topic).await,
-                None => None,
-            },
-            AUTHZ_SRC_LDAP => match &self.ldap_auth {
-                Some(ldap) => {
-                    ldap.authorize(
+                Some(mysql) => mysql
+                    .authorize_strict(
                         &ctx.client_id,
                         username,
                         &ctx.peer_ip,
@@ -314,12 +295,33 @@ impl SecurityEngine {
                         topic,
                     )
                     .await
-                }
+                    .map_err(|_| ())?,
+                None => None,
+            },
+            AUTHZ_SRC_MONGODB => match &self.mongo_auth {
+                Some(mongo) => mongo
+                    .authorize_strict(ctx, cert_cn, action, topic)
+                    .await
+                    .map_err(|_| ())?,
+                None => None,
+            },
+            AUTHZ_SRC_LDAP => match &self.ldap_auth {
+                Some(ldap) => ldap
+                    .authorize_strict(
+                        &ctx.client_id,
+                        username,
+                        &ctx.peer_ip,
+                        cert_cn,
+                        action,
+                        topic,
+                    )
+                    .await
+                    .map_err(|_| ())?,
                 None => None,
             },
             AUTHZ_SRC_HTTP => return self.query_http_authz(ctx, cert_cn, action, topic).await,
             _ if src.is_grpc_plugin() => {
-                self.query_grpc_plugin_authz(src, ctx, action, topic).await
+                return self.query_grpc_plugin_authz(src, ctx, action, topic).await
             }
             _ => None,
         };
@@ -332,11 +334,20 @@ impl SecurityEngine {
         ctx: &ClientSecurityCtx,
         action: AclAction,
         topic: &str,
-    ) -> Option<bool> {
-        let hook = self.plugin_auth_hook()?;
-        let (plugin_id, plugin_cfg) = extract_plugin_id_and_config(&src.id, &src.config)?;
-        hook.authorize(plugin_id, plugin_cfg, ctx, action, topic)
-            .await
+    ) -> Result<Option<bool>, ()> {
+        let Some(hook) = self.plugin_auth_hook() else {
+            return Ok(None);
+        };
+        let (plugin_id, config) = extract_plugin_id_and_config(&src.id, &src.config).ok_or(())?;
+        hook.authorize_checked(&crate::AuthzRequest {
+            plugin_id,
+            config,
+            ctx,
+            action,
+            topic,
+        })
+        .await
+        .map_err(|_| ())
     }
 
     async fn query_http_authz(
@@ -398,37 +409,52 @@ impl SecurityEngine {
         topic: &str,
         cert_cn: Option<&str>,
     ) -> Option<bool> {
-        let rules = self.acl_rules.read();
+        let rules = self.acl_rules.read().clone();
+        let peer = std::cell::OnceCell::new();
         for rule in rules.iter() {
-            if !action_matches(&rule.action, action) {
-                continue;
-            }
-            if rule
-                .username
-                .as_deref()
-                .is_some_and(|u| ctx.username.as_deref() != Some(u))
+            if rule.action.is_some_and(|a| a != action)
+                || rule
+                    .raw
+                    .username
+                    .as_deref()
+                    .is_some_and(|u| ctx.username.as_deref() != Some(u))
+                || rule
+                    .raw
+                    .clientid
+                    .as_deref()
+                    .is_some_and(|c| ctx.client_id != c)
             {
                 continue;
             }
-            if rule.clientid.as_deref().is_some_and(|c| ctx.client_id != c) {
-                continue;
+            if let Some(net) = rule.net {
+                let ip = peer.get_or_init(|| ctx.peer_ip.parse::<IpAddr>().ok());
+                if !ip.is_some_and(|ip| net.contains(&ip)) {
+                    continue;
+                }
             }
-            if rule
-                .ipaddr
-                .as_deref()
-                .is_some_and(|ip| !ip_matches(&ctx.peer_ip, ip))
-            {
-                continue;
-            }
-            if acl_topic_matches(
-                &rule.topic,
-                topic,
-                &ctx.client_id,
-                ctx.username.as_deref(),
-                &ctx.peer_ip,
-                cert_cn,
-            ) {
-                return Some(rule.permission.eq_ignore_ascii_case("allow"));
+            let pattern = if rule.exact {
+                &rule.raw.topic[3..]
+            } else {
+                rule.raw.topic.as_str()
+            };
+            let expanded = if rule.templated {
+                expand_client_placeholders(
+                    pattern,
+                    &ctx.client_id,
+                    ctx.username.as_deref(),
+                    &ctx.peer_ip,
+                    cert_cn,
+                )
+            } else {
+                std::borrow::Cow::Borrowed(pattern)
+            };
+            let matched = if rule.exact {
+                topic == expanded
+            } else {
+                topic_matches(topic, &expanded)
+            };
+            if matched {
+                return Some(rule.allow);
             }
         }
         None

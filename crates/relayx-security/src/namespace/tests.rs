@@ -55,6 +55,9 @@ fn test_tenant_resolution_sources_and_precedence() {
             ..Default::default()
         },
     ]);
+    assert!(mgr.is_namespace_enabled("alpha"));
+    assert!(!mgr.is_namespace_enabled("disabled-ns"));
+    assert!(!mgr.is_namespace_enabled("absent"));
     mgr.bind_username("alice", "alpha").expect("bind user");
     mgr.bind_client_id("dev-99", "beta").expect("bind clientid");
 
