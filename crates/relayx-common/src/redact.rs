@@ -45,7 +45,7 @@ pub fn redact_url(value: &str) -> String {
     if !value.contains(['@', '?', '#']) {
         return value.to_owned();
     }
-    if value.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    if value.chars().any(|c| c.is_control() || c.is_whitespace())
         || !scheme.starts_with(|c: char| c.is_ascii_alphabetic())
         || !scheme
             .bytes()
@@ -76,15 +76,17 @@ fn valid_host_port(host_port: &str) -> bool {
         suffix
     } else {
         let (host, suffix) = host_port.split_at(host_port.find(':').unwrap_or(host_port.len()));
-        if host.is_empty() || host.contains(['[', ']']) {
+        if host.is_empty() || host.contains(['[', ']', '%', '<', '>', '"', '^', '|']) {
             return false;
         }
         suffix
     };
     suffix.is_empty()
-        || suffix
-            .strip_prefix(':')
-            .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+        || suffix.strip_prefix(':').is_some_and(|port| {
+            !port.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit())
+                && port.parse::<u16>().is_ok()
+        })
 }
 
 /// Build a read-only view without changing stored credentials or sealed vault values.
@@ -175,6 +177,13 @@ mod tests {
             "http://u:p@host\x7f",
             "http://u:p\\@host",
             "http://host\\path?x",
+            "https://admin:12345678/secret@db.internal/api",
+            "https://admin:12345678?foo@db.internal",
+            "https://admin:12345678#foo@db.internal",
+            "https://user%3Apass%40example.com/api?q=1",
+            "https://host<bad>/api?q=1",
+            "https://u:p@host\u{00A0}/api",
+            "https://u:p@host\u{0085}/api",
         ] {
             assert_eq!(redact_url(input), SECRET_MASK, "{input}");
         }

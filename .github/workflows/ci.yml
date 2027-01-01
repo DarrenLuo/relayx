@@ -74,7 +74,7 @@ jobs:
           CARGO_TERM_COLOR: never
         run: |
           tree=$(cargo tree -p relayx --no-default-features --edges normal --prefix none)
-          excluded='wasmtime|opentelemetry-otlp|ldap3|quick-xml|quinn|rcgen|tonic|prost|mongodb|mysql_async|tokio-postgres|redis|kafka-protocol|amqprs|async-nats|apache-avro|protox'
+          excluded='wasmtime|wat|opentelemetry|opentelemetry_sdk|opentelemetry-otlp|ldap3|quick-xml|quinn|rcgen|tonic|prost|prost-reflect|mongodb|mysql_async|tokio-postgres|redis|kafka-protocol|amqprs|async-nats|rumqttc|apache-avro|protox'
           if printf '%s\n' "$tree" | grep -E "^($excluded)[[:space:]]"; then
             echo "::error::Excluded dependencies found in the lean binary"
             exit 1

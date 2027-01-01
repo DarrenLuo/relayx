@@ -8,18 +8,18 @@ use std::time::Duration;
 /// No publish trace can be started without the `otel` feature.
 #[derive(Debug)]
 pub struct ActivePublishTrace {
-    _private: (),
+    _disabled: std::convert::Infallible,
 }
 
 impl ActivePublishTrace {
     #[inline]
     pub fn as_traceparent(&self) -> TraceParent {
-        unreachable!("disabled tracing never starts a publish trace")
+        match self._disabled {}
     }
 
     #[inline]
     pub fn tracestate(&self) -> Option<&str> {
-        None
+        match self._disabled {}
     }
 }
 
