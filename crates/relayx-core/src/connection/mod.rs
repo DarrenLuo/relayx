@@ -151,7 +151,8 @@ const SHRINK_THRESHOLD: usize = 256 * 1024;
 
 /// Bind a high-backlog TCP listener for the configured MQTT TCP address.
 pub fn bind_listener(broker: &Broker) -> io::Result<TcpListener> {
-    bind_addr(&broker.config.listen_addr, broker.config.tcp_backlog)
+    let cfg = broker.config_snapshot();
+    bind_addr(&cfg.listen_addr, cfg.tcp_backlog)
 }
 
 /// Bind a TCP listener with `SO_REUSEADDR` and the given listen backlog.

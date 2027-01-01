@@ -41,8 +41,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         start_listeners_and_gateways(&broker, &shutdown_rx).await?;
         broker.spawn_sys_publisher(shutdown_rx.clone());
 
-        let shutdown_timeout = Duration::from_secs(broker.config.graceful_shutdown_timeout_secs);
         wait_shutdown_signal().await;
+        let shutdown_timeout =
+            Duration::from_secs(broker.config_snapshot().graceful_shutdown_timeout_secs);
         broker.begin_graceful_shutdown(shutdown_timeout).await;
         // Notify listener tasks only after connection teardown and storage finalization.
         let _ = shutdown_tx.send(true);

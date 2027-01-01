@@ -37,6 +37,7 @@ use crate::raft::{
 };
 use crate::raft_storage::RaftStorage;
 use crate::rebalance::RebalanceCoordinator;
+#[cfg(feature = "multi-raft-ds")]
 use crate::replicated_ds::MultiRaftDsEngine;
 use crate::route_table::ClusterRouteTable;
 use crate::streams::StreamManager;
@@ -179,9 +180,10 @@ pub struct ClusterEngine {
     /// Optional pre-loaded inter-node mTLS context (applied to control & all 4 data channels).
     pub(super) tls: Option<Arc<ClusterTlsContext>>,
     /// Optional sharded Multi-Raft `fjall` LSM Durable Storage engine.
+    #[cfg(feature = "multi-raft-ds")]
     pub(super) multi_raft_ds: parking_lot::RwLock<Option<Arc<MultiRaftDsEngine>>>,
     /// Deferred initialization error surfaced by `start()`.
-    pub(super) init_error: parking_lot::Mutex<Option<String>>,
+    pub(super) init_error: parking_lot::Mutex<Option<io::Error>>,
     pub(super) callbacks: parking_lot::RwLock<Option<Weak<dyn ClusterCallbacks>>>,
 }
 
@@ -216,13 +218,20 @@ impl ClusterEngine {
                 fallback_opts.raft_data_dir = None;
                 fallback_opts.tls = None;
                 let eng = Self::build_engine_in_memory(config, fallback_opts);
-                *eng.init_error.lock() = Some(err.to_string());
+                *eng.init_error.lock() = Some(err);
                 eng
             }
         }
     }
 
     fn build_engine(config: ClusterConfig, options: ClusterOptions) -> io::Result<Arc<Self>> {
+        #[cfg(not(feature = "multi-raft-ds"))]
+        if options.multi_raft_ds_dir.is_some() && options.multi_raft_ds_shards > 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "multi_raft_ds_dir is configured, but relayx-cluster was built without the `multi-raft-ds` feature",
+            ));
+        }
         let tls = match &options.tls {
             Some(tls_cfg) => Some(Arc::new(ClusterTlsContext::from_config(tls_cfg)?)),
             None => None,
@@ -425,6 +434,7 @@ impl ClusterEngine {
             route_sync_tx,
             route_sync_rx: parking_lot::Mutex::new(Some(route_sync_rx)),
             tls,
+            #[cfg(feature = "multi-raft-ds")]
             multi_raft_ds: parking_lot::RwLock::new(None),
             init_error: parking_lot::Mutex::new(None),
             callbacks: parking_lot::RwLock::new(None),

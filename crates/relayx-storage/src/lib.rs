@@ -13,6 +13,7 @@
 pub mod durable;
 pub mod durable_timer;
 pub mod file_transfer;
+#[cfg(feature = "lsm")]
 pub mod lsm;
 pub mod session_store;
 pub mod types;
@@ -27,6 +28,7 @@ pub use file_transfer::{
     validate_file_id, CompletedFileInfo, FileTransferCompletedHook, FileTransferConfig,
     FileTransferError, FileTransferManager, FileTransferMeta, FileTransferStats,
 };
+#[cfg(feature = "lsm")]
 pub use lsm::{
     LsmConfig, LsmDurableStore, LsmStats, LsmStreamInput, LsmStreamMeta, LsmStreamRecord,
 };

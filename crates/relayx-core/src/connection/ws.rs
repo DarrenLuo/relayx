@@ -58,12 +58,13 @@ pub async fn serve_ws_reloadable(
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> io::Result<()> {
     let local_addr = listener.local_addr()?;
+    let ws_path_default = broker.config_snapshot().ws_path.clone();
     let label = if tls_acceptor.is_some() { "WSS" } else { "WS" };
     tracing::info!(
         "relayx MQTT {} listener started on {}{}",
         label,
         local_addr,
-        broker.config.ws_path
+        ws_path_default
     );
 
     loop {
@@ -75,13 +76,14 @@ pub async fn serve_ws_reloadable(
                             drop(stream);
                             continue;
                         }
-                        if broker.config_snapshot().tcp_nodelay {
+                        let cfg = broker.config_snapshot();
+                        if cfg.tcp_nodelay {
                             let _ = stream.set_nodelay(true);
                         }
                         let broker_c = Arc::clone(&broker);
                         let acc = tls_acceptor.as_ref().map(ReloadableTlsAcceptor::current);
-                        let ws_path = broker_c.config.ws_path.clone();
-                        if broker_c.config.proxy_protocol {
+                        let ws_path = ws_path_default.clone();
+                        if cfg.proxy_protocol {
                             tokio::spawn(Box::pin(accept_ws_proxy_connection(broker_c, stream, peer, acc, ws_path)));
                         } else if let Some(tls) = acc {
                             tokio::spawn(Box::pin(accept_wss_direct_connection(broker_c, stream, peer, tls, ws_path)));

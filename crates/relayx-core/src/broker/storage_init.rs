@@ -1,6 +1,5 @@
 //! Durable storage initialization and startup hydration for retained messages,
-//! crash-safe delayed timers ([`DurableTimerStore`]), offline persistent sessions
-//! ([`DurableSessionStore`]), and pure-Rust `fjall` LSM storage ([`LsmDurableStore`]).
+//! crash-safe delayed timers ([`DurableTimerStore`]), and persistent sessions ([`DurableSessionStore`]).
 
 use super::Broker;
 use crate::cm::now_epoch_ms;
@@ -10,8 +9,8 @@ use crate::retainer::Retainer;
 use bytes::Bytes;
 use relayx_proto::QoS;
 use relayx_storage::{
-    DurableSessionConfig, DurableSessionStore, DurableTimerConfig, DurableTimerStore, LsmConfig,
-    LsmDurableStore, SegmentedDurableStorage, StorageBackend, SyncMode, WalOp,
+    DurableSessionConfig, DurableSessionStore, DurableTimerConfig, DurableTimerStore,
+    SegmentedDurableStorage, StorageBackend, SyncMode, WalOp,
 };
 use std::path::Path;
 use std::sync::Arc;
@@ -21,7 +20,6 @@ pub(super) struct OpenedDurableStores {
     pub(super) storage: Option<Arc<dyn StorageBackend>>,
     pub(super) durable_timers: Option<Arc<DurableTimerStore>>,
     pub(super) durable_sessions: Option<Arc<DurableSessionStore>>,
-    pub(super) lsm_store: Option<Arc<LsmDurableStore>>,
 }
 
 pub(super) fn open_all_durable_stores(
@@ -34,14 +32,12 @@ pub(super) fn open_all_durable_stores(
             storage: None,
             durable_timers: None,
             durable_sessions: None,
-            lsm_store: None,
         });
     };
 
     let durable_storage = open_segmented_storage(dir, config, strict)?;
     let durable_timers = open_timer_store(dir, config, strict)?;
     let durable_sessions = open_session_store(dir, config, strict)?;
-    let lsm_store = open_lsm_store(dir, config, strict)?;
     let storage: Option<Arc<dyn StorageBackend>> = durable_storage
         .as_ref()
         .map(|ds| Arc::clone(ds) as Arc<dyn StorageBackend>);
@@ -51,7 +47,6 @@ pub(super) fn open_all_durable_stores(
         storage,
         durable_timers,
         durable_sessions,
-        lsm_store,
     })
 }
 
@@ -128,34 +123,6 @@ fn open_session_store(
             tracing::error!(
                 "Failed to open durable session store at {}: {}",
                 sess_dir.display(),
-                e
-            );
-            Ok(None)
-        }
-    }
-}
-
-fn open_lsm_store(
-    dir: &str,
-    config: &BrokerConfig,
-    strict: bool,
-) -> std::io::Result<Option<Arc<LsmDurableStore>>> {
-    let lsm_dir = Path::new(dir).join("lsm");
-    let lsm_cfg = LsmConfig {
-        sync_mode: config.storage.effective_sync_mode(),
-        max_session_messages_per_client: config.max_mqueue_len.max(10_000),
-        ..LsmConfig::default()
-    };
-    match LsmDurableStore::open_with_config(&lsm_dir, lsm_cfg) {
-        Ok(store) => {
-            tracing::info!("LSM durable store opened at {}", lsm_dir.display());
-            Ok(Some(Arc::new(store)))
-        }
-        Err(e) if strict => Err(e),
-        Err(e) => {
-            tracing::error!(
-                "Failed to open LSM durable store at {}: {}",
-                lsm_dir.display(),
                 e
             );
             Ok(None)

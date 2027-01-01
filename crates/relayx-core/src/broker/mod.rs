@@ -50,8 +50,8 @@ use relayx_proto::{parse_exclusive_filter, MqttStr, QoS, ReasonCode, SubOptions}
 use relayx_rule_engine::RuleEngine;
 use relayx_security::SecurityEngine;
 use relayx_storage::{
-    DurableSessionStore, DurableTimerStore, FileTransferManager, LsmDurableStore,
-    SegmentedDurableStorage, StorageBackend,
+    DurableSessionStore, DurableTimerStore, FileTransferManager, SegmentedDurableStorage,
+    StorageBackend,
 };
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -101,8 +101,6 @@ pub trait MgmtAuthSyncHook: Send + Sync + 'static {
 /// Central MQTT broker instance coordinating routing, sessions, clustering, security,
 /// persistence, SQL rules, data bridges, gateways, ExHook/plugins, and telemetry.
 pub struct Broker {
-    /// Static startup configuration snapshot.
-    pub config: BrokerConfig,
     mgmt_auth_hook: RwLock<Option<Arc<dyn MgmtAuthSyncHook>>>,
     runtime_config: RwLock<Arc<BrokerConfig>>,
     /// Hybrid exact-map + wildcard trie + shared subscription topic router.
@@ -154,8 +152,6 @@ pub struct Broker {
     pub durable_timers: Option<Arc<DurableTimerStore>>,
     /// Optional crash-safe offline persistent session & inflight store (when `data_dir` is configured).
     pub durable_sessions: Option<Arc<DurableSessionStore>>,
-    /// Optional pure-Rust `fjall` LSM-Tree durable store (`<data_dir>/lsm` when `data_dir` is configured).
-    pub lsm_store: Option<Arc<LsmDurableStore>>,
     pub(super) subscriptions: DashMap<(MqttStr, MqttStr), SubOptions, RandomState>,
     pub(super) gateway_sessions: DashMap<String, Arc<GatewaySessionState>, RandomState>,
     mq_streams: MqStreamBridge,
@@ -191,7 +187,6 @@ impl Broker {
         let storage = opened.storage;
         let durable_timers = opened.durable_timers;
         let durable_sessions = opened.durable_sessions;
-        let lsm_store = opened.lsm_store;
 
         let security = if strict {
             SecurityEngine::try_new(config.security.clone(), storage.clone())
@@ -213,7 +208,6 @@ impl Broker {
 
         let broker = Arc::new(Self {
             mgmt_auth_hook: RwLock::new(None),
-            runtime_config: RwLock::new(Arc::new(config.clone())),
             file_io_sem: Arc::new(tokio::sync::Semaphore::new(
                 config.file_transfer.max_concurrent_transfers.clamp(8, 64),
             )),
@@ -225,7 +219,7 @@ impl Broker {
                 config.max_retained_messages,
                 config.max_retained_bytes,
             ),
-            config,
+            runtime_config: RwLock::new(Arc::new(config)),
             router: Router::new(),
             delayed: DelayedManager::with_timer_store(
                 100_000,
@@ -252,7 +246,6 @@ impl Broker {
             durable_storage,
             durable_timers,
             durable_sessions,
-            lsm_store,
             subscriptions: DashMap::with_hasher(RandomState::new()),
             gateway_sessions: DashMap::with_hasher(RandomState::new()),
             mq_streams: MqStreamBridge::new(),
@@ -341,11 +334,6 @@ impl Broker {
     /// Return broker process uptime in whole seconds.
     pub fn uptime_secs(&self) -> u64 {
         self.started_at.elapsed().as_secs()
-    }
-
-    /// Return the optional disk-backed `fjall` LSM-Tree durable store (`<data_dir>/lsm`), if configured.
-    pub fn lsm_store(&self) -> Option<Arc<LsmDurableStore>> {
-        self.lsm_store.clone()
     }
 
     /// Attach the local management service to replicated credential callbacks.
@@ -772,6 +760,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn graceful_shutdown_timeout_is_hot_reloadable() {
+        let broker = Broker::new(BrokerConfig::default());
+        let startup = broker.config_snapshot();
+        broker
+            .update_config(serde_json::json!({"graceful_shutdown_timeout_secs": 7}))
+            .unwrap();
+        assert_eq!(broker.config_snapshot().graceful_shutdown_timeout_secs, 7);
+        assert_ne!(startup.graceful_shutdown_timeout_secs, 7);
+    }
+
+    #[test]
     fn config_patches_validate_before_swapping_and_ignore_cluster_restart_keys() {
         use serde_json::json;
         let broker = Broker::new(Default::default());
@@ -809,7 +808,10 @@ mod tests {
         assert!(Arc::ptr_eq(&startup, &broker.config_snapshot()));
         broker.update_config(full).unwrap();
         assert_eq!(broker.get_config().max_packet_size, 256);
-        assert_eq!(startup.max_packet_size, broker.config.max_packet_size);
+        assert_eq!(
+            startup.max_packet_size,
+            BrokerConfig::default().max_packet_size
+        );
         broker.apply_cluster_config_patch(
             &[
                 ("max_packet_size".into(), "512".into()),

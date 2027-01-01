@@ -493,18 +493,15 @@ async fn spawn_listener(
     spec: &ListenerSpec,
     reuse_addr: Option<&str>,
 ) -> Result<StartedListener, ListenerError> {
+    let tcp_backlog = broker.config_snapshot().tcp_backlog;
     let opts = Arc::new(ListenerRuntimeOpts::from_spec(spec));
     opts.running.store(true, Ordering::Release);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     match spec.kind {
         ListenerKind::Tcp => {
-            let (listener, bound_addr) = bind_with_ephemeral_reuse(
-                &spec.id,
-                &spec.bind_addr,
-                reuse_addr,
-                broker.config.tcp_backlog,
-            )?;
+            let (listener, bound_addr) =
+                bind_with_ephemeral_reuse(&spec.id, &spec.bind_addr, reuse_addr, tcp_backlog)?;
             let b = Arc::clone(broker);
             let o = Arc::clone(&opts);
             let task = tokio::spawn(async move {
@@ -521,12 +518,8 @@ async fn spawn_listener(
         }
         ListenerKind::Tls => {
             let acc = build_listener_tls(spec)?;
-            let (listener, bound_addr) = bind_with_ephemeral_reuse(
-                &spec.id,
-                &spec.bind_addr,
-                reuse_addr,
-                broker.config.tcp_backlog,
-            )?;
+            let (listener, bound_addr) =
+                bind_with_ephemeral_reuse(&spec.id, &spec.bind_addr, reuse_addr, tcp_backlog)?;
             let b = Arc::clone(broker);
             let o = Arc::clone(&opts);
             let acc_c = acc.clone();
@@ -548,12 +541,8 @@ async fn spawn_listener(
             } else {
                 None
             };
-            let (listener, bound_addr) = bind_with_ephemeral_reuse(
-                &spec.id,
-                &spec.bind_addr,
-                reuse_addr,
-                broker.config.tcp_backlog,
-            )?;
+            let (listener, bound_addr) =
+                bind_with_ephemeral_reuse(&spec.id, &spec.bind_addr, reuse_addr, tcp_backlog)?;
             let b = Arc::clone(broker);
             let o = Arc::clone(&opts);
             let acc_c = acc.clone();

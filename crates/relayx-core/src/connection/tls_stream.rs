@@ -68,12 +68,13 @@ pub async fn serve_tls_reloadable(
                             drop(stream);
                             continue;
                         }
-                        if broker.config_snapshot().tcp_nodelay {
+                        let cfg = broker.config_snapshot();
+                        if cfg.tcp_nodelay {
                             let _ = stream.set_nodelay(true);
                         }
                         let broker_c = Arc::clone(&broker);
                         let acc = acceptor.current();
-                        if broker_c.config.proxy_protocol {
+                        if cfg.proxy_protocol {
                             tokio::spawn(Box::pin(accept_tls_proxy_connection(broker_c, stream, peer, acc)));
                         } else {
                             tokio::spawn(Box::pin(accept_tls_direct_connection(broker_c, stream, peer, acc)));

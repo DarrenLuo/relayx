@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = []
+multi-raft-ds = ["dep:fjall"]
+
 [dependencies]
 ahash.workspace = true
 async-trait.workspace = true
@@ -12,7 +16,7 @@ bincode.workspace = true
 bytes.workspace = true
 crc32fast.workspace = true
 dashmap.workspace = true
-fjall.workspace = true
+fjall = { workspace = true, optional = true }
 flate2.workspace = true
 openraft.workspace = true
 parking_lot.workspace = true

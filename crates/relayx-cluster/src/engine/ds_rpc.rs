@@ -6,10 +6,13 @@ use crate::bpapi::CapabilityFlags;
 use crate::error::ClusterError;
 use crate::protocol::{ClusterFrame, NodeInfo, NodeRole};
 use crate::raft::{ApplyOutcome, RaftCommand};
+#[cfg(feature = "multi-raft-ds")]
+use crate::replicated_ds::MultiRaftDsEngine;
 use crate::replicated_ds::{
-    DsRecord, DsShardStatsView, DsState, DsStatsView, MultiRaftDsEngine, ReplicatedDsStore,
+    DsRecord, DsShardStatsView, DsState, DsStatsView, ReplicatedDsStore,
     DEFAULT_DS_MAX_BATCH_RECORDS, DEFAULT_DS_SHARDS,
 };
+#[cfg(feature = "multi-raft-ds")]
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -34,11 +37,13 @@ impl ClusterEngine {
     }
 
     /// Return the active sharded Multi-Raft `fjall` Durable Storage engine, if enabled.
+    #[cfg(feature = "multi-raft-ds")]
     pub fn multi_raft_ds(&self) -> Option<Arc<MultiRaftDsEngine>> {
         self.multi_raft_ds.read().clone()
     }
 
     /// Open (or replace) the sharded Multi-Raft `fjall` Durable Storage engine on this node.
+    #[cfg(feature = "multi-raft-ds")]
     pub async fn enable_multi_raft_ds(
         &self,
         shard_count: u16,

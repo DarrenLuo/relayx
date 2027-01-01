@@ -252,7 +252,8 @@ impl Broker {
     }
 
     pub(super) fn spawn_retainer_sweeper(self: &Arc<Self>) {
-        let interval = Duration::from_secs(self.config.retainer_expiry_sweep_interval_secs);
+        let interval =
+            Duration::from_secs(self.config_snapshot().retainer_expiry_sweep_interval_secs);
         if interval.is_zero() {
             return;
         }
@@ -277,7 +278,7 @@ impl Broker {
 
     /// Periodically publish `$SYS/brokers/{node}/...` system topics (mirrors `emqx_sys`).
     pub fn spawn_sys_publisher(self: &Arc<Self>, mut shutdown_rx: watch::Receiver<bool>) {
-        let secs = self.config.sys_interval_secs;
+        let secs = self.config_snapshot().sys_interval_secs;
         if secs == 0 {
             return;
         }

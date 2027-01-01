@@ -29,7 +29,7 @@
 | `ws_listen_addr` / `wss_listen_addr` | `None` | 可选 MQTT over WebSocket (`8083`) 与 WSS (`8084`) 监听地址。 |
 | `ws_path` | `"/mqtt"` | WebSocket 握手路径。 |
 | `stats_addr` | `None`（CLI 默认 `"0.0.0.0:18083"`） | EMQX v5 REST API、内置 Dashboard、`/healthz`、`/readyz` 与 `/metrics` 监听地址。 |
-| `data_dir` | `None` | 持久化根目录（自动打开 `SegmentedDurableStorage`、`timers/`、`sessions/`、`lsm/`，并将 `multi_raft_ds_dir` 默认指向 `<data_dir>/multi_raft_ds`）。 |
+| `data_dir` | `None` | 分段日志、快照、`timers/` 与 `sessions/` 的根目录。 |
 | `sys_interval_secs` | `0` | `$SYS/brokers/{node}/...` 周期指标发布间隔秒数（`0` 表示禁用周期发布）。 |
 | `max_packet_size` | `1048576` (1 MiB) | 允许解码的最大 MQTT 报文长度（协议硬上限 `268,435,455` 字节）。 |
 | `receive_maximum` | `65535` | 服务端通告的 MQTT 5.0 接收窗口上限。 |
@@ -41,7 +41,7 @@
 | `retry_interval_secs` | `30` | QoS 1/2 未确认报文重传间隔（秒）。 |
 | `handshake_timeout_secs` | `15` | TCP/TLS/MQTT `CONNECT` 握手超时时间（秒）。 |
 | `channel_capacity` | `4096` | 每连接有界异步发送通道容量。 |
-| `graceful_shutdown_timeout_secs` | `30` | `SIGTERM`/`SIGINT` 优雅退出最大等待时长（秒）。 |
+| `graceful_shutdown_timeout_secs` | `30` | 优雅退出最大等待时长（秒），支持热更新。Broker 收到 `SIGTERM` 或 `SIGINT` 时读取当前值。 |
 | `proxy_protocol` | `false` | 在 TCP/TLS/WS/WSS 监听器上启用 HAProxy Proxy Protocol v1/v2 解析。 |
 | `tcp_nodelay` / `tcp_backlog` | `true` / `4096` | TCP 无延迟选项与监听队列长度。 |
 
@@ -81,11 +81,13 @@
 | `discovery_dns` / `discovery_dns_port` / `discovery_dns_type` | `None` / `5369` / `"a"` | Kubernetes / Headless DNS 发现（`"a"` 或 RFC 2782 `"srv"`）。 |
 | `core_voters` | `[]` | 初始 Core OpenRaft 投票节点列表（建议 3 或 5 个奇数节点）。 |
 | `raft_data_dir` / `raft_fsync` | `None` / `true` | Core 节点 Raft WAL/HardState/Snapshot 持久化目录与 fsync 开关。 |
-| `multi_raft_ds_dir` / `multi_raft_ds_shards` | `<data_dir>/multi_raft_ds` / `16` | 本地分片 OpenRaft + `fjall` LSM DS 目录与分片数（`0` 禁用，范围 `1..=64`）。 |
+| `multi_raft_ds_dir` / `multi_raft_ds_shards` | `None` / `16` | 本地 OpenRaft 分片目录与分片数（1–64）。目录必须显式指定，分片数为 `0` 时禁用。 |
 | `shared_dispatch_strategy` | `"round_robin"` | 可选 `round_robin`、`round_robin_per_group`、`local`、`random`、`sticky`、`hash_clientid`、`hash_topic`。 |
 | `heartbeat_interval_secs` / `peer_timeout_secs` | `2` / `10` | 节点心跳间隔与失联节点清理超时（秒）。 |
 | `[cluster.tls]` | `None` | 节点间 mTLS 配置：`cert_path`、`key_path`、`ca_cert_path`、`verify_peer`（默认 `true`）、可选 `server_name`。 |
 | `[[cluster.links]]` | `[]` | 跨集群 WAN Link：`name`、`remote_addr`、`topics`、`client_id`、`username`、`password`、`reconnect_ms` (1000)、`clean_start` (`false`)、`session_expiry_interval` (3600)、`max_buffer_messages` (10000)、`buffer_dir`。 |
+
+默认构建不依赖 `fjall`。`lsm` 特性仅提供 `LsmDurableStore` 库接口。要运行本地分片，请使用 `cargo build -p relayx --features multi-raft-ds` 构建，启用集群并设置 `multi_raft_ds_dir`。该目录不会从 `data_dir` 推导。若设置了目录且分片数大于零，缺少 `multi-raft-ds` 特性的构建会在启动时返回 `Unsupported`。
 
 ### 2.5 `[otel]` 与 `[file_transfer]`
 
@@ -122,7 +124,7 @@
 | **`relayx-ctl`** | `RELAYX_API_URL` | `"http://127.0.0.1:18083"` |
 | | `RELAYX_TOKEN` | Bearer JWT 令牌（优先级高于 API Key）。 |
 | | `RELAYX_API_KEY` / `RELAYX_API_SECRET` | 作用域 API Key（`ak_*` / `sk_*`）。 |
-| **K8s Operator** | `KUBERNETES_SERVICE_HOST` / `KUBERNETES_SERVICE_PORT` | 集群内 Kubernetes API 自动发现（默认端口 `"443"`）。 |
+| **K8s Operator** (`relayx-operator`) | `KUBERNETES_SERVICE_HOST` / `KUBERNETES_SERVICE_PORT` | 集群内 Kubernetes API 自动发现（默认端口 `"443"`）。 |
 | | `RELAYX_API_TOKEN` | 可选：Operator 调用 RelayX 管理面 API 时使用的令牌。 |
 
 ---
@@ -168,7 +170,7 @@ curl -X POST http://127.0.0.1:18083/api/v5/listeners/tls/reload \
   1. 将 `/readyz` 置为 `503` 并停止接收新连接。
   2. 触发集群 `EvictionAgent` 向客户端发送 MQTT 5.0 `0x9D ServerMoved` + `ServerReference`，并将存量会话迁移至其他存活节点后平滑退群。
   3. 最多等待 2 秒排空活跃连接任务，并有序关闭桥接、网关与 OTel 导出器。
-  4. 对 `SegmentedDurableStorage`、`DurableTimerStore`、`DurableSessionStore`、`LsmDurableStore` 与 `MultiRaftDsEngine` 执行压缩与刷盘后退出。
+  4. 压缩分段存储、定时器和会话存储。若启用了本地 Multi-Raft 分片，则将分片数据刷盘。
 
 ### 5.3 在线备份与恢复
 

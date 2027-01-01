@@ -15,11 +15,11 @@
 
 ---
 
-**RelayX** is an enterprise-grade, distributed IoT messaging platform engineered in **100% pure Rust** with **zero OpenSSL / C dependencies** (powered by `rustls`, `ring`, `tokio`, `openraft`, `fjall`, `tonic`, `wasmtime`, and `quinn`). Built around the **Core + Replicant** (Mria-style) clustered architecture, RelayX delivers **EMQX v5 compatible REST APIs, CLI workflows, SQL Rule Engine, Multi-Protocol Gateways, Enterprise Data Bridges, and an embedded React Web Dashboard** while achieving order-of-magnitude higher throughput, sub-millisecond tail latency, and **< 1 MiB idle memory footprint**.
+**RelayX** is an enterprise-grade, distributed IoT messaging platform engineered in **100% pure Rust** with **zero OpenSSL / C dependencies** (powered by `rustls`, `ring`, `tokio`, `openraft`, `tonic`, `wasmtime`, and `quinn`). Built around the **Core + Replicant** (Mria-style) clustered architecture, RelayX delivers **EMQX v5 compatible REST APIs, CLI workflows, SQL Rule Engine, Multi-Protocol Gateways, Enterprise Data Bridges, and an embedded React Web Dashboard** while achieving order-of-magnitude higher throughput, sub-millisecond tail latency, and **< 1 MiB idle memory footprint**.
 
 ## Key Highlights
 
-- **Pure-Rust, Zero C/OpenSSL Stack**: Memory-safe, GC-free async runtime (`tokio`) with `rustls 0.23` (`ring`), `openraft 0.9`, `fjall 2` LSM storage, `sqlparser 0.55`, `tonic 0.12`, `quinn 0.11`, and `wasmtime 29`. Builds reproducibly offline without system OpenSSL or `protoc`.
+- **Pure-Rust, Zero C/OpenSSL Stack**: Memory-safe, GC-free async runtime (`tokio`) with `rustls 0.23` (`ring`), `openraft 0.9`, optional `fjall 2` LSM storage, `sqlparser 0.55`, `tonic 0.12`, `quinn 0.11`, and `wasmtime 29`. Builds reproducibly offline without system OpenSSL or `protoc`.
 - **Extreme Performance & Tiny Footprint**: Up to **7.19M msg/s** QoS 0 (1:1), **11.31M recv/s** QoS 0 fan-out, **2.91M msg/s** QoS 1 on 4 vCPU Docker — with **0.86 MiB idle memory** and **168 µs p50 / 372 µs p99** controlled E2E latency (see [Benchmarks](#benchmarks-vs-emqx)).
 - **Core + Replicant Horizontal Clustering**: Odd-node **OpenRaft 0.9** Core consensus layer with crash-safe CRC32 WAL/Snapshot + dynamic Raft §6 membership, stateless horizontally auto-scaling Replicants, incremental `rlog` + zlib compressed sync, `bpapi` rolling-upgrade negotiation, 4-channel sharded per-topic FIFO data plane, two-phase cross-node Session Takeover (`0x8E`), 7 shared-subscription dispatch strategies, Multi-Cluster WAN Links, Auto Rebalance, and graceful Eviction (`0x9D`).
 - **Full MQTT 3.1 / 3.1.1 / 5.0 & Enterprise Messaging**: All 15 control packets, all 27 MQTT 5.0 properties, SWAR wildcard engine, hybrid DashMap + Trie router, Retained, `$delayed/`, `$exclusive/`, `$share/`, `$SYS`, chunked `$file/` SHA-256 transfer, Durable Queues (`$q/` with visibility leases & DLQ), Append-Only Streams (`$s/` with cursor/offset/timestamp replay), MQTT 5.0 Enhanced Auth (`PLAIN`, `JWT`, `CHALLENGE-PLAIN`, `SCRAM-SHA-256`), Proxy Protocol v1/v2, and zero-downtime hot TLS reload.
@@ -101,21 +101,22 @@ flowchart TB
     C1 & R1 --> OPS
 ```
 
-### Workspace Layout (14 Crates)
+### Workspace Layout (15 Crates)
 
 | Crate | Layer | Responsibility |
 |---|---|---|
 | [`relayx-common`](crates/relayx-common) | Leaf | Shared time, `rustls`/`ring` TLS builders, bounded HTTP reads, lock-free `CircuitBreaker`, RFC 5802/7677 SCRAM-SHA-256, strict JWT (`jsonwebtoken`), URL validation |
 | [`relayx-proto`](crates/relayx-proto) | Leaf | Zero-copy MQTT 3.1 / 3.1.1 / 5.0 codec, all 15 packet types, all 27 V5 properties, SWAR wildcard detector, `$share/` / `$exclusive/` / `$delayed/` parsers |
-| [`relayx-storage`](crates/relayx-storage) | Subsystem | Segmented CRC32 WAL (`Always` / `PeriodicMs` / `OsBuffered`), group commit, disk quota/TTL, Durable Streams, `DurableTimerStore`, `DurableSessionStore`, `LsmDurableStore` (`fjall 2`), canonical CRC32 backup/restore, `$file/` SHA-256 transfer |
+| [`relayx-storage`](crates/relayx-storage) | Subsystem | Segmented CRC32 WAL (`Always` / `PeriodicMs` / `OsBuffered`), group commit, disk quota/TTL, Durable Streams, `DurableTimerStore`, `DurableSessionStore`, optional `LsmDurableStore` (`lsm` feature), canonical CRC32 backup/restore, `$file/` SHA-256 transfer |
 | [`relayx-security`](crates/relayx-security) | Subsystem | 10 AuthN providers, SCRAM-SHA-256, X.509 mTLS + CRL/OCSP, Multi-Source AuthZ + LRU cache, Mountpoints/AutoSub/TopicRewrite, Hard Namespaces, Rate Limiter, Flapping, Overload, SlowSubs, Alarms, SIEM Audit Export, KMS Vault |
 | [`relayx-rule-engine`](crates/relayx-rule-engine) | Subsystem | EMQX SQL (`sqlparser 0.55`, nested `FOREACH`, 71 builtins, 7 `$events/*`), Schema Registry (JSON/Protobuf/Avro/Confluent), Schema Validation, 19 Message Transforms, Rule Actions + OpenAI-compatible AI Completion |
 | [`relayx-bridges`](crates/relayx-bridges) | Subsystem | 28 bridge types & 24 3-layer `Connector -> Action / Source` types, `HybridBuffer` memory+disk spill, `CircuitBreaker`, live protocol probes, OAuth 2.0, External gRPC Connector Plugin SDK (`proto/relayx_connector_plugin.proto`) |
 | [`relayx-gateway`](crates/relayx-gateway) | Subsystem | 11 multi-protocol gateways (QUIC, MQTT-SN, CoAP, LwM2M, STOMP, JT/T 808, GB/T 32960, ExProto, OCPP, NATS, PSK), UDP Flood Guard, Proxy Protocol v1/v2, A2A Agent Registry, ExtSub |
 | [`relayx-exhook`](crates/relayx-exhook) | Subsystem | External Hook engine (14 lifecycle points over HTTP/JSON & HTTP/2 `tonic`/`prost` gRPC with Circuit Breaker) + `wasmtime 29` fuel-metered WebAssembly & declarative script Plugin Sandbox |
-| [`relayx-cluster`](crates/relayx-cluster) | Subsystem | Core+Replicant clustering (`openraft 0.9`, crash-safe Raft WAL, `rlog`, `bpapi`, compressed sync, 4-shard FIFO data plane, Takeover, 7 shared-sub strategies, Cluster Links, Rebalance, Eviction, DNS A/SRV, mTLS, Replicated & Multi-Raft DS, `$q/`, `$s/`, K8s Operator) |
+| [`relayx-cluster`](crates/relayx-cluster) | Subsystem | Core+Replicant clustering (`openraft 0.9`, crash-safe Raft WAL, `rlog`, `bpapi`, compressed sync, 4-shard FIFO data plane, Takeover, 7 shared-sub strategies, Cluster Links, Rebalance, Eviction, DNS A/SRV, mTLS, Replicated DS, optional local `multi-raft-ds`, `$q/`, `$s/`) |
 | [`relayx-core`](crates/relayx-core) | Core | Broker engine integrating all subsystems via `Weak` callbacks (zero circular `Arc` leaks), unified TCP/TLS/WS/WSS loops, `ListenerManager`, hot TLS reload, `force_shutdown`, Live Trace, OpenTelemetry 0.29 OTLP traces & metrics |
 | [`relayx-mgmt`](crates/relayx-mgmt) | Edge | 100+ EMQX v5 REST API endpoints (`/api/v5/*`), Fine-Grained RBAC, Scoped API Keys, Enterprise SSO (OIDC, SAML 2.0, LDAP v3), `/healthz` & `/readyz`, 37 Prometheus `/metrics`, compile-time embedded React Dashboard |
+| [`relayx-operator`](crates/relayx-operator) | Controller | Kubernetes `RelayXCluster` reconciliation for `relayx-ctl operator` |
 | [`relayx-ctl`](crates/relayx-ctl) | CLI | 41-subcommand EMQX v5 compatible management CLI (`status`, `cluster`, `clients`, `rules`, `connectors`, `queues`, `streams`, `kms`, `pipelines`, `connector-plugins`, `audit-export`, `backup`, offline `migrate-config`, built-in K8s `operator`) |
 | [`relayx`](crates/relayx) | Binary | Broker node entrypoint (`--config`, `--healthcheck`, CLI overrides, Unix `SIGHUP` TLS hot-reload, `SIGTERM`/`SIGINT` graceful drain) |
 | [`relayx-bench`](crates/relayx-bench) | Tool | Multi-node async MQTT 3.1.1 / 5.0 benchmark (`conn`, `pubsub`) and long-duration `soak` memory-leak detection suite |
@@ -135,6 +136,8 @@ flowchart TB
 cargo build --release --workspace
 cargo test --workspace
 ```
+
+Default builds include Core Raft replicated storage and omit `fjall`. The `lsm` Cargo feature exposes `LsmDurableStore` for library users. To run local Multi-Raft shards, build with `cargo build -p relayx --release --features multi-raft-ds`, enable clustering and set `cluster.multi_raft_ds_dir`. Setting `data_dir` alone opens neither store.
 
 ### 2. Run a Single Node
 

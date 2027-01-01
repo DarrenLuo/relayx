@@ -475,13 +475,19 @@ async fn test_phase4_multi_cluster_link_live_forwarding() {
     let forwarded = sub_b.expect_publish().await;
     assert_eq!(forwarded.topic.as_str(), "factory/line1/status");
     assert_eq!(&forwarded.payload[..], b"line1-ok");
-    assert!(
-        broker_a
+    // The subscriber can receive the message before the link processes its PUBACK.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while broker_a
             .cluster_link_metrics("to-cluster-b")
             .expect("link metrics")
             .sent
-            >= 1
-    );
+            == 0
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("cluster link must record the acknowledged publish");
     assert_eq!(broker_a.list_cluster_links().len(), 1);
 
     broker_a
@@ -508,6 +514,7 @@ async fn test_phase5_cluster_config_and_file_transfer_sys_hook() {
     };
     let (broker, addr, shutdown_tx) = start_broker(cfg).await;
 
+    let startup = broker.config_snapshot();
     // 1. Live cluster config patch updates Raft/cluster KV store AND matching BrokerConfig fields.
     let mut patch = std::collections::BTreeMap::new();
     patch.insert("max_packet_size".to_string(), "131072".to_string());
@@ -529,7 +536,7 @@ async fn test_phase5_cluster_config_and_file_transfer_sys_hook() {
     let runtime = broker.get_config();
     assert_eq!(runtime.max_packet_size, 131_072);
     assert_eq!(stored["sys_interval_secs"], "15");
-    assert_eq!(runtime.sys_interval_secs, broker.config.sys_interval_secs);
+    assert_eq!(runtime.sys_interval_secs, startup.sys_interval_secs);
 
     // 2. Completing a `$file/` upload emits `$SYS/brokers/{node}/file_transfer/completed`.
     let mut sub = TestMqttClient::connect(addr, "ft-sys-listener").await;

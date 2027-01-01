@@ -17,15 +17,10 @@ impl Broker {
 
     /// Export a CRC32-verified JSON backup of broker state (for `/api/v5/data/export` & CLI backup).
     ///
-    /// Uses `SegmentedDurableStorage::export_backup_json()` when persistent storage is enabled,
-    /// or synthesizes an atomic in-memory [`StorageBackup`] snapshot when running without `data_dir`.
+    /// Delegate to the configured backend or build an in-memory [`StorageBackup`] without `data_dir`.
     pub fn export_backup_json(&self) -> std::io::Result<String> {
-        if let Some(ds) = &self.durable_storage {
-            return ds.export_backup_json();
-        }
         if let Some(st) = &self.storage {
-            let snap = st.load_snapshot()?;
-            return StorageBackup::from_snapshot(snap).to_json();
+            return st.export_backup_json();
         }
         let mut snap = StorageSnapshot::default();
         for retained in self.retainer.export_raw_retained() {
@@ -97,9 +92,9 @@ impl Broker {
             true
         });
         let bytes: usize = live.iter().map(|msg| msg.payload.len()).sum();
-        if (self.config.max_retained_messages != 0
-            && live.len() > self.config.max_retained_messages)
-            || (self.config.max_retained_bytes != 0 && bytes > self.config.max_retained_bytes)
+        let cfg = self.config_snapshot();
+        if (cfg.max_retained_messages != 0 && live.len() > cfg.max_retained_messages)
+            || (cfg.max_retained_bytes != 0 && bytes > cfg.max_retained_bytes)
         {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,

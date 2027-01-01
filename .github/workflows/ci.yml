@@ -54,3 +54,25 @@ jobs:
 
       - name: Release build verification
         run: cargo build --release --workspace
+
+  opt-in-storage:
+    name: Opt-in storage features
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run Clippy with all features
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings -D clippy::too_many_lines -D clippy::cognitive_complexity
+
+      - name: Check Rustdoc with all features
+        run: cargo doc --workspace --no-deps --all-features
+
+      - name: Test LSM storage
+        run: cargo test -p relayx-storage --features lsm
+
+      - name: Test Multi-Raft storage
+        run: cargo test -p relayx-cluster -p relayx-core --features multi-raft-ds

@@ -47,14 +47,16 @@ pub async fn serve(
                             drop(stream);
                             continue;
                         }
-                        if broker.config_snapshot().tcp_nodelay {
+                        let cfg = broker.config_snapshot();
+                        if cfg.tcp_nodelay {
                             let _ = stream.set_nodelay(true);
                         }
                         let broker_c = Arc::clone(&broker);
+                        let proxy_protocol = cfg.proxy_protocol;
                         let task = broker.cm.begin_connection_task();
                         tokio::spawn(async move {
                             let _task = task;
-                            handle_tcp_connection(broker_c, stream, peer).await;
+                            handle_tcp_connection_with_proxy(broker_c, stream, peer, proxy_protocol).await;
                         });
                     }
                     Err(e) => {
@@ -109,17 +111,7 @@ pub(crate) async fn serve_tcp_managed(
                         tokio::spawn(async move {
                             let _task = task;
                             let _conn_guard = guard;
-                            if proxy_protocol == broker_c.config.proxy_protocol {
-                                handle_tcp_connection(broker_c, stream, peer).await;
-                            } else {
-                                Box::pin(handle_tcp_connection_with_proxy(
-                                    broker_c,
-                                    stream,
-                                    peer,
-                                    proxy_protocol,
-                                ))
-                                .await;
-                            }
+                            handle_tcp_connection_with_proxy(broker_c, stream, peer, proxy_protocol).await;
                         });
                     }
                     Err(e) => {
@@ -335,39 +327,14 @@ async fn tcp_handshake(
     }
 }
 
-pub(super) async fn handle_tcp_connection(
+#[cfg(test)]
+pub(super) fn handle_tcp_connection(
     broker: Arc<Broker>,
-    mut stream: TcpStream,
+    stream: TcpStream,
     peer: SocketAddr,
-) {
-    let mut read_buf = BytesMut::with_capacity(512);
-    let mut write_buf = BytesMut::with_capacity(256);
-
-    // Box the entire handshake future so `ConnectPacket`, `EnhancedAuthState`, `setup_handshake`,
-    // and `reqwest` AuthN futures are NOT retained in the steady-state per-connection task slab.
-    let proxy_protocol = broker.config.proxy_protocol;
-    let Some(mut hs) = Box::pin(tcp_handshake(
-        &broker,
-        &mut stream,
-        peer,
-        proxy_protocol,
-        &mut read_buf,
-        &mut write_buf,
-    ))
-    .await
-    else {
-        return;
-    };
-
-    let exit = Box::pin(run_connection_loop(
-        &broker,
-        TcpTransport { stream },
-        &mut hs,
-        &mut read_buf,
-        &mut write_buf,
-    ))
-    .await;
-    Box::pin(finish_loop_exit(&broker, hs, exit)).await;
+) -> impl Future<Output = ()> {
+    let proxy_protocol = broker.config_snapshot().proxy_protocol;
+    handle_tcp_connection_with_proxy(broker, stream, peer, proxy_protocol)
 }
 
 async fn handle_tcp_connection_with_proxy(
@@ -379,6 +346,7 @@ async fn handle_tcp_connection_with_proxy(
     let mut read_buf = BytesMut::with_capacity(512);
     let mut write_buf = BytesMut::with_capacity(256);
 
+    // Keep the handshake and AuthN futures out of the steady-state per-connection task.
     let Some(mut hs) = Box::pin(tcp_handshake(
         &broker,
         &mut stream,
