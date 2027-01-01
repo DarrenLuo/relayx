@@ -29,7 +29,7 @@ This guide documents `relayx.toml`, all `relayx` CLI flags, component environmen
 | `ws_listen_addr` / `wss_listen_addr` | `None` | Optional MQTT over WebSocket (`8083`) and WSS (`8084`) bind addresses. |
 | `ws_path` | `"/mqtt"` | WebSocket upgrade HTTP path. |
 | `stats_addr` | `None` (CLI default `"0.0.0.0:18083"`) | EMQX v5 REST API, embedded Dashboard, `/healthz`, `/readyz`, and `/metrics` address. |
-| `data_dir` | `None` | Root directory for durable storage (opens `SegmentedDurableStorage`, `timers/`, `sessions/`, `lsm/`, and defaults `multi_raft_ds_dir` to `<data_dir>/multi_raft_ds`). |
+| `data_dir` | `None` | Root directory for segmented logs, snapshots, `timers/` and `sessions/`. |
 | `sys_interval_secs` | `0` | `$SYS/brokers/{node}/...` periodic publish interval in seconds (`0` disables periodic `$SYS`). |
 | `max_packet_size` | `1048576` (1 MiB) | Maximum decoded MQTT packet size (protocol cap `268,435,455` B). |
 | `receive_maximum` | `65535` | Advertised MQTT 5.0 server receive maximum. |
@@ -41,7 +41,7 @@ This guide documents `relayx.toml`, all `relayx` CLI flags, component environmen
 | `retry_interval_secs` | `30` | QoS 1/2 retransmission interval for unacknowledged inflight packets. |
 | `handshake_timeout_secs` | `15` | Timeout for initial TCP/TLS/MQTT `CONNECT` handshake. |
 | `channel_capacity` | `4096` | Bounded per-connection outbound MPSC channel capacity. |
-| `graceful_shutdown_timeout_secs` | `30` | Maximum drain time on `SIGTERM`/`SIGINT` before exiting. |
+| `graceful_shutdown_timeout_secs` | `30` | Hot-reloadable drain timeout. The broker reads the current value when it receives `SIGTERM` or `SIGINT`. |
 | `proxy_protocol` | `false` | Enable HAProxy Proxy Protocol v1 & v2 parsing on TCP/TLS/WS/WSS listeners. |
 | `tcp_nodelay` / `tcp_backlog` | `true` / `4096` | Socket `TCP_NODELAY` and listen backlog. |
 
@@ -81,11 +81,13 @@ This guide documents `relayx.toml`, all `relayx` CLI flags, component environmen
 | `discovery_dns` / `discovery_dns_port` / `discovery_dns_type` | `None` / `5369` / `"a"` | Kubernetes/headless DNS discovery (`"a"` or RFC 2782 `"srv"`). |
 | `core_voters` | `[]` | Initial Core OpenRaft voter node IDs (odd count: 3 or 5). |
 | `raft_data_dir` / `raft_fsync` | `None` / `true` | Crash-safe Raft WAL/HardState/Snapshot directory and fsync durability. |
-| `multi_raft_ds_dir` / `multi_raft_ds_shards` | `<data_dir>/multi_raft_ds` / `16` | Local sharded OpenRaft + `fjall` LSM DS directory and shard count (`0` disables, `1..=64`). |
+| `multi_raft_ds_dir` / `multi_raft_ds_shards` | `None` / `16` | Explicit local OpenRaft shard directory and shard count (1–64). An unset directory or a count of `0` disables these shards. |
 | `shared_dispatch_strategy` | `"round_robin"` | One of `round_robin`, `round_robin_per_group`, `local`, `random`, `sticky`, `hash_clientid`, `hash_topic`. |
 | `heartbeat_interval_secs` / `peer_timeout_secs` | `2` / `10` | Liveness heartbeat cadence and dead-peer purge timeout. |
 | `[cluster.tls]` | `None` | `cert_path`, `key_path`, `ca_cert_path`, `verify_peer` (default `true`), optional `server_name`. |
 | `[[cluster.links]]` | `[]` | `name`, `remote_addr`, `topics`, `client_id`, `username`, `password`, `reconnect_ms` (1000), `clean_start` (`false`), `session_expiry_interval` (3600), `max_buffer_messages` (10000), `buffer_dir`. |
+
+Default builds omit `fjall`. The `lsm` feature exposes only the `LsmDurableStore` library API. To run local shards, build with `cargo build -p relayx --features multi-raft-ds`, enable clustering and set `multi_raft_ds_dir`. This directory has no default under `data_dir`. An explicit directory with a positive shard count causes startup to fail with `Unsupported` in builds without `multi-raft-ds`.
 
 ### 2.5 `[otel]` & `[file_transfer]`
 
@@ -122,7 +124,7 @@ All `RELAYX_*` variables below automatically fall back to legacy `RUST_EMQX_*` n
 | **`relayx-ctl`** | `RELAYX_API_URL` | `"http://127.0.0.1:18083"` |
 | | `RELAYX_TOKEN` | Bearer JWT token (takes precedence over API key). |
 | | `RELAYX_API_KEY` / `RELAYX_API_SECRET` | Scoped Basic Auth API key (`ak_*` / `sk_*`). |
-| **K8s Operator** | `KUBERNETES_SERVICE_HOST` / `KUBERNETES_SERVICE_PORT` | In-cluster Kubernetes API discovery (default port `"443"`). |
+| **K8s Operator** (`relayx-operator`) | `KUBERNETES_SERVICE_HOST` / `KUBERNETES_SERVICE_PORT` | In-cluster Kubernetes API discovery (default port `"443"`). |
 | | `RELAYX_API_TOKEN` | Optional bearer token for Operator calls to RelayX management API. |
 
 ---
@@ -168,7 +170,7 @@ RelayX reads and validates the new certificate chain and key **before** acquirin
   1. Marks node unready (`/readyz` -> `503`) and stops accepting new sockets.
   2. Runs cluster `EvictionAgent` (sends MQTT 5.0 `0x9D ServerMoved` + `ServerReference` and migrates sessions to peers) and leaves the cluster cleanly.
   3. Waits up to 2s for active connection tasks to drain and stops subsystems (bridges, gateways, OTel providers).
-  4. Compacts and fsyncs `SegmentedDurableStorage`, `DurableTimerStore`, `DurableSessionStore`, `LsmDurableStore`, and `MultiRaftDsEngine` before exiting.
+  4. Compacts the segmented, timer and session stores and flushes any active local Multi-Raft shards.
 
 ### 5.3 Online Backup & Restore
 

@@ -2,13 +2,13 @@
 
 > **Language**: **English** | [简体中文](zh-CN/architecture.md) · [Documentation Hub](README.md)
 
-This document details the internal architecture of RelayX (`v0.2.0`), covering its 14-crate workspace layering, zero-overhead MQTT hot path, Core + Replicant clustering powered by `openraft 0.9`, and multi-tier durable storage subsystems.
+This document details the internal architecture of RelayX (`v0.2.0`), covering its 15-crate workspace layering, zero-overhead MQTT hot path, Core + Replicant clustering powered by `openraft 0.9`, and multi-tier durable storage subsystems.
 
 ---
 
 ## 1. Workspace Layering & Engineering Principles
 
-RelayX is organized as a strictly layered 14-crate Cargo workspace (`edition = "2021"`, MSRV `1.88`, `Apache-2.0`) with **zero C/OpenSSL dependencies**:
+RelayX is organized as a strictly layered 15-crate Cargo workspace (`edition = "2021"`, MSRV `1.88`, `Apache-2.0`) with **zero C/OpenSSL dependencies**:
 
 ```text
 Layer 1 (Zero-Domain Leaves)
@@ -17,12 +17,12 @@ Layer 1 (Zero-Domain Leaves)
 
 Layer 2 (Domain Subsystems — depend only on Layer 1, never on relayx-core or relayx-mgmt)
   relayx-storage     relayx-security     relayx-rule-engine     relayx-bridges
-  relayx-gateway     relayx-exhook       relayx-cluster
+  relayx-gateway     relayx-exhook       relayx-cluster         relayx-operator
 
 Layer 3 (Core Orchestration & Entrypoints)
   relayx-core   ──── wires all subsystems via Weak<T> callbacks (zero circular Arc leaks)
   relayx-mgmt   ──── Axum EMQX v5 REST API, RBAC/SSO, Prometheus, embedded React Dashboard
-  relayx-ctl    ──── 41-subcommand management CLI, HOCON migrator, Kubernetes Operator
+  relayx-ctl    ──── 41-subcommand management CLI, HOCON migrator, Kubernetes controller via relayx-operator
   relayx        ──── broker node binary
   relayx-bench  ──── async benchmark & soak leak-detection harness
 ```
@@ -128,20 +128,23 @@ Every node pair maintains a control TCP/mTLS stream plus **`data_channels` paral
 
 ## 4. Multi-Tier Durable Storage (`relayx-storage` & `relayx-cluster/src/replicated_ds`)
 
-When `data_dir` is configured, RelayX initializes a coordinated set of crash-safe stores under `<data_dir>`:
+Setting `data_dir` opens the segmented log, timer store and session store. Other stores are configured independently. Default builds omit `fjall`.
 
 | Directory / Store | Engine | Purpose & Format |
 |---|---|---|
 | `<data_dir>/wal-*.seg`, `stream-*.seg`, `state.snap.bin` | `SegmentedDurableStorage` | Retained messages, security users/ACLs/banned, SQL rules, routing extensions, and Durable Streams. 14-byte `EMQX` CRC32 binary frame header, background group-commit thread, background compactor, `Always` / `PeriodicMs(N)` / `OsBuffered` sync modes, disk quota & stream TTL eviction. |
 | `<data_dir>/timers/` | `DurableTimerStore` | Crash-safe `$delayed/` timer persistence preserving full MQTT 5.0 properties. |
 | `<data_dir>/sessions/` | `DurableSessionStore` | Persistent client session metadata, offline FIFO spill queues (default cap 10,000 msgs/client), and QoS 1/2 in-flight packets. |
-| `<data_dir>/lsm/` | `LsmDurableStore` (`fjall 2`) | LZ4-compressed pure-Rust LSM-Tree with 8 partitions (`streams`, `time_index`, `timers`, `timer_ids`, `sessions`, `session_meta`, `inflight`, `meta`) enabling zero-RAM `O(log N + K)` disk range queries. |
-| `<data_dir>/raft/` (or `raft_data_dir`) | `RaftStorage` | Core node OpenRaft HardState, WAL, and Snapshots (`ORHS` / `ORWL` / `ORSN`). |
-| `<data_dir>/multi_raft_ds/shard-XXXX` | `MultiRaftDsEngine` | 1–64 (default 16) local sharded OpenRaft + `fjall 2` keyspaces for parallel disk-backed stream writes and time/offset range scans. |
+| Caller-supplied path (`lsm` feature) | `LsmDurableStore` (`fjall 2`) | LZ4-compressed pure-Rust LSM-Tree with 8 partitions (`streams`, `time_index`, `timers`, `timer_ids`, `sessions`, `session_meta`, `inflight`, `meta`) enabling zero-RAM `O(log N + K)` disk range queries. |
+| `cluster.raft_data_dir` | `RaftStorage` | Core node OpenRaft HardState, WAL, and Snapshots (`ORHS` / `ORWL` / `ORSN`). |
+| `<multi_raft_ds_dir>/shard-XXXX` | `MultiRaftDsEngine` | 1–64 (default 16) local sharded OpenRaft + `fjall 2` keyspaces for parallel disk-backed stream writes and time/offset range scans. |
 | Core OpenRaft State Machine | `ReplicatedDsStore` | Multi-node quorum-replicated durable storage embedded in Core Raft (16 logical shards + `BTreeSet<(ts_ms, seq)>` time index), transparently proxied from Replicants. |
-| `<data_dir>/file_transfer/` | `FileTransferManager` | `$file/` chunked staging (`staging/`) and SHA-256 verified artifacts (`completed/`). |
+| `file_transfer.root_dir` | `FileTransferManager` | `$file/` chunked staging (`staging/`) and SHA-256 verified artifacts (`completed/`). |
 
-> **Architectural Note on Replicated DS vs Multi-Raft DS**: Multi-node quorum replication of durable storage across Core nodes is provided by `ReplicatedDsStore` inside the Core `EmqxRaft` consensus group. `MultiRaftDsEngine` runs independent single-node local OpenRaft + `fjall` shard groups per node (`multi_raft_ds_shards`, default `16`) to maximize parallel local durable write throughput and `O(log N + K)` disk range scans.
+`ReplicatedDsStore` and `DsState` always compile with Core Raft for multi-node quorum replication. Two independent Cargo features pull in `fjall`.
+
+- `lsm` exposes the standalone `LsmDurableStore` library API. Broker startup never opens it.
+- `multi-raft-ds` provides local, single-node shards. Cluster startup opens them only with an explicit `cluster.multi_raft_ds_dir` and a positive `multi_raft_ds_shards` value.
 
 ### Online Backup & Restore
 

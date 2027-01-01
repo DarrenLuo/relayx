@@ -160,7 +160,7 @@ pub(crate) struct Args {
     #[arg(long)]
     pub raft_fsync: Option<bool>,
 
-    /// Optional directory for sharded Multi-Raft fjall LSM Durable Storage
+    /// Optional local shard directory (requires the `multi-raft-ds` build feature)
     #[arg(long)]
     pub multi_raft_ds_dir: Option<String>,
 

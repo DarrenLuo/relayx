@@ -536,7 +536,7 @@ impl ExHookManager {
         }
     }
 
-    /// Reorder server priority ("front", "rear", "before:<target>", "after:<target>").
+    /// Reorder server priority with `front`, `rear`, `before:<target>`, or `after:<target>`.
     pub fn move_server(&self, name: &str, position: &str) -> Result<ExHookServerView, ExHookError> {
         let _mutation = self.mutation.lock();
         let target = self.server(name)?;

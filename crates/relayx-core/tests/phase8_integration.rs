@@ -1,12 +1,10 @@
 //! Phase 8 integration tests:
-//! 1. Pure-Rust `fjall` `LsmDurableStore` wired on `Broker` (`<data_dir>/lsm`) with restart durability.
-//! 2. `ClusterOptions::{multi_raft_ds_dir, multi_raft_ds_shards}` auto-wired via `BrokerConfig`
-//!    (`<data_dir>/multi_raft_ds`) and exposed via `broker.cluster.multi_raft_ds()`.
+//! 1. A broker data directory alone never enables either fjall store.
+//! 2. Explicit Multi-Raft configuration requires the `multi-raft-ds` feature.
 //! 3. Live MQTT 5.0 client disconnect enforcement on `ValidationOutcome::Disconnect` and
 //!    `TransformOutcome::Disconnect` (both wire connection path and direct `publish_from_client`).
 
 use bytes::{Bytes, BytesMut};
-use relayx_cluster::NodeRole;
 use relayx_core::config::ClusterSection;
 use relayx_core::connection::{bind_listener, serve};
 use relayx_core::router::Message;
@@ -19,7 +17,6 @@ use relayx_rule_engine::{
     MessageTransformRule, TransformFailureAction, TransformOperation, ValidationCheck,
     ValidationFailureAction, ValidationRule, ValidationStrategy,
 };
-use relayx_storage::LsmStreamInput;
 use serde_json::json;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -126,95 +123,84 @@ impl MqttClient {
     }
 }
 
-#[tokio::test]
-async fn test_lsm_durable_store_wired_and_survives_restart() {
-    let mem_broker = Broker::new(BrokerConfig::default());
-    assert!(mem_broker.lsm_store().is_none());
-    assert!(mem_broker.cluster.options.multi_raft_ds_dir.is_none());
-
-    let dir = TempDirGuard::new("lsm_restart");
-    let cfg = BrokerConfig {
-        data_dir: Some(dir.path_str()),
-        ..BrokerConfig::default()
-    };
-    let b1 = Broker::try_new(cfg.clone()).expect("open broker with data_dir");
-    let lsm = b1
-        .lsm_store()
-        .expect("lsm_store must be opened at <data_dir>/lsm");
-    assert_eq!(lsm.dir(), dir.0.join("lsm"));
-
-    let off1 = lsm
-        .append_stream(
-            "telemetry",
-            LsmStreamInput {
-                timestamp_ms: 1_000,
-                topic: "sensors/a".into(),
-                payload: b"v1".to_vec(),
-                qos: 1,
-            },
-        )
-        .expect("append stream record 1");
-    let off2 = lsm
-        .append_stream(
-            "telemetry",
-            LsmStreamInput {
-                timestamp_ms: 2_000,
-                topic: "sensors/b".into(),
-                payload: b"v2".to_vec(),
-                qos: 1,
-            },
-        )
-        .expect("append stream record 2");
-    assert_eq!((off1, off2), (1, 2));
-    drop(lsm);
-
-    b1.shutdown_subsystems();
-    drop(b1);
-
-    let b2 = Broker::try_new(cfg).expect("reopen broker on same data_dir");
-    let lsm2 = b2.lsm_store().expect("reopened lsm_store");
-    let rows = lsm2
-        .query_stream_offset_range("telemetry", 1, 10, 10)
-        .expect("query_stream_offset_range");
-    assert_eq!(rows.len(), 2);
-    assert_eq!(rows[0].payload, b"v1");
-    assert_eq!(rows[1].payload, b"v2");
-    let timed = lsm2
-        .query_stream_time_range("telemetry", 1_500, 2_500, 10)
-        .expect("query_stream_time_range");
-    assert_eq!(timed.len(), 1);
-    assert_eq!(timed[0].offset, 2);
-
-    drop(lsm2);
-    b2.shutdown_subsystems();
-}
-
-#[tokio::test]
-async fn test_cluster_multi_raft_ds_wired_via_broker_config() {
-    let dir = TempDirGuard::new("multi_raft_ds");
-    let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    let cluster_addr = probe.local_addr().expect("local addr").to_string();
-    drop(probe);
-
-    let cfg = BrokerConfig {
+fn clustered_config(dir: &TempDirGuard) -> BrokerConfig {
+    BrokerConfig {
         listen_addr: "127.0.0.1:0".into(),
         data_dir: Some(dir.path_str()),
         cluster: ClusterSection {
             enabled: true,
             node_id: "relayx@p8-core".into(),
-            role: NodeRole::Core,
-            bind_addr: cluster_addr.clone(),
-            advertise_addr: cluster_addr,
-            multi_raft_ds_shards: 2,
+            bind_addr: "127.0.0.1:0".into(),
+            advertise_addr: "127.0.0.1:0".into(),
             ..ClusterSection::default()
         },
         ..BrokerConfig::default()
-    };
+    }
+}
 
+#[tokio::test]
+async fn data_dir_does_not_enable_fjall_stores() {
+    let dir = TempDirGuard::new("data_dir");
+    let broker = Broker::try_new(clustered_config(&dir)).unwrap();
+    let (sd_tx, sd_rx) = watch::channel(false);
+    broker.cluster.start(sd_rx).await.unwrap();
+
+    assert!(broker.cluster.options.multi_raft_ds_dir.is_none());
+    assert!(!dir.0.join("lsm").exists());
+    assert!(!dir.0.join("multi_raft_ds").exists());
+
+    broker.shutdown_subsystems();
+    sd_tx.send(true).unwrap();
+}
+
+#[tokio::test]
+async fn zero_shards_disables_explicit_multi_raft_ds_dir() {
+    let dir = TempDirGuard::new("disabled");
+    let shards = dir.0.join("shards");
+    let mut cfg = clustered_config(&dir);
+    cfg.cluster.multi_raft_ds_dir = Some(shards.to_string_lossy().into_owned());
+    cfg.cluster.multi_raft_ds_shards = 0;
+    let broker = Broker::try_new(cfg).unwrap();
+    let (sd_tx, sd_rx) = watch::channel(false);
+    broker.cluster.start(sd_rx).await.unwrap();
+
+    assert!(!shards.exists());
+
+    broker.shutdown_subsystems();
+    sd_tx.send(true).unwrap();
+}
+
+#[cfg(not(feature = "multi-raft-ds"))]
+#[tokio::test]
+async fn explicit_multi_raft_ds_requires_feature() {
+    let dir = TempDirGuard::new("unsupported");
+    let mut cfg = clustered_config(&dir);
+    cfg.cluster.multi_raft_ds_dir = Some(dir.0.join("shards").to_string_lossy().into_owned());
+    let Err(err) = Broker::try_new(cfg.clone()) else {
+        panic!("unsupported Multi-Raft storage was accepted");
+    };
+    assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+
+    let broker = Broker::new(cfg);
+    let (_sd_tx, sd_rx) = watch::channel(false);
+    let err = broker.cluster.start(sd_rx).await.unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+    assert!(!dir.0.join("shards").exists());
+    broker.shutdown_subsystems();
+}
+
+#[cfg(feature = "multi-raft-ds")]
+#[tokio::test]
+async fn test_cluster_multi_raft_ds_wired_via_broker_config() {
+    let dir = TempDirGuard::new("multi_raft_ds");
+    let shards = dir.0.join("shards");
+    let mut cfg = clustered_config(&dir);
+    cfg.cluster.multi_raft_ds_dir = Some(shards.to_string_lossy().into_owned());
+    cfg.cluster.multi_raft_ds_shards = 2;
     let broker = Broker::try_new(cfg).expect("open clustered broker");
     assert_eq!(
         broker.cluster.options.multi_raft_ds_dir.as_deref(),
-        Some(dir.0.join("multi_raft_ds").as_path())
+        Some(shards.as_path())
     );
     assert_eq!(broker.cluster.options.multi_raft_ds_shards, 2);
 
@@ -224,7 +210,7 @@ async fn test_cluster_multi_raft_ds_wired_via_broker_config() {
     let ds = broker
         .cluster
         .multi_raft_ds()
-        .expect("multi_raft_ds auto-opened");
+        .expect("open configured Multi-Raft storage");
     assert_eq!(ds.shard_count(), 2);
     let seq = ds
         .append("$s:p8-events", b"payload-1".to_vec(), 42_000)

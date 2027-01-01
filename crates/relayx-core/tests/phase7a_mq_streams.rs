@@ -540,7 +540,7 @@ async fn stream_replay_reads_pages_only_as_receive_quota_returns() {
             ..Default::default()
         })
         .unwrap();
-    let window = tb.broker.config.max_inflight;
+    let window = tb.broker.config_snapshot().max_inflight;
     let count = window + 5;
     for i in 1..=count {
         streams.append_for_topic("page", i.to_be_bytes().to_vec(), 1);

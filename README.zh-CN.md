@@ -15,11 +15,11 @@
 
 ---
 
-**RelayX** 是一款使用 **100% 纯 Rust** 编写的企业级分布式物联网消息平台，**零 OpenSSL / C 依赖**（底层基于 `rustls`、`ring`、`tokio`、`openraft`、`fjall`、`tonic`、`wasmtime` 与 `quinn`）。平台采用对齐 EMQX Mria 模型的 **Core + Replicant 分层集群架构**，完整兼容 **EMQX v5 REST API、CLI 运维体系、SQL 规则引擎、多协议物联网网关、企业级数据桥接以及内置 React Web 管理台**，同时实现了数量级领先的吞吐性能、亚毫秒级尾延迟以及 **< 1 MiB 的空载内存占用**。
+**RelayX** 是一款使用 **100% 纯 Rust** 编写的企业级分布式物联网消息平台，**零 OpenSSL / C 依赖**（底层基于 `rustls`、`ring`、`tokio`、`openraft`、`tonic`、`wasmtime` 与 `quinn`）。平台采用对齐 EMQX Mria 模型的 **Core + Replicant 分层集群架构**，完整兼容 **EMQX v5 REST API、CLI 运维体系、SQL 规则引擎、多协议物联网网关、企业级数据桥接以及内置 React Web 管理台**，同时实现了数量级领先的吞吐性能、亚毫秒级尾延迟以及 **< 1 MiB 的空载内存占用**。
 
 ## 核心特性
 
-- **100% 纯 Rust，零 C/OpenSSL 依赖**：基于无 GC 异步运行时 `tokio`、`rustls 0.23` (`ring`)、`openraft 0.9`、`fjall 2` LSM 存储、`sqlparser 0.55`、`tonic 0.12`、`quinn 0.11` 与 `wasmtime 29`。无需系统 OpenSSL、`protoc` 或 Node.js 即可离线可复现构建。
+- **100% 纯 Rust，零 C/OpenSSL 依赖**：基于无 GC 异步运行时 `tokio`、`rustls 0.23` (`ring`)、`openraft 0.9`、可选的 `fjall 2` LSM 存储、`sqlparser 0.55`、`tonic 0.12`、`quinn 0.11` 与 `wasmtime 29`。无需系统 OpenSSL、`protoc` 或 Node.js 即可离线可复现构建。
 - **极致性能与极低资源占用**：在 4 vCPU Docker 同规格对比下，单机 QoS 0 (1:1) 达 **719 万 msg/s**、QoS 0 扇出达 **1131 万 recv/s**、QoS 1 达 **291 万 msg/s**；空载内存仅 **0.86 MiB**，10k msg/s 受控压测端到端延迟 **p50 168 µs / p99 372 µs**（详见 [性能基准测试](#与-emqx-性能基准对比)）。
 - **Core + Replicant 水平扩展集群**：奇数节点 **OpenRaft 0.9** Core 强一致控制面（带崩溃安全 CRC32 WAL/Snapshot 与 Raft §6 动态成员变更）+ 无状态可水平自动扩缩容的 Replicant 接入层；支持 `rlog` 增量流与 zlib 压缩同步、`bpapi` 滚动升级能力协商、4 通道按主题哈希保序的分片数据面、跨节点两阶段 Session Takeover (`0x8E`)、7 种共享订阅分发策略、多集群跨地域 WAN Links、自动负载均衡（Auto Rebalance）与优雅驱逐（Eviction `0x9D`）。
 - **全功能 MQTT 3.1 / 3.1.1 / 5.0 与企业级消息能力**：全部 15 种控制报文、全部 27 个 MQTT 5.0 属性、SWAR 通配符引擎、Exact DashMap + Wildcard Trie 混合路由、保留消息、`$delayed/` 延迟发布、`$exclusive/` 独占订阅、`$share/` 共享订阅、`$SYS` 系统主题、`$file/` 分片 SHA-256 文件传输、持久化队列 `$q/`（可见性租约 + 死信队列 DLQ）、追加式持久化流 `$s/`（支持游标/偏移量/时间戳回放）、MQTT 5.0 增强认证（`PLAIN` / `JWT` / `CHALLENGE-PLAIN` / `SCRAM-SHA-256`）、Proxy Protocol v1/v2 与零中断 TLS 证书热重载。
@@ -101,21 +101,22 @@ flowchart TB
     C1 & R1 --> OPS
 ```
 
-### 工作区结构（14 个 Crate）
+### 工作区结构（15 个 Crate）
 
 | Crate | 层级 | 核心职责 |
 |---|---|---|
 | [`relayx-common`](crates/relayx-common) | 基础叶层 | 时间戳、`rustls`/`ring` TLS 构建器、有界 HTTP 读取、无锁 `CircuitBreaker`、RFC 5802/7677 SCRAM-SHA-256、严格 JWT 验签、URL 校验 |
 | [`relayx-proto`](crates/relayx-proto) | 基础叶层 | 零拷贝 MQTT 3.1 / 3.1.1 / 5.0 编解码、全部 15 种报文、全部 27 个 V5 属性、SWAR 通配符检测、`$share/` / `$exclusive/` / `$delayed/` 解析 |
-| [`relayx-storage`](crates/relayx-storage) | 子系统层 | 分段 CRC32 WAL（`Always`/`PeriodicMs`/`OsBuffered`）、组提交、磁盘配额/TTL、Durable Streams、`DurableTimerStore`、`DurableSessionStore`、`LsmDurableStore` (`fjall 2`)、规范 CRC32 在线备份恢复、`$file/` 文件传输 |
+| [`relayx-storage`](crates/relayx-storage) | 子系统层 | 分段 CRC32 WAL（`Always`/`PeriodicMs`/`OsBuffered`）、组提交、磁盘配额/TTL、Durable Streams、`DurableTimerStore`、`DurableSessionStore`、可选的 `LsmDurableStore`（`lsm` 特性）、规范 CRC32 在线备份恢复、`$file/` 文件传输 |
 | [`relayx-security`](crates/relayx-security) | 子系统层 | 10 种 AuthN 后端、SCRAM-SHA-256、X.509 mTLS + CRL/OCSP、多源 AuthZ + LRU 缓存、挂载点/自动订阅/主题重写、多租户硬隔离、限流、Flapping、过载保护、慢订阅、告警、SIEM 审计导出、KMS 密钥库 |
 | [`relayx-rule-engine`](crates/relayx-rule-engine) | 子系统层 | EMQX SQL（`sqlparser 0.55`、嵌套 `FOREACH`、71 个内置函数、7 类 `$events/*`）、Schema Registry（JSON/Protobuf/Avro/Confluent）、主题级校验、19 种消息转换、规则动作与 OpenAI 兼容 AI 补全 |
 | [`relayx-bridges`](crates/relayx-bridges) | 子系统层 | 28 种桥接与 24 类三层 `Connector -> Action / Source` 连接器、`HybridBuffer` 内存+磁盘溢写、熔断器、实时协议探活、OAuth 2.0、外部 gRPC 连接器插件 SDK（`proto/relayx_connector_plugin.proto`） |
 | [`relayx-gateway`](crates/relayx-gateway) | 子系统层 | 11 种多协议接入网关（QUIC、MQTT-SN、CoAP、LwM2M、STOMP、JT/T 808、GB/T 32960、ExProto、OCPP、NATS、PSK）、UDP 洪泛防护、Proxy Protocol v1/v2、A2A 智能体注册表、外部订阅 ExtSub |
 | [`relayx-exhook`](crates/relayx-exhook) | 子系统层 | ExHook 外部钩子引擎（14 个生命周期钩子，HTTP/JSON 与 HTTP/2 `tonic`/`prost` gRPC，带熔断器）+ `wasmtime 29` 燃料计量 WebAssembly 与声明式脚本插件沙箱 |
-| [`relayx-cluster`](crates/relayx-cluster) | 子系统层 | Core+Replicant 集群（`openraft 0.9`、崩溃安全 Raft WAL、`rlog`、`bpapi`、压缩同步、4 通道分片数据面、Session Takeover、7 种共享订阅策略、多集群 Links、自动重平衡、驱逐代理、DNS A/SRV、mTLS、副本与多 Raft DS、`$q/`、`$s/`、K8s Operator） |
+| [`relayx-cluster`](crates/relayx-cluster) | 子系统层 | Core+Replicant 集群（`openraft 0.9`、崩溃安全 Raft WAL、`rlog`、`bpapi`、压缩同步、4 通道分片数据面、Session Takeover、7 种共享订阅策略、多集群 Links、自动重平衡、驱逐代理、DNS A/SRV、mTLS、副本存储、可选的本地 `multi-raft-ds`、`$q/`、`$s/`） |
 | [`relayx-core`](crates/relayx-core) | 核心编排 | 通过 `Weak` 回调集成全部子系统（零 `Arc` 循环引用泄漏）、统一 TCP/TLS/WS/WSS 连接循环、`ListenerManager`、TLS 热重载、`force_shutdown`、实时追踪、OpenTelemetry 0.29 OTLP 链路追踪与指标 |
 | [`relayx-mgmt`](crates/relayx-mgmt) | 管理边缘 | 100+ EMQX v5 REST API（`/api/v5/*`）、细粒度 RBAC、作用域 API Key、企业 SSO（OIDC / SAML 2.0 / LDAP v3）、`/healthz` & `/readyz`、37 项 Prometheus `/metrics`、编译期嵌入的 React 管理台 |
+| [`relayx-operator`](crates/relayx-operator) | 控制器 | 为 `relayx-ctl operator` 提供 Kubernetes `RelayXCluster` 资源协调逻辑 |
 | [`relayx-ctl`](crates/relayx-ctl) | 命令行 | 41 个子命令的 EMQX v5 兼容 CLI（`status`、`cluster`、`clients`、`rules`、`connectors`、`queues`、`streams`、`kms`、`pipelines`、`connector-plugins`、`audit-export`、`backup`、离线 `migrate-config`、内置 K8s `operator`） |
 | [`relayx`](crates/relayx) | 服务端入口 | Broker 主节点可执行文件（`--config`、`--healthcheck`、CLI 覆盖、Unix `SIGHUP` TLS 热重载、`SIGTERM`/`SIGINT` 优雅下线） |
 | [`relayx-bench`](crates/relayx-bench) | 压测工具 | 多节点异步 MQTT 3.1.1 / 5.0 基准压测（`conn`、`pubsub`）与长稳 `soak` 内存泄漏检测套件 |
@@ -135,6 +136,8 @@ flowchart TB
 cargo build --release --workspace
 cargo test --workspace
 ```
+
+默认构建包含 Core Raft 副本存储，无需 `fjall`。启用 Cargo 特性 `lsm` 后，库调用方可直接使用 `LsmDurableStore`。如需运行本地 Multi-Raft 分片，请执行 `cargo build -p relayx --release --features multi-raft-ds`，启用集群并设置 `cluster.multi_raft_ds_dir`。仅设置 `data_dir` 不会打开这两种存储。
 
 ### 2. 启动单节点
 
@@ -216,6 +219,6 @@ cd dashboard && npm run dev
 
 ## 参与贡献与开源协议
 
-欢迎提交 Issue 与 Pull Request！请查阅 [CONTRIBUTING.md](CONTRIBUTING.md) 了解 14-Crate 分层依赖约束、零 Panic / 禁止跨 `.await` 持锁规范以及本地质量门禁。
+欢迎提交 Issue 与 Pull Request！请查阅 [CONTRIBUTING.md](CONTRIBUTING.md) 了解 15-Crate 分层依赖约束、零 Panic / 禁止跨 `.await` 持锁规范以及本地质量门禁。
 
 RelayX 基于 [Apache License 2.0](LICENSE) 开源协议发布。

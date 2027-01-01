@@ -2,13 +2,13 @@
 
 > **语言**: [English](../architecture.md) | **简体中文** · [文档导航中心](../README.md)
 
-本文档深入介绍 RelayX (`v0.2.0`) 的内部架构，涵盖 14-Crate 工作区分层、零开销 MQTT 转发热路径、基于 `openraft 0.9` 的 Core + Replicant 分布式集群以及多层级崩溃安全持久化存储引擎。
+本文档深入介绍 RelayX (`v0.2.0`) 的内部架构，涵盖 15-Crate 工作区分层、零开销 MQTT 转发热路径、基于 `openraft 0.9` 的 Core + Replicant 分布式集群以及多层级崩溃安全持久化存储引擎。
 
 ---
 
 ## 1. 工作区分层与核心工程准则
 
-RelayX 采用严格单向依赖的 14-Crate Rust 工作区（`edition = "2021"`，MSRV `1.88`，`Apache-2.0` 协议），全栈 **零 C / OpenSSL 依赖**：
+RelayX 采用严格单向依赖的 15-Crate Rust 工作区（`edition = "2021"`，MSRV `1.88`，`Apache-2.0` 协议），全栈 **零 C / OpenSSL 依赖**：
 
 ```text
 第 1 层（零业务领域叶层）
@@ -17,12 +17,12 @@ RelayX 采用严格单向依赖的 14-Crate Rust 工作区（`edition = "2021"`�
 
 第 2 层（独立领域子系统 —— 仅依赖第 1 层，绝不反向依赖 relayx-core / relayx-mgmt）
   relayx-storage     relayx-security     relayx-rule-engine     relayx-bridges
-  relayx-gateway     relayx-exhook       relayx-cluster
+  relayx-gateway     relayx-exhook       relayx-cluster         relayx-operator
 
 第 3 层（核心编排与可执行入口）
   relayx-core   ──── 通过 Weak<T> 回调编排全部子系统（杜绝 Arc 循环引用内存泄漏）
   relayx-mgmt   ──── Axum EMQX v5 REST API、RBAC/SSO、Prometheus 导出、嵌入式 React Dashboard
-  relayx-ctl    ──── 41 子命令管理 CLI、HOCON 配置迁移器、Kubernetes Operator
+  relayx-ctl    ──── 41 子命令管理 CLI、HOCON 配置迁移器、通过 relayx-operator 运行 Kubernetes 控制器
   relayx        ──── Broker 服务端主程序
   relayx-bench  ──── 异步压测与长稳 Soak 内存泄漏检测工具
 ```
@@ -125,20 +125,23 @@ flowchart LR
 
 ## 4. 多层级持久化存储（`relayx-storage` 与 `replicated_ds`）
 
-配置 `data_dir` 后，RelayX 在 `<data_dir>` 下自动初始化并协同管理以下存储引擎：
+配置 `data_dir` 后，Broker 会打开分段日志、定时器与会话存储。其他存储各自独立配置。默认构建不依赖 `fjall`。
 
 | 目录 / 存储组件 | 底层引擎 | 用途与磁盘格式 |
 |---|---|---|
 | `<data_dir>/wal-*.seg`、`stream-*.seg`、`state.snap.bin` | `SegmentedDurableStorage` | 保留消息、内置用户/ACL/黑名单、SQL 规则、路由扩展与 Durable Streams。14 字节 `EMQX` CRC32 二进制帧头，独立组提交线程与后台压缩线程，支持 `Always` / `PeriodicMs(N)` / `OsBuffered` 刷盘模式及磁盘配额/TTL 淘汰。 |
 | `<data_dir>/timers/` | `DurableTimerStore` | 崩溃安全的 `$delayed/` 延迟发布持久化，完整保留 MQTT 5.0 属性。 |
 | `<data_dir>/sessions/` | `DurableSessionStore` | 持久会话元数据、离线消息 FIFO 溢写队列（默认单客户端 10,000 条上限）及 QoS 1/2 在途报文。 |
-| `<data_dir>/lsm/` | `LsmDurableStore` (`fjall 2`) | 纯 Rust LZ4 压缩 LSM-Tree，包含 8 个分区（`streams`、`time_index`、`timers`、`timer_ids`、`sessions`、`session_meta`、`inflight`、`meta`），支持零常驻内存的 `O(log N + K)` 磁盘范围查询。 |
-| `<data_dir>/raft/`（或 `raft_data_dir`） | `RaftStorage` | Core 节点的 OpenRaft HardState、WAL 与快照（`ORHS` / `ORWL` / `ORSN`）。 |
-| `<data_dir>/multi_raft_ds/shard-XXXX` | `MultiRaftDsEngine` | 1–64（默认 16）个独立本地分片 OpenRaft + `fjall 2` 键空间，用于高并发并行持久化写入与按时间/偏移量范围扫描。 |
+| 调用方指定的目录（`lsm` 特性） | `LsmDurableStore` (`fjall 2`) | 纯 Rust LZ4 压缩 LSM-Tree，包含 8 个分区（`streams`、`time_index`、`timers`、`timer_ids`、`sessions`、`session_meta`、`inflight`、`meta`），支持零常驻内存的 `O(log N + K)` 磁盘范围查询。 |
+| `cluster.raft_data_dir` | `RaftStorage` | Core 节点的 OpenRaft HardState、WAL 与快照（`ORHS` / `ORWL` / `ORSN`）。 |
+| `<multi_raft_ds_dir>/shard-XXXX` | `MultiRaftDsEngine` | 1–64（默认 16）个独立本地分片 OpenRaft + `fjall 2` 键空间，用于高并发并行持久化写入与按时间/偏移量范围扫描。 |
 | Core OpenRaft 状态机 | `ReplicatedDsStore` | 嵌入 Core Raft 共识组的多节点法定人数副本持久化存储（16 逻辑分片 + `BTreeSet<(ts_ms, seq)>` 时间索引），Replicant 透明代理读写。 |
-| `<data_dir>/file_transfer/` | `FileTransferManager` | `$file/` 分片暂存（`staging/`）与 SHA-256 校验落盘（`completed/`）。 |
+| `file_transfer.root_dir` | `FileTransferManager` | `$file/` 分片暂存（`staging/`）与 SHA-256 校验落盘（`completed/`）。 |
 
-> **实现说明（Replicated DS 与 Multi-Raft DS）**：跨 Core 节点的多副本法定人数持久化由嵌入 Core `EmqxRaft` 状态机的 `ReplicatedDsStore` 承担；`MultiRaftDsEngine` 在单节点内部启动 `multi_raft_ds_shards`（默认 `16`）个独立的本地 OpenRaft + `fjall` 分片组，用于提升本地持久化流写入并行度与 `O(log N + K)` 磁盘范围查询吞吐。
+`ReplicatedDsStore` 和 `DsState` 始终随 Core Raft 编译，负责跨节点法定人数复制。两个可选的 Cargo 特性各自引入 `fjall`。
+
+- `lsm` 提供独立的 `LsmDurableStore` 库接口，Broker 启动时不会打开它。
+- `multi-raft-ds` 提供单节点本地分片。启用集群后，只有显式指定 `cluster.multi_raft_ds_dir` 且 `multi_raft_ds_shards` 大于零时，才会启动这些分片。
 
 ### 在线备份与恢复
 

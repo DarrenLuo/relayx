@@ -12,35 +12,35 @@ pub(crate) async fn start_listeners_and_gateways(
     broker: &Arc<Broker>,
     shutdown_rx: &watch::Receiver<bool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let cfg = broker.config_snapshot();
+
     // 1. Start Core+Replicant Cluster Engine if enabled
     if broker.cluster.config.enabled {
         broker.cluster.start(shutdown_rx.clone()).await?;
     }
 
     // 2. Start EMQX v5 Management REST API + Prometheus if configured
-    if let Some(mgmt_addr) = &broker.config.stats_addr {
+    if let Some(mgmt_addr) = &cfg.stats_addr {
         let auth = MgmtAuthConfig::from_env_checked()?;
         serve_mgmt_with_config(Arc::clone(broker), auth, mgmt_addr, shutdown_rx.clone()).await?;
     }
 
     // 3. Start default plain MQTT TCP listener via dynamic ListenerManager
-    let tcp_addr = broker.config.listen_addr.trim();
+    let tcp_addr = cfg.listen_addr.trim();
     if !tcp_addr.is_empty() && !tcp_addr.eq_ignore_ascii_case("none") {
         let mut tcp_spec = ListenerSpec::tcp("tcp:default", tcp_addr);
-        tcp_spec.proxy_protocol = broker.config.proxy_protocol;
+        tcp_spec.proxy_protocol = cfg.proxy_protocol;
         let tcp_info = broker.listeners.create(tcp_spec).await?;
         tracing::info!("relayx MQTT TCP listener started on {}", tcp_info.bind);
     }
 
     // 4. Start TLS / mTLS listener if configured
-    if let Some(tls_addr) = broker.config.tls_listen_addr.clone() {
-        let cert = broker
-            .config
+    if let Some(tls_addr) = cfg.tls_listen_addr.clone() {
+        let cert = cfg
             .tls_cert_path
             .clone()
             .ok_or("TLS enabled but --tls-cert not specified")?;
-        let key = broker
-            .config
+        let key = cfg
             .tls_key_path
             .clone()
             .ok_or("TLS enabled but --tls-key not specified")?;
@@ -53,17 +53,17 @@ pub(crate) async fn start_listeners_and_gateways(
                 enabled: true,
                 max_connections: 1_024_000,
                 max_conn_rate: 0,
-                ws_path: broker.config.ws_path.clone(),
+                ws_path: cfg.ws_path.clone(),
                 tls_cert_path: Some(cert),
                 tls_key_path: Some(key),
-                tls_ca_cert_path: broker.config.tls_ca_cert_path.clone(),
-                proxy_protocol: broker.config.proxy_protocol,
+                tls_ca_cert_path: cfg.tls_ca_cert_path.clone(),
+                proxy_protocol: cfg.proxy_protocol,
             })
             .await?;
     }
 
     // 5. Start WebSocket listener if configured
-    if let Some(ws_addr) = broker.config.ws_listen_addr.clone() {
+    if let Some(ws_addr) = cfg.ws_listen_addr.clone() {
         broker
             .listeners
             .create(ListenerSpec {
@@ -73,24 +73,22 @@ pub(crate) async fn start_listeners_and_gateways(
                 enabled: true,
                 max_connections: 1_024_000,
                 max_conn_rate: 0,
-                ws_path: broker.config.ws_path.clone(),
+                ws_path: cfg.ws_path.clone(),
                 tls_cert_path: None,
                 tls_key_path: None,
                 tls_ca_cert_path: None,
-                proxy_protocol: broker.config.proxy_protocol,
+                proxy_protocol: cfg.proxy_protocol,
             })
             .await?;
     }
 
     // 6. Start WSS listener if configured
-    if let Some(wss_addr) = broker.config.wss_listen_addr.clone() {
-        let cert = broker
-            .config
+    if let Some(wss_addr) = cfg.wss_listen_addr.clone() {
+        let cert = cfg
             .tls_cert_path
             .clone()
             .ok_or("WSS enabled but --tls-cert not specified")?;
-        let key = broker
-            .config
+        let key = cfg
             .tls_key_path
             .clone()
             .ok_or("WSS enabled but --tls-key not specified")?;
@@ -103,11 +101,11 @@ pub(crate) async fn start_listeners_and_gateways(
                 enabled: true,
                 max_connections: 1_024_000,
                 max_conn_rate: 0,
-                ws_path: broker.config.ws_path.clone(),
+                ws_path: cfg.ws_path.clone(),
                 tls_cert_path: Some(cert),
                 tls_key_path: Some(key),
-                tls_ca_cert_path: broker.config.tls_ca_cert_path.clone(),
-                proxy_protocol: broker.config.proxy_protocol,
+                tls_ca_cert_path: cfg.tls_ca_cert_path.clone(),
+                proxy_protocol: cfg.proxy_protocol,
             })
             .await?;
     }
@@ -134,7 +132,8 @@ async fn start_gateways(broker: &Arc<Broker>) -> Result<(), Box<dyn std::error::
 }
 
 async fn start_datagram_gateways(broker: &Arc<Broker>) -> Result<(), Box<dyn std::error::Error>> {
-    let gw = &broker.config.gateways;
+    let cfg = broker.config_snapshot();
+    let gw = &cfg.gateways;
     if let Some(q) = gw.quic.clone() {
         let q: QuicConfig = q;
         let (addr, _certs) = broker.gateways.start_quic(q).await?;
@@ -176,7 +175,8 @@ async fn start_datagram_gateways(broker: &Arc<Broker>) -> Result<(), Box<dyn std
 }
 
 async fn start_stream_gateways(broker: &Arc<Broker>) -> Result<(), Box<dyn std::error::Error>> {
-    let gw = &broker.config.gateways;
+    let cfg = broker.config_snapshot();
+    let gw = &cfg.gateways;
     if let Some(c) = gw.stomp.clone() {
         let c: StompConfig = c;
         log_gw("STOMP 1.2", "tcp://", broker.gateways.start_stomp(c).await?);

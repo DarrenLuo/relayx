@@ -147,14 +147,12 @@ impl Broker {
         if self.durable_storage.is_none()
             && self.durable_timers.is_none()
             && self.durable_sessions.is_none()
-            && self.lsm_store.is_none()
         {
             return;
         }
         let ds_opt = self.durable_storage.clone();
         let dt_opt = self.durable_timers.clone();
         let dss_opt = self.durable_sessions.clone();
-        let lsm_opt = self.lsm_store.clone();
         let flush_budget = deadline
             .saturating_duration_since(Instant::now())
             .max(Duration::from_millis(250));
@@ -169,9 +167,6 @@ impl Broker {
                 }
                 if let Some(dss) = dss_opt {
                     dss.compact()?;
-                }
-                if let Some(lsm) = lsm_opt {
-                    lsm.flush()?;
                 }
                 Ok::<(), std::io::Error>(())
             }),
@@ -227,11 +222,7 @@ impl Broker {
         if let Some(ds) = &self.durable_sessions {
             self.cm.flush_all_parked_to_durable(ds, &self.metrics);
         }
-        if let Some(lsm) = &self.lsm_store {
-            if let Err(e) = lsm.flush() {
-                tracing::warn!("LSM durable store flush error during shutdown: {}", e);
-            }
-        }
+        #[cfg(feature = "multi-raft-ds")]
         if let Some(mr) = self.cluster.multi_raft_ds() {
             if let Err(e) = mr.flush() {
                 tracing::warn!("Multi-Raft DS flush error during shutdown: {}", e);

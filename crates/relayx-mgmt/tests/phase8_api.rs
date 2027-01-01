@@ -585,7 +585,7 @@ async fn test_phase8_metrics_history_and_cluster_raft_telemetry() {
         .await
         .unwrap();
     assert_eq!(raft["protocol_version"], 2);
-    assert!(raft["multi_raft_shards"].is_array());
+    assert_eq!(raft["multi_raft_shards"], json!([]));
     assert!(raft["sync_compression"].is_object());
     assert!(raft["sync_compression"]
         .get("compressed_frames_sent")

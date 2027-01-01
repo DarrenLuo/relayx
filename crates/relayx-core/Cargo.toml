@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = []
+multi-raft-ds = ["relayx-cluster/multi-raft-ds"]
+
 [dependencies]
 ahash.workspace = true
 async-trait.workspace = true

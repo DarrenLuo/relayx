@@ -8,10 +8,14 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+lsm = ["dep:fjall"]
+
 [dependencies]
 crc32fast.workspace = true
 dashmap.workspace = true
-fjall.workspace = true
+fjall = { workspace = true, optional = true }
 hex.workspace = true
 parking_lot.workspace = true
 relayx-common.workspace = true

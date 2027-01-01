@@ -47,7 +47,7 @@ impl Broker {
 
     /// Start all static Cluster Links declared under `[cluster.links]` in configuration.
     pub fn start_configured_cluster_links(&self) {
-        for link_cfg in &self.config.cluster.links {
+        for link_cfg in &self.config_snapshot().cluster.links {
             match self.cluster.cluster_links.add_link(link_cfg.clone()) {
                 Ok(()) => tracing::info!(
                     link = %link_cfg.name,

@@ -17,89 +17,89 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BrokerConfig {
-    /// MQTT TCP listen address (default `0.0.0.0:1883`).
+    /// `[startup-only]` MQTT TCP listen address (default `0.0.0.0:1883`).
     pub listen_addr: String,
-    /// Optional MQTT over TLS / mTLS listen address (e.g. `0.0.0.0:8883`).
+    /// `[startup-only]` Optional MQTT over TLS / mTLS listen address (e.g. `0.0.0.0:8883`).
     pub tls_listen_addr: Option<String>,
-    /// PEM certificate chain path for TLS/WSS listeners.
+    /// `[hot-reloadable]` PEM certificate chain path for TLS/WSS listeners.
     pub tls_cert_path: Option<String>,
-    /// PEM private key path for TLS/WSS listeners.
+    /// `[hot-reloadable]` PEM private key path for TLS/WSS listeners.
     pub tls_key_path: Option<String>,
-    /// Optional CA PEM path to enable mTLS (client certificate verification).
+    /// `[hot-reloadable]` Optional CA PEM path to enable mTLS (client certificate verification).
     pub tls_ca_cert_path: Option<String>,
-    /// Optional MQTT over WebSocket listen address (e.g. `0.0.0.0:8083`).
+    /// `[startup-only]` Optional MQTT over WebSocket listen address (e.g. `0.0.0.0:8083`).
     pub ws_listen_addr: Option<String>,
-    /// Optional MQTT over WSS (WebSocket + TLS) listen address (e.g. `0.0.0.0:8084`).
+    /// `[startup-only]` Optional MQTT over WSS (WebSocket + TLS) listen address (e.g. `0.0.0.0:8084`).
     pub wss_listen_addr: Option<String>,
-    /// WebSocket endpoint path (EMQX default `/mqtt`).
+    /// `[startup-only]` WebSocket endpoint path (EMQX default `/mqtt`).
     pub ws_path: String,
-    /// Optional EMQX v5 compatible REST API + Prometheus endpoint (e.g. `0.0.0.0:18083`).
+    /// `[startup-only]` Optional EMQX v5 compatible REST API + Prometheus endpoint (e.g. `0.0.0.0:18083`).
     pub stats_addr: Option<String>,
-    /// Optional data directory for crash-safe WAL + Snapshot persistence.
+    /// `[startup-only]` Optional data directory for crash-safe WAL + Snapshot persistence.
     pub data_dir: Option<String>,
-    /// `$SYS/brokers/{node}/...` publish interval in seconds (0 = disabled).
+    /// `[startup-only]` `$SYS/brokers/{node}/...` publish interval in seconds (0 = disabled).
     pub sys_interval_secs: u64,
-    /// Maximum allowed MQTT packet size in bytes (EMQX default: 1 MiB).
+    /// `[hot-reloadable]` Maximum allowed MQTT packet size in bytes (EMQX default: 1 MiB).
     pub max_packet_size: usize,
-    /// Server Receive Maximum (max concurrent inbound QoS 1/2 packets from client).
+    /// `[hot-reloadable]` Server Receive Maximum (max concurrent inbound QoS 1/2 packets from client).
     pub receive_maximum: u16,
-    /// Maximum outbound unacknowledged QoS 1/2 inflight window per session.
+    /// `[hot-reloadable]` Maximum outbound unacknowledged QoS 1/2 inflight window per session.
     pub max_inflight: u16,
-    /// Maximum queued outbound messages per session when inflight is full or offline.
+    /// `[hot-reloadable]` Maximum queued outbound messages per session when inflight is full or offline.
     pub max_mqueue_len: usize,
-    /// Whether to store QoS 0 messages in per-session mqueue when offline or backpressured.
+    /// `[hot-reloadable]` Whether to store QoS 0 messages in per-session mqueue when offline or backpressured.
     pub mqueue_store_qos0: bool,
-    /// EMQX-style slow-consumer force shutdown limits.
+    /// `[hot-reloadable]` EMQX-style slow-consumer force shutdown limits.
     pub force_shutdown: ForceShutdownConfig,
-    /// Graceful shutdown timeout in seconds (eviction drain + durable storage flush).
+    /// `[hot-reloadable]` Graceful shutdown timeout in seconds (eviction drain + durable storage flush).
     pub graceful_shutdown_timeout_secs: u64,
-    /// Maximum MQTT 5.0 Topic Alias supported by server.
+    /// `[hot-reloadable]` Maximum MQTT 5.0 Topic Alias supported by server.
     pub topic_alias_maximum: u16,
-    /// Maximum subscriptions per session. Zero disables this limit.
+    /// `[hot-reloadable]` Maximum subscriptions per session. Zero disables this limit.
     #[serde(default = "default_max_subscriptions")]
     pub max_subscriptions: usize,
-    /// Maximum filters per SUBSCRIBE. Zero leaves only the protocol decoder limit.
+    /// `[hot-reloadable]` Maximum filters per SUBSCRIBE. Zero leaves only the protocol decoder limit.
     #[serde(default = "default_max_subscriptions_per_packet")]
     pub max_subscriptions_per_packet: usize,
-    /// Check ACLs and authorization hooks for automatic subscriptions.
+    /// `[hot-reloadable]` Check ACLs and authorization hooks for automatic subscriptions.
     #[serde(default)]
     pub auto_subscribe_check_acl: bool,
-    /// Maximum retained topics. Zero disables the limit.
+    /// `[startup-only]` Maximum retained topics. Zero disables the limit.
     pub max_retained_messages: usize,
-    /// Maximum retained payload bytes. Zero disables the limit.
+    /// `[startup-only]` Maximum retained payload bytes. Zero disables the limit.
     pub max_retained_bytes: usize,
-    /// Period between retained expiry sweeps. Zero disables the sweeper.
+    /// `[startup-only]` Period between retained expiry sweeps. Zero disables the sweeper.
     pub retainer_expiry_sweep_interval_secs: u64,
-    /// Write stall timeout in seconds. Zero disables the timeout.
+    /// `[hot-reloadable]` Write stall timeout in seconds. Zero disables the timeout.
     pub write_timeout_secs: u64,
-    /// Concurrent detached ExHook notifications. Zero disables notifications.
+    /// `[startup-only]` Concurrent detached ExHook notifications. Zero disables notifications.
     pub exhook_notify_concurrency: usize,
-    /// Keep-alive timeout multiplier (MQTT spec: 1.5x).
+    /// `[hot-reloadable]` Keep-alive timeout multiplier (MQTT spec: 1.5x).
     pub keepalive_multiplier: f64,
-    /// Inflight QoS 1/2 retransmission interval in seconds.
+    /// `[hot-reloadable]` Inflight QoS 1/2 retransmission interval in seconds.
     pub retry_interval_secs: u64,
-    /// Handshake (CONNECT) timeout in seconds.
+    /// `[hot-reloadable]` Handshake (CONNECT) timeout in seconds.
     pub handshake_timeout_secs: u64,
-    /// Per-session internal delivery channel capacity.
+    /// `[hot-reloadable]` Per-session internal delivery channel capacity.
     pub channel_capacity: usize,
-    /// Enable HAProxy / AWS NLB / Envoy Proxy Protocol v1/v2 parsing on TCP/TLS/WS listeners.
+    /// `[startup-only]` Enable HAProxy / AWS NLB / Envoy Proxy Protocol v1/v2 parsing on TCP/TLS/WS listeners.
     pub proxy_protocol: bool,
-    /// Enable TCP_NODELAY on accepted sockets.
+    /// `[hot-reloadable]` Enable TCP_NODELAY on accepted sockets.
     pub tcp_nodelay: bool,
-    /// TCP listen backlog.
+    /// `[startup-only]` TCP listen backlog.
     pub tcp_backlog: u32,
-    /// Distributed Core+Replicant clustering configuration.
+    /// `[startup-only]` Distributed Core+Replicant clustering configuration.
     pub cluster: ClusterSection,
-    /// Segmented durable storage configuration (sync mode, disk quota, stream TTL).
+    /// `[startup-only]` Segmented durable storage configuration (sync mode, disk quota, stream TTL).
     pub storage: DurableStorageConfig,
-    /// Security (AuthN / AuthZ / Banned / Rate Limit / Governance) configuration.
+    /// `[startup-only]` Security (AuthN / AuthZ / Banned / Rate Limit / Governance) configuration.
     pub security: SecurityConfig,
-    /// Optional Multi-Protocol Gateways (QUIC, MQTT-SN, CoAP, LwM2M, ExProto, STOMP, JT/T 808, GB/T 32960, OCPP 1.6J, NATS).
+    /// `[startup-only]` Optional Multi-Protocol Gateways (QUIC, MQTT-SN, CoAP, LwM2M, ExProto, STOMP, JT/T 808, GB/T 32960, OCPP 1.6J, NATS).
     #[serde(alias = "gateway")]
     pub gateways: GatewaysSection,
-    /// OpenTelemetry OTLP/HTTP distributed tracing configuration.
+    /// `[startup-only]` OpenTelemetry OTLP/HTTP distributed tracing configuration.
     pub otel: OtelConfig,
-    /// MQTT `$file/` chunked file transfer storage configuration.
+    /// `[startup-only]` MQTT `$file/` chunked file transfer storage configuration.
     pub file_transfer: FileTransferConfig,
 }
 
@@ -187,8 +187,8 @@ pub struct ClusterSection {
     pub raft_data_dir: Option<String>,
     /// Strictly fsync Raft HardState & WAL commits before replying to peers (default `true`).
     pub raft_fsync: bool,
-    /// Optional root directory for sharded Multi-Raft `fjall` LSM Durable Storage
-    /// (defaults to `<data_dir>/multi_raft_ds` when `data_dir` is configured).
+    /// Explicit local Multi-Raft shard directory. Requires the `multi-raft-ds` feature
+    /// when the shard count is positive. Unset by default, even with `data_dir`.
     pub multi_raft_ds_dir: Option<String>,
     /// Number of independent OpenRaft shards for Multi-Raft Durable Storage (`0` disables).
     pub multi_raft_ds_shards: u16,
@@ -264,12 +264,7 @@ impl BrokerConfig {
             .cluster
             .multi_raft_ds_dir
             .as_ref()
-            .map(std::path::PathBuf::from)
-            .or_else(|| {
-                self.data_dir
-                    .as_ref()
-                    .map(|d| std::path::Path::new(d).join("multi_raft_ds"))
-            });
+            .map(std::path::PathBuf::from);
 
         ClusterOptions {
             cluster_name: self.cluster.cluster_name.clone(),
@@ -401,6 +396,17 @@ impl Default for BrokerConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hot_reloadable_keys_exist_in_serialized_config() {
+        let config = serde_json::to_value(BrokerConfig::default()).unwrap();
+        for &key in HOT_RELOADABLE_CONFIG_KEYS {
+            assert!(
+                config.get(key).is_some(),
+                "unknown hot-reloadable key: {key}"
+            );
+        }
+    }
 
     #[test]
     fn test_example_toml_parses() {

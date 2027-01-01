@@ -79,9 +79,9 @@ pub struct ClusterOptions {
     pub tls: Option<ClusterTlsConfig>,
     /// `bpapi` wire protocol version range & capability flags for rolling upgrades.
     pub bpapi: BpapiConfig,
-    /// Optional root directory for sharded Multi-Raft `fjall` LSM Durable Storage.
+    /// Optional local shard directory. Requires the `multi-raft-ds` feature unless the shard count is zero.
     pub multi_raft_ds_dir: Option<PathBuf>,
-    /// Number of independent OpenRaft shards for [`crate::replicated_ds::MultiRaftDsEngine`].
+    /// Number of independent OpenRaft shards for `MultiRaftDsEngine`.
     pub multi_raft_ds_shards: u16,
 }
 

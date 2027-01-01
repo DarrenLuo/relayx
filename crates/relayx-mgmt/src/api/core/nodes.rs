@@ -48,11 +48,14 @@ pub async fn get_cluster_raft(State(state): State<Arc<MgmtState>>) -> Json<Value
     let broker = &state.broker;
     let status = broker.cluster.cluster_status();
     let raft = broker.cluster.raft_status();
+    #[cfg(feature = "multi-raft-ds")]
     let multi_raft_shards = broker
         .cluster
         .multi_raft_ds()
         .map(|ds| ds.shard_metrics())
         .unwrap_or_default();
+    #[cfg(not(feature = "multi-raft-ds"))]
+    let multi_raft_shards = Vec::<Value>::new();
     let sync_compression = broker.cluster.sync_compression_metrics();
     Json(json!({
         "cluster_name": status.name,

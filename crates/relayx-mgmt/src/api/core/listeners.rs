@@ -91,7 +91,7 @@ pub async fn list_listeners(
         listeners.push(listener_info_json(&info, node));
     }
 
-    if let Some(addr) = &state.broker.config.stats_addr {
+    if let Some(addr) = &state.broker.config_snapshot().stats_addr {
         if seen.insert("http:dashboard".to_string()) {
             listeners.push(json!({
                 "id": "http:dashboard",

@@ -9,17 +9,21 @@
 //! - [`ReplicatedDsStore::query_by_time_range`] supports indexed `[from_ms, to_ms]` replay
 //!   queries directly on Core nodes and transparently via RPC from Replicants.
 
+#[cfg(feature = "multi-raft-ds")]
 pub mod lsm_store;
+#[cfg(feature = "multi-raft-ds")]
 pub mod multi_raft;
 pub mod shard;
 #[cfg(test)]
 mod tests;
 pub mod types;
 
+#[cfg(feature = "multi-raft-ds")]
 pub use lsm_store::{
     ShardDsCommand, ShardDsOutcome, ShardLsmLogStore, ShardLsmPartitions, ShardLsmStateMachine,
     ShardRaftTypeConfig,
 };
+#[cfg(feature = "multi-raft-ds")]
 pub use multi_raft::{MultiRaftDsEngine, ShardRaftMetrics, MAX_MULTI_RAFT_SHARDS};
 pub use shard::{DsState, DsStreamState};
 pub use types::{

@@ -8,6 +8,15 @@ description.workspace = true
 repository.workspace = true
 readme.workspace = true
 
+[features]
+default = []
+lsm = ["relayx-storage/lsm"]
+multi-raft-ds = [
+    "relayx-cluster/multi-raft-ds",
+    "relayx-core/multi-raft-ds",
+    "relayx-mgmt/multi-raft-ds",
+]
+
 [dependencies]
 clap.workspace = true
 relayx-cluster = { path = "../relayx-cluster" }

@@ -58,9 +58,10 @@ seeds = ["core1:5369"]
 # Crash-safe Raft WAL, HardState & Snapshot persistence (Core nodes):
 # raft_data_dir = "./data/raft"
 raft_fsync = true
-# Sharded Multi-Raft fjall LSM Durable Storage (defaults to <data_dir>/multi_raft_ds):
+# Optional local Multi-Raft storage (fjall). Build with --features multi-raft-ds.
 # multi_raft_ds_dir = "./data/multi_raft_ds"
-# multi_raft_ds_shards = 16
+# Set the directory explicitly to opt in. data_dir alone never creates it.
+# multi_raft_ds_shards = 16  # 0 disables local shards
 shared_dispatch_strategy = "round_robin" # round_robin | local | random | sticky | hash_clientid | hash_topic
 heartbeat_interval_secs = 2
 peer_timeout_secs = 10

@@ -7,6 +7,7 @@ use crate::protocol::{ClusterFrame, NodeInfo, NodeRole, SessionTransfer};
 use crate::raft::{
     ApplyCallback, ClusterRaftNetworkFactory, CoreRaftHandle, EmqxStateMachine, SnapshotCallback,
 };
+#[cfg(feature = "multi-raft-ds")]
 use crate::replicated_ds::MultiRaftDsEngine;
 use relayx_common::time::now_epoch_ms;
 use std::io;
@@ -24,13 +25,14 @@ impl ClusterEngine {
         self: &Arc<Self>,
         mut shutdown_rx: watch::Receiver<bool>,
     ) -> io::Result<SocketAddr> {
-        if let Some(err) = self.init_error.lock().clone() {
-            return Err(io::Error::other(err));
+        if let Some(err) = self.init_error.lock().as_ref() {
+            return Err(io::Error::new(err.kind(), err.to_string()));
         }
         let listener = TcpListener::bind(&self.config.bind_addr).await?;
         let local_addr = listener.local_addr()?;
 
         self.start_openraft(shutdown_rx.clone()).await?;
+        #[cfg(feature = "multi-raft-ds")]
         self.start_multi_raft_ds().await?;
 
         tracing::info!(
@@ -132,6 +134,7 @@ impl ClusterEngine {
         Ok(())
     }
 
+    #[cfg(feature = "multi-raft-ds")]
     async fn start_multi_raft_ds(&self) -> io::Result<()> {
         let Some(ref dir) = self.options.multi_raft_ds_dir else {
             return Ok(());

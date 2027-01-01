@@ -8,6 +8,10 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+multi-raft-ds = ["relayx-cluster/multi-raft-ds", "relayx-core/multi-raft-ds"]
+
 [dependencies]
 axum.workspace = true
 base64.workspace = true

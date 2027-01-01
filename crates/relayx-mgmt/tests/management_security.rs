@@ -43,7 +43,10 @@ impl StorageBackend for TestWal {
 fn state_with_wal(wal: &Arc<TestWal>) -> Arc<MgmtState> {
     let mut broker = Arc::into_inner(Broker::new(BrokerConfig::default())).unwrap();
     broker.storage = Some(wal.clone());
-    broker.security = SecurityEngine::new(broker.config.security.clone(), broker.storage.clone());
+    broker.security = SecurityEngine::new(
+        broker.config_snapshot().security.clone(),
+        broker.storage.clone(),
+    );
     MgmtState::new(
         Arc::new(broker),
         MgmtAuthConfig {

@@ -39,9 +39,12 @@ impl ClusterEngine {
                 _ = shutdown.changed() => {
                     if *shutdown.borrow() {
                         self.shutdown_all_links();
-                        let ds = self.multi_raft_ds.write().take();
-                        if let Some(engine) = ds {
-                            engine.shutdown().await;
+                        #[cfg(feature = "multi-raft-ds")]
+                        {
+                            let ds = self.multi_raft_ds.write().take();
+                            if let Some(engine) = ds {
+                                engine.shutdown().await;
+                            }
                         }
                         break;
                     }

@@ -620,6 +620,7 @@ fn metadata_deletion_removes_records_and_cursors_before_recreation() {
     }
 }
 
+#[cfg(feature = "multi-raft-ds")]
 fn shard_entry(index: u64, command: ShardDsCommand) -> openraft::Entry<ShardRaftTypeConfig> {
     openraft::Entry {
         log_id: openraft::LogId::new(openraft::CommittedLeaderId::new(1, 1), index),
@@ -627,6 +628,7 @@ fn shard_entry(index: u64, command: ShardDsCommand) -> openraft::Entry<ShardRaft
     }
 }
 
+#[cfg(feature = "multi-raft-ds")]
 #[tokio::test]
 async fn shard_batch_matches_serial_apply_and_empty_snapshot_clears_applied_id() {
     use openraft::{storage::RaftStateMachine, RaftSnapshotBuilder};
@@ -699,6 +701,7 @@ async fn shard_batch_matches_serial_apply_and_empty_snapshot_clears_applied_id()
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "multi-raft-ds")]
 #[tokio::test]
 async fn malformed_shard_integers_fail_instead_of_resetting_offsets() {
     use openraft::storage::RaftStateMachine;
