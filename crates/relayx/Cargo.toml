@@ -19,5 +19,8 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
+[dev-dependencies]
+relayx-operator = { path = "../relayx-operator" }
+
 [lints]
 workspace = true

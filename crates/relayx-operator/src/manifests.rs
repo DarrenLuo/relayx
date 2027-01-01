@@ -2,7 +2,6 @@
 //! upgrade partition calculations for [`super::OperatorReconciler`].
 
 use super::types::{RelayXClusterSpec, UpgradeStrategy, CRD_GROUP, CRD_KIND, CRD_VERSION};
-use crate::NodeRole;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -191,7 +190,7 @@ pub fn build_core_statefulset(
                         "relayx.io/role": "core",
                     }
                 },
-                "spec": broker_pod(spec, image, NodeRole::Core)
+                "spec": broker_pod(spec, image, PodRole::Core)
             },
             "volumeClaimTemplates": [{
                 "metadata": { "name": "raft-data" },
@@ -235,7 +234,7 @@ pub fn build_replicant_deployment(spec: &RelayXClusterSpec, image: &str) -> Valu
                         "relayx.io/role": "replicant",
                     }
                 },
-                "spec": broker_pod(spec, image, NodeRole::Replicant)
+                "spec": broker_pod(spec, image, PodRole::Replicant)
             }
         }
     })
@@ -284,14 +283,29 @@ pub(super) fn prepare_core_patch(
     }
 }
 
-fn broker_pod(spec: &RelayXClusterSpec, image: &str, role: NodeRole) -> Value {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PodRole {
+    Core,
+    Replicant,
+}
+
+impl PodRole {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Core => "core",
+            Self::Replicant => "replicant",
+        }
+    }
+}
+
+fn broker_pod(spec: &RelayXClusterSpec, image: &str, role: PodRole) -> Value {
     let (volumes, mut mounts) = build_common_volumes(spec);
     let (host, advertise) = match role {
-        NodeRole::Core => {
+        PodRole::Core => {
             let fqdn = format!("$(POD_NAME).{}", spec.headless_fqdn());
             (fqdn.clone(), fqdn)
         }
-        NodeRole::Replicant => ("$(POD_NAME)".into(), "$(POD_IP)".into()),
+        PodRole::Replicant => ("$(POD_NAME)".into(), "$(POD_IP)".into()),
     };
     let mut args = vec![
         "--config".into(),
@@ -303,7 +317,7 @@ fn broker_pod(spec: &RelayXClusterSpec, image: &str, role: NodeRole) -> Value {
         "--cluster-advertise".into(),
         format!("{advertise}:{}", spec.cluster_port),
     ];
-    if role == NodeRole::Core {
+    if role == PodRole::Core {
         mounts.push(json!({ "name": "raft-data", "mountPath": "/var/lib/relayx" }));
         args.extend(["--data-dir".to_string(), "/var/lib/relayx".to_string()]);
     }

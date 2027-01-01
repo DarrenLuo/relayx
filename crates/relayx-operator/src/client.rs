@@ -3,7 +3,7 @@
 use super::types::{
     K8sClientConfig, RelayXCluster, RelayXClusterStatus, CRD_GROUP, CRD_PLURAL, CRD_VERSION,
 };
-use crate::error::ClusterError;
+use crate::error::OperatorError;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
 use reqwest::{Client, Method, StatusCode};
 use serde::Deserialize;
@@ -47,8 +47,8 @@ pub struct K8sRestClient {
 
 impl K8sRestClient {
     /// Construct a new [`K8sRestClient`] with `rustls` (ring provider) and optional cluster CA.
-    pub fn new(config: K8sClientConfig) -> Result<Self, ClusterError> {
-        let _ = tokio_rustls::rustls::crypto::CryptoProvider::install_default(
+    pub fn new(config: K8sClientConfig) -> Result<Self, OperatorError> {
+        let _ = rustls::crypto::CryptoProvider::install_default(
             (*relayx_common::tls::ring_provider()).clone(),
         );
         let mut builder = Client::builder()
@@ -58,14 +58,14 @@ impl K8sRestClient {
 
         if let Some(ref pem) = config.ca_cert_pem {
             let cert = reqwest::Certificate::from_pem(pem.as_bytes()).map_err(|e| {
-                ClusterError::Kubernetes(format!("invalid K8s CA PEM certificate: {e}"))
+                OperatorError::Kubernetes(format!("invalid K8s CA PEM certificate: {e}"))
             })?;
             builder = builder.add_root_certificate(cert);
         }
 
         let http = builder
             .build()
-            .map_err(|e| ClusterError::Kubernetes(format!("failed to build HTTP client: {e}")))?;
+            .map_err(|e| OperatorError::Kubernetes(format!("failed to build HTTP client: {e}")))?;
         Ok(Self {
             http,
             api_base: config.api_server_url.trim_end_matches('/').to_string(),
@@ -83,13 +83,13 @@ impl K8sRestClient {
     }
 
     /// Fetch a Kubernetes resource JSON object by API path (`404` returns `Ok(None)`).
-    pub async fn get_resource(&self, path: &str) -> Result<Option<Value>, ClusterError> {
+    pub async fn get_resource(&self, path: &str) -> Result<Option<Value>, OperatorError> {
         let url = format!("{}{}", self.api_base, path);
         let req = self.apply_k8s_auth(self.http.request(Method::GET, &url));
         let resp = req
             .send()
             .await
-            .map_err(|e| ClusterError::Kubernetes(format!("GET {path} failed: {e}")))?;
+            .map_err(|e| OperatorError::Kubernetes(format!("GET {path} failed: {e}")))?;
         if resp.status() == StatusCode::NOT_FOUND {
             return Ok(None);
         }
@@ -97,14 +97,14 @@ impl K8sRestClient {
         let body = resp
             .text()
             .await
-            .map_err(|e| ClusterError::Kubernetes(format!("read GET {path} body failed: {e}")))?;
+            .map_err(|e| OperatorError::Kubernetes(format!("read GET {path} body failed: {e}")))?;
         if !status.is_success() {
-            return Err(ClusterError::Kubernetes(format!(
+            return Err(OperatorError::Kubernetes(format!(
                 "GET {path} returned HTTP {status}: {body}"
             )));
         }
         let val = serde_json::from_str(&body)
-            .map_err(|e| ClusterError::Kubernetes(format!("invalid JSON from GET {path}: {e}")))?;
+            .map_err(|e| OperatorError::Kubernetes(format!("invalid JSON from GET {path}: {e}")))?;
         Ok(Some(val))
     }
 
@@ -113,26 +113,25 @@ impl K8sRestClient {
         &self,
         collection_path: &str,
         body: &Value,
-    ) -> Result<Value, ClusterError> {
+    ) -> Result<Value, OperatorError> {
         let url = format!("{}{}", self.api_base, collection_path);
         let req = self
             .apply_k8s_auth(self.http.request(Method::POST, &url))
             .json(body);
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| ClusterError::Kubernetes(format!("POST {collection_path} failed: {e}")))?;
+        let resp = req.send().await.map_err(|e| {
+            OperatorError::Kubernetes(format!("POST {collection_path} failed: {e}"))
+        })?;
         let status = resp.status();
         let text = resp.text().await.map_err(|e| {
-            ClusterError::Kubernetes(format!("read POST {collection_path} body failed: {e}"))
+            OperatorError::Kubernetes(format!("read POST {collection_path} body failed: {e}"))
         })?;
         if !status.is_success() {
-            return Err(ClusterError::Kubernetes(format!(
+            return Err(OperatorError::Kubernetes(format!(
                 "POST {collection_path} returned HTTP {status}: {text}"
             )));
         }
         serde_json::from_str(&text).map_err(|e| {
-            ClusterError::Kubernetes(format!("invalid JSON from POST {collection_path}: {e}"))
+            OperatorError::Kubernetes(format!("invalid JSON from POST {collection_path}: {e}"))
         })
     }
 
@@ -141,7 +140,7 @@ impl K8sRestClient {
         &self,
         item_path: &str,
         body: &Value,
-    ) -> Result<Value, ClusterError> {
+    ) -> Result<Value, OperatorError> {
         let url = format!("{}{}", self.api_base, item_path);
         let req = self
             .apply_k8s_auth(self.http.request(Method::PATCH, &url))
@@ -150,22 +149,22 @@ impl K8sRestClient {
         let resp = req
             .send()
             .await
-            .map_err(|e| ClusterError::Kubernetes(format!("PATCH {item_path} failed: {e}")))?;
+            .map_err(|e| OperatorError::Kubernetes(format!("PATCH {item_path} failed: {e}")))?;
         // A mutable-fields-only StatefulSet patch is never a valid replacement.
         if resp.status() == StatusCode::METHOD_NOT_ALLOWED && body["kind"] != "StatefulSet" {
             return self.put_resource(item_path, body).await;
         }
         let status = resp.status();
         let text = resp.text().await.map_err(|e| {
-            ClusterError::Kubernetes(format!("read PATCH {item_path} body failed: {e}"))
+            OperatorError::Kubernetes(format!("read PATCH {item_path} body failed: {e}"))
         })?;
         if !status.is_success() {
-            return Err(ClusterError::Kubernetes(format!(
+            return Err(OperatorError::Kubernetes(format!(
                 "PATCH {item_path} returned HTTP {status}: {text}"
             )));
         }
         serde_json::from_str(&text).map_err(|e| {
-            ClusterError::Kubernetes(format!("invalid JSON from PATCH {item_path}: {e}"))
+            OperatorError::Kubernetes(format!("invalid JSON from PATCH {item_path}: {e}"))
         })
     }
 
@@ -173,7 +172,7 @@ impl K8sRestClient {
     pub async fn list_relayx_clusters(
         &self,
         namespace: Option<&str>,
-    ) -> Result<Vec<RelayXCluster>, ClusterError> {
+    ) -> Result<Vec<RelayXCluster>, OperatorError> {
         let path = match namespace {
             Some(ns) => format!("/apis/{CRD_GROUP}/{CRD_VERSION}/namespaces/{ns}/{CRD_PLURAL}"),
             None => format!("/apis/{CRD_GROUP}/{CRD_VERSION}/{CRD_PLURAL}"),
@@ -185,7 +184,7 @@ impl K8sRestClient {
             .get_mut("items")
             .and_then(Value::as_array_mut)
             .ok_or_else(|| {
-                ClusterError::Kubernetes("RelayXCluster list requires an items array".into())
+                OperatorError::Kubernetes("RelayXCluster list requires an items array".into())
             })?;
         let mut out = Vec::with_capacity(items.len());
         for (index, item) in items.drain(..).enumerate() {
@@ -203,7 +202,7 @@ impl K8sRestClient {
         namespace: &str,
         name: &str,
         status: &RelayXClusterStatus,
-    ) -> Result<bool, ClusterError> {
+    ) -> Result<bool, OperatorError> {
         let path = format!(
             "/apis/{CRD_GROUP}/{CRD_VERSION}/namespaces/{namespace}/{CRD_PLURAL}/{name}/status"
         );
@@ -215,14 +214,14 @@ impl K8sRestClient {
         let resp = req
             .send()
             .await
-            .map_err(|e| ClusterError::Kubernetes(format!("PATCH {path} failed: {e}")))?;
+            .map_err(|e| OperatorError::Kubernetes(format!("PATCH {path} failed: {e}")))?;
         if resp.status() == StatusCode::NOT_FOUND {
             return Ok(false);
         }
         if !resp.status().is_success() {
             let code = resp.status();
             let text = resp.text().await.unwrap_or_default();
-            return Err(ClusterError::Kubernetes(format!(
+            return Err(OperatorError::Kubernetes(format!(
                 "PATCH {path} returned HTTP {code}: {text}"
             )));
         }
@@ -233,7 +232,7 @@ impl K8sRestClient {
     pub async fn get_raft_status(
         &self,
         mgmt_base: &str,
-    ) -> Result<Option<MgmtRaftStatus>, ClusterError> {
+    ) -> Result<Option<MgmtRaftStatus>, OperatorError> {
         let url = format!("{}/api/v5/cluster/raft", mgmt_base.trim_end_matches('/'));
         let req = self.apply_mgmt_auth(self.http.request(Method::GET, &url));
         let Ok(resp) = req.send().await else {
@@ -244,7 +243,7 @@ impl K8sRestClient {
         }
         let body = resp.text().await.unwrap_or_default();
         let parsed: RaftEnvelope = serde_json::from_str(&body).map_err(|e| {
-            ClusterError::Kubernetes(format!("invalid /api/v5/cluster/raft JSON: {e}"))
+            OperatorError::Kubernetes(format!("invalid /api/v5/cluster/raft JSON: {e}"))
         })?;
         Ok(parsed.raft)
     }
@@ -298,7 +297,7 @@ impl K8sRestClient {
         mgmt_base: &str,
         node_id: &str,
         cluster_addr: &str,
-    ) -> Result<(), ClusterError> {
+    ) -> Result<(), OperatorError> {
         let url = format!(
             "{}/api/v5/cluster/raft/voters",
             mgmt_base.trim_end_matches('/')
@@ -309,11 +308,11 @@ impl K8sRestClient {
         let resp = req
             .send()
             .await
-            .map_err(|e| ClusterError::Kubernetes(format!("POST add_raft_voter failed: {e}")))?;
+            .map_err(|e| OperatorError::Kubernetes(format!("POST add_raft_voter failed: {e}")))?;
         if !resp.status().is_success() {
             let code = resp.status();
             let text = resp.text().await.unwrap_or_default();
-            return Err(ClusterError::Kubernetes(format!(
+            return Err(OperatorError::Kubernetes(format!(
                 "POST add_raft_voter returned HTTP {code}: {text}"
             )));
         }
@@ -325,7 +324,7 @@ impl K8sRestClient {
         &self,
         mgmt_base: &str,
         node_id: &str,
-    ) -> Result<(), ClusterError> {
+    ) -> Result<(), OperatorError> {
         let encoded = encode_path_segment(node_id);
         let url = format!(
             "{}/api/v5/cluster/raft/voters/{encoded}",
@@ -333,19 +332,19 @@ impl K8sRestClient {
         );
         let req = self.apply_mgmt_auth(self.http.request(Method::DELETE, &url));
         let resp = req.send().await.map_err(|e| {
-            ClusterError::Kubernetes(format!("DELETE remove_raft_voter failed: {e}"))
+            OperatorError::Kubernetes(format!("DELETE remove_raft_voter failed: {e}"))
         })?;
         if !resp.status().is_success() && resp.status() != StatusCode::NOT_FOUND {
             let code = resp.status();
             let text = resp.text().await.unwrap_or_default();
-            return Err(ClusterError::Kubernetes(format!(
+            return Err(OperatorError::Kubernetes(format!(
                 "DELETE remove_raft_voter returned HTTP {code}: {text}"
             )));
         }
         Ok(())
     }
 
-    async fn put_resource(&self, item_path: &str, body: &Value) -> Result<Value, ClusterError> {
+    async fn put_resource(&self, item_path: &str, body: &Value) -> Result<Value, OperatorError> {
         let url = format!("{}{}", self.api_base, item_path);
         let req = self
             .apply_k8s_auth(self.http.request(Method::PUT, &url))
@@ -353,16 +352,16 @@ impl K8sRestClient {
         let resp = req
             .send()
             .await
-            .map_err(|e| ClusterError::Kubernetes(format!("PUT {item_path} failed: {e}")))?;
+            .map_err(|e| OperatorError::Kubernetes(format!("PUT {item_path} failed: {e}")))?;
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
-            return Err(ClusterError::Kubernetes(format!(
+            return Err(OperatorError::Kubernetes(format!(
                 "PUT {item_path} returned HTTP {status}: {text}"
             )));
         }
         serde_json::from_str(&text).map_err(|e| {
-            ClusterError::Kubernetes(format!("invalid JSON from PUT {item_path}: {e}"))
+            OperatorError::Kubernetes(format!("invalid JSON from PUT {item_path}: {e}"))
         })
     }
 

@@ -18,7 +18,6 @@ openraft.workspace = true
 parking_lot.workspace = true
 relayx-common = { workspace = true, features = ["tls"] }
 relayx-proto = { path = "../relayx-proto" }
-reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

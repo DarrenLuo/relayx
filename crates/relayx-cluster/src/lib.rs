@@ -13,7 +13,6 @@ pub mod cluster_link;
 pub mod discovery;
 pub mod engine;
 pub mod error;
-pub mod k8s_operator;
 pub mod mq;
 pub mod protocol;
 pub mod raft;
@@ -54,14 +53,6 @@ pub use engine::{
     ClusterCallbacks, ClusterConfig, ClusterEngine, ClusterOptions, ClusterStatusView, NodeView,
 };
 pub use error::ClusterError;
-pub use k8s_operator::{
-    build_config_map, build_core_statefulset, build_headless_service, build_replicant_deployment,
-    compute_core_rollout_plan, render_relayx_toml, resource_needs_update, run_operator_loop,
-    ClusterCondition, ClusterPhase, CoreRolloutPlan, K8sClientConfig, K8sRestClient,
-    MgmtRaftStatus, ObjectMeta, OperatorReconciler, ReconcileAction, ReconcileOutcome,
-    RelayXCluster, RelayXClusterSpec, RelayXClusterStatus, UpgradeStrategy, CRD_GROUP, CRD_KIND,
-    CRD_PLURAL, CRD_VERSION,
-};
 pub use mq::{
     parse_queue_topic, queue_dlq_stream_id, queue_ds_stream_id, DlqCallback, MessageQueueManager,
     NackOutcome, QueueConfig, QueueDispatchStrategy, QueueLease, QueueMessage, QueueMetrics,

@@ -1,7 +1,7 @@
 //! Custom Resource types, reconciliation status, and Kubernetes client configuration
 //! for the RelayX Kubernetes Operator (`apps.relayx.io/v1alpha1`).
 
-use crate::error::ClusterError;
+use crate::error::OperatorError;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -155,26 +155,26 @@ pub struct RelayXClusterSpec {
 
 impl RelayXClusterSpec {
     /// Validate Kubernetes DNS naming rules, image reference, and replica bounds.
-    pub fn validate(&self) -> Result<(), ClusterError> {
+    pub fn validate(&self) -> Result<(), OperatorError> {
         validate_k8s_dns_label("name", &self.name)?;
         validate_k8s_dns_label("namespace", &self.namespace)?;
         if [self.mqtt_port, self.cluster_port, self.management_port].contains(&0) {
-            return Err(ClusterError::InvalidConfig(
+            return Err(OperatorError::InvalidConfig(
                 "RelayXCluster ports must be in 1..=65535".into(),
             ));
         }
         if self.image.trim().is_empty() {
-            return Err(ClusterError::InvalidConfig(
+            return Err(OperatorError::InvalidConfig(
                 "RelayXClusterSpec.image cannot be empty".into(),
             ));
         }
         if self.core_replicas == 0 {
-            return Err(ClusterError::InvalidConfig(
+            return Err(OperatorError::InvalidConfig(
                 "RelayXClusterSpec.core_replicas must be >= 1".into(),
             ));
         }
         if self.storage_size.trim().is_empty() {
-            return Err(ClusterError::InvalidConfig(
+            return Err(OperatorError::InvalidConfig(
                 "RelayXClusterSpec.storage_size cannot be empty".into(),
             ));
         }
@@ -183,7 +183,7 @@ impl RelayXClusterSpec {
         }
         for key in self.extra_config.keys() {
             if !self.valid_extra_key(key) {
-                return Err(ClusterError::InvalidConfig(format!(
+                return Err(OperatorError::InvalidConfig(format!(
                     "invalid, conflicting or operator-managed extra_config key: {key:?}"
                 )));
             }
@@ -395,9 +395,9 @@ pub struct K8sClientConfig {
 impl K8sClientConfig {
     /// Discover in-cluster Kubernetes API coordinates, bearer token, and CA bundle from the pod
     /// environment (`KUBERNETES_SERVICE_HOST`, `KUBERNETES_SERVICE_PORT`, service-account files).
-    pub fn in_cluster() -> Result<Self, ClusterError> {
+    pub fn in_cluster() -> Result<Self, OperatorError> {
         let host = std::env::var("KUBERNETES_SERVICE_HOST").map_err(|_| {
-            ClusterError::Kubernetes("KUBERNETES_SERVICE_HOST env var not set".into())
+            OperatorError::Kubernetes("KUBERNETES_SERVICE_HOST env var not set".into())
         })?;
         let port = std::env::var("KUBERNETES_SERVICE_PORT").unwrap_or_else(|_| "443".into());
         let api_server_url = if host.contains(':') {
@@ -503,14 +503,14 @@ pub struct ReconcileOutcome {
     pub actions: Vec<ReconcileAction>,
 }
 
-pub(super) fn validate_k8s_dns_label(field: &str, value: &str) -> Result<(), ClusterError> {
+pub(super) fn validate_k8s_dns_label(field: &str, value: &str) -> Result<(), OperatorError> {
     let valid_len = !value.is_empty() && value.len() <= 63;
     let valid_chars = value
         .chars()
         .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
     let valid_edges = !value.starts_with('-') && !value.ends_with('-');
     if !(valid_len && valid_chars && valid_edges) {
-        return Err(ClusterError::InvalidConfig(format!(
+        return Err(OperatorError::InvalidConfig(format!(
             "RelayXClusterSpec.{field} '{value}' must be a lowercase RFC 1123 DNS label (1..=63 chars)"
         )));
     }

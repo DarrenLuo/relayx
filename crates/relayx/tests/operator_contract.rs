@@ -1,10 +1,10 @@
 //! Exercise the operator output against the broker's actual TOML loader and CLI.
 
-use relayx_cluster::{
+use relayx_core::BrokerConfig;
+use relayx_operator::{
     build_core_statefulset, build_replicant_deployment, render_relayx_toml, RelayXClusterSpec,
     UpgradeStrategy,
 };
-use relayx_core::BrokerConfig;
 use std::{fs, path::Path, process::Command};
 
 const WS_PATH: &str = "/mqtt/\"edge\"\\net\n[cluster]\nenabled = false\u{7f}";

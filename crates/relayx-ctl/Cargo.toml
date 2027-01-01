@@ -20,8 +20,8 @@ path = "src/main.rs"
 base64.workspace = true
 clap.workspace = true
 reqwest.workspace = true
-relayx-cluster = { path = "../relayx-cluster" }
 relayx-common.workspace = true
+relayx-operator = { path = "../relayx-operator" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

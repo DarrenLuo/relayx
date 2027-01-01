@@ -636,7 +636,7 @@ async fn setup_mock_reconciler(
 }
 
 #[tokio::test]
-async fn minimal_cr_uses_metadata_and_survives_bad_neighbors() -> Result<(), ClusterError> {
+async fn minimal_cr_uses_metadata_and_survives_bad_neighbors() -> Result<(), OperatorError> {
     let (state, reconciler, server) = setup_mock_reconciler(&sample_spec()).await;
     let minimal = json!({
         "metadata": {"name": "good", "namespace": "tenant-a"},
@@ -679,7 +679,7 @@ async fn minimal_cr_uses_metadata_and_survives_bad_neighbors() -> Result<(), Clu
 }
 
 #[tokio::test]
-async fn rejects_identity_overrides_and_only_patches_canonical_status() -> Result<(), ClusterError>
+async fn rejects_identity_overrides_and_only_patches_canonical_status() -> Result<(), OperatorError>
 {
     let (state, reconciler, server) = setup_mock_reconciler(&sample_spec()).await;
     state.lock().crs = vec![

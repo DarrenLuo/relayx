@@ -3809,6 +3809,7 @@ dependencies = [
  "relayx-core",
  "relayx-gateway",
  "relayx-mgmt",
+ "relayx-operator",
  "relayx-storage",
  "tokio",
  "tracing",
@@ -3887,7 +3888,6 @@ dependencies = [
  "rcgen",
  "relayx-common",
  "relayx-proto",
- "reqwest",
  "serde",
  "serde_json",
  "thiserror 2.0.24",
@@ -3963,8 +3963,8 @@ dependencies = [
  "axum 0.8.9",
  "base64 0.22.1",
  "clap",
- "relayx-cluster",
  "relayx-common",
+ "relayx-operator",
  "reqwest",
  "serde",
  "serde_json",
@@ -4069,6 +4069,21 @@ dependencies = [
  "tracing",
  "x509-cert",
  "x509-parser",
+]
+
+[[package]]
+name = "relayx-operator"
+version = "0.2.0"
+dependencies = [
+ "parking_lot",
+ "relayx-common",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
