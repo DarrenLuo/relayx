@@ -23,10 +23,14 @@ spec:
           port: {{ .Values.cluster.port }}
     # 2. MQTT / TLS / WebSocket / QUIC / IoT gateway client traffic
     - ports:
+        {{- if include "relayx.plaintextMqttEnabled" . }}
         - protocol: TCP
           port: {{ .Values.service.ports.mqtt }}
+        {{- end }}
+        {{- if include "relayx.plaintextWsEnabled" . }}
         - protocol: TCP
           port: {{ .Values.service.ports.ws }}
+        {{- end }}
         {{- if .Values.tls.enabled }}
         - protocol: TCP
           port: {{ .Values.service.ports.mqttTls }}

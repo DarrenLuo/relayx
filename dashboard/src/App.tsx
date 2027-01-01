@@ -76,12 +76,13 @@ function ConsoleApp({ syncAuth }: { syncAuth: () => void }) {
   }, [theme]);
 
   useEffect(() => {
+    if (!showLogin) return;
     const ctrl = new AbortController();
     api<NodeStatus>('/api/v5/status', { signal: ctrl.signal, silentAuth: true })
       .then((st) => setStatus(st))
       .catch(() => {});
     return () => ctrl.abort();
-  }, []);
+  }, [showLogin]);
 
   useEffect(() => {
     return onAuthRequired(() => {
@@ -135,24 +136,34 @@ function ConsoleApp({ syncAuth }: { syncAuth: () => void }) {
     notify('Signed out');
   }, [notify, syncAuth]);
 
-  const loadCoreTelemetry = useCallback(async (signal: AbortSignal) => {
-    const [st, sta, met, clu, mon, raf, lnk, rdy] = await Promise.all([
+  const loadTopbar = useCallback(async (signal: AbortSignal) => {
+    const [st, sta] = await Promise.all([
       api<NodeStatus>('/api/v5/status', { signal }),
       api<BrokerStats>('/api/v5/stats', { signal }),
+    ]);
+    const probe = st.ready === false ? await apiProbe<ReadyProbe>('/readyz', signal) : null;
+    if (signal.aborted) return;
+    setStatus(st);
+    setStats(sta);
+    setReadyInfo({
+      ok: st.ready !== false,
+      label: st.ready === false ? probe?.data?.reason || 'Not ready' : 'Ready',
+    });
+  }, []);
+
+  const loadOverview = useCallback(async (signal: AbortSignal) => {
+    const [met, clu, mon, raf, lnk] = await Promise.all([
       api<BrokerMetrics>('/api/v5/metrics', { signal }),
       api<ClusterOverview>('/api/v5/cluster', { signal }),
       api<MonitorCurrent>('/api/v5/monitor_current', { signal }).catch(() => null),
       api<ClusterRaftInfo>('/api/v5/cluster/raft', { signal }).catch(() => null),
       api<Paginated<ClusterLinkInfo>>('/api/v5/cluster/links', { signal, silentAuth: true }).catch(() => ({ data: [] })),
-      apiProbe<ReadyProbe>('/readyz', signal),
     ]);
     if (signal.aborted) return;
-    setStatus(st); setStats(sta); setMetrics(met); setCluster(clu);
-    setMonitor(mon); setRaft(raf); setLinks(lnk.data || []);
-    const isReady = rdy.ok || (rdy.status === 0 && st.ready !== false);
-    setReadyInfo({ ok: isReady, label: isReady ? 'Ready' : rdy.data?.reason || 'Not ready' });
+    setMetrics(met); setCluster(clu);
+    setMonitor(mon); setRaft(raf); setLinks(lnk.data);
 
-    const conns = Number(sta['connections.count'] ?? 0);
+    const conns = Number(mon?.connections ?? stats?.['connections.count'] ?? 0);
     const mIn = Number(met['messages.received'] ?? 0);
     const mOut = Number(met['messages.sent'] ?? 0);
     const now = performance.now();
@@ -172,14 +183,16 @@ function ConsoleApp({ syncAuth }: { syncAuth: () => void }) {
       outRate: [...prev.outRate.slice(-(HISTORY_LEN - 1)), outRate],
       conns: [...prev.conns.slice(-(HISTORY_LEN - 1)), conns],
     }));
-  }, []);
+  }, [stats]);
 
-  const triggerOverviewPoll = usePoll(loadCoreTelemetry, pollMs, !showLogin);
+  const triggerTopbarPoll = usePoll(loadTopbar, pollMs, !showLogin);
+  const triggerOverviewPoll = usePoll(loadOverview, pollMs, !showLogin && activeTab === 'overview');
 
   const handleManualRefresh = useCallback(() => {
-    triggerOverviewPoll();
+    triggerTopbarPoll();
+    if (activeTab === 'overview') triggerOverviewPoll();
     setRefreshSeq((n) => n + 1);
-  }, [triggerOverviewPoll]);
+  }, [activeTab, triggerTopbarPoll, triggerOverviewPoll]);
 
   const topbarMeta: TopbarMeta = {
     node: status?.node || t.common.connecting,

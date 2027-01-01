@@ -1,6 +1,7 @@
 import { useRef, useState } from 'react';
 import { ArrowDown, ArrowUp, Upload } from 'lucide-react';
 import { api } from '../../lib/api';
+import { CHAIN_BACKENDS, canonicalChainId, type ChainBackend, type ChainKind } from '../../lib/authChains';
 import { encPath, fmtJson, fmtNum } from '../../lib/format';
 import { useI18n } from '../../lib/i18n';
 import type { ChainSourceInfo, CsvImportReport } from '../../types/api';
@@ -25,10 +26,18 @@ export function AuthChainsPanel({ authnSources, authzSources, onChanged }: AuthC
   const [csvReport, setCsvReport] = useState<string | null>(null);
   const csvFileRef = useRef<HTMLInputElement | null>(null);
 
-  const [addKind, setAddKind] = useState<'authn' | 'authz' | null>(null);
-  const [srcId, setSrcId] = useState('');
-  const [srcBackend, setSrcBackend] = useState('built_in_database');
+  const [addKind, setAddKind] = useState<ChainKind | null>(null);
+  const [srcBackend, setSrcBackend] = useState<ChainBackend>('built_in_database');
+  const [pluginName, setPluginName] = useState('');
   const [srcConfig, setSrcConfig] = useState('{}');
+  const srcId = addKind && canonicalChainId(addKind, srcBackend, pluginName);
+
+  const openSource = (kind: ChainKind) => {
+    setAddKind(kind);
+    setSrcBackend('built_in_database');
+    setPluginName('');
+    setSrcConfig('{}');
+  };
 
   const toggleSource = async (base: string, src: ChainSourceInfo) => {
     try {
@@ -76,20 +85,15 @@ export function AuthChainsPanel({ authnSources, authzSources, onChanged }: AuthC
   };
 
   const createSource = async () => {
-    if (!addKind) return;
+    if (!addKind || !srcId) return;
     const base = addKind === 'authn' ? '/api/v5/authentication' : '/api/v5/authorization/sources';
     try {
       const config = srcConfig.trim() ? (JSON.parse(srcConfig) as Record<string, unknown>) : {};
+      const provider = addKind === 'authn' ? { backend: srcBackend } : { type: srcBackend };
       await api(base, {
         method: 'POST',
-        body: JSON.stringify(
-          addKind === 'authn'
-            ? { id: srcId.trim() || `${srcBackend}:1`, mechanism: 'password_based', backend: srcBackend, enabled: true, config }
-            : { id: srcId.trim() || `${srcBackend}:1`, type: srcBackend, enabled: true, config },
-        ),
+        body: JSON.stringify({ id: srcId, ...provider, enabled: true, config }),
       });
-      setSrcId('');
-      setSrcConfig('{}');
       setAddKind(null);
       notify(t.security.sourceAdded);
       onChanged();
@@ -109,7 +113,13 @@ export function AuthChainsPanel({ authnSources, authzSources, onChanged }: AuthC
         body: JSON.stringify({ csv: csvText }),
       });
       setCsvReport(fmtJson(res));
-      notify(t.security.csvImported.replace('{count}', String(res.imported ?? 0)));
+      if (res.failed > 0) {
+        notify(t.security.csvFailures
+          .replace('{imported}', fmtNum(res.imported))
+          .replace('{failed}', fmtNum(res.failed)), 'error');
+      } else {
+        notify(t.security.csvImported.replace('{count}', fmtNum(res.imported)));
+      }
       onChanged();
     } catch (err) {
       notify(err instanceof Error ? err.message : t.security.opFail, 'error');
@@ -181,7 +191,7 @@ export function AuthChainsPanel({ authnSources, authzSources, onChanged }: AuthC
           title={t.security.authnTitle}
           subtitle={t.security.authnSub}
           actions={
-            <button type="button" className="btn btn-primary" onClick={() => { setSrcBackend('built_in_database'); setAddKind('authn'); }}>
+            <button type="button" className="btn btn-primary" onClick={() => openSource('authn')}>
               {t.common.add}
             </button>
           }
@@ -193,7 +203,7 @@ export function AuthChainsPanel({ authnSources, authzSources, onChanged }: AuthC
           title={t.security.authzTitle}
           subtitle={t.security.authzSub}
           actions={
-            <button type="button" className="btn btn-primary" onClick={() => { setSrcBackend('built_in_database'); setAddKind('authz'); }}>
+            <button type="button" className="btn btn-primary" onClick={() => openSource('authz')}>
               {t.common.add}
             </button>
           }
@@ -243,26 +253,26 @@ export function AuthChainsPanel({ authnSources, authzSources, onChanged }: AuthC
         onClose={() => setAddKind(null)}
       >
         <div className="flex flex-col gap-4">
-          <Field label={t.security.sourceId}>
-            <input className="font-mono" value={srcId} onChange={(e) => setSrcId(e.target.value)} placeholder="postgres:primary" />
-          </Field>
           <Field label={t.security.colBackend}>
-            <select value={srcBackend} onChange={(e) => setSrcBackend(e.target.value)}>
-              <option value="built_in_database">built_in_database</option>
-              <option value="http">http</option>
-              <option value="jwt">jwt</option>
-              <option value="redis">redis</option>
-              <option value="postgresql">postgresql</option>
-              <option value="mysql">mysql</option>
-              <option value="ldap">ldap</option>
-              <option value="file">file</option>
+            <select value={srcBackend} onChange={(e) => setSrcBackend(e.target.value as ChainBackend)}>
+              {addKind && CHAIN_BACKENDS[addKind].map((backend) => (
+                <option key={backend} value={backend}>{backend}</option>
+              ))}
             </select>
+          </Field>
+          {srcBackend === 'grpc_plugin' && (
+            <Field label={t.security.pluginName}>
+              <input required className="font-mono" value={pluginName} onChange={(e) => setPluginName(e.target.value)} />
+            </Field>
+          )}
+          <Field label={t.security.sourceId}>
+            <input className="font-mono" value={srcId ?? ''} readOnly />
           </Field>
           <Field label={t.security.providerConfig}>
             <textarea rows={5} value={srcConfig} onChange={(e) => setSrcConfig(e.target.value)} />
           </Field>
           <div className="pt-2 border-t border-line">
-            <button type="button" className="btn btn-primary" onClick={createSource}>
+            <button type="button" className="btn btn-primary" disabled={!srcId} onClick={createSource}>
               {t.common.add}
             </button>
           </div>

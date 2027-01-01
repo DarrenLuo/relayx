@@ -6,8 +6,14 @@ metadata:
     {{- include "relayx.labels" . | nindent 4 }}
 data:
   relayx.toml: |
+    {{- if include "relayx.plaintextMqttEnabled" . }}
     listen_addr = "0.0.0.0:{{ .Values.service.ports.mqtt }}"
+    {{- else }}
+    listen_addr = ""
+    {{- end }}
+    {{- if include "relayx.plaintextWsEnabled" . }}
     ws_listen_addr = "0.0.0.0:{{ .Values.service.ports.ws }}"
+    {{- end }}
     ws_path = {{ .Values.config.wsPath | quote }}
     stats_addr = "0.0.0.0:{{ .Values.service.ports.dashboard }}"
     sys_interval_secs = {{ .Values.config.sysIntervalSecs }}

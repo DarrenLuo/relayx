@@ -2,7 +2,9 @@
 listen_addr = "0.0.0.0:1883"
 ws_listen_addr = "0.0.0.0:8083"
 ws_path = "/mqtt"
-stats_addr = "0.0.0.0:18083"
+# Before binding the dashboard beyond loopback, set RELAYX_DASHBOARD_AUTH=1
+# and supply strong, independent RELAYX_DASHBOARD_PASSWORD and RELAYX_DASHBOARD_JWT_SECRET values.
+stats_addr = "127.0.0.1:18083"
 data_dir = "./data"
 sys_interval_secs = 10
 max_packet_size = 1048576
@@ -108,10 +110,10 @@ max_concurrent_transfers = 256
 transfer_ttl_secs = 3600
 
 [security]
-allow_anonymous = true
-acl_nomatch_allow = true
-max_conn_rate = 0
-max_client_msg_rate = 0
+allow_anonymous = false
+acl_nomatch_allow = false
+max_conn_rate = 10000
+max_client_msg_rate = 1000
 # jwt_secret = "change-me-in-production"
 # http_auth_url = "http://auth-service:8080/mqtt/auth"
 # http_authz_url = "http://auth-service:8080/mqtt/acl"
@@ -168,19 +170,19 @@ max_byte_rate = 1048576
 byte_burst = 2097152
 
 [security.flapping]
-enabled = false
+enabled = true
 max_count = 15
 window_time_secs = 60
 ban_time_secs = 300
 
 [security.overload]
-enabled = false
-max_connections = 0
+enabled = true
+max_connections = 200000
 high_watermark_pct = 85
 low_watermark_pct = 70
 
 [security.slow_subs]
-enabled = false
+enabled = true
 threshold_ms = 500
 top_k = 1000
 
