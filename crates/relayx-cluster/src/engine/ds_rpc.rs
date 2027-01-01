@@ -274,11 +274,7 @@ impl ClusterEngine {
             }
             ClusterFrame::DsWriteResp { req_id, .. }
             | ClusterFrame::DsReadResp { req_id, .. }
-            | ClusterFrame::ConfigPatchResp { req_id, .. } => {
-                if let Some((_, waiter)) = self.pending_rpcs.remove(&req_id) {
-                    let _ = waiter.send(frame);
-                }
-            }
+            | ClusterFrame::ConfigPatchResp { req_id, .. } => link.complete_rpc(req_id, frame),
             _ => {}
         }
     }
@@ -302,7 +298,7 @@ impl ClusterEngine {
                 };
                 let engine = Arc::clone(self);
                 let requester = Arc::clone(link);
-                tokio::spawn(async move {
+                self.spawn_general_rpc(link, || None, async move {
                     if let Some(ClusterFrame::DsReadResp {
                         records, cursor, ..
                     }) = engine
@@ -319,6 +315,10 @@ impl ClusterEngine {
                 return;
             }
         }
+        let Ok(_permit) = self.general_rpc_sem.try_acquire() else {
+            tracing::warn!(peer = %link.info.node_id, "cluster RPC overload");
+            return;
+        };
         match frame {
             ClusterFrame::DsReadReq {
                 req_id,
@@ -367,12 +367,16 @@ impl ClusterEngine {
     ) {
         let eng = Arc::clone(self);
         let link_c = Arc::clone(link);
-        tokio::spawn(async move {
-            let resp = eng
-                .execute_or_forward_ds_write(req_id, &link_c.info, cmd)
-                .await;
-            let _ = link_c.ctrl_tx.try_send(resp);
-        });
+        self.spawn_general_rpc(
+            link,
+            || Some(ds_err_resp(req_id, "cluster RPC overload".into())),
+            async move {
+                let resp = eng
+                    .execute_or_forward_ds_write(req_id, &link_c.info, cmd)
+                    .await;
+                let _ = link_c.ctrl_tx.try_send(resp);
+            },
+        );
     }
 
     async fn execute_or_forward_ds_write(

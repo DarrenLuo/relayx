@@ -55,6 +55,8 @@ impl CapabilityFlags {
     pub const COMPRESSED_SYNC: Self = Self(1 << 7);
     /// Metadata snapshots split across sequential control frames.
     pub const CHUNKED_SNAPSHOT: Self = Self(1 << 8);
+    /// Dedicated dashboard users, token revocations and API key replication.
+    pub const MGMT_AUTH_SYNC: Self = Self(1 << 9);
 
     /// Full capability set supported by the current RelayX release.
     pub const ALL_CURRENT: Self = Self(
@@ -66,7 +68,8 @@ impl CapabilityFlags {
             | Self::ROLLING_UPGRADE.0
             | Self::EXACT_SCHEMA_V2.0
             | Self::COMPRESSED_SYNC.0
-            | Self::CHUNKED_SNAPSHOT.0,
+            | Self::CHUNKED_SNAPSHOT.0
+            | Self::MGMT_AUTH_SYNC.0,
     );
 
     /// Baseline capabilities assumed for legacy v1 peers that omit `bpapi` fields.
@@ -122,7 +125,7 @@ impl CapabilityFlags {
 
     /// Return canonical human-readable names for every set capability flag.
     pub fn names(self) -> Vec<&'static str> {
-        const TABLE: [(CapabilityFlags, &str); 9] = [
+        const TABLE: [(CapabilityFlags, &str); 10] = [
             (CapabilityFlags::OPENRAFT_V2, "OPENRAFT_V2"),
             (CapabilityFlags::MQ_QUEUES, "MQ_QUEUES"),
             (CapabilityFlags::STREAMS, "STREAMS"),
@@ -131,6 +134,7 @@ impl CapabilityFlags {
             (CapabilityFlags::ROLLING_UPGRADE, "ROLLING_UPGRADE"),
             (CapabilityFlags::EXACT_SCHEMA_V2, "EXACT_SCHEMA_V2"),
             (CapabilityFlags::CHUNKED_SNAPSHOT, "CHUNKED_SNAPSHOT"),
+            (CapabilityFlags::MGMT_AUTH_SYNC, "MGMT_AUTH_SYNC"),
             (CapabilityFlags::COMPRESSED_SYNC, "COMPRESSED_SYNC"),
         ];
         TABLE
@@ -290,6 +294,11 @@ pub fn negotiate_protocol(
 /// Return the capability flag required for a remote peer to process `entry`.
 pub fn required_capability_for_rlog(entry: &RlogEntry) -> CapabilityFlags {
     match entry {
+        RlogEntry::DashboardUserPut(_)
+        | RlogEntry::DashboardUserDel(_)
+        | RlogEntry::JwtRevoke { .. }
+        | RlogEntry::ApiKeyPut(_)
+        | RlogEntry::ApiKeyDel(_) => CapabilityFlags::MGMT_AUTH_SYNC,
         RlogEntry::QueuePut(_) | RlogEntry::QueueDel(_) => CapabilityFlags::MQ_QUEUES,
         RlogEntry::StreamPut(_) | RlogEntry::StreamDel(_) => CapabilityFlags::STREAMS,
         _ => CapabilityFlags::empty(),
@@ -299,6 +308,7 @@ pub fn required_capability_for_rlog(entry: &RlogEntry) -> CapabilityFlags {
 /// Return the capability flag required for a remote peer to process `frame`.
 pub fn required_capability_for_frame(frame: &ClusterFrame) -> CapabilityFlags {
     match frame {
+        ClusterFrame::MetadataWrite { entry, .. } => required_capability_for_rlog(entry),
         ClusterFrame::RaftRpcReq { .. } | ClusterFrame::RaftRpcResp { .. } => {
             CapabilityFlags::OPENRAFT_V2
         }
@@ -328,6 +338,11 @@ pub fn sanitize_snapshot_for_peer(
     mut snap: ClusterSnapshot,
     peer_caps: CapabilityFlags,
 ) -> ClusterSnapshot {
+    if !peer_caps.contains(CapabilityFlags::MGMT_AUTH_SYNC) {
+        snap.dashboard_users.clear();
+        snap.revoked_jtis.clear();
+        snap.api_keys.clear();
+    }
     if !peer_caps.contains(CapabilityFlags::MQ_QUEUES) {
         snap.queues.clear();
     }
@@ -409,7 +424,7 @@ mod tests {
         ));
 
         // All 8 current flags reported by name
-        assert_eq!(CapabilityFlags::ALL_CURRENT.names().len(), 9);
+        assert_eq!(CapabilityFlags::ALL_CURRENT.names().len(), 10);
     }
 
     #[test]

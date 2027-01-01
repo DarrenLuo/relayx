@@ -9,7 +9,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 impl ClusterEngine {
-    pub(super) async fn handle_peer_frame(
+    pub(in crate::engine) async fn handle_peer_frame(
         self: &Arc<Self>,
         remote_id: &str,
         link: &Arc<PeerLink>,
@@ -84,7 +84,7 @@ impl ClusterEngine {
                 compressed_snapshot,
                 ..
             } => {
-                self.receive_snapshot(link, node, snapshot, compressed_snapshot);
+                self.receive_snapshot(link, node, snapshot.map(|s| *s), compressed_snapshot);
             }
             ClusterFrame::Hello { .. }
             | ClusterFrame::DataChannelHello { .. }
@@ -197,7 +197,12 @@ impl ClusterEngine {
                 }
             }
             ClusterFrame::MetadataWrite { origin_node, entry } => {
-                if self.config.role == NodeRole::Core {
+                if self.config.role == NodeRole::Core
+                    && link
+                        .negotiation
+                        .negotiated_capabilities
+                        .contains(crate::bpapi::required_capability_for_rlog(&entry))
+                {
                     self.submit_core_rlog(vec![entry], Some(origin_node));
                 }
             }
@@ -206,8 +211,13 @@ impl ClusterEngine {
                 req_id, payload, ..
             } => {
                 if let Some(handle) = self.raft_handle() {
+                    let Ok(permit) = Arc::clone(&self.raft_rpc_sem).try_acquire_owned() else {
+                        tracing::warn!(peer = remote_id, req_id, "Raft RPC overload");
+                        return;
+                    };
                     let link_c = Arc::clone(link);
                     tokio::spawn(async move {
+                        let _permit = permit;
                         if let Some(resp_payload) = handle.handle_rpc_payload(&payload).await {
                             let _ = link_c.ctrl_tx.try_send(ClusterFrame::RaftRpcResp {
                                 req_id,
@@ -217,11 +227,7 @@ impl ClusterEngine {
                     });
                 }
             }
-            ClusterFrame::RaftRpcResp { req_id, .. } => {
-                if let Some((_, waiter)) = self.pending_rpcs.remove(&req_id) {
-                    let _ = waiter.send(frame);
-                }
-            }
+            ClusterFrame::RaftRpcResp { req_id, .. } => link.complete_rpc(req_id, frame),
             ClusterFrame::ClusterLeave { node_id } => self.handle_cluster_leave(node_id),
             _ => {}
         }
@@ -241,6 +247,25 @@ impl ClusterEngine {
         }
     }
 
+    pub(in crate::engine) fn spawn_general_rpc(
+        &self,
+        link: &PeerLink,
+        overload_reply: impl FnOnce() -> Option<ClusterFrame>,
+        task: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
+        let Ok(permit) = Arc::clone(&self.general_rpc_sem).try_acquire_owned() else {
+            tracing::warn!(peer = %link.info.node_id, "cluster RPC overload");
+            if let Some(reply) = overload_reply() {
+                let _ = link.ctrl_tx.try_send(reply);
+            }
+            return;
+        };
+        tokio::spawn(async move {
+            let _permit = permit;
+            task.await;
+        });
+    }
+
     fn handle_client_rpc_frame(self: &Arc<Self>, link: &Arc<PeerLink>, frame: ClusterFrame) {
         match frame {
             ClusterFrame::RegisterClientReq {
@@ -250,7 +275,7 @@ impl ClusterEngine {
             } => {
                 let eng = Arc::clone(self);
                 let link_c = Arc::clone(link);
-                tokio::spawn(async move {
+                self.spawn_general_rpc(link, || None, async move {
                     let prev = eng.register_client_on_core(client_id, node_id).await;
                     let _ = link_c.ctrl_tx.try_send(ClusterFrame::RegisterClientResp {
                         req_id,
@@ -279,11 +304,7 @@ impl ClusterEngine {
             ClusterFrame::RegisterClientResp { req_id, .. }
             | ClusterFrame::TakeoverResp { req_id, .. }
             | ClusterFrame::KickClientResp { req_id, .. }
-            | ClusterFrame::EvictSessionResp { req_id, .. } => {
-                if let Some((_, waiter)) = self.pending_rpcs.remove(&req_id) {
-                    let _ = waiter.send(frame);
-                }
-            }
+            | ClusterFrame::EvictSessionResp { req_id, .. } => link.complete_rpc(req_id, frame),
             _ => {}
         }
     }
@@ -297,7 +318,7 @@ impl ClusterEngine {
     ) {
         let eng = Arc::clone(self);
         let link_c = Arc::clone(link);
-        tokio::spawn(async move {
+        self.spawn_general_rpc(link, || None, async move {
             let session = if let Some(cb) = eng.get_callbacks() {
                 cb.on_remote_takeover(client_id, clean_start).await
             } else {
@@ -312,16 +333,25 @@ impl ClusterEngine {
     fn spawn_kick_handler(self: &Arc<Self>, link: &Arc<PeerLink>, req_id: u64, client_id: String) {
         let eng = Arc::clone(self);
         let link_c = Arc::clone(link);
-        tokio::spawn(async move {
-            let kicked = if let Some(cb) = eng.get_callbacks() {
-                cb.on_remote_kick(client_id).await
-            } else {
-                false
-            };
-            let _ = link_c
-                .ctrl_tx
-                .try_send(ClusterFrame::KickClientResp { req_id, kicked });
-        });
+        self.spawn_general_rpc(
+            link,
+            || {
+                Some(ClusterFrame::KickClientResp {
+                    req_id,
+                    kicked: false,
+                })
+            },
+            async move {
+                let kicked = if let Some(cb) = eng.get_callbacks() {
+                    cb.on_remote_kick(client_id).await
+                } else {
+                    false
+                };
+                let _ = link_c
+                    .ctrl_tx
+                    .try_send(ClusterFrame::KickClientResp { req_id, kicked });
+            },
+        );
     }
 
     fn spawn_evict_session_handler(
@@ -332,31 +362,40 @@ impl ClusterEngine {
     ) {
         let eng = Arc::clone(self);
         let link_c = Arc::clone(link);
-        tokio::spawn(async move {
-            let client_id = session.client_id.clone();
-            let accepted = if let Some(cb) = eng.get_callbacks() {
-                cb.on_evict_receive_session(session).await
-            } else {
-                false
-            };
-            if accepted {
-                if eng.config.role == NodeRole::Core {
-                    let _ = eng
-                        .register_client_on_core(client_id, eng.config.node_id.clone())
-                        .await;
-                } else if let Some(core) = eng.pick_core_link() {
-                    let reg_id = eng.next_req_id.fetch_add(1, Ordering::Relaxed);
-                    let _ = core.ctrl_tx.try_send(ClusterFrame::RegisterClientReq {
-                        req_id: reg_id,
-                        client_id,
-                        node_id: eng.config.node_id.clone(),
-                    });
+        self.spawn_general_rpc(
+            link,
+            || {
+                Some(ClusterFrame::EvictSessionResp {
+                    req_id,
+                    accepted: false,
+                })
+            },
+            async move {
+                let client_id = session.client_id.clone();
+                let accepted = if let Some(cb) = eng.get_callbacks() {
+                    cb.on_evict_receive_session(session).await
+                } else {
+                    false
+                };
+                if accepted {
+                    if eng.config.role == NodeRole::Core {
+                        let _ = eng
+                            .register_client_on_core(client_id, eng.config.node_id.clone())
+                            .await;
+                    } else if let Some(core) = eng.pick_core_link() {
+                        let reg_id = eng.next_req_id.fetch_add(1, Ordering::Relaxed);
+                        let _ = core.ctrl_tx.try_send(ClusterFrame::RegisterClientReq {
+                            req_id: reg_id,
+                            client_id,
+                            node_id: eng.config.node_id.clone(),
+                        });
+                    }
                 }
-            }
-            let _ = link_c
-                .ctrl_tx
-                .try_send(ClusterFrame::EvictSessionResp { req_id, accepted });
-        });
+                let _ = link_c
+                    .ctrl_tx
+                    .try_send(ClusterFrame::EvictSessionResp { req_id, accepted });
+            },
+        );
     }
 
     pub(super) fn handle_peer_disconnect(&self, dead_id: &str, expected_link_id: u64) {

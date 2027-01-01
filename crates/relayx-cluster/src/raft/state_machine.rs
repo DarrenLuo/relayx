@@ -7,8 +7,9 @@
 use super::types::{ApplyOutcome, ClusterMember, RaftCommand};
 use crate::mq::{queue_dlq_stream_id, queue_ds_stream_id, QueueConfig};
 use crate::protocol::{
-    ClusterSnapshot, ForwardedMessage, NodeRole, ReplicatedAclRule, ReplicatedBanned,
-    ReplicatedRule, ReplicatedUser, RlogEntry, SharedDispatchStrategy,
+    ClusterSnapshot, ForwardedMessage, NodeRole, ReplicatedAclRule, ReplicatedApiKey,
+    ReplicatedBanned, ReplicatedDashboardUser, ReplicatedRule, ReplicatedUser, RlogEntry,
+    SharedDispatchStrategy,
 };
 use crate::replicated_ds::DsState;
 use crate::streams::{stream_ds_stream_id, StreamConfig};
@@ -52,6 +53,43 @@ pub struct CoreStateMachine {
     /// Replicated MQTT Stream (`$s/`) definitions.
     #[serde(default)]
     pub streams: BTreeMap<String, StreamConfig>,
+    /// Dashboard users keyed by username.
+    #[serde(default)]
+    pub dashboard_users: BTreeMap<String, ReplicatedDashboardUser>,
+    /// Revoked JWT identifiers and expiration times in Unix seconds.
+    #[serde(default)]
+    pub revoked_jtis: BTreeMap<String, u64>,
+    /// Management API keys indexed by application ID.
+    #[serde(default)]
+    pub api_keys: BTreeMap<String, ReplicatedApiKey>,
+}
+
+// Bincode has no field names or struct length, so serde defaults alone cannot
+// read the previous on-disk layout. The outer config follows the old state.
+#[derive(Deserialize)]
+#[serde(remote = "CoreStateMachine")]
+pub(super) struct LegacyState {
+    rlog_seq: u64,
+    routes: BTreeMap<String, BTreeSet<String>>,
+    shared_routes: BTreeMap<(String, String), BTreeSet<String>>,
+    retained: BTreeMap<String, ForwardedMessage>,
+    users: BTreeMap<String, ReplicatedUser>,
+    acl_rules: Vec<ReplicatedAclRule>,
+    banned: BTreeMap<String, ReplicatedBanned>,
+    rules: BTreeMap<String, ReplicatedRule>,
+    clients: BTreeMap<String, String>,
+    members: BTreeMap<String, ClusterMember>,
+    shared_strategy: SharedDispatchStrategy,
+    ds: DsState,
+    cluster_config: BTreeMap<String, String>,
+    queues: BTreeMap<String, QueueConfig>,
+    streams: BTreeMap<String, StreamConfig>,
+    #[serde(skip)]
+    dashboard_users: BTreeMap<String, ReplicatedDashboardUser>,
+    #[serde(skip)]
+    revoked_jtis: BTreeMap<String, u64>,
+    #[serde(skip)]
+    api_keys: BTreeMap<String, ReplicatedApiKey>,
 }
 
 impl CoreStateMachine {
@@ -189,6 +227,13 @@ impl CoreStateMachine {
             cluster_config: self.cluster_config.clone(),
             queues: self.queues.values().cloned().collect(),
             streams: self.streams.values().cloned().collect(),
+            dashboard_users: self.dashboard_users.values().cloned().collect(),
+            revoked_jtis: self
+                .revoked_jtis
+                .iter()
+                .map(|(jti, expiry)| (jti.clone(), *expiry))
+                .collect(),
+            api_keys: self.api_keys.values().cloned().collect(),
         }
     }
 
@@ -295,6 +340,25 @@ impl CoreStateMachine {
 
     fn apply_metadata_rlog(&mut self, entry: &RlogEntry) {
         match entry {
+            RlogEntry::DashboardUserPut(user) => {
+                self.dashboard_users
+                    .insert(user.username.clone(), user.clone());
+            }
+            RlogEntry::DashboardUserDel(username) => {
+                self.dashboard_users.remove(username);
+            }
+            RlogEntry::ApiKeyPut(key) => {
+                self.api_keys.insert(key.app_id.clone(), key.clone());
+            }
+            RlogEntry::ApiKeyDel(app_id) => {
+                self.api_keys.remove(app_id);
+            }
+            RlogEntry::JwtRevoke {
+                jti,
+                expires_at_secs,
+            } => {
+                record_revocation(&mut self.revoked_jtis, jti, *expires_at_secs);
+            }
             RlogEntry::UserPut(user) => {
                 self.users.insert(user.username.clone(), user.clone());
             }
@@ -349,4 +413,35 @@ impl CoreStateMachine {
             _ => {}
         }
     }
+}
+
+/// Apply the same bounded, clock-independent policy in Raft and its local mirror.
+pub(crate) fn record_revocation(revoked: &mut BTreeMap<String, u64>, jti: &str, expiry: u64) {
+    revoked.insert(jti.to_owned(), expiry);
+    if revoked.len() > 10_000 {
+        let (oldest, _) = revoked
+            .iter()
+            .min_by_key(|(id, expiry)| (*expiry, *id))
+            .unwrap();
+        revoked.remove(&oldest.clone());
+    }
+}
+
+#[test]
+fn revocation_limit_is_deterministic_across_apply_orders() {
+    let mut a = CoreStateMachine::default();
+    let mut b = CoreStateMachine::default();
+    let revoke = |i| RlogEntry::JwtRevoke {
+        jti: format!("jwt-{i:05}"),
+        expires_at_secs: if i >= 9999 { 1 } else { 2 },
+    };
+    for i in 0..10_002 {
+        a.apply_rlog_entry(&revoke(i));
+        b.apply_rlog_entry(&revoke(10_001 - i));
+    }
+    assert_eq!(a, b);
+    assert_eq!(a.revoked_jtis.len(), 10_000);
+    assert!(!a.revoked_jtis.contains_key("jwt-09999"));
+    assert!(!a.revoked_jtis.contains_key("jwt-10000"));
+    assert_eq!(a.revoked_jtis["jwt-10001"], 1);
 }

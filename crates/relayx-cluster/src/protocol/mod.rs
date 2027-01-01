@@ -7,8 +7,8 @@ pub mod types;
 
 pub use types::{
     ClusterSnapshot, ForwardedMessage, NodeInfo, NodeRole, NodeStatsSummary, ReplicatedAclRule,
-    ReplicatedBanned, ReplicatedRule, ReplicatedUser, RlogEntry, RouteOp, SessionTransfer,
-    SharedDispatchStrategy, SubTransfer,
+    ReplicatedApiKey, ReplicatedBanned, ReplicatedDashboardUser, ReplicatedRule, ReplicatedUser,
+    RlogEntry, RouteOp, SessionTransfer, SharedDispatchStrategy, SubTransfer,
 };
 
 use crate::bpapi::{default_protocol_max, default_protocol_min, CapabilityFlags};
@@ -44,7 +44,7 @@ pub(crate) enum LegacyHelloFrame {
         /// Known peers for mesh gossip discovery.
         peers: Vec<NodeInfo>,
         /// Optional Core metadata snapshot.
-        snapshot: Option<Box<ClusterSnapshot>>,
+        snapshot: Option<Box<types::LegacySnapshot>>,
     },
 }
 
@@ -64,8 +64,9 @@ impl From<LegacyHelloFrame> for ClusterFrame {
             } => Self::HelloAck {
                 node,
                 peers,
-                snapshot: snapshot.map(|b| *b),
+                snapshot: snapshot.map(|s| Box::new(s.0)),
                 compressed_snapshot: None,
+                session_token: 0,
                 protocol_min: 1,
                 protocol_max: 1,
                 capabilities: CapabilityFlags::LEGACY_V1,
@@ -107,7 +108,7 @@ pub enum ClusterFrame {
         /// Known peers for mesh gossip discovery.
         peers: Vec<NodeInfo>,
         /// Optional Core metadata snapshot for Replicant bootstrap (uncompressed / legacy peers).
-        snapshot: Option<ClusterSnapshot>,
+        snapshot: Option<Box<ClusterSnapshot>>,
         /// Optional zlib-compressed Core metadata snapshot for `COMPRESSED_SYNC`-capable peers.
         #[serde(default)]
         compressed_snapshot: Option<Vec<u8>>,
@@ -120,12 +121,15 @@ pub enum ClusterFrame {
         /// Optional feature capabilities advertised by the responder.
         #[serde(default)]
         capabilities: CapabilityFlags,
+        /// Random token binding secondary channels to this control link (zero for legacy peers).
+        #[serde(default)]
+        session_token: u64,
     },
     /// Secondary data-plane channel attachment for sharded multi-channel peer pool (`gen_rpc`).
     DataChannelHello {
         /// Dialing node identifier.
         node_id: String,
-        /// Control link generation ID.
+        /// Session token issued in the primary HelloAck.
         link_id: u64,
         /// Zero-based data channel shard index.
         channel_id: u16,

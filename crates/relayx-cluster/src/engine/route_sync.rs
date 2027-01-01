@@ -180,7 +180,19 @@ pub fn decode_compressed_snapshot_with_limit(
     max_decompressed: usize,
 ) -> Result<ClusterSnapshot, ClusterError> {
     let raw = zlib_decompress_bounded(payload, max_decompressed)?;
-    bincode::deserialize(&raw).map_err(|e| ClusterError::Serialization(e.to_string()))
+    decode_snapshot_bytes(&raw).map_err(|e| ClusterError::Serialization(e.to_string()))
+}
+
+fn decode_snapshot_bytes(raw: &[u8]) -> bincode::Result<ClusterSnapshot> {
+    let codec = bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .with_limit(raw.len() as u64);
+    codec.deserialize(raw).or_else(|err| {
+        codec
+            .deserialize::<crate::protocol::types::LegacySnapshot>(raw)
+            .map(|legacy| legacy.0)
+            .map_err(|_| err)
+    })
 }
 
 /// Opportunistically compress an outbound `RlogBatch` for peers advertising `COMPRESSED_SYNC`.
@@ -306,11 +318,7 @@ impl SnapshotRx {
         if raw.len() != expected {
             return Err("snapshot length mismatch");
         }
-        let snap: ClusterSnapshot = bincode::DefaultOptions::new()
-            .with_fixint_encoding()
-            .with_limit(self.transfer.raw_len)
-            .deserialize(&raw)
-            .map_err(|_| "invalid chunked snapshot")?;
+        let snap = decode_snapshot_bytes(&raw).map_err(|_| "invalid chunked snapshot")?;
         if snap.seq != self.transfer.seq {
             return Err("snapshot cut mismatch");
         }
@@ -329,11 +337,15 @@ impl super::ClusterEngine {
         use std::io::{Error, ErrorKind::InvalidData};
         let envelope =
             bincode::serialized_size(ack).map_err(|e| Error::new(InvalidData, e))? as usize;
-        let raw = bincode::DefaultOptions::new()
+        let codec = bincode::DefaultOptions::new()
             .with_fixint_encoding()
-            .with_limit(MAX_CHUNKED_SNAPSHOT_BYTES as u64)
-            .serialize(&snap)
-            .map_err(|e| Error::new(InvalidData, e))?;
+            .with_limit(MAX_CHUNKED_SNAPSHOT_BYTES as u64);
+        let raw = if caps.contains(CapabilityFlags::MGMT_AUTH_SYNC) {
+            codec.serialize(&snap)
+        } else {
+            codec.serialize(&crate::protocol::types::LegacySnapshotRef(&snap))
+        }
+        .map_err(|e| Error::new(InvalidData, e))?;
         let raw_len = raw.len();
         #[cfg(test)]
         let inline_limit = self.snapshot_inline_limit.load(Ordering::Relaxed) as usize;
@@ -362,7 +374,7 @@ impl super::ClusterEngine {
                     .record_compressed_send(raw_len, data.len());
                 *compressed_snapshot = Some(data);
             } else {
-                *snapshot = Some(snap);
+                *snapshot = Some(Box::new(snap));
             }
             return Ok(Vec::new());
         }

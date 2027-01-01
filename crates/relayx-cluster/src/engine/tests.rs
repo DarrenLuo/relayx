@@ -19,6 +19,7 @@ use std::time::Duration;
 struct MockNodeCallbacks {
     received_publishes: Mutex<Vec<ForwardedMessage>>,
     received_users: Mutex<Vec<ReplicatedUser>>,
+    management_events: Mutex<Vec<RlogEntry>>,
     received_acls: Mutex<Vec<ReplicatedAclRule>>,
     received_banned: Mutex<Vec<(String, ReplicatedBanned)>>,
     received_rules: Mutex<Vec<ReplicatedRule>>,
@@ -33,6 +34,7 @@ impl MockNodeCallbacks {
         Arc::new(Self {
             received_publishes: Mutex::new(Vec::new()),
             received_users: Mutex::new(Vec::new()),
+            management_events: Mutex::default(),
             received_acls: Mutex::new(Vec::new()),
             received_banned: Mutex::new(Vec::new()),
             received_rules: Mutex::new(Vec::new()),
@@ -66,6 +68,32 @@ impl ClusterCallbacks for MockNodeCallbacks {
     }
     fn collect_local_stats(&self) -> NodeStatsSummary {
         NodeStatsSummary::default()
+    }
+    fn on_remote_dashboard_user_put(&self, user: ReplicatedDashboardUser) {
+        self.management_events
+            .lock()
+            .push(RlogEntry::DashboardUserPut(user));
+    }
+    fn on_remote_dashboard_user_del(&self, username: &str) {
+        self.management_events
+            .lock()
+            .push(RlogEntry::DashboardUserDel(username.into()));
+    }
+    fn on_remote_jwt_revoke(&self, jti: &str, expires_at_secs: u64) {
+        self.management_events.lock().push(RlogEntry::JwtRevoke {
+            jti: jti.into(),
+            expires_at_secs,
+        });
+    }
+    fn on_remote_api_key_put(&self, key: ReplicatedApiKey) {
+        self.management_events
+            .lock()
+            .push(RlogEntry::ApiKeyPut(key));
+    }
+    fn on_remote_api_key_del(&self, app_id: &str) {
+        self.management_events
+            .lock()
+            .push(RlogEntry::ApiKeyDel(app_id.into()));
     }
     fn on_remote_user_put(&self, user: ReplicatedUser) {
         self.received_users.lock().push(user);
@@ -121,6 +149,8 @@ fn add_core_link(
 ) -> (Arc<PeerLink>, mpsc::Receiver<ClusterFrame>) {
     let (ctrl_tx, rx) = mpsc::channel(1);
     let link = Arc::new(PeerLink {
+        pending_rpcs: Default::default(),
+        data_session_token: 0,
         link_id: engine.next_req_id.fetch_add(1, Ordering::Relaxed),
         info: NodeInfo {
             node_id: id.into(),
@@ -165,7 +195,7 @@ async fn rpc_call_times_out_while_control_channel_is_full() {
     .await
     .expect("queue wait must respect the RPC deadline");
     assert!(result.is_none());
-    assert!(engine.pending_rpcs.is_empty());
+    assert!(link.pending_rpcs.is_empty());
     assert!(matches!(
         rx.try_recv(),
         Ok(ClusterFrame::DsAckReq { req_id: 1, .. })
@@ -182,9 +212,9 @@ async fn rpc_call_cancellation_removes_waiter_during_send_and_reply() {
         tokio::select! {
             biased;
             _ = engine.rpc_call(&link, id, ds_ack(id), Duration::from_secs(5)) => panic!("RPC completed"),
-            () = async { assert!(engine.pending_rpcs.contains_key(&id)); } => {}
+            () = async { assert!(link.pending_rpcs.contains_key(&id)); } => {}
         }
-        assert!(engine.pending_rpcs.is_empty());
+        assert!(link.pending_rpcs.is_empty());
         // Draining the full queue lets the second call advance to waiting for a reply.
         let ClusterFrame::DsAckReq { req_id, .. } = rx.try_recv().unwrap() else {
             panic!("expected DS ack");
@@ -1734,6 +1764,7 @@ async fn primary_writer_survives_local_encode_error() {
         PeerNegotiation::new("peer".into(), 2, 1, 2, caps, caps),
         crate::tls::ClusterStream::Plain(socket),
         false,
+        0,
     );
     link.ctrl_tx
         .try_send(ClusterFrame::RetainedDel(
@@ -1769,6 +1800,7 @@ fn snapshot_chunks_install_once_and_reject_corrupt_or_out_of_order_data() {
         protocol_min: 1,
         protocol_max: 2,
         capabilities: caps,
+        session_token: 0,
     };
     let snapshot = ClusterSnapshot {
         seq: 7,
@@ -1807,4 +1839,522 @@ fn snapshot_chunks_install_once_and_reject_corrupt_or_out_of_order_data() {
     assert!(link.closed.load(Ordering::Acquire));
     assert!(link.snapshot_rx.lock().is_none());
     assert_eq!(rep.rlog_seq.load(Ordering::Acquire), 8);
+}
+
+#[tokio::test]
+async fn rpc_response_must_match_peer_and_variant() {
+    let engine = ClusterEngine::new(ClusterConfig::default());
+    let (a, mut rx) = add_core_link(&engine, "a", CapabilityFlags::ALL_CURRENT);
+    let (b, _other) = add_core_link(&engine, "b", CapabilityFlags::ALL_CURRENT);
+    let reply = ClusterFrame::DsWriteResp {
+        req_id: 7,
+        ok: true,
+        first_seq: 1,
+        last_seq: 1,
+        error: None,
+    };
+    let (result, ()) = tokio::join!(
+        engine.rpc_call(&a, 7, ds_ack(7), Duration::from_secs(1)),
+        async {
+            rx.recv().await.unwrap();
+            engine.handle_ds_rpc_frame(&b, reply.clone());
+            assert!(a.pending_rpcs.contains_key(&7));
+            engine
+                .handle_peer_frame(
+                    "a",
+                    &a,
+                    ClusterFrame::KickClientResp {
+                        req_id: 7,
+                        kicked: true,
+                    },
+                )
+                .await;
+            assert!(a.pending_rpcs.contains_key(&7));
+            engine.handle_ds_rpc_frame(&a, reply);
+        }
+    );
+    assert!(matches!(
+        result,
+        Some(ClusterFrame::DsWriteResp { req_id: 7, .. })
+    ));
+    assert!(a.pending_rpcs.is_empty());
+}
+
+#[tokio::test]
+async fn closing_link_wakes_rpc_during_send_and_reply() {
+    let engine = ClusterEngine::new(ClusterConfig::default());
+    for full in [true, false] {
+        let (link, _rx) = add_core_link(&engine, "core", CapabilityFlags::ALL_CURRENT);
+        if full {
+            link.ctrl_tx.try_send(ds_ack(1)).unwrap();
+        }
+        let call = engine.rpc_call(&link, 2, ds_ack(2), Duration::from_secs(5));
+        tokio::pin!(call);
+        tokio::select! {
+            biased;
+            _ = &mut call => panic!("premature completion"),
+            () = async { assert!(link.pending_rpcs.contains_key(&2)); } => {}
+        }
+        link.close();
+        assert!(tokio::time::timeout(Duration::from_millis(100), call)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(link.pending_rpcs.is_empty());
+        assert!(engine
+            .rpc_call(&link, 3, ds_ack(3), Duration::from_secs(1))
+            .await
+            .is_none());
+        assert!(link.pending_rpcs.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn general_rpc_overload_only_replies_with_explicit_failures() {
+    let engine = ClusterEngine::new(ClusterConfig::default());
+    let (link, mut rx) = add_core_link(&engine, "peer", CapabilityFlags::ALL_CURRENT);
+    let _busy = engine.general_rpc_sem.try_acquire_many(512).unwrap();
+    engine.handle_ds_rpc_frame(&link, ds_ack(1));
+    assert!(matches!(rx.try_recv().unwrap(),
+        ClusterFrame::DsWriteResp {
+            req_id: 1, ok: false, error: Some(error), ..
+        } if error == "cluster RPC overload"
+    ));
+    engine.handle_ds_rpc_frame(
+        &link,
+        ClusterFrame::ConfigPatchReq {
+            req_id: 2,
+            patch: BTreeMap::new(),
+        },
+    );
+    assert!(matches!(rx.try_recv().unwrap(),
+        ClusterFrame::ConfigPatchResp {
+            req_id: 2, ok: false, error: Some(error), ..
+        } if error == "cluster RPC overload"
+    ));
+    engine
+        .handle_peer_frame(
+            "peer",
+            &link,
+            ClusterFrame::KickClientReq {
+                req_id: 3,
+                client_id: "client".into(),
+            },
+        )
+        .await;
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        ClusterFrame::KickClientResp {
+            req_id: 3,
+            kicked: false
+        }
+    ));
+    engine
+        .handle_peer_frame(
+            "peer",
+            &link,
+            ClusterFrame::EvictSessionReq {
+                req_id: 4,
+                session: SessionTransfer::default(),
+            },
+        )
+        .await;
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        ClusterFrame::EvictSessionResp {
+            req_id: 4,
+            accepted: false
+        }
+    ));
+    for frame in [
+        ClusterFrame::DsReadReq {
+            req_id: 7,
+            stream_id: "ds".into(),
+            consumer_id: None,
+            after_seq: 0,
+            limit: 1,
+        },
+        ClusterFrame::DsTimeRangeReq {
+            req_id: 8,
+            stream_id: "ds".into(),
+            from_ms: 0,
+            to_ms: 1,
+            limit: 1,
+        },
+        ClusterFrame::RegisterClientReq {
+            req_id: 5,
+            client_id: "client".into(),
+            node_id: "peer".into(),
+        },
+        ClusterFrame::TakeoverReq {
+            req_id: 6,
+            client_id: "client".into(),
+            clean_start: false,
+        },
+    ] {
+        engine.handle_peer_frame("peer", &link, frame).await;
+    }
+    tokio::task::yield_now().await;
+    assert!(rx.is_empty());
+}
+
+#[tokio::test]
+async fn general_rpc_overload_does_not_starve_raft() {
+    let (engine, _cb, _addr, _stop) =
+        spawn_engine("core", NodeRole::Core, vec![], ClusterOptions::default()).await;
+    let (link, mut rx) = add_core_link(&engine, "peer", CapabilityFlags::ALL_CURRENT);
+    let _busy = engine.general_rpc_sem.try_acquire_many(512).unwrap();
+    // Keep the one-slot reply channel isolated from periodic heartbeat traffic.
+    engine.links.remove("peer");
+    let vote = crate::raft::OpenRaftRpcReq::Vote(VoteRequest::new(Vote::new(0, 2), None));
+    let frame = ClusterFrame::RaftRpcReq {
+        req_id: 7,
+        from_node: "peer".into(),
+        payload: bincode::serialize(&vote).unwrap(),
+    };
+    engine.handle_peer_frame("peer", &link, frame.clone()).await;
+    let response = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        response,
+        ClusterFrame::RaftRpcResp { req_id: 7, .. }
+    ));
+    let _raft_busy = engine.raft_rpc_sem.try_acquire_many(256).unwrap();
+    engine.handle_peer_frame("peer", &link, frame).await;
+    tokio::task::yield_now().await;
+    assert!(rx.is_empty());
+}
+
+#[tokio::test]
+async fn saturated_handshake_drops_new_socket_before_reading_hello() {
+    use tokio::io::AsyncReadExt;
+    let (engine, _cb, addr, _stop) = spawn_engine(
+        "rep",
+        NodeRole::Replicant,
+        vec![],
+        ClusterOptions::default(),
+    )
+    .await;
+    let _busy = engine.handshake_sem.try_acquire_many(128).unwrap();
+    let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(1), socket.read_u8()).await;
+    assert!(matches!(
+        result.unwrap().unwrap_err().kind(),
+        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+    ));
+}
+
+#[tokio::test]
+async fn data_channel_requires_token_from_active_primary() {
+    let (engine, _cb, addr, _stop) = spawn_engine(
+        "receiver",
+        NodeRole::Replicant,
+        vec![],
+        ClusterOptions::default(),
+    )
+    .await;
+    let mut primary = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let bp = &engine.options.bpapi;
+    peer::write_frame(
+        &mut primary,
+        &ClusterFrame::Hello {
+            node: NodeInfo {
+                node_id: "sender".into(),
+                cluster_addr: "127.0.0.1:1".into(),
+                ..engine.self_info.clone()
+            },
+            protocol_min: bp.protocol_min,
+            protocol_max: bp.protocol_max,
+            capabilities: bp.capabilities,
+        },
+    )
+    .await
+    .unwrap();
+    let ClusterFrame::HelloAck { session_token, .. } =
+        peer::read_frame(&mut primary).await.unwrap()
+    else {
+        panic!("missing primary acknowledgement")
+    };
+    assert_ne!(session_token, 0);
+    for (link_id, expected) in [
+        (session_token, true),
+        (session_token ^ 1, false),
+        (0, false),
+    ] {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        peer::write_frame(
+            &mut stream,
+            &ClusterFrame::DataChannelHello {
+                node_id: "sender".into(),
+                link_id,
+                channel_id: 0,
+                total_channels: 1,
+            },
+        )
+        .await
+        .unwrap();
+        let ClusterFrame::DataChannelHelloAck { accepted, .. } =
+            peer::read_frame(&mut stream).await.unwrap()
+        else {
+            panic!("missing data-channel acknowledgement")
+        };
+        assert_eq!(accepted, expected);
+    }
+}
+
+fn management_auth_entries() -> Vec<RlogEntry> {
+    let user = ReplicatedDashboardUser {
+        username: "admin".into(),
+        password_hash: "hash".into(),
+        salt: "salt".into(),
+        role: "administrator".into(),
+        description: "ops".into(),
+        password_version: 42,
+    };
+    let key = ReplicatedApiKey {
+        name: "agent".into(),
+        app_id: "app".into(),
+        secret_hash: "digest".into(),
+        salt: "salt".into(),
+        rbac_role: "viewer".into(),
+        permissions_json: "[]".into(),
+        enable: true,
+        expired_at: Some(99),
+        desc: "automation".into(),
+        created_at: 1,
+    };
+
+    vec![
+        RlogEntry::DashboardUserPut(user),
+        RlogEntry::JwtRevoke {
+            jti: "jwt".into(),
+            expires_at_secs: 99,
+        },
+        RlogEntry::ApiKeyPut(key),
+        RlogEntry::DashboardUserDel("admin".into()),
+        RlogEntry::ApiKeyDel("app".into()),
+    ]
+}
+
+#[test]
+fn management_auth_capabilities_filter_cached_batches_and_snapshots() {
+    use crate::bpapi::{negotiate_protocol, sanitize_snapshot_for_peer};
+    let engine = ClusterEngine::new(ClusterConfig::default());
+    let entries = management_auth_entries();
+    let mut sm = crate::raft::CoreStateMachine::default();
+    for entry in &entries[..3] {
+        sm.apply_rlog_entry(entry);
+    }
+    let snapshot = sm.to_cluster_snapshot();
+    assert!(snapshot.cluster_config.is_empty());
+    let mut cache = HashMap::new();
+    let mut state = engine.replication.lock();
+    for (id, advertised) in [
+        ("current", CapabilityFlags::MGMT_AUTH_SYNC),
+        ("legacy", CapabilityFlags::empty()),
+    ] {
+        let (_, caps) = negotiate_protocol(&engine.options.bpapi, 1, 2, advertised).unwrap();
+        assert_eq!(caps, advertised);
+        let (link, mut rx) = add_core_link(&engine, id, caps);
+        state.sent.insert(link.link_id, 0);
+        engine.send_rlog(&mut state, &link, 1, &entries, &mut cache);
+        let ClusterFrame::RlogBatch {
+            seq: 1,
+            entries: batch,
+        } = rx.try_recv().unwrap()
+        else {
+            panic!("replication cursor must advance even for filtered batches")
+        };
+        let sanitized = sanitize_snapshot_for_peer(snapshot.clone(), caps);
+        if id == "current" {
+            assert_eq!(batch, entries);
+            assert_eq!(sanitized, snapshot);
+        } else {
+            assert!(batch.is_empty());
+            assert_eq!(sanitized, ClusterSnapshot::default());
+        }
+    }
+}
+
+#[test]
+fn management_auth_events_round_trip_and_replay_live_and_from_snapshots() {
+    let rep = ClusterEngine::new(ClusterConfig {
+        role: NodeRole::Replicant,
+        ..Default::default()
+    });
+    let cb = MockNodeCallbacks::new();
+    rep.set_callbacks(Arc::downgrade(&cb) as Weak<dyn ClusterCallbacks>);
+    let caps = CapabilityFlags::ALL_CURRENT;
+    let (link, _rx) = add_core_link(&rep, "core", caps);
+    let entries = management_auth_entries();
+    let bytes = bincode::serialize(&entries).unwrap();
+    rep.receive_rlog(&link, 1, bincode::deserialize(&bytes).unwrap());
+    assert_eq!(*cb.management_events.lock(), entries);
+    cb.management_events.lock().clear();
+    assert!(rep.list_replicated_dashboard_users().is_empty());
+    assert!(rep.list_replicated_api_keys().is_empty());
+    assert_eq!(rep.list_replicated_revoked_jtis(), vec![("jwt".into(), 99)]);
+
+    let mut sm = crate::raft::CoreStateMachine::default();
+    for entry in &entries[..3] {
+        sm.apply_rlog_entry(entry);
+    }
+    let snap = sm.to_cluster_snapshot();
+    let encoded = bincode::serialize(&snap).unwrap();
+    rep.apply_snapshot_and_metadata(bincode::deserialize(&encoded).unwrap(), caps, true);
+    assert_eq!(*cb.management_events.lock(), entries[..3]);
+    assert_eq!(rep.list_replicated_dashboard_users(), snap.dashboard_users);
+    assert_eq!(rep.list_replicated_revoked_jtis(), snap.revoked_jtis);
+    assert_eq!(rep.list_replicated_api_keys(), snap.api_keys);
+    assert!(rep.cluster_config().is_empty());
+
+    // An omitted section on a down-level peer is not an authoritative deletion.
+    rep.apply_snapshot_and_metadata(ClusterSnapshot::default(), CapabilityFlags::LEGACY_V1, true);
+    assert_eq!(rep.list_replicated_dashboard_users(), snap.dashboard_users);
+    assert_eq!(rep.list_replicated_api_keys(), snap.api_keys);
+    for entry in &entries[3..] {
+        sm.apply_rlog_entry(entry);
+    }
+    assert!(sm.dashboard_users.is_empty() && sm.api_keys.is_empty());
+    rep.apply_snapshot_and_metadata(ClusterSnapshot::default(), caps, true);
+    assert_eq!(*cb.management_events.lock(), entries);
+    assert!(rep.list_replicated_dashboard_users().is_empty());
+    assert!(rep.list_replicated_api_keys().is_empty());
+}
+
+#[test]
+fn management_auth_facade_keeps_credentials_out_of_config() {
+    let engine = ClusterEngine::new(ClusterConfig {
+        enabled: false,
+        ..Default::default()
+    });
+    let entries = management_auth_entries();
+    let RlogEntry::DashboardUserPut(user) = &entries[0] else {
+        unreachable!()
+    };
+    let RlogEntry::ApiKeyPut(key) = &entries[2] else {
+        unreachable!()
+    };
+    engine.replicate_dashboard_user_put(user.clone());
+    engine.replicate_jwt_revoke("jwt".into(), 99);
+    engine.replicate_api_key_put(key.clone());
+    assert_eq!(engine.list_replicated_dashboard_users(), vec![user.clone()]);
+    assert_eq!(
+        engine.list_replicated_revoked_jtis(),
+        vec![("jwt".into(), 99)]
+    );
+    assert_eq!(engine.list_replicated_api_keys(), vec![key.clone()]);
+    assert!(engine.cluster_config().is_empty());
+    engine.replicate_dashboard_user_del("admin");
+    engine.replicate_api_key_del("app");
+    assert!(engine.list_replicated_dashboard_users().is_empty());
+    assert!(engine.list_replicated_api_keys().is_empty());
+}
+
+#[tokio::test]
+async fn reads_previous_hello_ack_without_losing_snapshot_or_capabilities() {
+    let engine = ClusterEngine::new(ClusterConfig::default());
+    let snapshot = ClusterSnapshot {
+        seq: 9,
+        ..Default::default()
+    };
+    let caps = CapabilityFlags::MQ_QUEUES | CapabilityFlags::COMPRESSED_SYNC;
+    let frame = ClusterFrame::HelloAck {
+        node: engine.self_info.clone(),
+        peers: Vec::new(),
+        snapshot: Some(Box::new(snapshot.clone())),
+        compressed_snapshot: None,
+        protocol_min: 1,
+        protocol_max: 2,
+        capabilities: caps,
+        session_token: 123,
+    };
+    let mut payload = bincode::serialize(&frame).unwrap();
+    // Prior HelloAck ended in compressed_snapshot=None, min, max and capabilities.
+    payload.truncate(payload.len() - size_of::<u64>());
+    let suffix = payload.len() - (1 + 2 + 2 + 8);
+    payload.drain(suffix - 3 * size_of::<u64>()..suffix);
+    let outgoing = peer::encode_frame(&frame, caps).unwrap();
+    assert_eq!(&outgoing[..payload.len()], payload);
+    assert_eq!(outgoing[payload.len()..], 123_u64.to_le_bytes());
+    let mut wire = (payload.len() as u32).to_be_bytes().to_vec();
+    wire.extend(payload);
+    let ack = peer::read_frame(&mut wire.as_slice()).await.unwrap();
+    let ClusterFrame::HelloAck {
+        snapshot: Some(snap),
+        capabilities,
+        session_token,
+        ..
+    } = ack
+    else {
+        panic!("missing legacy snapshot");
+    };
+    assert_eq!(*snap, snapshot);
+    assert_eq!(capabilities, caps);
+    assert_eq!(session_token, 0);
+}
+
+#[tokio::test]
+async fn management_auth_snapshot_and_delta_reach_only_negotiated_peers() {
+    let (core, _cb, addr, _stop) =
+        spawn_engine("core", NodeRole::Core, vec![], ClusterOptions::default()).await;
+    wait_for_leader(&[(&core, "core")], 0).await;
+    let raft = core.raft_handle().unwrap();
+    let entries = management_auth_entries();
+    let commit = async |slice: &[RlogEntry]| {
+        raft.propose(
+            RaftCommand::ApplyRlog {
+                origin_node: None,
+                entries: slice.to_vec(),
+            },
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+    };
+    commit(&entries[..3]).await;
+    let connect = async |id: &str, caps| {
+        let mut options = ClusterOptions::default();
+        options.bpapi.capabilities = caps;
+        let rep = ClusterEngine::with_options(
+            ClusterConfig {
+                node_id: id.into(),
+                role: NodeRole::Replicant,
+                enabled: true,
+                advertise_addr: "127.0.0.1:1".into(),
+                ..Default::default()
+            },
+            options,
+        );
+        let cb = MockNodeCallbacks::new();
+        rep.set_callbacks(Arc::downgrade(&cb) as Weak<dyn ClusterCallbacks>);
+        rep.dial_peer(&addr.to_string()).await.unwrap();
+        (rep, cb)
+    };
+    let (current, events) = connect("current", CapabilityFlags::ALL_CURRENT).await;
+    let (legacy, ignored) = connect("legacy", CapabilityFlags::LEGACY_V1).await;
+    assert_eq!(*events.management_events.lock(), entries[..3]);
+    assert!(ignored.management_events.lock().is_empty());
+    assert!(legacy.list_replicated_dashboard_users().is_empty());
+    assert_eq!(
+        current.list_replicated_dashboard_users()[0].password_version,
+        42
+    );
+    commit(&entries[3..]).await;
+    let cut = core.export_core_snapshot().seq;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while current.rlog_seq.load(Ordering::Acquire) < cut
+            || legacy.rlog_seq.load(Ordering::Acquire) < cut
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(*events.management_events.lock(), entries);
+    assert!(ignored.management_events.lock().is_empty());
+    assert!(current.cluster_config().is_empty());
+    assert!(legacy.cluster_config().is_empty());
 }

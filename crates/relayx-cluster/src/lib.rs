@@ -71,8 +71,9 @@ pub use mq::{
 };
 pub use protocol::{
     ClusterFrame, ClusterSnapshot, ForwardedMessage, NodeInfo, NodeRole, NodeStatsSummary,
-    RaftWireEnvelope, ReplicatedAclRule, ReplicatedBanned, ReplicatedRule, ReplicatedUser,
-    RlogEntry, RouteOp, SessionTransfer, SharedDispatchStrategy, SubTransfer,
+    RaftWireEnvelope, ReplicatedAclRule, ReplicatedApiKey, ReplicatedBanned,
+    ReplicatedDashboardUser, ReplicatedRule, ReplicatedUser, RlogEntry, RouteOp, SessionTransfer,
+    SharedDispatchStrategy, SubTransfer,
 };
 pub use raft::{
     raft_node_id, ApplyCallback, ApplyOutcome, ClusterMember, ClusterRaftNetwork,

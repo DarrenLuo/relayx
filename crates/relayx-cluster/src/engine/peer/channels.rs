@@ -17,43 +17,33 @@ impl ClusterEngine {
     pub(in super::super) async fn handle_inbound_data_channel(
         self: &Arc<Self>,
         remote_id: String,
+        link_id: u64,
         channel_id: u16,
         mut stream: ClusterStream,
     ) -> io::Result<()> {
         let mut link = None;
         for _ in 0..40 {
             if let Some(found) = self.links.get(&remote_id) {
-                link = Some(Arc::clone(found.value()));
-                break;
+                if !found.closed.load(Ordering::Acquire)
+                    && (found.data_session_token == link_id || found.data_session_token == 0)
+                {
+                    link = Some(Arc::clone(found.value()));
+                    break;
+                }
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        let Some(link) = link else {
-            let _ = write_frame(
-                &mut stream,
-                &ClusterFrame::DataChannelHelloAck {
-                    node_id: self.config.node_id.clone(),
-                    channel_id,
-                    accepted: false,
-                },
-            )
-            .await;
-            return Ok(());
-        };
-
-        let valid = (channel_id as usize) < link.pool.num_channels()
-            && !link.closed.load(Ordering::Acquire);
+        let link = link.filter(|l| (channel_id as usize) < l.pool.num_channels());
         write_frame(
             &mut stream,
             &ClusterFrame::DataChannelHelloAck {
                 node_id: self.config.node_id.clone(),
                 channel_id,
-                accepted: valid,
+                accepted: link.is_some(),
             },
         )
         .await?;
-
-        if valid {
+        if let Some(link) = link {
             self.attach_data_channel_stream(&remote_id, &link, channel_id, stream);
         }
         Ok(())
@@ -65,6 +55,7 @@ impl ClusterEngine {
         negotiation: PeerNegotiation,
         stream: ClusterStream,
         dial_data_channels: bool,
+        data_session_token: u64,
     ) -> Arc<PeerLink> {
         let remote_id = remote_info.node_id.clone();
         self.known_peers
@@ -86,6 +77,8 @@ impl ClusterEngine {
         let link_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
         let link = Arc::new(PeerLink {
             link_id,
+            data_session_token,
+            pending_rpcs: Default::default(),
             info: remote_info.clone(),
             negotiation,
             ctrl_tx,
@@ -158,6 +151,7 @@ impl ClusterEngine {
         close_rx: watch::Receiver<bool>,
     ) {
         let link_id = link.link_id;
+        let caps = link.negotiation.negotiated_capabilities;
         let eng_w = Arc::clone(self);
         let rid_w = remote_id.to_string();
         let mut close_w = close_rx.clone();
@@ -170,7 +164,7 @@ impl ClusterEngine {
                     shared = pool.next_shared() => shared,
                 };
                 let Some(frame) = frame else { break };
-                let payload = match encode_frame(&frame) {
+                let payload = match encode_frame(&frame, caps) {
                     Ok(payload) => payload,
                     Err(error) => {
                         tracing::warn!(peer=%rid_w,%error,"Dropping unencodable local control frame");
@@ -263,7 +257,7 @@ impl ClusterEngine {
                 if let Ok(mut stream) = self.upgrade_outbound(&remote_addr, tcp).await {
                     let hello = ClusterFrame::DataChannelHello {
                         node_id: self.config.node_id.clone(),
-                        link_id: link.link_id,
+                        link_id: link.data_session_token,
                         channel_id,
                         total_channels,
                     };

@@ -407,3 +407,34 @@ fn delivery_overrides_check_limit_before_reserving() {
     .unwrap();
     assert_eq!(&dst[6..], &expected[..]);
 }
+
+#[test]
+fn subscription_packet_filter_limit() {
+    for (header, filter) in [(0x82, &b"\0\x01a\0"[..]), (0xa2, &b"\0\x01a"[..])] {
+        for count in [1024, 1025] {
+            let len = 2 + filter.len() * count;
+            let mut packet =
+                BytesMut::from(&[header, (len as u8) | 0x80, (len >> 7) as u8, 0, 1][..]);
+            packet.extend_from_slice(&filter.repeat(count));
+            let result = decode_packet(
+                &mut packet,
+                DecodeOptions {
+                    protocol_version: ProtocolVersion::V311,
+                    ..Default::default()
+                },
+            );
+            if count == 1025 {
+                assert_eq!(
+                    result,
+                    Err(CodecError::ProtocolError("too many filters in packet"))
+                );
+            } else {
+                match result.unwrap().unwrap() {
+                    Packet::Subscribe(s) => assert_eq!(s.filters.len(), count),
+                    Packet::Unsubscribe(s) => assert_eq!(s.filters.len(), count),
+                    _ => panic!("expected subscription packet"),
+                }
+            }
+        }
+    }
+}

@@ -269,6 +269,15 @@ impl MessageQueueManager {
         self.poll_lease(queue, &consumer_id, lease_ms)
     }
 
+    /// Whether the queue contains messages available for leasing.
+    pub fn has_ready_messages(&self, queue: &str) -> bool {
+        self.state
+            .read()
+            .queues
+            .get(queue)
+            .is_some_and(|b| !b.ready.is_empty())
+    }
+
     /// Lease the next ready message from `queue` to `consumer_id` for `lease_ms` milliseconds.
     pub fn poll_lease(
         &self,

@@ -12,7 +12,7 @@ pub mod types;
 pub use codec::{
     decode_packet, encode_packet, encode_publish_frame, try_encode_packet,
     try_encode_publish_frame, try_encode_publish_frame_with_overrides, CodecError, DecodeOptions,
-    PublishFrame, PublishPropertyOverrides,
+    PublishFrame, PublishPropertyOverrides, MAX_FILTERS_PER_PACKET,
 };
 pub use packet::*;
 pub use properties::*;
