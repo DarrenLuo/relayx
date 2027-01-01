@@ -796,6 +796,7 @@ fn admin_admits_only_valid_targets_and_configured_chain_ids() {
     engine.validate_authz_source(&z).unwrap();
 }
 
+#[cfg(feature = "external-db")]
 #[tokio::test]
 async fn unavailable_external_sources_fail_closed_without_caching() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -869,5 +870,136 @@ async fn unavailable_external_sources_fail_closed_without_caching() {
             );
         }
         assert_eq!(engine.authz_chain.metrics(id).unwrap().failed, 2, "{id}");
+    }
+}
+
+#[cfg(not(feature = "external-db"))]
+mod without_external_db {
+    use super::*;
+    use crate::ChainError;
+
+    #[tokio::test]
+    async fn unconfigured_or_disabled_providers_preserve_local_defaults() {
+        let disabled = SecurityConfig {
+            redis_auth_url: Some("  ".into()),
+            pg_auth: Some(PgAuthConfig::default()),
+            mysql_auth: Some(MysqlAuthConfig::default()),
+            mongo_auth: Some(MongoAuthConfig::default()),
+            ldap_auth: Some(LdapAuthConfig::default()),
+            ..Default::default()
+        };
+        for config in [SecurityConfig::default(), disabled] {
+            let engine = SecurityEngine::try_new(config, None).unwrap();
+            assert_eq!(
+                engine.authenticate(&request()).await,
+                AuthResult::Allow {
+                    is_superuser: false
+                }
+            );
+            assert!(engine.authorize(&context(), AclAction::Publish, "topic"));
+        }
+    }
+
+    fn enabled_providers() -> impl Iterator<Item = (&'static str, &'static str, SecurityConfig)> {
+        [
+            ("redis", AUTHN_SRC_REDIS, json!({"redis_auth": {}})),
+            (
+                "redis",
+                AUTHN_SRC_REDIS,
+                json!({"redis_auth_url": "redis://localhost"}),
+            ),
+            (
+                "postgresql",
+                AUTHN_SRC_POSTGRESQL,
+                json!({"pg_auth": {"enabled": true}}),
+            ),
+            (
+                "mysql",
+                AUTHN_SRC_MYSQL,
+                json!({"mysql_auth": {"enabled": true}}),
+            ),
+            (
+                "mongodb",
+                AUTHN_SRC_MONGODB,
+                json!({"mongo_auth": {"enabled": true}}),
+            ),
+            (
+                "ldap",
+                AUTHN_SRC_LDAP,
+                json!({"ldap_auth": {"enabled": true, "authz_enabled": true}}),
+            ),
+            (
+                "ldap",
+                AUTHN_SRC_LDAP,
+                json!({"ldap_auth": {"enabled": true}}),
+            ),
+        ]
+        .into_iter()
+        .map(|(provider, id, value)| (provider, id, serde_json::from_value(value).unwrap()))
+    }
+
+    #[test]
+    fn strict_initialization_names_the_unavailable_provider() {
+        for (expected, _, config) in enabled_providers() {
+            assert!(
+                matches!(
+                    SecurityEngine::try_new(config, None),
+                    Err(SecurityInitError::FeatureDisabled { provider, feature: "external-db" })
+                        if provider == expected
+                ),
+                "{expected}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unavailable_providers_deny_without_caching_or_permissive_fallback() {
+        for (provider, id, config) in enabled_providers() {
+            assert!(config.allow_anonymous && config.acl_nomatch_allow);
+            let engine = SecurityEngine::new(config, None);
+            let source = engine.authn_chain.get(id).unwrap().source;
+            assert!(matches!(
+                engine.validate_authn_source(&source),
+                Err(ChainError::InvalidSource(_))
+            ));
+            assert_eq!(
+                engine.authenticate(&request()).await,
+                AuthResult::Deny,
+                "{id}"
+            );
+            assert_eq!(engine.authn_chain.metrics(id).unwrap().deny, 1);
+            engine.authn_chain.set_enabled(id, false).unwrap();
+            assert_eq!(
+                engine.authenticate(&request()).await,
+                AuthResult::Deny,
+                "{id}"
+            );
+
+            let ctx = context();
+            engine.authz_cache.set_enabled(true);
+            assert!(
+                !engine
+                    .authorize_async(&ctx, AclAction::Publish, "topic")
+                    .await,
+                "{provider}"
+            );
+            assert!(
+                !engine.authorize(&ctx, AclAction::Publish, "topic"),
+                "{provider}"
+            );
+            assert_eq!(
+                engine
+                    .authz_cache
+                    .get(&ctx.client_id, AclAction::Publish, "topic"),
+                None
+            );
+            if let Some(entry) = engine.authz_chain.get(provider) {
+                assert!(matches!(
+                    engine.validate_authz_source(&entry.source),
+                    Err(ChainError::InvalidSource(_))
+                ));
+                assert_eq!(entry.metrics.failed, 2, "{provider}");
+            }
+        }
     }
 }

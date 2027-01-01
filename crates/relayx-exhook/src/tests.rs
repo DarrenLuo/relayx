@@ -762,3 +762,17 @@ async fn delayed_discovery_cannot_update_a_replacement_server() {
     }
     server.abort();
 }
+
+#[cfg(not(feature = "grpc"))]
+#[test]
+fn grpc_registration_requires_feature() {
+    let manager = ExHookManager::new("test-node");
+    let result = manager.register_server_sync(ExHookServerConfig {
+        name: "grpc".into(),
+        url: "http://127.0.0.1:9000".into(),
+        protocol: ExHookProtocol::GrpcCompat,
+        ..Default::default()
+    });
+    assert!(matches!(result, Err(ExHookError::RemoteRpc(message))
+        if message == "ExHook gRPC transport requires the `grpc` feature of `relayx-exhook`"));
+}

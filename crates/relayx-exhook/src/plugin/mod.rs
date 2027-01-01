@@ -12,9 +12,10 @@ pub mod script;
 #[cfg(test)]
 mod tests;
 pub mod wasm;
+#[cfg(feature = "wasm")]
 mod wasm_host;
 mod wasm_pool;
-#[cfg(test)]
+#[cfg(all(test, feature = "wasm"))]
 mod wasm_tests;
 
 pub use sandbox::{

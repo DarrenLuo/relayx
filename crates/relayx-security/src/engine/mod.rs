@@ -13,13 +13,21 @@ use crate::{
     extract_x509_identity_der, hash_password_sha256, sign_jwt, verify_jwt, AlarmManager,
     AuditLogger, AuthnChain, AuthzCache, AuthzCacheConfig, AuthzChain, AutoSubscribeManager,
     CinfoAuthConfig, CinfoAuthenticator, ExternalPluginAuthHook, FlappingConfig, FlappingDetector,
-    JwksConfig, JwtAclRule, JwtAlgorithm, JwtAuthenticator, LdapAuthConfig, LdapAuthProvider,
-    MongoAuthConfig, MongoAuthProvider, MountpointEngine, MysqlAuthConfig, MysqlAuthProvider,
-    NamespaceConfig, NamespaceManager, OverloadConfig, OverloadDecision, OverloadProtection,
-    PasswordHashAlgo, PgAuthConfig, PgAuthProvider, RateLimitConfig, RateLimiter, RedisAuthConfig,
-    RedisAuthenticator, RevocationChecker, RevocationConfig, ScramCredential, SecretVault,
-    SlowSubsConfig, SlowSubsMonitor, TopicMetricsRegistry, TopicRewriteEngine, VaultError,
-    X509CertIdentity, X509Error,
+    JwksConfig, JwtAclRule, JwtAlgorithm, JwtAuthenticator, LdapAuthConfig, MongoAuthConfig,
+    MountpointEngine, MysqlAuthConfig, NamespaceConfig, NamespaceManager, OverloadConfig,
+    OverloadDecision, OverloadProtection, PasswordHashAlgo, PgAuthConfig, RateLimitConfig,
+    RateLimiter, RedisAuthConfig, RevocationChecker, RevocationConfig, ScramCredential,
+    SecretVault, SlowSubsConfig, SlowSubsMonitor, TopicMetricsRegistry, TopicRewriteEngine,
+    VaultError, X509CertIdentity, X509Error,
+};
+#[cfg(feature = "external-db")]
+use crate::{
+    LdapAuthProvider, MongoAuthProvider, MysqlAuthProvider, PgAuthProvider, RedisAuthenticator,
+};
+#[cfg(not(feature = "external-db"))]
+use crate::{
+    AUTHN_SRC_LDAP, AUTHN_SRC_MONGODB, AUTHN_SRC_MYSQL, AUTHN_SRC_POSTGRESQL, AUTHN_SRC_REDIS,
+    AUTHZ_SRC_LDAP, AUTHZ_SRC_MONGODB, AUTHZ_SRC_MYSQL, AUTHZ_SRC_POSTGRESQL,
 };
 use dashmap::DashMap;
 use parking_lot::{Mutex, RwLock};
@@ -32,11 +40,18 @@ use std::time::{Duration, Instant};
 
 use admin::CompiledAclRule;
 pub use admin::{normalize_and_validate_acl_rule, normalize_and_validate_ban};
+#[cfg(any(test, feature = "external-db"))]
 pub(crate) use authz::action_matches;
 
 /// Failure to initialize the security engine from its configured trust and storage inputs.
 #[derive(Debug, thiserror::Error)]
 pub enum SecurityInitError {
+    /// A configured security provider was omitted from this build.
+    #[error("security provider '{provider}' requires the '{feature}' feature of relayx-security")]
+    FeatureDisabled {
+        provider: &'static str,
+        feature: &'static str,
+    },
     /// Invalid vault configuration.
     #[error(transparent)]
     Vault(#[from] VaultError),
@@ -143,6 +158,52 @@ impl Default for SecurityConfig {
             ldap_auth: None,
             revocation: RevocationConfig::default(),
         }
+    }
+}
+
+#[cfg(not(feature = "external-db"))]
+fn configured_external_db_provider(config: &SecurityConfig) -> Option<&'static str> {
+    [
+        AUTHN_SRC_REDIS,
+        AUTHN_SRC_POSTGRESQL,
+        AUTHN_SRC_MYSQL,
+        AUTHN_SRC_MONGODB,
+        AUTHN_SRC_LDAP,
+    ]
+    .into_iter()
+    .find_map(|id| external_db_provider_for_source(config, id))
+}
+
+#[cfg(not(feature = "external-db"))]
+fn external_db_provider_for_source(config: &SecurityConfig, id: &str) -> Option<&'static str> {
+    match id {
+        AUTHN_SRC_REDIS => (config.redis_auth.is_some()
+            || config
+                .redis_auth_url
+                .as_deref()
+                .is_some_and(|u| !u.trim().is_empty()))
+        .then_some("redis"),
+        AUTHN_SRC_POSTGRESQL | AUTHZ_SRC_POSTGRESQL => config
+            .pg_auth
+            .as_ref()
+            .is_some_and(|c| c.enabled)
+            .then_some("postgresql"),
+        AUTHN_SRC_MYSQL | AUTHZ_SRC_MYSQL => config
+            .mysql_auth
+            .as_ref()
+            .is_some_and(|c| c.enabled)
+            .then_some("mysql"),
+        AUTHN_SRC_MONGODB | AUTHZ_SRC_MONGODB => config
+            .mongo_auth
+            .as_ref()
+            .is_some_and(|c| c.enabled)
+            .then_some("mongodb"),
+        AUTHN_SRC_LDAP | AUTHZ_SRC_LDAP => config
+            .ldap_auth
+            .as_ref()
+            .is_some_and(|c| c.enabled)
+            .then_some("ldap"),
+        _ => None,
     }
 }
 
@@ -313,6 +374,7 @@ pub struct SecurityEngine {
     cert_count: AtomicUsize,
     session_generations: DashMap<String, u64>,
     conn_limiter: Option<Mutex<TokenBucket>>,
+    #[cfg(feature = "external-db")]
     pub(super) redis_auth: Option<RedisAuthenticator>,
     pub(super) http_client: reqwest::Client,
     pub(super) storage: Option<Arc<dyn StorageBackend>>,
@@ -323,12 +385,16 @@ pub struct SecurityEngine {
     /// Optional ClientInfo attribute authenticator (`emqx_auth_cinfo`).
     pub cinfo_auth: Option<CinfoAuthenticator>,
     /// Optional native PostgreSQL Wire v3 AuthN/AuthZ provider.
+    #[cfg(feature = "external-db")]
     pub pg_auth: Option<PgAuthProvider>,
     /// Optional native MySQL 4.1 Wire AuthN/AuthZ provider.
+    #[cfg(feature = "external-db")]
     pub mysql_auth: Option<MysqlAuthProvider>,
     /// Optional MongoDB AuthN/AuthZ provider (`mongodb` + `rustls`/`ring`).
+    #[cfg(feature = "external-db")]
     pub mongo_auth: Option<MongoAuthProvider>,
     /// Optional pure-Rust LDAP v3 AuthN/AuthZ provider.
+    #[cfg(feature = "external-db")]
     pub ldap_auth: Option<LdapAuthProvider>,
     /// Listener and per-client token-bucket rate limiter.
     pub rate_limiter: RateLimiter,
@@ -371,6 +437,13 @@ pub struct SecurityEngine {
 impl SecurityEngine {
     /// Construct and hydrate a [`SecurityEngine`] from `config` and optional durable `storage`.
     pub fn new(config: SecurityConfig, storage: Option<Arc<dyn StorageBackend>>) -> Arc<Self> {
+        #[cfg(not(feature = "external-db"))]
+        if let Some(provider) = configured_external_db_provider(&config) {
+            tracing::error!(
+                provider,
+                "Security provider requires the external-db feature of relayx-security, denying unmatched requests"
+            );
+        }
         let vault = SecretVault::from_env().unwrap_or_else(|error| {
             tracing::error!(%error, "Invalid vault configuration, starting with encryption disabled");
             SecretVault::disabled()
@@ -382,11 +455,18 @@ impl SecurityEngine {
         Self::with_vault(config, storage, vault, snap)
     }
 
-    /// Initialize the engine, rejecting an invalid master key or unreadable snapshot.
+    /// Reject unavailable providers, an invalid master key, or an unreadable snapshot.
     pub fn try_new(
         config: SecurityConfig,
         storage: Option<Arc<dyn StorageBackend>>,
     ) -> Result<Arc<Self>, SecurityInitError> {
+        #[cfg(not(feature = "external-db"))]
+        if let Some(provider) = configured_external_db_provider(&config) {
+            return Err(SecurityInitError::FeatureDisabled {
+                provider,
+                feature: "external-db",
+            });
+        }
         let vault = SecretVault::from_env()?;
         let snap =
             Self::load_security_snapshot(storage.as_deref()).map_err(SecurityInitError::Storage)?;
@@ -426,13 +506,18 @@ impl SecurityEngine {
         let engine = Arc::new(Self {
             conn_limiter: (config.max_conn_rate > 0)
                 .then(|| Mutex::new(TokenBucket::new(config.max_conn_rate))),
+            #[cfg(feature = "external-db")]
             redis_auth: providers.redis_auth,
             http_client: providers.http_client,
             jwt_auth: providers.jwt_auth,
             cinfo_auth: providers.cinfo_auth,
+            #[cfg(feature = "external-db")]
             pg_auth: providers.pg_auth,
+            #[cfg(feature = "external-db")]
             mysql_auth: providers.mysql_auth,
+            #[cfg(feature = "external-db")]
             mongo_auth: providers.mongo_auth,
+            #[cfg(feature = "external-db")]
             ldap_auth: providers.ldap_auth,
             rate_limiter: RateLimiter::new(config.rate_limit.clone()),
             namespaces: NamespaceManager::new(config.namespaces.clone()),
@@ -721,17 +806,23 @@ impl SecurityEngine {
 }
 
 struct BuiltAuthProviders {
+    #[cfg(feature = "external-db")]
     redis_auth: Option<RedisAuthenticator>,
     http_client: reqwest::Client,
     jwt_auth: JwtAuthenticator,
     cinfo_auth: Option<CinfoAuthenticator>,
+    #[cfg(feature = "external-db")]
     pg_auth: Option<PgAuthProvider>,
+    #[cfg(feature = "external-db")]
     mysql_auth: Option<MysqlAuthProvider>,
+    #[cfg(feature = "external-db")]
     mongo_auth: Option<MongoAuthProvider>,
+    #[cfg(feature = "external-db")]
     ldap_auth: Option<LdapAuthProvider>,
 }
 
 fn build_auth_providers(config: &SecurityConfig) -> BuiltAuthProviders {
+    #[cfg(feature = "external-db")]
     let redis_auth = config
         .redis_auth
         .clone()
@@ -749,6 +840,7 @@ fn build_auth_providers(config: &SecurityConfig) -> BuiltAuthProviders {
         .build()
         .expect("build authentication HTTP client");
     BuiltAuthProviders {
+        #[cfg(feature = "external-db")]
         redis_auth,
         http_client,
         jwt_auth: JwtAuthenticator::new(config.jwt_secret.clone(), config.jwks.clone()),
@@ -757,21 +849,25 @@ fn build_auth_providers(config: &SecurityConfig) -> BuiltAuthProviders {
             .clone()
             .filter(|c| c.enabled)
             .map(CinfoAuthenticator::from_config_lenient),
+        #[cfg(feature = "external-db")]
         pg_auth: config
             .pg_auth
             .clone()
             .filter(|c| c.enabled)
             .map(PgAuthProvider::new),
+        #[cfg(feature = "external-db")]
         mysql_auth: config
             .mysql_auth
             .clone()
             .filter(|c| c.enabled)
             .map(MysqlAuthProvider::new),
+        #[cfg(feature = "external-db")]
         mongo_auth: config
             .mongo_auth
             .clone()
             .filter(|c| c.enabled)
             .map(MongoAuthProvider::new),
+        #[cfg(feature = "external-db")]
         ldap_auth: config
             .ldap_auth
             .clone()

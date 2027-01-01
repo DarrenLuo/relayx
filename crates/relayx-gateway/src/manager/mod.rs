@@ -18,7 +18,7 @@ use crate::quic::{start_quic_gateway, QuicConfig};
 use crate::stomp::{start_stomp_gateway, StompConfig};
 use dashmap::DashMap;
 use parking_lot::RwLock;
-use rustls::pki_types::CertificateDer;
+use rustls_pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::SocketAddr;

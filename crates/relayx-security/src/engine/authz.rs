@@ -7,9 +7,10 @@ use super::{
 };
 use crate::{
     expand_client_placeholders, extract_plugin_id_and_config, AuthzSource, SourceDecision,
-    AUTHZ_SRC_BUILTIN, AUTHZ_SRC_HTTP, AUTHZ_SRC_JWT, AUTHZ_SRC_LDAP, AUTHZ_SRC_MONGODB,
-    AUTHZ_SRC_MYSQL, AUTHZ_SRC_POSTGRESQL,
+    AUTHZ_SRC_BUILTIN, AUTHZ_SRC_HTTP, AUTHZ_SRC_JWT,
 };
+#[cfg(feature = "external-db")]
+use crate::{AUTHZ_SRC_LDAP, AUTHZ_SRC_MONGODB, AUTHZ_SRC_MYSQL, AUTHZ_SRC_POSTGRESQL};
 use ipnet::IpNet;
 use relayx_proto::topic_matches;
 use std::net::IpAddr;
@@ -19,6 +20,12 @@ impl SecurityEngine {
     /// Whether the enabled chain includes a configured asynchronous provider.
     #[inline]
     pub fn has_async_authz(&self) -> bool {
+        // Keep unavailable providers on the ordered, uncached failure path even
+        // when they only seed an authentication source (e.g. Redis).
+        #[cfg(not(feature = "external-db"))]
+        if super::configured_external_db_provider(&self.config).is_some() {
+            return true;
+        }
         self.authz_chain.has_enabled_external()
             || (self.has_plugin_auth_hook.load(Ordering::Acquire)
                 && self.authz_chain.has_enabled_grpc_plugin())
@@ -187,7 +194,6 @@ impl SecurityEngine {
         cert_cn: Option<&str>,
         pending: Option<&PendingClientSecurityState>,
     ) -> Result<bool, ()> {
-        let mut allowed = self.config.acl_nomatch_allow;
         for entry in self
             .authz_chain
             .snapshot()
@@ -203,11 +209,14 @@ impl SecurityEngine {
             };
             entry.metrics.record(source_decision(decision));
             if let Some(result) = decision {
-                allowed = result;
-                break;
+                return Ok(result);
             }
         }
-        Ok(allowed)
+        #[cfg(not(feature = "external-db"))]
+        if super::configured_external_db_provider(&self.config).is_some() {
+            return Err(());
+        }
+        Ok(self.config.acl_nomatch_allow)
     }
 
     fn record_acl_result(&self, allowed: bool) -> bool {
@@ -265,11 +274,13 @@ impl SecurityEngine {
                 }));
             }
         }
+        #[cfg(feature = "external-db")]
         let username = ctx.username.as_deref();
         let result = match src.id.as_str() {
             AUTHZ_SRC_JWT | AUTHZ_SRC_BUILTIN => {
                 self.local_decision(&src.id, ctx, action, topic, cert_cn)
             }
+            #[cfg(feature = "external-db")]
             AUTHZ_SRC_POSTGRESQL => match &self.pg_auth {
                 Some(pg) => pg
                     .authorize_strict(
@@ -284,6 +295,7 @@ impl SecurityEngine {
                     .map_err(|_| ())?,
                 None => None,
             },
+            #[cfg(feature = "external-db")]
             AUTHZ_SRC_MYSQL => match &self.mysql_auth {
                 Some(mysql) => mysql
                     .authorize_strict(
@@ -298,6 +310,7 @@ impl SecurityEngine {
                     .map_err(|_| ())?,
                 None => None,
             },
+            #[cfg(feature = "external-db")]
             AUTHZ_SRC_MONGODB => match &self.mongo_auth {
                 Some(mongo) => mongo
                     .authorize_strict(ctx, cert_cn, action, topic)
@@ -305,6 +318,7 @@ impl SecurityEngine {
                     .map_err(|_| ())?,
                 None => None,
             },
+            #[cfg(feature = "external-db")]
             AUTHZ_SRC_LDAP => match &self.ldap_auth {
                 Some(ldap) => ldap
                     .authorize_strict(
@@ -319,6 +333,10 @@ impl SecurityEngine {
                     .map_err(|_| ())?,
                 None => None,
             },
+            #[cfg(not(feature = "external-db"))]
+            id if super::external_db_provider_for_source(&self.config, id).is_some() => {
+                return Err(())
+            }
             AUTHZ_SRC_HTTP => return self.query_http_authz(ctx, cert_cn, action, topic).await,
             _ if src.is_grpc_plugin() => {
                 return self.query_grpc_plugin_authz(src, ctx, action, topic).await

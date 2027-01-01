@@ -13,7 +13,7 @@
 
 pub mod codec;
 pub mod csms;
-#[cfg(test)]
+#[cfg(all(test, feature = "ocpp"))]
 mod tests;
 
 pub use codec::{
@@ -24,34 +24,39 @@ pub use codec::{
 };
 pub use csms::{build_csms_reply_frame, parse_csms_reply_topic, MAX_PENDING_CSMS_REPLIES};
 
-use crate::bridge::{
-    now_epoch_ms, try_acquire_conn_permit, BridgeHandle, GatewayBridge, GatewayClientInfo,
-    GatewayError, GatewayMessage,
-};
+use crate::bridge::{BridgeHandle, GatewayClientInfo, GatewayError};
 use crate::manager::GatewayStats;
-use bytes::Bytes;
-use codec::{build_downlink_call, parse_basic_auth};
-use csms::{negotiate_subprotocol, PendingCsmsReplies};
 use dashmap::DashMap;
-use futures_util::{SinkExt, StreamExt};
-use relayx_proto::QoS;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, watch};
+use std::sync::Arc;
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use tokio::time::Instant;
-use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
-use tokio_tungstenite::tungstenite::http::StatusCode;
-use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
-use tokio_tungstenite::tungstenite::Message as WsMessage;
-use tokio_tungstenite::WebSocketStream;
+
+#[cfg(feature = "ocpp")]
+use {
+    crate::bridge::{now_epoch_ms, try_acquire_conn_permit, GatewayBridge, GatewayMessage},
+    bytes::Bytes,
+    codec::{build_downlink_call, parse_basic_auth},
+    csms::{negotiate_subprotocol, PendingCsmsReplies},
+    futures_util::{SinkExt, StreamExt},
+    relayx_proto::QoS,
+    serde_json::{json, Value},
+    std::sync::atomic::{AtomicUsize, Ordering},
+    std::sync::Mutex,
+    std::time::Duration,
+    tokio::net::{TcpListener, TcpStream},
+    tokio::sync::mpsc,
+    tokio::time::Instant,
+    tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response},
+    tokio_tungstenite::tungstenite::http::StatusCode,
+    tokio_tungstenite::tungstenite::protocol::WebSocketConfig,
+    tokio_tungstenite::tungstenite::Message as WsMessage,
+    tokio_tungstenite::WebSocketStream,
+};
 
 /// Explicit per-message connection control flow for OCPP WebSocket handlers.
+#[cfg(feature = "ocpp")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConnFlow {
     Continue,
@@ -111,6 +116,7 @@ impl Default for OcppConfig {
     }
 }
 
+#[cfg(feature = "ocpp")]
 impl OcppConfig {
     fn supported_subprotocols(&self) -> Vec<String> {
         let mut list = Vec::new();
@@ -126,6 +132,7 @@ impl OcppConfig {
     }
 }
 
+#[cfg(feature = "ocpp")]
 #[derive(Clone)]
 struct OcppShared {
     config: OcppConfig,
@@ -134,7 +141,22 @@ struct OcppShared {
     clients_registry: Arc<DashMap<String, GatewayClientInfo>>,
 }
 
+/// Starting this listener requires the `ocpp` feature.
+#[cfg(not(feature = "ocpp"))]
+pub async fn start_ocpp_gateway(
+    _config: OcppConfig,
+    _bridge: BridgeHandle,
+    _stats: Arc<GatewayStats>,
+    _clients_registry: Arc<DashMap<String, GatewayClientInfo>>,
+    _shutdown_rx: watch::Receiver<bool>,
+) -> Result<(SocketAddr, JoinHandle<()>), GatewayError> {
+    Err(GatewayError::Protocol(
+        "OCPP gateway requires the `ocpp` feature of `relayx-gateway`".into(),
+    ))
+}
+
 /// Start the OCPP 1.6J / 2.0.1 WebSocket EV charger gateway.
+#[cfg(feature = "ocpp")]
 pub async fn start_ocpp_gateway(
     config: OcppConfig,
     bridge: BridgeHandle,
@@ -196,12 +218,14 @@ pub async fn start_ocpp_gateway(
     Ok((local_addr, handle))
 }
 
+#[cfg(feature = "ocpp")]
 struct HandshakeCapture {
     cp_id: String,
     basic_auth: Option<(String, Vec<u8>)>,
     negotiated_protocol: String,
 }
 
+#[cfg(feature = "ocpp")]
 async fn accept_ocpp_handshake(
     stream: TcpStream,
     peer: SocketAddr,
@@ -268,6 +292,7 @@ async fn accept_ocpp_handshake(
     Some((ws, capture))
 }
 
+#[cfg(feature = "ocpp")]
 async fn handle_ocpp_connection(
     stream: TcpStream,
     peer: SocketAddr,
@@ -325,6 +350,7 @@ async fn handle_ocpp_connection(
     conn.stats.on_disconnect();
 }
 
+#[cfg(feature = "ocpp")]
 struct OcppConnState {
     ws: WebSocketStream<TcpStream>,
     cp_id: String,
@@ -335,6 +361,7 @@ struct OcppConnState {
     pending_replies: PendingCsmsReplies,
 }
 
+#[cfg(feature = "ocpp")]
 async fn wait_next_deadline(deadline: Option<Instant>) {
     match deadline {
         Some(at) => tokio::time::sleep_until(at).await,
@@ -342,6 +369,7 @@ async fn wait_next_deadline(deadline: Option<Instant>) {
     }
 }
 
+#[cfg(feature = "ocpp")]
 impl OcppConnState {
     async fn run_session_loop(
         &mut self,

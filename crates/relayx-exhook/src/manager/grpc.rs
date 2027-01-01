@@ -3,6 +3,7 @@
 //! Replaces hand-rolled 5-byte HTTP/1.1 framing with real HTTP/2 multiplexed `tonic::transport::Channel`
 //! and zero-`protoc` `#[derive(prost::Message)]` protobuf codecs.
 
+use super::transport::MAX_EXHOOK_GRPC_BYTES;
 use super::ExHookError;
 use crate::types::{
     ExHookServerConfig, ExHookTlsConfig, HookAuthzAction, HookClientInfo, HookConnInfo,
@@ -16,9 +17,6 @@ use std::time::Duration;
 use tonic::codec::ProstCodec;
 use tonic::metadata::{Ascii, MetadataKey, MetadataValue};
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint};
-
-/// Hard cap on decoded gRPC response message size (4 MiB).
-pub(crate) const MAX_EXHOOK_GRPC_BYTES: usize = 4 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // Prost Wire Schema (`emqx.exhook.v2.HookProvider`)

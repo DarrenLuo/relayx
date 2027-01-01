@@ -517,3 +517,22 @@ async fn script_properties_are_visible_to_subsequent_rules_without_a_message() {
         assert_eq!(result.props[name], "visible");
     }
 }
+
+#[cfg(not(feature = "wasm"))]
+#[test]
+fn wasm_runtime_requires_feature() {
+    let manifest = sample_manifest("wasm", vec![HookPoint::MessagePublish], 5000);
+    let program = WasmProgram::from_wat("(module)");
+    assert!(!wasm_pooling_enabled());
+    for error in [
+        WasmProgram::from_source("(module)").err(),
+        program.resolve_wasm_bytes(manifest.max_fuel).err(),
+        WasmPlugin::new(manifest.clone(), program).err(),
+        WasmPlugin::from_source(manifest.clone(), "(module)").err(),
+        WasmPlugin::from_wat(manifest.clone(), "(module)").err(),
+        WasmPlugin::from_wasm_bytes(manifest, b"\0asm").err(),
+    ] {
+        assert!(matches!(error, Some(PluginError::InvalidManifest(message))
+            if message == "WebAssembly plugin runtime requires the `wasm` feature of `relayx-exhook`"));
+    }
+}

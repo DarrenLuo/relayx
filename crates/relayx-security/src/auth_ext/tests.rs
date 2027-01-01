@@ -1,7 +1,10 @@
 use super::*;
+#[cfg(feature = "external-db")]
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+#[cfg(feature = "external-db")]
 use tokio::net::TcpListener;
 
+#[cfg(feature = "external-db")]
 async fn read_mock_resp_command<R: tokio::io::AsyncBufRead + Unpin>(
     reader: &mut R,
 ) -> std::io::Result<Vec<String>> {
@@ -135,6 +138,7 @@ fn test_x509_cn_and_san_extraction_real_rcgen_cert() {
     assert!(extract_x509_identity_pem("not a pem").is_err());
 }
 
+#[cfg(feature = "external-db")]
 #[tokio::test]
 async fn test_redis_select_error_fails_closed() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -171,6 +175,7 @@ async fn test_redis_select_error_fails_closed() {
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
 }
 
+#[cfg(feature = "external-db")]
 #[tokio::test]
 async fn test_redis_resp_authn_backend() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

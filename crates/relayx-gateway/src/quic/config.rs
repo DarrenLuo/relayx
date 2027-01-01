@@ -1,14 +1,17 @@
 //! MQTT-over-QUIC configuration, TLS 1.3 certificate helpers, and `quinn::ServerConfig` builders.
 
-use crate::bridge::GatewayError;
 use crate::udp_guard::UdpGuardConfig;
-use quinn::crypto::rustls::QuicServerConfig;
-use relayx_common::tls::{load_pem_certs, load_pem_key, ring_provider};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde::{Deserialize, Serialize};
-use std::io::ErrorKind;
-use std::sync::Arc;
-use std::time::Duration;
+#[cfg(feature = "quic")]
+use {
+    crate::bridge::GatewayError,
+    quinn::crypto::rustls::QuicServerConfig,
+    relayx_common::tls::{load_pem_certs, load_pem_key, ring_provider},
+    rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
+    std::io::ErrorKind,
+    std::sync::Arc,
+    std::time::Duration,
+};
 
 /// ALPN protocol tokens advertised by the MQTT-over-QUIC listener.
 pub const QUIC_ALPN_PROTOCOLS: &[&[u8]] = &[b"mqtt", b"mqttv5", b"mqttv3.1"];
@@ -77,6 +80,7 @@ impl Default for QuicConfig {
 }
 
 /// Generate a self-signed TLS certificate & PKCS#8 private key via `rcgen`.
+#[cfg(feature = "quic")]
 pub fn generate_self_signed_cert(
     sans: &[String],
 ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), GatewayError> {
@@ -94,6 +98,7 @@ pub fn generate_self_signed_cert(
 }
 
 /// Load certificate chain & private key from PEM files.
+#[cfg(feature = "quic")]
 pub fn load_pem_cert_and_key(
     cert_path: &str,
     key_path: &str,
@@ -111,6 +116,7 @@ pub fn load_pem_cert_and_key(
 }
 
 /// Build a `quinn::ServerConfig` backed by `rustls` TLS 1.3 + `ring` provider with 0-RTT support.
+#[cfg(feature = "quic")]
 pub fn build_quic_server_config(
     certs: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
@@ -126,6 +132,7 @@ pub fn build_quic_server_config(
 }
 
 /// Build a hardened `quinn::ServerConfig` applying all `QuicConfig` transport limits.
+#[cfg(feature = "quic")]
 pub fn build_quic_server_config_from(
     certs: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,

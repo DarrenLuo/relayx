@@ -292,7 +292,7 @@ pub fn format_utc_rfc3339(epoch_secs: u64) -> String {
 }
 
 /// Parse an HTTP `Authorization: Basic <base64>` header into `(username, password)`.
-pub(crate) fn parse_basic_auth(header_val: &str) -> Option<(String, Vec<u8>)> {
+pub fn parse_basic_auth(header_val: &str) -> Option<(String, Vec<u8>)> {
     let encoded = header_val.strip_prefix("Basic ")?.trim();
     let decoded = BASE64.decode(encoded).ok()?;
     let text = String::from_utf8(decoded).ok()?;
@@ -301,7 +301,7 @@ pub(crate) fn parse_basic_auth(header_val: &str) -> Option<(String, Vec<u8>)> {
 }
 
 /// Translate an inbound MQTT downlink message on `{mountpoint}cp/{id}/dn/{action}` into an OCPP `CALL`.
-pub(crate) fn build_downlink_call(msg: &GatewayMessage) -> Option<OcppFrame> {
+pub fn build_downlink_call(msg: &GatewayMessage) -> Option<OcppFrame> {
     let parsed: Value = serde_json::from_slice(&msg.payload).unwrap_or_else(|_| json!({}));
     let topic_action = msg.topic.rsplit('/').next().unwrap_or("");
     let action = parsed

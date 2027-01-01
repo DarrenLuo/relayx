@@ -10,13 +10,17 @@
 //!   with automatic `OnProviderLoaded` / `OnProviderUnloaded` lifecycle RPCs and topic filter matching
 //! - Safe zero-`unsafe` in-process plugin manager, declarative sandboxed script runtime,
 //!   and fuel-metered WebAssembly (`wasmtime`) plugin sandbox.
+//!
+//! The default `full` feature enables `wasm` and `grpc`. Without them, configuration
+//! types remain available and installing a Wasm plugin or registering a gRPC server
+//! returns a feature error. HTTP hooks and sandboxed scripts remain available.
 
 pub mod manager;
 pub mod plugin;
 pub mod topic;
 pub mod types;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "grpc"))]
 mod grpc_tests;
 #[cfg(test)]
 mod tests;

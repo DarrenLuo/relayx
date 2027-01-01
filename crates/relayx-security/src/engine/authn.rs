@@ -7,11 +7,14 @@ use super::{
 };
 use crate::{
     extract_plugin_id_and_config, extract_x509_identity_der, verify_password_async, AuthnSource,
-    CinfoAuthenticator, CinfoDecision, DbAuthOutcome, LdapAuthProvider, MongoAuthProvider,
-    RedisAuthOutcome, ScramCredential, ScramError, ScramServerState, ScramStepResult,
-    SourceDecision, X509CertIdentity, AUTHN_SRC_BUILTIN, AUTHN_SRC_CINFO, AUTHN_SRC_HTTP,
-    AUTHN_SRC_JWT, AUTHN_SRC_LDAP, AUTHN_SRC_MONGODB, AUTHN_SRC_MYSQL, AUTHN_SRC_POSTGRESQL,
-    AUTHN_SRC_REDIS,
+    CinfoAuthenticator, CinfoDecision, DbAuthOutcome, ScramCredential, ScramError,
+    ScramServerState, ScramStepResult, SourceDecision, X509CertIdentity, AUTHN_SRC_BUILTIN,
+    AUTHN_SRC_CINFO, AUTHN_SRC_HTTP, AUTHN_SRC_JWT,
+};
+#[cfg(feature = "external-db")]
+use crate::{
+    LdapAuthProvider, MongoAuthProvider, RedisAuthOutcome, AUTHN_SRC_LDAP, AUTHN_SRC_MONGODB,
+    AUTHN_SRC_MYSQL, AUTHN_SRC_POSTGRESQL, AUTHN_SRC_REDIS,
 };
 use std::sync::atomic::Ordering;
 
@@ -140,11 +143,20 @@ impl SecurityEngine {
                     policy = jwt_policy;
                     result
                 }),
+                #[cfg(feature = "external-db")]
                 AUTHN_SRC_REDIS => self.try_redis_auth(req).await,
+                #[cfg(feature = "external-db")]
                 AUTHN_SRC_POSTGRESQL => self.try_pg_auth(req).await,
+                #[cfg(feature = "external-db")]
                 AUTHN_SRC_MYSQL => self.try_mysql_auth(req).await,
+                #[cfg(feature = "external-db")]
                 AUTHN_SRC_MONGODB => self.try_mongo_auth(req).await,
+                #[cfg(feature = "external-db")]
                 AUTHN_SRC_LDAP => self.try_ldap_auth(req).await,
+                #[cfg(not(feature = "external-db"))]
+                id if super::external_db_provider_for_source(&self.config, id).is_some() => {
+                    Some(AuthResult::Deny)
+                }
                 AUTHN_SRC_HTTP => self.try_http_auth(req, candidate_cert).await,
                 _ if src.is_grpc_plugin() => self.try_grpc_plugin_auth(src, req).await,
                 _ => None,
@@ -159,6 +171,10 @@ impl SecurityEngine {
             }
         }
 
+        #[cfg(not(feature = "external-db"))]
+        if self.has_external_db_authn() {
+            return (AuthResult::Deny, None);
+        }
         if req.username.is_none() && req.password.is_none() {
             (self.anonymous_result(), None)
         } else {
@@ -182,7 +198,15 @@ impl SecurityEngine {
             .is_some_and(CinfoAuthenticator::is_enabled)
             || !self.users.is_empty()
             || self.jwt_auth.is_enabled()
-            || self.redis_auth.is_some()
+            || self.has_external_db_authn()
+            || self.config.http_auth_url.is_some()
+            || (self.has_plugin_auth_hook.load(Ordering::Acquire)
+                && self.authn_chain.has_enabled_grpc_plugin())
+    }
+
+    #[cfg(feature = "external-db")]
+    fn has_external_db_authn(&self) -> bool {
+        self.redis_auth.is_some()
             || self.pg_auth.as_ref().is_some_and(|p| p.is_enabled())
             || self.mysql_auth.as_ref().is_some_and(|m| m.is_enabled())
             || self
@@ -193,9 +217,11 @@ impl SecurityEngine {
                 .ldap_auth
                 .as_ref()
                 .is_some_and(LdapAuthProvider::is_enabled)
-            || self.config.http_auth_url.is_some()
-            || (self.has_plugin_auth_hook.load(Ordering::Acquire)
-                && self.authn_chain.has_enabled_grpc_plugin())
+    }
+
+    #[cfg(not(feature = "external-db"))]
+    fn has_external_db_authn(&self) -> bool {
+        super::configured_external_db_provider(&self.config).is_some()
     }
 
     fn record_auth_result(&self, result: AuthResult) -> AuthResult {
@@ -268,6 +294,7 @@ impl SecurityEngine {
         ))
     }
 
+    #[cfg(feature = "external-db")]
     async fn try_redis_auth(&self, req: &AuthRequest<'_>) -> Option<AuthResult> {
         let redis = self.redis_auth.as_ref()?;
         let username = req.username?;
@@ -279,12 +306,14 @@ impl SecurityEngine {
         }
     }
 
+    #[cfg(feature = "external-db")]
     async fn try_pg_auth(&self, req: &AuthRequest<'_>) -> Option<AuthResult> {
         let pg = self.pg_auth.as_ref()?;
         let username = req.username?;
         map_db_outcome(pg.authenticate(username, req.password.unwrap_or(&[])).await)
     }
 
+    #[cfg(feature = "external-db")]
     async fn try_mysql_auth(&self, req: &AuthRequest<'_>) -> Option<AuthResult> {
         let mysql = self.mysql_auth.as_ref()?;
         let username = req.username?;
@@ -295,11 +324,13 @@ impl SecurityEngine {
         )
     }
 
+    #[cfg(feature = "external-db")]
     async fn try_mongo_auth(&self, req: &AuthRequest<'_>) -> Option<AuthResult> {
         let mongo = self.mongo_auth.as_ref()?;
         map_db_outcome(mongo.authenticate(req).await)
     }
 
+    #[cfg(feature = "external-db")]
     async fn try_ldap_auth(&self, req: &AuthRequest<'_>) -> Option<AuthResult> {
         let ldap = self.ldap_auth.as_ref()?;
         let username = req.username?;

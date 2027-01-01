@@ -12,11 +12,15 @@
 //! Server callback commands returned by the handler (`ExProtoCommand`):
 //! - `send`, `close`, `authenticate`, `publish`, `subscribe`, `unsubscribe`
 
+#[cfg(feature = "exproto")]
 pub(crate) mod grpc;
+#[cfg(feature = "exproto")]
 mod rpc;
+#[cfg(feature = "exproto")]
 mod tcp;
-#[cfg(test)]
+#[cfg(all(test, feature = "exproto"))]
 mod tests;
+#[cfg(feature = "exproto")]
 mod udp;
 
 use crate::bridge::{BridgeHandle, GatewayClientInfo, GatewayError};
@@ -26,11 +30,13 @@ use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::SocketAddr;
+#[cfg(feature = "exproto")]
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+#[cfg(feature = "exproto")]
 pub(crate) static EXPROTO_CONN_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Network transport accepted by an ExProto listener.
@@ -173,7 +179,22 @@ pub struct ExProtoHandlerResponse {
     pub commands: Vec<ExProtoCommand>,
 }
 
+/// Starting this listener requires the `exproto` feature.
+#[cfg(not(feature = "exproto"))]
+pub async fn start_exproto_gateway(
+    _config: ExProtoConfig,
+    _bridge: BridgeHandle,
+    _stats: Arc<GatewayStats>,
+    _clients_registry: Arc<DashMap<String, GatewayClientInfo>>,
+    _shutdown_rx: watch::Receiver<bool>,
+) -> Result<(SocketAddr, JoinHandle<()>), GatewayError> {
+    Err(GatewayError::Protocol(
+        "ExProto gateway requires the `exproto` feature of `relayx-gateway`".into(),
+    ))
+}
+
 /// Start the ExProto TCP or UDP custom-protocol gateway.
+#[cfg(feature = "exproto")]
 pub async fn start_exproto_gateway(
     config: ExProtoConfig,
     bridge: BridgeHandle,

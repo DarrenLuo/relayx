@@ -1,19 +1,25 @@
 use super::*;
 use crate::bridge::InMemoryBridge;
-use crate::coap::{self, CoapOption, CoapPacket, CoapType};
-use crate::mqttsn::{self, MqttSnFlags, MqttSnPacket, MqttSnQoS, TopicIdType};
-use crate::stomp::{self, StompFrame};
-use bytes::{Bytes, BytesMut};
-use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpStream, UdpSocket};
+use bytes::Bytes;
+#[cfg(all(feature = "quic", feature = "exproto", feature = "ocpp"))]
+use {
+    crate::coap::{self, CoapOption, CoapPacket, CoapType},
+    crate::mqttsn::{self, MqttSnFlags, MqttSnPacket, MqttSnQoS, TopicIdType},
+    crate::stomp::{self, StompFrame},
+    bytes::BytesMut,
+    std::time::Duration,
+    tokio::io::{AsyncReadExt, AsyncWriteExt},
+    tokio::net::{TcpStream, UdpSocket},
+};
 
+#[cfg(all(feature = "quic", feature = "exproto", feature = "ocpp"))]
 struct StartedAddrs {
     sn_addr: SocketAddr,
     coap_addr: SocketAddr,
     stomp_addr: SocketAddr,
 }
 
+#[cfg(all(feature = "quic", feature = "exproto", feature = "ocpp"))]
 async fn start_all_ten_gateways(mgr: &GatewayManager) -> StartedAddrs {
     let _ = mgr
         .start_quic(QuicConfig {
@@ -99,6 +105,7 @@ async fn start_all_ten_gateways(mgr: &GatewayManager) -> StartedAddrs {
     }
 }
 
+#[cfg(all(feature = "quic", feature = "exproto", feature = "ocpp"))]
 async fn setup_stomp_subscriber(stomp_addr: SocketAddr, dest: &str) -> (TcpStream, BytesMut) {
     let mut sock = TcpStream::connect(stomp_addr).await.unwrap();
     let mut buf = BytesMut::new();
@@ -122,6 +129,7 @@ async fn setup_stomp_subscriber(stomp_addr: SocketAddr, dest: &str) -> (TcpStrea
     (sock, buf)
 }
 
+#[cfg(all(feature = "quic", feature = "exproto", feature = "ocpp"))]
 async fn setup_coap_observer(coap_addr: SocketAddr) -> UdpSocket {
     let cli = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let obs = CoapPacket {
@@ -161,6 +169,7 @@ async fn setup_coap_observer(coap_addr: SocketAddr) -> UdpSocket {
     cli
 }
 
+#[cfg(all(feature = "quic", feature = "exproto", feature = "ocpp"))]
 async fn publish_via_mqttsn(sn_addr: SocketAddr, topic: &str, payload: &'static [u8]) {
     let cli = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let mut ubuf = [0u8; 2048];
@@ -216,6 +225,7 @@ async fn publish_via_mqttsn(sn_addr: SocketAddr, topic: &str, payload: &'static 
     .unwrap();
 }
 
+#[cfg(all(feature = "quic", feature = "exproto", feature = "ocpp"))]
 #[tokio::test]
 async fn test_gateway_manager_cross_protocol_routing_and_lifecycle() {
     let bridge = InMemoryBridge::new();
@@ -316,6 +326,7 @@ fn test_weak_bridge_has_zero_arc_cycle() {
     assert!(weak_owner.upgrade().is_none());
 }
 
+#[cfg(all(feature = "quic", feature = "exproto", feature = "ocpp"))]
 async fn read_stomp(sock: &mut TcpStream, rbuf: &mut BytesMut) -> StompFrame {
     loop {
         if let Some(f) = stomp::decode_frame(rbuf, stomp::DEFAULT_MAX_FRAME_SIZE).unwrap() {
@@ -327,4 +338,36 @@ async fn read_stomp(sock: &mut TcpStream, rbuf: &mut BytesMut) -> StompFrame {
             .unwrap();
         assert!(n > 0);
     }
+}
+
+#[cfg(not(all(feature = "quic", feature = "exproto", feature = "ocpp")))]
+#[tokio::test]
+async fn disabled_gateways_stay_unloaded() {
+    let mgr = GatewayManager::with_bridge(InMemoryBridge::new());
+    let check = |name: &str, error: GatewayError| {
+        assert!(matches!(error, GatewayError::Protocol(message)
+            if message.contains(&format!("requires the `{name}` feature of `relayx-gateway`"))));
+        assert_eq!(
+            mgr.get_gateway(name).unwrap().status,
+            GatewayStatus::Unloaded
+        );
+    };
+
+    #[cfg(not(feature = "quic"))]
+    check(
+        "quic",
+        mgr.start_quic(QuicConfig::default()).await.unwrap_err(),
+    );
+    #[cfg(not(feature = "exproto"))]
+    check(
+        "exproto",
+        mgr.start_exproto(ExProtoConfig::default())
+            .await
+            .unwrap_err(),
+    );
+    #[cfg(not(feature = "ocpp"))]
+    check(
+        "ocpp",
+        mgr.start_ocpp(OcppConfig::default()).await.unwrap_err(),
+    );
 }

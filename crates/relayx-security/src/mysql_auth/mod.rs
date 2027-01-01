@@ -4,21 +4,26 @@
 //! `mysql_native_password` & `caching_sha2_password` authentication, optional `rustls` TLS,
 //! and parameterized binary prepared statements (`?` placeholders).
 
-use crate::auth_ext::{DbAclRow, DbAuthOutcome};
-use crate::pg_auth::{evaluate_db_acl_rows, evaluate_db_authn_rows, parse_db_acl_rows};
-use crate::AclAction;
-use mysql_async::prelude::Queryable;
-use mysql_async::{OptsBuilder, Params, Pool, PoolConstraints, PoolOpts, Row, SslOpts, Value};
 use serde::{Deserialize, Serialize};
-use std::io;
-use std::path::PathBuf;
-use std::time::Duration;
+#[cfg(feature = "external-db")]
+use {
+    crate::auth_ext::{DbAclRow, DbAuthOutcome},
+    crate::pg_auth::{evaluate_db_acl_rows, evaluate_db_authn_rows, parse_db_acl_rows},
+    crate::AclAction,
+    mysql_async::prelude::Queryable,
+    mysql_async::{OptsBuilder, Params, Pool, PoolConstraints, PoolOpts, Row, SslOpts, Value},
+    std::io,
+    std::path::PathBuf,
+    std::time::Duration,
+};
 
 const DEFAULT_MYSQL_AUTHN_QUERY: &str =
     "SELECT password_hash, salt, is_superuser FROM mqtt_user WHERE username = ? LIMIT 1";
 const DEFAULT_MYSQL_AUTHZ_QUERY: &str =
     "SELECT action, permission, topic FROM mqtt_acl WHERE username = ? OR clientid = ?";
+#[cfg(feature = "external-db")]
 const DEFAULT_MAX_ALLOWED_PACKET: usize = 4 * 1024 * 1024;
+#[cfg(feature = "external-db")]
 const DEFAULT_WAIT_TIMEOUT_SECS: usize = 28_800;
 
 /// Configuration for the MySQL AuthN & AuthZ provider.
@@ -74,11 +79,13 @@ impl Default for MysqlAuthConfig {
 }
 
 /// MySQL AuthN & AuthZ Provider backed by `mysql_async::Pool`.
+#[cfg(feature = "external-db")]
 pub struct MysqlAuthProvider {
     config: MysqlAuthConfig,
     pool: Pool,
 }
 
+#[cfg(feature = "external-db")]
 impl MysqlAuthProvider {
     /// Create a new [`MysqlAuthProvider`] with a bounded `mysql_async::Pool` (`1..=64`).
     pub fn new(config: MysqlAuthConfig) -> Self {
@@ -224,6 +231,7 @@ impl MysqlAuthProvider {
     }
 }
 
+#[cfg(feature = "external-db")]
 fn decode_mysql_row(row: Row) -> Vec<Option<String>> {
     (0..row.len())
         .map(|idx| match row.as_ref(idx) {
@@ -238,6 +246,7 @@ fn decode_mysql_row(row: Row) -> Vec<Option<String>> {
         .collect()
 }
 
+#[cfg(feature = "external-db")]
 fn map_mysql_err(err: mysql_async::Error) -> io::Error {
     match err {
         mysql_async::Error::Io(mysql_async::IoError::Io(io_err)) => io_err,
@@ -245,5 +254,5 @@ fn map_mysql_err(err: mysql_async::Error) -> io::Error {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "external-db"))]
 mod tests;

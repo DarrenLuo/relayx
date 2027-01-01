@@ -9,35 +9,43 @@
 //! - PEM cert/key loading + `rcgen` self-signed certificate helper.
 
 mod config;
+#[cfg(feature = "quic")]
 mod session;
-#[cfg(test)]
+#[cfg(all(test, feature = "quic"))]
 mod tests;
 
+#[cfg(feature = "quic")]
 pub use config::{
     build_quic_server_config, build_quic_server_config_from, generate_self_signed_cert,
-    load_pem_cert_and_key, QuicConfig, QUIC_ALPN_PROTOCOLS,
+    load_pem_cert_and_key,
 };
+pub use config::{QuicConfig, QUIC_ALPN_PROTOCOLS};
 
-use crate::bridge::{
-    try_acquire_conn_permit, BridgeHandle, GatewayClientInfo, GatewayError, GatewayMessage,
-};
+use crate::bridge::{BridgeHandle, GatewayClientInfo, GatewayError};
 use crate::manager::GatewayStats;
-use crate::udp_guard::UdpPeerGuard;
 use dashmap::DashMap;
-use rustls::pki_types::CertificateDer;
-use session::{
-    accept_control_connect, cleanup_quic, run_control_stream_loop, spawn_extra_streams_task,
-    QuicMqttSession,
-};
+use rustls_pki_types::CertificateDer;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
+#[cfg(feature = "quic")]
+use {
+    crate::bridge::{try_acquire_conn_permit, GatewayMessage},
+    crate::udp_guard::UdpPeerGuard,
+    session::{
+        accept_control_connect, cleanup_quic, run_control_stream_loop, spawn_extra_streams_task,
+        QuicMqttSession,
+    },
+    std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    std::time::Duration,
+    tokio::sync::mpsc,
+};
 
+#[cfg(feature = "quic")]
 pub(crate) static QUIC_CLIENT_SEQ: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(feature = "quic")]
 #[derive(Clone)]
 pub(super) struct QuicGatewayShared {
     pub(super) config: QuicConfig,
@@ -46,10 +54,25 @@ pub(super) struct QuicGatewayShared {
     pub(super) clients_registry: Arc<DashMap<String, GatewayClientInfo>>,
 }
 
+/// Starting this listener requires the `quic` feature.
+#[cfg(not(feature = "quic"))]
+pub async fn start_quic_gateway(
+    _config: QuicConfig,
+    _bridge: BridgeHandle,
+    _stats: Arc<GatewayStats>,
+    _clients_registry: Arc<DashMap<String, GatewayClientInfo>>,
+    _shutdown_rx: watch::Receiver<bool>,
+) -> Result<(SocketAddr, Vec<CertificateDer<'static>>, JoinHandle<()>), GatewayError> {
+    Err(GatewayError::Protocol(
+        "MQTT-over-QUIC requires the `quic` feature of `relayx-gateway`".into(),
+    ))
+}
+
 /// Start the MQTT-over-QUIC listener.
 ///
 /// Returns `(local_addr, cert_chain_der, server_task_handle)` so callers & tests can
 /// inspect the bound port and (for self-signed certs) trust the generated DER cert.
+#[cfg(feature = "quic")]
 pub async fn start_quic_gateway(
     config: QuicConfig,
     bridge: BridgeHandle,
@@ -139,6 +162,7 @@ pub async fn start_quic_gateway(
     Ok((local_addr, certs_out, handle))
 }
 
+#[cfg(feature = "quic")]
 async fn handle_incoming_quic(
     incoming: quinn::Incoming,
     shared: QuicGatewayShared,
@@ -195,6 +219,7 @@ async fn handle_incoming_quic(
     handle_quic_connection(conn, peer, shared, handshake_confirmed, shutdown_rx).await;
 }
 
+#[cfg(feature = "quic")]
 async fn handle_quic_connection(
     conn: quinn::Connection,
     peer: SocketAddr,

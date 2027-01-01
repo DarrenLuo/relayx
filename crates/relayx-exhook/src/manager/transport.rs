@@ -1,6 +1,7 @@
 //! Remote HTTP/JSON (`reqwest`) and native HTTP/2 gRPC (`tonic`) transport for ExHook.
 
-use super::grpc::{ExHookGrpcClient, MAX_EXHOOK_GRPC_BYTES};
+#[cfg(feature = "grpc")]
+use super::grpc::ExHookGrpcClient;
 use super::{ExHookError, ExHookManager};
 use crate::types::{
     ExHookProtocol, ExHookServerConfig, ExHookTlsConfig, HookOutcome, HookPoint, HookRequest,
@@ -9,18 +10,33 @@ use crate::types::{
 use relayx_common::http::{read_bounded_body, BoundedBodyError};
 use std::time::Duration;
 
+/// Limit HTTP response bodies and decoded gRPC messages to 4 MiB.
+pub(super) const MAX_EXHOOK_GRPC_BYTES: usize = 4 * 1024 * 1024;
+
 #[derive(Clone)]
 pub(super) enum RemoteTransport {
     Http(reqwest::Client),
+    #[cfg(feature = "grpc")]
     Grpc(ExHookGrpcClient),
 }
 
 pub(super) fn build_transport(cfg: &ExHookServerConfig) -> Result<RemoteTransport, ExHookError> {
-    relayx_common::url::validate_http_url(&cfg.url)
-        .map_err(|err| ExHookError::RemoteRpc(format!("invalid server URL: {err}")))?;
+    let validate_url = || {
+        relayx_common::url::validate_http_url(&cfg.url)
+            .map_err(|err| ExHookError::RemoteRpc(format!("invalid server URL: {err}")))
+    };
     match cfg.protocol {
-        ExHookProtocol::HttpJson => Ok(RemoteTransport::Http(build_http_client(cfg.tls.as_ref())?)),
+        ExHookProtocol::HttpJson => {
+            validate_url()?;
+            Ok(RemoteTransport::Http(build_http_client(cfg.tls.as_ref())?))
+        }
+        #[cfg(not(feature = "grpc"))]
+        ExHookProtocol::GrpcCompat => Err(ExHookError::RemoteRpc(
+            "ExHook gRPC transport requires the `grpc` feature of `relayx-exhook`".into(),
+        )),
+        #[cfg(feature = "grpc")]
         ExHookProtocol::GrpcCompat => {
+            validate_url()?;
             Ok(RemoteTransport::Grpc(ExHookGrpcClient::connect_lazy(cfg)?))
         }
     }
@@ -44,6 +60,7 @@ impl ExHookManager {
         let meta = self.build_request_meta();
         let timeout_ms = cfg.request_timeout_ms;
         match transport {
+            #[cfg(feature = "grpc")]
             RemoteTransport::Grpc(grpc) => grpc.call_provider_loaded(&meta, timeout_ms).await,
             RemoteTransport::Http(client) => {
                 let base = cfg.url.trim_end_matches('/');
@@ -71,6 +88,7 @@ impl ExHookManager {
         let meta = self.build_request_meta();
         let timeout_ms = cfg.request_timeout_ms;
         match transport {
+            #[cfg(feature = "grpc")]
             RemoteTransport::Grpc(grpc) => grpc.call_provider_unloaded(&meta, timeout_ms).await,
             RemoteTransport::Http(client) => {
                 let base = cfg.url.trim_end_matches('/');
@@ -97,6 +115,7 @@ impl ExHookManager {
         req: &HookRequest,
     ) -> Result<HookOutcome, ExHookError> {
         match transport {
+            #[cfg(feature = "grpc")]
             RemoteTransport::Grpc(grpc) => grpc.invoke_hook(hook, req, timeout_ms).await,
             RemoteTransport::Http(client) => {
                 let base = cfg.url.trim_end_matches('/');
