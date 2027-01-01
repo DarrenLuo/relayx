@@ -19,6 +19,21 @@ use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+fn packet_over_quota(
+    hs: &HandshakeSession,
+    count: usize,
+    limit: usize,
+    write_buf: &mut BytesMut,
+) -> bool {
+    if limit == 0 || count <= limit {
+        return false;
+    }
+    if hs.version.is_v5() {
+        encode_disconnect(ReasonCode::QuotaExceeded, hs.version, write_buf);
+    }
+    true
+}
+
 pub(super) fn handle_subscribe_sync(
     broker: &Broker,
     hs: &mut HandshakeSession,
@@ -26,6 +41,15 @@ pub(super) fn handle_subscribe_sync(
     write_buf: &mut BytesMut,
     pending: &mut VecDeque<PendingReplay>,
 ) -> bool {
+    let cfg = broker.config_snapshot();
+    if packet_over_quota(
+        hs,
+        sub.filters.len(),
+        cfg.max_subscriptions_per_packet,
+        write_buf,
+    ) {
+        return false;
+    }
     let mut return_codes = Vec::with_capacity(sub.filters.len());
 
     let sub_props = sub.properties.as_deref();
@@ -58,6 +82,7 @@ pub(super) fn handle_subscribe_sync(
             return_codes: &mut return_codes,
             pending,
             sub_props,
+            max_subscriptions: cfg.max_subscriptions,
         };
         if !apply_authorized_subscription(
             broker, hs, &filter, eff_filter, is_shared, opts, &mut out,
@@ -77,6 +102,15 @@ pub(in crate::connection) async fn handle_subscribe_async_to_buf(
     write_buf: &mut BytesMut,
     pending: &mut VecDeque<PendingReplay>,
 ) -> bool {
+    let cfg = broker.config_snapshot();
+    if packet_over_quota(
+        hs,
+        sub.filters.len(),
+        cfg.max_subscriptions_per_packet,
+        write_buf,
+    ) {
+        return false;
+    }
     let mut return_codes = Vec::with_capacity(sub.filters.len());
 
     let sub_props = sub.properties.as_deref();
@@ -97,7 +131,7 @@ pub(in crate::connection) async fn handle_subscribe_async_to_buf(
             continue;
         }
         let (eff_filter, raw_topic, is_shared) = parse_filter_parts(filter.as_str());
-        if !authorize_subscribe_async(broker, hs, raw_topic).await {
+        if !authorize_subscribe_async(broker, &hs.sec_ctx, raw_topic, false).await {
             return_codes.push(ReasonCode::NotAuthorized);
             continue;
         }
@@ -106,6 +140,7 @@ pub(in crate::connection) async fn handle_subscribe_async_to_buf(
             return_codes: &mut return_codes,
             pending,
             sub_props,
+            max_subscriptions: cfg.max_subscriptions,
         };
         if !apply_authorized_subscription(
             broker, hs, &filter, eff_filter, is_shared, opts, &mut out,
@@ -153,7 +188,8 @@ pub(super) fn handle_unsubscribe_sync(
     broker.metrics.packets_sent.fetch_add(1, Ordering::Relaxed);
 }
 
-fn parse_filter_parts(filter: &str) -> (&str, &str, bool) {
+/// Return the routing filter, ACL topic and shared flag after removing MQTT wrappers.
+pub(in crate::connection) fn parse_filter_parts(filter: &str) -> (&str, &str, bool) {
     let eff = parse_exclusive_filter(filter).unwrap_or(filter);
     let parsed = parse_shared_filter(eff);
     let raw_topic = match parsed {
@@ -165,28 +201,33 @@ fn parse_filter_parts(filter: &str) -> (&str, &str, bool) {
     (eff, raw_topic, is_shared)
 }
 
-async fn authorize_subscribe_async(
+/// Automatic subscriptions require local ACL approval even if ExHook explicitly allows them.
+pub(in crate::connection) async fn authorize_subscribe_async(
     broker: &Broker,
-    hs: &HandshakeSession,
+    ctx: &ClientSecurityCtx,
     raw_topic: &str,
+    require_local_acl: bool,
 ) -> bool {
     if broker.exhook.has_hook(HookPoint::ClientAuthorize) {
-        let ci = hook_client_info(broker, &hs.sec_ctx);
+        let ci = hook_client_info(broker, ctx);
         if let Some(allow) = broker
             .exhook
             .on_client_authorize(ci, HookAuthzAction::Subscribe, raw_topic)
             .await
         {
-            return allow;
+            if !allow || !require_local_acl {
+                return allow;
+            }
         }
     }
     broker
         .security
-        .authorize_async(&hs.sec_ctx, AclAction::Subscribe, raw_topic)
+        .authorize_async(ctx, AclAction::Subscribe, raw_topic)
         .await
 }
 
 struct SubApplyOut<'a> {
+    max_subscriptions: usize,
     write_buf: &'a mut BytesMut,
     return_codes: &'a mut Vec<ReasonCode>,
     pending: &'a mut VecDeque<PendingReplay>,
@@ -208,6 +249,13 @@ fn apply_authorized_subscription(
     }
 
     let existed = hs.session.subscriptions.contains_key(filter);
+    if !existed
+        && out.max_subscriptions > 0
+        && hs.session.subscriptions.len() >= out.max_subscriptions
+    {
+        out.return_codes.push(ReasonCode::QuotaExceeded);
+        return true;
+    }
     let stream = parse_stream_topic(filter.as_str());
     let replay_retained = stream.is_none()
         && !is_shared

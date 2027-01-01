@@ -68,7 +68,7 @@ pub async fn serve_tls_reloadable(
                             drop(stream);
                             continue;
                         }
-                        if broker.config.tcp_nodelay {
+                        if broker.config_snapshot().tcp_nodelay {
                             let _ = stream.set_nodelay(true);
                         }
                         let broker_c = Arc::clone(&broker);
@@ -122,7 +122,7 @@ pub(crate) async fn serve_tls_managed(
                             drop(stream);
                             continue;
                         };
-                        if broker.config.tcp_nodelay {
+                        if broker.config_snapshot().tcp_nodelay {
                             let _ = stream.set_nodelay(true);
                         }
                         let broker_c = Arc::clone(&broker);
@@ -182,7 +182,7 @@ async fn accept_tls_proxy_connection(
     acc: Arc<TlsAcceptor>,
 ) {
     let mut pre_buf = BytesMut::with_capacity(128);
-    let handshake_timeout = Duration::from_secs(broker.config.handshake_timeout_secs);
+    let handshake_timeout = Duration::from_secs(broker.config_snapshot().handshake_timeout_secs);
     if let Ok(Ok((_hdr, real_peer))) = tokio::time::timeout(
         handshake_timeout,
         read_proxy_header(&mut stream, &mut pre_buf, peer),
@@ -286,10 +286,11 @@ async fn async_stream_handshake<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let handshake_timeout = Duration::from_secs(broker.config.handshake_timeout_secs);
+    let cfg = broker.config_snapshot();
+    let handshake_timeout = Duration::from_secs(cfg.handshake_timeout_secs);
     let connect_pkt = match tokio::time::timeout(
         handshake_timeout,
-        read_connect_packet(stream, read_buf, broker.config.max_packet_size),
+        read_connect_packet(stream, read_buf, cfg.max_packet_size),
     )
     .await
     {

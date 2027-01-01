@@ -12,7 +12,7 @@ pub use takeover::{destroy_session_routes, destroy_session_routes_raw};
 
 use crate::broker::Broker;
 use crate::router::SessionId;
-use crate::session::Session;
+use crate::session::{NamespaceSessionLease, Session};
 use ahash::RandomState;
 use dashmap::{DashMap, DashSet};
 use relayx_proto::{MqttStr, ReasonCode, WillMessage};
@@ -79,6 +79,7 @@ pub struct ClientInfoView {
 pub(super) struct ActiveConn {
     pub(super) conn_id: u64,
     session_id: SessionId,
+    namespace: Option<String>,
     pub(super) control_tx: mpsc::Sender<ControlSignal>,
     pub(super) info: ClientInfoView,
 }
@@ -94,6 +95,8 @@ pub(super) struct ParkedSession {
 pub struct OpenSessionRequest {
     /// MQTT client identifier.
     pub client_id: MqttStr,
+    /// Resolved tenant whose quota must be reserved before takeover.
+    pub namespace: Option<String>,
     /// Whether the incoming principal can take over another user's session.
     pub is_superuser: bool,
     /// Whether to discard any existing persistent session state.
@@ -314,6 +317,7 @@ impl ConnectionManager {
         broker: &Arc<Broker>,
     ) {
         let now_ms = now_epoch_ms();
+        let cfg = broker.config_snapshot();
         for stored in sessions {
             let elapsed_secs = now_ms.saturating_sub(stored.saved_at_ms) / 1000;
             if stored.expiry_interval < u32::MAX && elapsed_secs >= stored.expiry_interval as u64 {
@@ -323,13 +327,13 @@ impl ConnectionManager {
             let mut sess = Session::new(
                 self.gen_session_id(),
                 client_id.clone(),
-                broker.config.channel_capacity,
-                broker.config.max_inflight,
-                broker.config.max_mqueue_len,
+                cfg.channel_capacity,
+                cfg.max_inflight,
+                cfg.max_mqueue_len,
                 stored.expiry_interval,
                 None,
             );
-            sess.mqueue_store_qos0 = broker.config.mqueue_store_qos0;
+            sess.mqueue_store_qos0 = cfg.mqueue_store_qos0;
             let deadline = (stored.expiry_interval != u32::MAX).then(|| {
                 stored
                     .saved_at_ms
@@ -364,6 +368,7 @@ impl ConnectionManager {
             }
         }
         self.check_session_owner(&req, broker)?;
+        let mut pre_lease = self.reserve_namespace(&req, broker)?;
 
         let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
         let (control_tx, control_rx) = mpsc::channel(4);
@@ -375,6 +380,18 @@ impl ConnectionManager {
                 .await
         };
 
+        // A predicted handoff may time out, or the session may expire during takeover.
+        if let Some(ns) = req.namespace.as_deref() {
+            if pre_lease.is_none()
+                && taken_session.as_ref().and_then(Session::namespace) != Some(ns)
+            {
+                pre_lease = Some(Self::acquire_namespace(ns, broker).inspect_err(|_| {
+                    broker
+                        .security
+                        .discard_client_security_state(&req.client_id, conn_id);
+                })?);
+            }
+        }
         let remote_transfer = if broker.cluster.config.enabled {
             let claim = ClusterClaim {
                 manager: self,
@@ -396,7 +413,7 @@ impl ConnectionManager {
 
         let imported = !req.clean_start && taken_session.is_none() && remote_transfer.is_some();
         let (mut session, session_present) =
-            self.resolve_opened_session(&req, taken_session, remote_transfer, broker);
+            self.resolve_opened_session(&req, taken_session, remote_transfer, pre_lease, broker);
         session.owner_username = req.client_meta.username.clone();
         session.will_superuser = req.is_superuser;
         session.expires_at_ms = None;
@@ -410,6 +427,7 @@ impl ConnectionManager {
             req.client_id.clone(),
             ActiveConn {
                 session_id: session.id,
+                namespace: req.namespace,
                 conn_id,
                 control_tx,
                 info: req.client_meta,
@@ -437,16 +455,23 @@ impl ConnectionManager {
         req: &OpenSessionRequest,
         taken_session: Option<Session>,
         remote_transfer: Option<relayx_cluster::SessionTransfer>,
+        mut pre_lease: Option<NamespaceSessionLease>,
         broker: &Arc<Broker>,
     ) -> (Session, bool) {
         if let Some(mut existing) = taken_session {
             if !req.clean_start {
+                if existing.namespace() != req.namespace.as_deref() {
+                    existing.set_namespace_lease(pre_lease);
+                }
                 existing.session_expiry_interval = req.session_expiry_interval;
                 existing.max_inflight = req.max_inflight.max(1);
                 existing.max_mqueue_len = req.max_mqueue_len;
-                existing.mqueue_store_qos0 = broker.config.mqueue_store_qos0;
+                existing.mqueue_store_qos0 = broker.config_snapshot().mqueue_store_qos0;
                 existing.will = req.will.clone();
                 return (existing, true);
+            }
+            if existing.namespace() == req.namespace.as_deref() {
+                pre_lease = existing.take_namespace_lease();
             }
             destroy_session_routes(&existing, broker);
             broker
@@ -458,6 +483,7 @@ impl ConnectionManager {
             remove_persisted(req.client_id.as_str(), broker);
         }
         let mut sess = self.build_fresh_session(req, req.will.clone(), broker);
+        sess.set_namespace_lease(pre_lease);
         let mut resumed = false;
         if let Some(transfer) = remote_transfer.filter(|_| !req.clean_start) {
             sess.import_transfer(transfer);
@@ -496,7 +522,7 @@ impl ConnectionManager {
             req.session_expiry_interval,
             will,
         );
-        sess.mqueue_store_qos0 = broker.config.mqueue_store_qos0;
+        sess.mqueue_store_qos0 = broker.config_snapshot().mqueue_store_qos0;
         sess
     }
 
@@ -741,7 +767,42 @@ impl ConnectionManager {
 
     /// List all currently connected clients on this node (for `/api/v5/clients`).
     pub fn list_clients(&self) -> Vec<ClientInfoView> {
-        self.active.iter().map(|e| e.value().info.clone()).collect()
+        self.list_clients_page(None, None, None, 0, usize::MAX).0
+    }
+
+    /// Filter online clients by ASCII case-insensitive ID substring, exact username and node.
+    /// Return only the requested window and the total number of matches.
+    pub fn list_clients_page(
+        &self,
+        like_clientid: Option<&str>,
+        username: Option<&str>,
+        node: Option<&str>,
+        offset: usize,
+        limit: usize,
+    ) -> (Vec<ClientInfoView>, usize) {
+        let needle = like_clientid.filter(|s| !s.is_empty()).map(str::as_bytes);
+        let mut total = 0;
+        let mut page = Vec::new();
+        for entry in &self.active {
+            let info = &entry.info;
+            if username.is_some_and(|u| info.username.as_deref() != Some(u))
+                || node.is_some_and(|n| info.node != n)
+                || needle.is_some_and(|s| {
+                    !info
+                        .clientid
+                        .as_bytes()
+                        .windows(s.len())
+                        .any(|w| w.eq_ignore_ascii_case(s))
+                })
+            {
+                continue;
+            }
+            if total >= offset && page.len() < limit {
+                page.push(info.clone());
+            }
+            total += 1;
+        }
+        (page, total)
     }
 
     /// Look up metadata for a currently connected client by ID.
@@ -806,6 +867,7 @@ mod tests {
     fn request(id: &str) -> OpenSessionRequest {
         OpenSessionRequest {
             client_id: id.into(),
+            namespace: None,
             is_superuser: false,
             clean_start: true,
             session_expiry_interval: 0,
@@ -826,6 +888,124 @@ mod tests {
                 connected_at: now_epoch_ms(),
             },
         }
+    }
+
+    #[tokio::test]
+    async fn disabled_or_full_namespace_cannot_evict_and_clean_start_transfers_slot() {
+        let broker = Broker::new(Default::default());
+        let cm = &broker.cm;
+        let namespaces = &broker.security.namespaces;
+        let configure = |name: &str, enabled| {
+            namespaces
+                .upsert(relayx_security::NamespaceConfig {
+                    name: name.into(),
+                    max_sessions: 1,
+                    enabled,
+                    ..Default::default()
+                })
+                .unwrap();
+        };
+        let connect = |name: &str| {
+            let mut req = request("device");
+            req.namespace = Some(name.into());
+            req.session_expiry_interval = 600;
+            req
+        };
+        configure("one", true);
+        configure("full", true);
+        namespaces.try_acquire_session("full").unwrap();
+        let mut first = cm.open_session(connect("one"), &broker).await.unwrap();
+        assert!(matches!(
+            cm.open_session(connect("full"), &broker).await,
+            Err(ReasonCode::QuotaExceeded)
+        ));
+        configure("one", false);
+        for req in [connect("one"), request("device")] {
+            assert!(matches!(
+                cm.open_session(req, &broker).await,
+                Err(ReasonCode::NotAuthorized)
+            ));
+        }
+        assert!(matches!(
+            first.control_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert_eq!(cm.active.get("device").unwrap().conn_id, first.conn_id);
+        configure("one", true);
+        cm.close_session(first.conn_id, first.session, false, &broker)
+            .await;
+        let second = cm.open_session(connect("one"), &broker).await.unwrap();
+        assert!(!second.session_present);
+        assert_eq!(second.session.namespace(), Some("one"));
+        assert_eq!(namespaces.metrics("one").unwrap().active_sessions, 1);
+        drop(second.session);
+        assert_eq!(namespaces.metrics("one").unwrap().active_sessions, 0);
+    }
+
+    #[tokio::test]
+    async fn failed_handoff_rechecks_quota_and_releases_claimed_security_state() {
+        let broker = Broker::new(Default::default());
+        broker
+            .security
+            .namespaces
+            .upsert(relayx_security::NamespaceConfig {
+                name: "one".into(),
+                max_sessions: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        let connect = || {
+            let mut req = request("device");
+            req.namespace = Some("one".into());
+            req
+        };
+        let old = broker.cm.open_session(connect(), &broker).await.unwrap();
+        broker
+            .security
+            .commit_client_security_state("device", old.conn_id, Default::default());
+        let cache = &broker.security.authz_cache;
+        let action = relayx_security::AclAction::Publish;
+        cache.put("device", action, "jobs", true);
+        // The old task still owns the slot but can no longer send a handoff.
+        drop(old.control_rx);
+        assert!(matches!(
+            broker.cm.open_session(connect(), &broker).await,
+            Err(ReasonCode::QuotaExceeded)
+        ));
+        assert!(broker.cm.get_client("device").is_none());
+        assert_eq!(cache.get("device", action, "jobs"), None);
+        drop(old.session);
+        let new = broker.cm.open_session(connect(), &broker).await.unwrap();
+        assert_eq!(new.session.namespace(), Some("one"));
+    }
+
+    #[tokio::test]
+    async fn client_page_counts_filtered_rows_beyond_the_window() {
+        let broker = Broker::new(Default::default());
+        for id in ["Test-1", "test-2", "test-3", "other"] {
+            let mut req = request(id);
+            if id != "test-3" {
+                req.client_meta.username = Some("alice".into());
+            }
+            broker.cm.open_session(req, &broker).await.unwrap();
+        }
+        let page = |offset| {
+            broker
+                .cm
+                .list_clients_page(Some("TeST"), Some("alice"), Some("local"), offset, 1)
+        };
+        let (first, total) = page(0);
+        assert_eq!(total, 2);
+        assert_eq!(first.len(), 1);
+        assert_ne!(first[0].clientid, page(1).0[0].clientid);
+        assert!(page(2).0.is_empty());
+        assert_eq!(
+            broker
+                .cm
+                .list_clients_page(Some(""), None, Some("remote"), 0, 5)
+                .1,
+            0
+        );
     }
 
     #[tokio::test]

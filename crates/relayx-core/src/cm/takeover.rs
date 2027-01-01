@@ -7,7 +7,7 @@ use super::{
 use crate::broker::Broker;
 use crate::metrics::BrokerMetrics;
 use crate::router::{Message, Router, SessionId};
-use crate::session::Session;
+use crate::session::{NamespaceSessionLease, Session};
 use relayx_cluster::SessionTransfer;
 use relayx_proto::{MqttStr, PublishProperties, ReasonCode, WillMessage};
 use relayx_storage::WalOp;
@@ -54,6 +54,61 @@ impl ConnectionManager {
             }
         }
         Ok(())
+    }
+
+    /// Reserve a new slot under the client stripe unless a live local lease can be reused.
+    pub(super) fn reserve_namespace(
+        &self,
+        req: &super::OpenSessionRequest,
+        broker: &Broker,
+    ) -> Result<Option<NamespaceSessionLease>, ReasonCode> {
+        let namespaces = &broker.security.namespaces;
+        let existing = if let Some(active) = self.active.get(&req.client_id) {
+            active.namespace.clone()
+        } else {
+            self.parked
+                .get(&req.client_id)
+                .filter(|p| p.expires_at_ms.is_none_or(|at| at > now_epoch_ms()))
+                .and_then(|p| p.session.namespace().map(str::to_owned))
+        };
+        let Some(target) = req.namespace.as_deref() else {
+            // Tenant resolution omits disabled namespaces. Do not let a reconnect
+            // take over their live sessions as an unscoped client.
+            if existing
+                .as_deref()
+                .and_then(|ns| namespaces.get(ns))
+                .is_some_and(|ns| !ns.enabled)
+            {
+                return Err(ReasonCode::NotAuthorized);
+            }
+            return Ok(None);
+        };
+        if existing.as_deref() != Some(target) {
+            return Self::acquire_namespace(target, broker).map(Some);
+        }
+        if !namespaces.is_namespace_enabled(target) {
+            return Err(ReasonCode::NotAuthorized);
+        }
+        Ok(None)
+    }
+
+    /// Convert successful quota admission into a lease owned by the incoming session.
+    pub(super) fn acquire_namespace(
+        namespace: &str,
+        broker: &Broker,
+    ) -> Result<NamespaceSessionLease, ReasonCode> {
+        broker
+            .security
+            .namespaces
+            .try_acquire_session(namespace)
+            .map_err(|e| match e {
+                relayx_security::NamespaceError::Disabled(_) => ReasonCode::NotAuthorized,
+                _ => ReasonCode::QuotaExceeded,
+            })?;
+        Ok(NamespaceSessionLease::new(
+            namespace.to_owned(),
+            Arc::clone(&broker.security),
+        ))
     }
 
     /// Take over an active or parked session under the caller's client stripe.
@@ -347,16 +402,17 @@ impl ConnectionManager {
     }
 
     fn new_eviction_session(&self, client_id: &str, broker: &Broker) -> Session {
+        let cfg = broker.config_snapshot();
         let mut sess = Session::new(
             self.gen_session_id(),
             MqttStr::from(client_id),
-            broker.config.channel_capacity,
-            broker.config.max_inflight,
-            broker.config.max_mqueue_len,
+            cfg.channel_capacity,
+            cfg.max_inflight,
+            cfg.max_mqueue_len,
             u32::MAX,
             None,
         );
-        sess.mqueue_store_qos0 = broker.config.mqueue_store_qos0;
+        sess.mqueue_store_qos0 = cfg.mqueue_store_qos0;
         sess
     }
 

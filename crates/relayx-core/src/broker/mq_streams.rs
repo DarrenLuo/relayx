@@ -43,11 +43,22 @@ struct QueueConsumerEntry {
     tx: mpsc::Sender<Delivery>,
 }
 
-type QueueConsumers = AHashMap<MqttStr, QueueConsumerEntry>;
+#[derive(Clone, Default)]
+struct ConsumerSnapshot {
+    candidates: Vec<String>,
+    consumers: AHashMap<MqttStr, QueueConsumerEntry>,
+}
+
+impl ConsumerSnapshot {
+    fn remove(&mut self, client_id: &str) {
+        self.consumers.remove(client_id);
+        self.candidates.retain(|id| id != client_id);
+    }
+}
 
 /// Active `$q/{name}` MQTT consumer registry owned by [`Broker`].
 pub(super) struct MqStreamBridge {
-    queue_consumers: DashMap<String, QueueConsumers, RandomState>,
+    queue_consumers: DashMap<String, Arc<ConsumerSnapshot>, RandomState>,
     dispatch_scheduled: DashSet<String, RandomState>,
 }
 
@@ -73,9 +84,10 @@ impl MqStreamBridge {
         opts: SubOptions,
         tx: mpsc::Sender<Delivery>,
     ) -> bool {
-        self.queue_consumers
-            .entry(queue.to_owned())
-            .or_default()
+        let mut entry = self.queue_consumers.entry(queue.to_owned()).or_default();
+        let snap = Arc::make_mut(&mut entry);
+        let added = snap
+            .consumers
             .insert(
                 client_id.to_compact(),
                 QueueConsumerEntry {
@@ -84,7 +96,14 @@ impl MqStreamBridge {
                     tx,
                 },
             )
-            .is_none()
+            .is_none();
+        if added {
+            let pos = snap
+                .candidates
+                .partition_point(|id| id.as_str() < client_id.as_str());
+            snap.candidates.insert(pos, client_id.to_string());
+        }
+        added
     }
 
     pub(super) fn remove_queue_consumer(
@@ -94,32 +113,32 @@ impl MqStreamBridge {
         session_id: SessionId,
     ) -> bool {
         let mut removed = false;
-        self.queue_consumers.remove_if_mut(queue, |_, consumers| {
+        self.queue_consumers.remove_if_mut(queue, |_, snap| {
             // A closed sender can belong to an earlier generation of this client.
-            if consumers
+            if snap
+                .consumers
                 .get(client_id)
                 .is_some_and(|entry| entry.session_id == session_id)
             {
-                consumers.remove(client_id);
+                Arc::make_mut(snap).remove(client_id);
                 removed = true;
             }
-            consumers.is_empty()
+            snap.consumers.is_empty()
         });
         removed
     }
 
     pub(super) fn remove_client_from_queue(&self, queue: &str, client_id: &str) {
-        self.queue_consumers.remove_if_mut(queue, |_, consumers| {
-            consumers.remove(client_id);
-            consumers.is_empty()
+        self.queue_consumers.remove_if_mut(queue, |_, snap| {
+            Arc::make_mut(snap).remove(client_id);
+            snap.consumers.is_empty()
         });
     }
 
-    fn snapshot_consumers(&self, queue: &str) -> QueueConsumers {
+    fn snapshot_consumers(&self, queue: &str) -> Option<Arc<ConsumerSnapshot>> {
         self.queue_consumers
             .get(queue)
-            .map(|v| v.value().clone())
-            .unwrap_or_default()
+            .map(|snap| Arc::clone(&snap))
     }
 }
 
@@ -276,18 +295,18 @@ impl Broker {
 
     /// Lease pending messages from `queue` and push-deliver them to subscribed `$q/{queue}` clients.
     pub fn dispatch_queue_leases(&self, queue: &str) {
-        let consumers = self.mq_streams.snapshot_consumers(queue);
-        if consumers.is_empty() {
+        let mq = &self.cluster.mq;
+        if !mq.has_ready_messages(queue) {
             return;
         }
-        let candidates: Vec<String> = consumers.keys().map(|id| id.as_str().to_string()).collect();
-
-        let mq = &self.cluster.mq;
+        let Some(snap) = self.mq_streams.snapshot_consumers(queue) else {
+            return;
+        };
         for _ in 0..MAX_DISPATCH_BURST {
-            let Ok(Some(consumer_id)) = mq.select_consumer(queue, &candidates) else {
+            let Ok(Some(consumer_id)) = mq.select_consumer(queue, &snap.candidates) else {
                 return;
             };
-            let target = &consumers[consumer_id.as_str()];
+            let target = &snap.consumers[consumer_id.as_str()];
             // Avoid charging a negative acknowledgement against the message's retry
             // budget when this consumer is already known to be saturated.
             if target.tx.capacity() == 0 || target.tx.is_closed() {
@@ -668,4 +687,34 @@ fn parse_stream_sub_options(sub_props: Option<&SubscribeProperties>) -> StreamSu
         }
     }
     out
+}
+
+#[test]
+fn queue_snapshot_is_shared_sorted_and_isolated_from_membership_changes() {
+    let bridge = MqStreamBridge::new();
+    let (tx, _rx) = mpsc::channel(1);
+    for id in ["z", "b", "a"] {
+        assert!(bridge.register_queue_consumer(
+            "jobs",
+            &id.into(),
+            1,
+            SubOptions::default(),
+            tx.clone()
+        ));
+    }
+    let snap = bridge.snapshot_consumers("jobs").unwrap();
+    assert_eq!(snap.candidates, ["a", "b", "z"]);
+    assert!(Arc::ptr_eq(
+        &snap,
+        &bridge.snapshot_consumers("jobs").unwrap()
+    ));
+    assert!(!bridge.register_queue_consumer("jobs", &"a".into(), 2, SubOptions::default(), tx));
+    assert!(!bridge.remove_queue_consumer("jobs", "a", 1));
+    assert!(bridge.remove_queue_consumer("jobs", "b", 1));
+    bridge.remove_client_from_queue("jobs", "z");
+    let next = bridge.snapshot_consumers("jobs").unwrap();
+    assert_eq!(next.candidates, ["a"]);
+    assert_eq!(next.consumers["a"].session_id, 2);
+    assert_eq!(snap.consumers["a"].session_id, 1);
+    assert_eq!(snap.consumers.len(), 3);
 }

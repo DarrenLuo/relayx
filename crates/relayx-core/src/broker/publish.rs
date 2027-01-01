@@ -39,6 +39,15 @@ pub enum RuleEvalPolicy {
     Skip,
 }
 
+/// A recoverable negative acknowledgement or a mandatory connection close.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PublishError {
+    /// Reject this PUBLISH with a negative acknowledgement when the protocol supports it.
+    RejectAck(ReasonCode),
+    /// Terminate the connection with the pipeline's rejection reason.
+    Disconnect(ReasonCode),
+}
+
 impl Broker {
     /// Publish an immutable `Arc<Message>` (backward-compatible helper).
     #[inline]
@@ -70,9 +79,7 @@ impl Broker {
         )
     }
 
-    /// Publish from an authenticated client connection, returning `Err(ReasonCode)` when a
-    /// pre-routing Schema Validation or Message Transformation rule requires disconnecting
-    /// the publishing client immediately.
+    /// Publish with explicit acknowledgement or disconnect errors for MQTT clients.
     #[inline]
     pub(crate) fn publish_from_client_checked(
         &self,
@@ -80,7 +87,7 @@ impl Broker {
         client_id: &str,
         username: Option<&str>,
         is_superuser: bool,
-    ) -> Result<DispatchResult, ReasonCode> {
+    ) -> Result<DispatchResult, PublishError> {
         self.publish_with_options_checked(
             msg,
             Some(client_id),
@@ -113,8 +120,10 @@ impl Broker {
             rule_eval,
         ) {
             Ok(res) => res,
-            Err(_rc) => {
-                self.spawn_kick_client(client_id);
+            Err(err) => {
+                if matches!(err, PublishError::Disconnect(_)) {
+                    self.spawn_kick_client(client_id);
+                }
                 DispatchResult {
                     delivered: 0,
                     dropped: 1,
@@ -132,7 +141,7 @@ impl Broker {
         allow_delayed_system: bool,
         origin: PublishOrigin,
         rule_eval: RuleEvalPolicy,
-    ) -> Result<DispatchResult, ReasonCode> {
+    ) -> Result<DispatchResult, PublishError> {
         let is_local = origin == PublishOrigin::Local;
 
         if is_local && msg.topic.as_bytes().first() == Some(&b'$') {
@@ -143,7 +152,7 @@ impl Broker {
                 allow_delayed_system,
                 rule_eval,
             ) {
-                return Ok(res);
+                return res;
             }
         }
 
@@ -155,7 +164,7 @@ impl Broker {
                     dropped: 1,
                 });
             }
-            Err(PipelineReject::Disconnect(rc)) => return Err(rc),
+            Err(PipelineReject::Disconnect(rc)) => return Err(PublishError::Disconnect(rc)),
         };
 
         // Fast-path guarded OpenTelemetry publish span (~0.5ns when disabled).
@@ -238,17 +247,17 @@ impl Broker {
         username: Option<&str>,
         allow_delayed_system: bool,
         rule_eval: RuleEvalPolicy,
-    ) -> Option<DispatchResult> {
+    ) -> Option<Result<DispatchResult, PublishError>> {
         if let Some(res) =
             self.try_intercept_delayed(msg, client_id, username, allow_delayed_system, rule_eval)
         {
             return Some(res);
         }
         if self.file_transfer.is_enabled() && msg.topic.as_str().starts_with("$file/") {
-            return self.try_intercept_file_transfer(msg, client_id);
+            return self.try_intercept_file_transfer(msg, client_id).map(Ok);
         }
         if let Some(res) = self.try_intercept_mq_or_stream_publish(msg) {
-            return Some(res);
+            return Some(Ok(res));
         }
         if msg
             .topic
@@ -457,15 +466,15 @@ impl Broker {
         username: Option<&str>,
         allow_delayed_system: bool,
         rule_eval: RuleEvalPolicy,
-    ) -> Option<DispatchResult> {
+    ) -> Option<Result<DispatchResult, PublishError>> {
         let (delay_secs, target_topic) = parse_delayed_topic(msg.topic.as_str())?;
         if !allow_delayed_system
             && (target_topic.starts_with("$SYS/") || target_topic.starts_with("$file/"))
         {
-            return Some(DispatchResult {
+            return Some(Ok(DispatchResult {
                 delivered: 0,
                 dropped: 1,
-            });
+            }));
         }
         if delay_secs == 0 {
             let unwrapped = Arc::new(Message {
@@ -477,17 +486,18 @@ impl Broker {
                 properties: msg.properties.clone(),
                 created_at: msg.created_at,
             });
-            return Some(self.publish_with_options(
+            return Some(self.publish_with_options_checked(
                 unwrapped,
                 client_id,
                 username,
+                allow_delayed_system,
                 PublishOrigin::Local,
                 rule_eval,
             ));
         }
-        let weak = self.self_weak.get()?;
+        let weak = self.self_weak.get().expect("broker initialized");
         let cid = client_id.unwrap_or("").to_string();
-        if let Some(msgid) = self.delayed.schedule(DelayedPublishRequest {
+        let msgid = match self.delayed.schedule_checked(DelayedPublishRequest {
             broker_weak: weak.clone(),
             node: self.cluster.config.node_id.clone(),
             target_topic: target_topic.to_string(),
@@ -499,34 +509,39 @@ impl Broker {
             delay_secs,
             properties: msg.properties.clone(),
         }) {
-            self.metrics
-                .messages_received
-                .fetch_add(1, Ordering::Relaxed);
-            if self.trace.is_active() {
-                let detail = format!("msgid={} delay_secs={}", msgid, delay_secs);
-                self.trace.record(TraceRecord {
-                    clientid: &cid,
-                    peer_ip: None,
-                    topic: Some(target_topic),
-                    event: "message.delayed",
-                    qos: Some(msg.qos.as_u8()),
-                    payload: Some(&msg.payload),
-                    detail: Some(&detail),
-                });
+            Ok(id) => id,
+            Err(err) => {
+                self.metrics
+                    .messages_dropped
+                    .fetch_add(1, Ordering::Relaxed);
+                let rc = if err.kind() == std::io::ErrorKind::WouldBlock {
+                    ReasonCode::QuotaExceeded
+                } else {
+                    tracing::warn!(%err, "Failed to schedule delayed publish");
+                    ReasonCode::ImplementationSpecificError
+                };
+                return Some(Err(PublishError::RejectAck(rc)));
             }
-            Some(DispatchResult {
-                delivered: 1,
-                dropped: 0,
-            })
-        } else {
-            self.metrics
-                .messages_dropped
-                .fetch_add(1, Ordering::Relaxed);
-            Some(DispatchResult {
-                delivered: 0,
-                dropped: 1,
-            })
+        };
+        self.metrics
+            .messages_received
+            .fetch_add(1, Ordering::Relaxed);
+        if self.trace.is_active() {
+            let detail = format!("msgid={} delay_secs={}", msgid, delay_secs);
+            self.trace.record(TraceRecord {
+                clientid: &cid,
+                peer_ip: None,
+                topic: Some(target_topic),
+                event: "message.delayed",
+                qos: Some(msg.qos.as_u8()),
+                payload: Some(&msg.payload),
+                detail: Some(&detail),
+            });
         }
+        Some(Ok(DispatchResult {
+            delivered: 1,
+            dropped: 0,
+        }))
     }
 
     #[cold]

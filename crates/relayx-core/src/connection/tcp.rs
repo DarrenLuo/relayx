@@ -47,7 +47,7 @@ pub async fn serve(
                             drop(stream);
                             continue;
                         }
-                        if broker.config.tcp_nodelay {
+                        if broker.config_snapshot().tcp_nodelay {
                             let _ = stream.set_nodelay(true);
                         }
                         let broker_c = Arc::clone(&broker);
@@ -100,7 +100,7 @@ pub(crate) async fn serve_tcp_managed(
                             drop(stream);
                             continue;
                         };
-                        if broker.config.tcp_nodelay {
+                        if broker.config_snapshot().tcp_nodelay {
                             let _ = stream.set_nodelay(true);
                         }
                         let broker_c = Arc::clone(&broker);
@@ -256,7 +256,8 @@ async fn tcp_handshake(
     read_buf: &mut BytesMut,
     write_buf: &mut BytesMut,
 ) -> Option<HandshakeSession> {
-    let handshake_timeout = Duration::from_secs(broker.config.handshake_timeout_secs);
+    let cfg = broker.config_snapshot();
+    let handshake_timeout = Duration::from_secs(cfg.handshake_timeout_secs);
     if proxy_protocol {
         match tokio::time::timeout(handshake_timeout, read_proxy_header(stream, read_buf, peer))
             .await
@@ -267,7 +268,7 @@ async fn tcp_handshake(
     }
     let connect_pkt = match tokio::time::timeout(
         handshake_timeout,
-        read_connect_packet(stream, read_buf, broker.config.max_packet_size),
+        read_connect_packet(stream, read_buf, cfg.max_packet_size),
     )
     .await
     {

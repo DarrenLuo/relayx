@@ -114,6 +114,7 @@ pub(super) struct LoopState {
     pub(super) disconnect_reason: &'static str,
     pub(super) write_buf_msgs: u64,
     pub(super) bp: BackpressureLimits,
+    write_timeout_secs: u64,
     bp_deadline: Option<Instant>,
     write_stalled_since: Option<Instant>,
     pub(super) pending_replays: VecDeque<PendingReplay>,
@@ -127,7 +128,13 @@ pub(super) async fn run_connection_loop<T: ConnTransport>(
     read_buf: &mut BytesMut,
     write_buf: &mut BytesMut,
 ) -> LoopExit {
-    let mut state = LoopState::new(broker);
+    let (mut state, retry_interval) = {
+        let cfg = broker.config_snapshot();
+        (
+            LoopState::new(&cfg),
+            Duration::from_secs(cfg.retry_interval_secs.max(1)),
+        )
+    };
     if let Err(exit) = Box::pin(flush_initial_and_prefetched(
         broker,
         &mut transport,
@@ -141,7 +148,6 @@ pub(super) async fn run_connection_loop<T: ConnTransport>(
         return exit;
     }
 
-    let retry_interval = Duration::from_secs(broker.config.retry_interval_secs.max(1));
     let sleep = tokio::time::sleep(Duration::ZERO);
     tokio::pin!(sleep);
     let mut armed_deadline = None;
@@ -154,7 +160,7 @@ pub(super) async fn run_connection_loop<T: ConnTransport>(
             .pending_replays
             .front()
             .is_some_and(|p| p.can_send(&hs.session));
-        let deadline = state.next_deadline(broker, hs, retry_interval, can_pull);
+        let deadline = state.next_deadline(hs, retry_interval, can_pull);
         if let Some(next) = deadline {
             if armed_deadline.is_none_or(|old| next < old) {
                 sleep.as_mut().reset(next.into());
@@ -225,14 +231,15 @@ pub(super) async fn run_connection_loop<T: ConnTransport>(
 }
 
 impl LoopState {
-    fn new(broker: &Broker) -> Self {
+    fn new(cfg: &crate::BrokerConfig) -> Self {
         Self {
             inbound_topic_aliases: AHashMap::new(),
             last_recv: Instant::now(),
             normal_disconnect: false,
             disconnect_reason: "closed",
             write_buf_msgs: 0,
-            bp: BackpressureLimits::from_config(&broker.config.force_shutdown),
+            bp: BackpressureLimits::from_config(&cfg.force_shutdown),
+            write_timeout_secs: cfg.write_timeout_secs,
             bp_deadline: None,
             write_stalled_since: None,
             pending_replays: VecDeque::new(),
@@ -258,7 +265,6 @@ impl LoopState {
 
     fn next_deadline(
         &mut self,
-        broker: &Broker,
         hs: &HandshakeSession,
         retry: Duration,
         can_pull: bool,
@@ -271,7 +277,7 @@ impl LoopState {
         };
         [
             self.bp_deadline,
-            self.write_deadline(broker.config.write_timeout_secs),
+            self.write_deadline(self.write_timeout_secs),
             hs.keep_alive_timeout
                 .and_then(|ka| self.last_recv.checked_add(ka)),
             session,
@@ -314,7 +320,7 @@ fn handle_deadline_sync<T: ConnTransport>(
 ) -> OutboundSyncStep {
     let now = Instant::now();
     if state
-        .write_deadline(broker.config.write_timeout_secs)
+        .write_deadline(state.write_timeout_secs)
         .is_some_and(|at| at <= now)
     {
         state.disconnect_reason = "write_timeout";
@@ -436,7 +442,7 @@ async fn flush_outbound_async<T: ConnTransport>(
     cnt: u64,
 ) -> Result<(), LoopExit> {
     let outcome = interruptible_write(
-        broker.config.write_timeout_secs,
+        state.write_timeout_secs,
         &mut hs.control_rx,
         transport.flush_outbound(
             write_buf,
@@ -532,7 +538,7 @@ async fn handle_cold_read<T: ConnTransport>(
         state.disconnect_reason = reason;
         let write = transport.flush_blocking(write_buf, &broker.metrics);
         let _ = interruptible_write(
-            broker.config.write_timeout_secs,
+            state.write_timeout_secs,
             &mut hs.control_rx,
             tokio::time::timeout(DISCONNECT_FLUSH_TIMEOUT, write),
         )
@@ -557,7 +563,7 @@ async fn flush_after_read<T: ConnTransport>(
         Some(res) => res,
         None => {
             Box::pin(interruptible_write(
-                broker.config.write_timeout_secs,
+                state.write_timeout_secs,
                 &mut hs.control_rx,
                 transport.flush_blocking(write_buf, &broker.metrics),
             ))
@@ -666,7 +672,7 @@ mod tests {
     #[test]
     fn tcp_stall_deadline_moves_only_on_progress() {
         let broker = Broker::new(Default::default());
-        let mut state = LoopState::new(&broker);
+        let mut state = LoopState::new(&broker.config_snapshot());
         state.record_tcp_progress(100, 100);
         assert!(state.write_deadline(15).is_some());
         assert_eq!(state.write_deadline(0), None);
@@ -725,7 +731,7 @@ mod tests {
         let mut cfg = crate::BrokerConfig::default();
         cfg.force_shutdown.enable = true;
         let broker = Broker::new(cfg);
-        let mut state = LoopState::new(&broker);
+        let mut state = LoopState::new(&broker.config_snapshot());
 
         state.refresh_bp_deadline(true);
         assert!(state.bp_deadline.is_none());

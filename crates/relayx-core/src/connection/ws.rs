@@ -75,7 +75,7 @@ pub async fn serve_ws_reloadable(
                             drop(stream);
                             continue;
                         }
-                        if broker.config.tcp_nodelay {
+                        if broker.config_snapshot().tcp_nodelay {
                             let _ = stream.set_nodelay(true);
                         }
                         let broker_c = Arc::clone(&broker);
@@ -135,7 +135,7 @@ pub(crate) async fn serve_ws_managed(
                             drop(stream);
                             continue;
                         };
-                        if broker.config.tcp_nodelay {
+                        if broker.config_snapshot().tcp_nodelay {
                             let _ = stream.set_nodelay(true);
                         }
                         let broker_c = Arc::clone(&broker);
@@ -178,7 +178,7 @@ async fn accept_wss_direct_connection(
     ws_path: String,
 ) {
     if let Ok(Ok(tls_s)) = tokio::time::timeout(
-        Duration::from_secs(broker.config.handshake_timeout_secs),
+        Duration::from_secs(broker.config_snapshot().handshake_timeout_secs),
         tls.accept(stream),
     )
     .await
@@ -204,7 +204,7 @@ async fn accept_ws_proxy_connection(
     ws_path: String,
 ) {
     let mut pre_buf = BytesMut::with_capacity(128);
-    let handshake_timeout = Duration::from_secs(broker.config.handshake_timeout_secs);
+    let handshake_timeout = Duration::from_secs(broker.config_snapshot().handshake_timeout_secs);
     if let Ok(Ok((_hdr, real_peer))) = tokio::time::timeout(
         handshake_timeout,
         read_proxy_header(&mut stream, &mut pre_buf, peer),
@@ -348,7 +348,7 @@ async fn send_ws_connack_reject<S: AsyncRead + AsyncWrite + Unpin>(
         write_buf,
     );
     let _ = with_write_timeout(
-        broker.config.write_timeout_secs,
+        broker.config_snapshot().write_timeout_secs,
         ws.send(WsMessage::Binary(write_buf.split().freeze())),
     )
     .await;
@@ -366,10 +366,11 @@ async fn ws_handshake<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let handshake_timeout = Duration::from_secs(broker.config.handshake_timeout_secs);
+    let cfg = broker.config_snapshot();
+    let handshake_timeout = Duration::from_secs(cfg.handshake_timeout_secs);
     let connect_opts = DecodeOptions {
         protocol_version: ProtocolVersion::V311,
-        max_packet_size: broker.config.max_packet_size,
+        max_packet_size: cfg.max_packet_size,
     };
     let connect_pkt = match tokio::time::timeout(handshake_timeout, async {
         loop {
@@ -383,11 +384,8 @@ where
                 Some(Ok(WsMessage::Binary(data))) => read_buf.extend_from_slice(&data),
                 Some(Ok(WsMessage::Ping(p))) => {
                     if !matches!(
-                        with_write_timeout(
-                            broker.config.write_timeout_secs,
-                            ws.send(WsMessage::Pong(p))
-                        )
-                        .await,
+                        with_write_timeout(cfg.write_timeout_secs, ws.send(WsMessage::Pong(p)))
+                            .await,
                         Ok(Ok(()))
                     ) {
                         return Err(CodecError::MalformedPacket("WS pong failed"));
@@ -480,13 +478,14 @@ async fn accept_upgrade<S: AsyncRead + AsyncWrite + Unpin>(
         Ok(resp)
     };
 
-    let limit = broker.config.max_packet_size.max(256);
-    let mut cfg = WebSocketConfig::default();
-    cfg.max_message_size = Some(limit);
-    cfg.max_frame_size = Some(limit);
+    let cfg = broker.config_snapshot();
+    let limit = cfg.max_packet_size.max(256);
+    let mut ws_cfg = WebSocketConfig::default();
+    ws_cfg.max_message_size = Some(limit);
+    ws_cfg.max_frame_size = Some(limit);
     tokio::time::timeout(
-        Duration::from_secs(broker.config.handshake_timeout_secs),
-        tokio_tungstenite::accept_hdr_async_with_config(stream, callback, Some(cfg)),
+        Duration::from_secs(cfg.handshake_timeout_secs),
+        tokio_tungstenite::accept_hdr_async_with_config(stream, callback, Some(ws_cfg)),
     )
     .await
     .ok()?
@@ -529,7 +528,7 @@ async fn handle_ws_connection<S>(
         WsTransport {
             ws,
             transport,
-            write_timeout_secs: broker.config.write_timeout_secs,
+            write_timeout_secs: broker.config_snapshot().write_timeout_secs,
         },
         &mut hs,
         &mut read_buf,

@@ -288,6 +288,7 @@ impl ListenerManager {
             .ok_or_else(|| ListenerError::NotFound(id.to_string()))?;
         entry.spec.enabled = false;
         entry.bound_addr = None;
+        entry.tls_acceptor = None;
         Ok(entry.to_info())
     }
 
@@ -324,16 +325,18 @@ impl ListenerManager {
         Ok(record.to_info())
     }
 
-    /// Hot-reload PEM certificates on all active TLS/WSS listeners managed by this registry.
+    /// Release registry shard guards before reading any certificate files.
+    pub(crate) fn snapshot_running_tls(&self) -> Vec<(String, ReloadableTlsAcceptor)> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.handle.is_some() && entry.opts.running.load(Ordering::Acquire))
+            .filter_map(|entry| Some((entry.key().clone(), entry.tls_acceptor.clone()?)))
+            .collect()
+    }
+
+    /// Hot-reload all running TLS/WSS listeners if every certificate validates.
     pub fn reload_all_tls(&self) -> io::Result<Option<u64>> {
-        let mut max_gen: Option<u64> = None;
-        for entry in self.entries.iter() {
-            if let Some(acc) = &entry.tls_acceptor {
-                let gen_id = acc.reload()?;
-                max_gen = Some(max_gen.map_or(gen_id, |prev| prev.max(gen_id)));
-            }
-        }
-        Ok(max_gen)
+        crate::tls::reload_tls_batch(self.snapshot_running_tls().into_iter().map(|(_, acc)| acc))
     }
 
     /// Signal every running listener task to shut down immediately (called on broker shutdown).
@@ -344,6 +347,7 @@ impl ListenerManager {
                 let _ = handle.shutdown_tx.send(true);
             }
             entry.bound_addr = None;
+            entry.tls_acceptor = None;
         }
     }
 
@@ -351,6 +355,7 @@ impl ListenerManager {
         let mut entry = self.entries.get_mut(id)?;
         entry.opts.running.store(false, Ordering::Release);
         entry.bound_addr = None;
+        entry.tls_acceptor = None;
         entry.handle.take()
     }
 
@@ -371,6 +376,7 @@ impl ListenerManager {
             entry.last_bound_addr = None;
         }
         entry.bound_addr = None;
+        entry.tls_acceptor = None;
         entry.spec = spec;
         Ok(entry.to_info())
     }
@@ -588,13 +594,14 @@ async fn spawn_quic_listener(
         }
         _ => spec.bind_addr.clone(),
     };
+    let cfg = broker.config_snapshot();
     let qcfg = QuicConfig {
         listen_addr: target_addr,
         cert_path: spec.tls_cert_path.clone(),
         key_path: spec.tls_key_path.clone(),
         max_connections: spec.max_connections,
-        max_packet_size: broker.config.max_packet_size,
-        channel_capacity: broker.config.channel_capacity,
+        max_packet_size: cfg.max_packet_size,
+        channel_capacity: cfg.channel_capacity,
         ..QuicConfig::default()
     };
     let bridge = BridgeHandle::from_weak(Arc::downgrade(broker) as Weak<dyn GatewayBridge>);
@@ -644,4 +651,92 @@ fn build_listener_tls(spec: &ListenerSpec) -> Result<ReloadableTlsAcceptor, List
             message: e.to_string(),
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quic_rejects_unsupported_security_and_partial_tls_options() {
+        let base = ListenerSpec {
+            kind: ListenerKind::Quic,
+            ..ListenerSpec::tcp("quic:test", "127.0.0.1:0")
+        };
+        assert!(base.validate().is_ok());
+        for spec in [
+            ListenerSpec {
+                tls_ca_cert_path: Some("ca.pem".into()),
+                ..base.clone()
+            },
+            ListenerSpec {
+                tls_cert_path: Some("cert.pem".into()),
+                ..base.clone()
+            },
+            ListenerSpec {
+                tls_key_path: Some("key.pem".into()),
+                ..base.clone()
+            },
+            ListenerSpec {
+                proxy_protocol: true,
+                ..base.clone()
+            },
+            ListenerSpec {
+                max_conn_rate: 1,
+                ..base.clone()
+            },
+        ] {
+            assert!(matches!(
+                spec.validate(),
+                Err(ListenerError::InvalidConfig(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn tls_reload_validates_static_and_running_managed_listeners_before_commit() {
+        let broker = Broker::new(Default::default());
+        let mgr = &broker.listeners;
+        let root = std::env::temp_dir().join(format!("relayx-tls-batch-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let pem = root.join("cert.pem");
+        let key = root.join("key.pem");
+        let other = root.join("other.pem");
+        std::fs::write(&pem, cert.cert.pem()).unwrap();
+        std::fs::write(&key, cert.key_pair.serialize_pem()).unwrap();
+        std::fs::copy(&pem, &other).unwrap();
+        let fixed =
+            ReloadableTlsAcceptor::from_paths(pem.to_str().unwrap(), key.to_str().unwrap(), None)
+                .unwrap();
+        let current = fixed.current();
+        broker.set_tls_acceptor(fixed.clone());
+        for (id, path) in [("ssl:good", &pem), ("ssl:broken", &other)] {
+            mgr.create(ListenerSpec {
+                kind: ListenerKind::Tls,
+                tls_cert_path: Some(path.to_string_lossy().into_owned()),
+                tls_key_path: Some(key.to_string_lossy().into_owned()),
+                ..ListenerSpec::tcp(id, "127.0.0.1:0")
+            })
+            .await
+            .unwrap();
+        }
+        let running = mgr.snapshot_running_tls();
+        assert_eq!(running.len(), 2);
+        std::fs::write(&other, "broken").unwrap();
+        assert!(broker.reload_tls_certs().is_err());
+        assert!(mgr.reload_all_tls().is_err());
+        assert_eq!(fixed.reload_count(), 0);
+        assert!(Arc::ptr_eq(&current, &fixed.current()));
+        assert!(running.iter().all(|(_, acc)| acc.reload_count() == 0));
+        mgr.stop("ssl:broken").await.unwrap();
+        assert_eq!(mgr.snapshot_running_tls().len(), 1);
+        assert_eq!(mgr.reload_all_tls().unwrap(), Some(1));
+        assert_eq!(broker.reload_tls_certs().unwrap(), 2);
+        assert_eq!(fixed.reload_count(), 1);
+        mgr.shutdown_all();
+        assert!(mgr.snapshot_running_tls().is_empty());
+        assert!(mgr.entries.iter().all(|e| e.tls_acceptor.is_none()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

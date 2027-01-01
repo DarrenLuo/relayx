@@ -65,6 +65,11 @@ impl ReloadableTlsAcceptor {
     /// If reading or validating the new PEM files fails, the previously active certificate stays
     /// in service and the error is returned.
     pub fn reload(&self) -> io::Result<u64> {
+        Ok(self.apply_reloaded(self.prepare_reload()?))
+    }
+
+    /// Load and validate the next certificate set without changing active connections.
+    pub fn prepare_reload(&self) -> io::Result<Arc<TlsAcceptor>> {
         let paths = self.paths.as_deref().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -76,8 +81,13 @@ impl ReloadableTlsAcceptor {
             &paths.key_path,
             paths.ca_cert_path.as_deref(),
         )?;
-        *self.inner.write() = Arc::new(new_acceptor);
-        Ok(self.reload_count.fetch_add(1, Ordering::AcqRel) + 1)
+        Ok(Arc::new(new_acceptor))
+    }
+
+    /// Install a previously validated acceptor and return its new generation.
+    pub fn apply_reloaded(&self, next: Arc<TlsAcceptor>) -> u64 {
+        *self.inner.write() = next;
+        self.reload_count.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     /// Number of successful hot reloads performed since startup.
@@ -89,6 +99,23 @@ impl ReloadableTlsAcceptor {
     pub fn cert_path(&self) -> Option<&str> {
         self.paths.as_deref().map(|p| p.cert_path.as_str())
     }
+}
+
+/// Prepare the complete batch before committing any certificate changes.
+pub(crate) fn reload_tls_batch(
+    acceptors: impl IntoIterator<Item = ReloadableTlsAcceptor>,
+) -> io::Result<Option<u64>> {
+    let prepared = acceptors
+        .into_iter()
+        .map(|acceptor| {
+            let next = acceptor.prepare_reload()?;
+            Ok((acceptor, next))
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    Ok(prepared
+        .into_iter()
+        .map(|(acc, next)| acc.apply_reloaded(next))
+        .max())
 }
 
 /// Build a `TlsAcceptor` from PEM cert chain, private key, and optional client CA (for mTLS).

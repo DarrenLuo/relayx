@@ -50,39 +50,29 @@ impl Broker {
     /// Returns the new certificate generation counter on success. If loading fails, the
     /// previously active certificate remains in service.
     pub fn reload_tls_certs(&self) -> std::io::Result<u64> {
-        let mut reloaded_gen: Option<u64> = None;
-        if let Some(acc) = self.tls_acceptor.read().clone() {
-            let generation = acc.reload()?;
-            reloaded_gen = Some(generation);
-        }
-        if let Some(dyn_gen) = self.listeners.reload_all_tls()? {
-            reloaded_gen = Some(reloaded_gen.map_or(dyn_gen, |prev| prev.max(dyn_gen)));
-        }
-        if let Some(generation) = reloaded_gen {
+        let managed = self.listeners.snapshot_running_tls();
+        let acceptors = self
+            .get_tls_acceptor()
+            .into_iter()
+            .chain(managed.into_iter().map(|(_, acc)| acc));
+        if let Some(generation) = crate::tls::reload_tls_batch(acceptors)? {
             tracing::info!(generation, "Hot-reloaded TLS/mTLS certificates");
             return Ok(generation);
         }
-        let (cert_path, key_path, ca_path) = {
-            let cfg = self.runtime_config.read();
-            (
-                cfg.tls_cert_path.clone(),
-                cfg.tls_key_path.clone(),
-                cfg.tls_ca_cert_path.clone(),
-            )
-        };
-        let cert = cert_path.ok_or_else(|| {
+        let cfg = self.config_snapshot();
+        let cert = cfg.tls_cert_path.as_deref().ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 "TLS certificate path not configured",
             )
         })?;
-        let key = key_path.ok_or_else(|| {
+        let key = cfg.tls_key_path.as_deref().ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 "TLS private key path not configured",
             )
         })?;
-        let acc = ReloadableTlsAcceptor::from_paths(&cert, &key, ca_path.as_deref())?;
+        let acc = ReloadableTlsAcceptor::from_paths(cert, key, cfg.tls_ca_cert_path.as_deref())?;
         *self.tls_acceptor.write() = Some(acc);
         tracing::info!(
             generation = 1,

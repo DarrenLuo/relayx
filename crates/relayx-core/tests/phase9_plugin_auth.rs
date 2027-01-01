@@ -168,6 +168,9 @@ async fn serve_authz(
                 calls.fetch_add(1, Ordering::Relaxed);
                 let inner = r.into_inner();
                 let cfg: Value = serde_json::from_str(&inner.config_json).unwrap_or_default();
+                if inner.topic == "erp/unavailable" {
+                    return Err(Status::unavailable("authorization backend offline"));
+                }
                 let prefix = cfg
                     .get("allowed_prefix")
                     .and_then(Value::as_str)
@@ -317,6 +320,23 @@ async fn test_broker_wires_grpc_plugin_authn_and_authz_live_http2() {
 
     configure_grpc_auth_chains(&broker);
     verify_direct_security_calls(&broker).await;
+    let before = svc.authz_calls.load(Ordering::Relaxed);
+    let ctx = ClientSecurityCtx {
+        client_id: "rpc-error".into(),
+        username: Some("alice".into()),
+        peer_ip: "127.0.0.1".into(),
+        is_superuser: false,
+    };
+    for _ in 0..2 {
+        assert!(
+            !broker
+                .security
+                .authorize_async(&ctx, AclAction::Publish, "erp/unavailable")
+                .await
+        );
+    }
+    // A transient RPC failure must not be cached as a normal no-match decision.
+    assert_eq!(svc.authz_calls.load(Ordering::Relaxed), before + 2);
     verify_live_mqtt_clients(&broker).await;
 
     assert_eq!(svc.authn_calls.load(Ordering::Relaxed), 3);
