@@ -10,7 +10,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
-use relayx_bridges::connector::redacted_config;
+use relayx_common::redact::redacted_config;
 use relayx_security::{
     AuthnSource, AuthnSourceView, AuthzSource, AuthzSourceView, ChainError, Position,
 };

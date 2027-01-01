@@ -137,7 +137,32 @@ cargo build --release --workspace
 cargo test --workspace
 ```
 
-Default builds include Core Raft replicated storage and omit `fjall`. The `lsm` Cargo feature exposes `LsmDurableStore` for library users. To run local Multi-Raft shards, build with `cargo build -p relayx --release --features multi-raft-ds`, enable clustering and set `cluster.multi_raft_ds_dir`. Setting `data_dir` alone opens neither store.
+#### Cargo feature profiles
+
+`relayx`, `relayx-core` and `relayx-mgmt` use `default = ["full"]`. Target the binary with `-p relayx` to control which features Cargo enables across its dependencies.
+
+| Profile | Build command |
+|---|---|
+| Full (default) | `cargo build -p relayx --release` |
+| Lean edge | `cargo build -p relayx --release --no-default-features` |
+| Lean edge with selected features | `cargo build -p relayx --release --no-default-features --features quic,otel,sso` |
+
+Lean edge keeps the broker, management API, Dashboard and OIDC. Use `--features` to add any combination of the following capabilities.
+
+| Feature | Enables |
+|---|---|
+| `quic`, `ocpp` | MQTT over QUIC and the OCPP gateway, respectively |
+| `grpc` | gRPC hooks, connector plugins and the ExProto gateway |
+| `wasm` | WebAssembly plugins |
+| `otel` | OpenTelemetry trace and metric export |
+| `sso` | LDAP and SAML login |
+| `bridges` | Database, messaging and gRPC bridge drivers |
+| `security-backends` | External database and LDAP authentication and authorization backends |
+| `schemas` | Avro and Protobuf schemas |
+
+On `x86_64-pc-windows-msvc` with Cargo 1.101.0, `cargo tree -p relayx --edges normal --prefix none` contained **492 distinct package versions** with defaults and **249** with `--no-default-features`, including `relayx`. Counting unique lines before stripping Cargo's `(*)` repeat marker gives 653 and 328, respectively. Counts vary by target and lockfile.
+
+**Opt-in storage.** Core Raft replicated storage is available in both profiles. Even `full` leaves `lsm` and `multi-raft-ds` off. The `lsm` feature exposes `LsmDurableStore` for library users. To run local Multi-Raft shards, build with `cargo build -p relayx --release --features multi-raft-ds`, enable clustering and set `cluster.multi_raft_ds_dir`. Setting `data_dir` alone opens neither store.
 
 ### 2. Run a Single Node
 

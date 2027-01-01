@@ -9,7 +9,19 @@ repository.workspace = true
 readme.workspace = true
 
 [features]
-default = []
+default = ["full"]
+full = ["relayx-core/full", "relayx-mgmt/full"]
+otel = ["relayx-core/otel"]
+sso = ["relayx-mgmt/sso"]
+quic = ["relayx-core/quic"]
+wasm = ["relayx-core/wasm"]
+grpc = ["relayx-core/grpc"]
+ocpp = ["relayx-core/ocpp"]
+bridges = ["relayx-core/bridges-full"]
+security-backends = ["relayx-core/security-full"]
+schemas = ["relayx-core/schemas"]
+
+# Opt-in storage is excluded from full.
 lsm = ["relayx-storage/lsm"]
 multi-raft-ds = [
     "relayx-cluster/multi-raft-ds",
@@ -20,9 +32,9 @@ multi-raft-ds = [
 [dependencies]
 clap.workspace = true
 relayx-cluster = { path = "../relayx-cluster" }
-relayx-core = { path = "../relayx-core" }
-relayx-gateway = { path = "../relayx-gateway" }
-relayx-mgmt = { path = "../relayx-mgmt" }
+relayx-core = { path = "../relayx-core", default-features = false }
+relayx-gateway = { path = "../relayx-gateway", default-features = false }
+relayx-mgmt = { path = "../relayx-mgmt", default-features = false }
 relayx-storage = { path = "../relayx-storage" }
 tokio.workspace = true
 tracing.workspace = true

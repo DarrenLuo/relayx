@@ -1,14 +1,19 @@
-//! W3C Trace Context (`traceparent` / `tracestate`) propagation over MQTT 5.0 `User-Property`
-//! backed directly by [`opentelemetry_sdk::propagation::TraceContextPropagator`].
+//! W3C Trace Context (`traceparent` / `tracestate`) propagation over MQTT 5.0 `User-Property`.
+//! With `otel`, the SDK's `TraceContextPropagator` handles parsing and injection.
 
-use opentelemetry::propagation::{Extractor, Injector, TextMapPropagator};
-use opentelemetry::trace::{SpanContext, SpanId, TraceContextExt, TraceFlags, TraceId, TraceState};
-use opentelemetry::Context;
-use opentelemetry_sdk::propagation::TraceContextPropagator;
 use relayx_proto::MqttStr;
-use std::str::FromStr;
+#[cfg(feature = "otel")]
+use {
+    opentelemetry::{
+        propagation::{Extractor, Injector, TextMapPropagator},
+        trace::{SpanContext, SpanId, TraceContextExt, TraceFlags, TraceId, TraceState},
+        Context,
+    },
+    opentelemetry_sdk::propagation::TraceContextPropagator,
+    std::str::FromStr,
+};
 
-/// Parsed W3C Trace Context `traceparent` header value backed by OpenTelemetry [`TraceId`]/[`SpanId`].
+/// Parsed W3C Trace Context `traceparent` header value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TraceParent {
     /// 128-bit globally unique trace identifier (guaranteed non-zero).
@@ -19,14 +24,15 @@ pub struct TraceParent {
     pub trace_flags: u8,
 }
 
+#[cfg(feature = "otel")]
 impl TraceParent {
-    /// Parse a W3C `traceparent` header string via [`TraceContextPropagator`].
+    /// Parse a W3C `traceparent` header string via `TraceContextPropagator`.
     pub fn parse(header: &str) -> Option<Self> {
         let cx = TraceContextPropagator::new().extract(&SingleTraceParentExtractor(header.trim()));
         Self::from_span_context(cx.span().span_context())
     }
 
-    /// Construct a [`TraceParent`] from a valid OpenTelemetry [`SpanContext`].
+    /// Construct a [`TraceParent`] from a valid OpenTelemetry `SpanContext`.
     pub fn from_span_context(sc: &SpanContext) -> Option<Self> {
         if !sc.is_valid() {
             return None;
@@ -38,7 +44,7 @@ impl TraceParent {
         })
     }
 
-    /// Convert this [`TraceParent`] and optional `tracestate` into a remote OpenTelemetry [`SpanContext`].
+    /// Convert this [`TraceParent`] and optional `tracestate` into a remote OpenTelemetry `SpanContext`.
     pub fn to_span_context(&self, tracestate: Option<&str>) -> SpanContext {
         let state = tracestate
             .and_then(|raw| TraceState::from_str(raw.trim()).ok())
@@ -59,15 +65,59 @@ impl TraceParent {
         TraceContextPropagator::new().inject_context(&cx, &mut SingleTraceParentInjector(&mut out));
         out
     }
+}
 
+#[cfg(not(feature = "otel"))]
+impl TraceParent {
+    /// Parse the fixed-width lowercase hexadecimal fields of W3C version 00.
+    pub fn parse(header: &str) -> Option<Self> {
+        let mut fields = header.trim().strip_prefix("00-")?.split('-');
+        let trace = fields.next()?;
+        let parent = fields.next()?;
+        let flags = fields.next()?;
+        if trace.len() != 32 || parent.len() != 16 || flags.len() != 2 || fields.next().is_some() {
+            return None;
+        }
+        if !trace
+            .bytes()
+            .chain(parent.bytes())
+            .chain(flags.bytes())
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return None;
+        }
+        let trace_id = u128::from_str_radix(trace, 16).ok()?;
+        let parent_id = u64::from_str_radix(parent, 16).ok()?;
+        if trace_id == 0 || parent_id == 0 {
+            return None;
+        }
+        Some(Self {
+            trace_id: trace_id.to_be_bytes(),
+            parent_id: parent_id.to_be_bytes(),
+            trace_flags: u8::from_str_radix(flags, 16).ok()?,
+        })
+    }
+
+    /// Format the canonical version 00 header.
+    pub fn format(&self) -> String {
+        format!(
+            "00-{:032x}-{:016x}-{:02x}",
+            u128::from_be_bytes(self.trace_id),
+            u64::from_be_bytes(self.parent_id),
+            self.trace_flags
+        )
+    }
+}
+
+impl TraceParent {
     /// Return the lowercase 32-character hexadecimal trace ID.
     pub fn trace_id_hex(&self) -> String {
-        TraceId::from_bytes(self.trace_id).to_string()
+        format!("{:032x}", u128::from_be_bytes(self.trace_id))
     }
 
     /// Return the lowercase 16-character hexadecimal parent span ID.
     pub fn parent_id_hex(&self) -> String {
-        SpanId::from_bytes(self.parent_id).to_string()
+        format!("{:016x}", u64::from_be_bytes(self.parent_id))
     }
 
     /// Return `true` when the W3C `sampled` flag (`0x01`) is set.
@@ -77,15 +127,23 @@ impl TraceParent {
     }
 }
 
-/// Extract an OpenTelemetry [`Context`] from MQTT 5.0 `User-Property` headers via [`TraceContextPropagator`].
+#[cfg(feature = "otel")]
+/// Extract an OpenTelemetry `Context` from MQTT 5.0 `User-Property` headers via `TraceContextPropagator`.
 pub fn extract_context_from_user_properties(props: &[(MqttStr, MqttStr)]) -> Context {
     TraceContextPropagator::new().extract(&MqttUserPropsExtractor(props))
 }
 
 /// Extract and parse a W3C `traceparent` value from MQTT 5.0 `User-Property` headers.
 pub fn extract_from_user_properties(props: &[(MqttStr, MqttStr)]) -> Option<TraceParent> {
-    let cx = extract_context_from_user_properties(props);
-    TraceParent::from_span_context(cx.span().span_context())
+    #[cfg(feature = "otel")]
+    {
+        let cx = extract_context_from_user_properties(props);
+        TraceParent::from_span_context(cx.span().span_context())
+    }
+    #[cfg(not(feature = "otel"))]
+    {
+        TraceParent::parse(property(props, "traceparent")?)
+    }
 }
 
 /// Extract an optional W3C `tracestate` header value from MQTT 5.0 `User-Property` headers.
@@ -102,7 +160,7 @@ pub fn extract_tracestate(props: &[(MqttStr, MqttStr)]) -> Option<String> {
 }
 
 /// Inject a W3C `traceparent` header (and optional `tracestate`) into MQTT 5.0 `User-Property`
-/// headers via [`TraceContextPropagator`], replacing any existing `traceparent` in place.
+/// headers, replacing any existing `traceparent` in place.
 pub fn inject_trace_context(
     props: &mut Vec<(MqttStr, MqttStr)>,
     traceparent: &TraceParent,
@@ -113,13 +171,25 @@ pub fn inject_trace_context(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .or_else(|| extract_tracestate(props));
-    let cx = Context::new()
-        .with_remote_span_context(traceparent.to_span_context(effective_ts.as_deref()));
-    TraceContextPropagator::new().inject_context(&cx, &mut MqttUserPropsInjector(props));
+    #[cfg(feature = "otel")]
+    {
+        let cx = Context::new()
+            .with_remote_span_context(traceparent.to_span_context(effective_ts.as_deref()));
+        TraceContextPropagator::new().inject_context(&cx, &mut MqttUserPropsInjector(props));
+    }
+    #[cfg(not(feature = "otel"))]
+    {
+        set_property(props, "traceparent", traceparent.format());
+        if let Some(ts) = effective_ts {
+            set_property(props, "tracestate", ts);
+        }
+    }
 }
 
+#[cfg(feature = "otel")]
 struct SingleTraceParentExtractor<'a>(&'a str);
 
+#[cfg(feature = "otel")]
 impl Extractor for SingleTraceParentExtractor<'_> {
     fn get(&self, key: &str) -> Option<&str> {
         if key.eq_ignore_ascii_case("traceparent") {
@@ -134,8 +204,10 @@ impl Extractor for SingleTraceParentExtractor<'_> {
     }
 }
 
+#[cfg(feature = "otel")]
 struct SingleTraceParentInjector<'a>(&'a mut String);
 
+#[cfg(feature = "otel")]
 impl Injector for SingleTraceParentInjector<'_> {
     fn set(&mut self, key: &str, value: String) {
         if key.eq_ignore_ascii_case("traceparent") {
@@ -144,16 +216,13 @@ impl Injector for SingleTraceParentInjector<'_> {
     }
 }
 
+#[cfg(feature = "otel")]
 struct MqttUserPropsExtractor<'a>(&'a [(MqttStr, MqttStr)]);
 
+#[cfg(feature = "otel")]
 impl Extractor for MqttUserPropsExtractor<'_> {
     fn get(&self, key: &str) -> Option<&str> {
-        for (k, v) in self.0 {
-            if k.as_str().eq_ignore_ascii_case(key) {
-                return Some(v.as_str().trim());
-            }
-        }
-        None
+        property(self.0, key)
     }
 
     fn keys(&self) -> Vec<&str> {
@@ -161,20 +230,32 @@ impl Extractor for MqttUserPropsExtractor<'_> {
     }
 }
 
+#[cfg(feature = "otel")]
 struct MqttUserPropsInjector<'a>(&'a mut Vec<(MqttStr, MqttStr)>);
 
+#[cfg(feature = "otel")]
 impl Injector for MqttUserPropsInjector<'_> {
     fn set(&mut self, key: &str, value: String) {
-        if value.is_empty() {
+        if !value.is_empty() {
+            set_property(self.0, key, value);
+        }
+    }
+}
+
+fn property<'a>(props: &'a [(MqttStr, MqttStr)], key: &str) -> Option<&'a str> {
+    props
+        .iter()
+        .find(|(k, _)| k.as_str().eq_ignore_ascii_case(key))
+        .map(|(_, v)| v.as_str().trim())
+}
+
+fn set_property(props: &mut Vec<(MqttStr, MqttStr)>, key: &str, value: String) {
+    let val = MqttStr::from(value);
+    for (k, v) in props.iter_mut() {
+        if k.as_str().eq_ignore_ascii_case(key) {
+            *v = val;
             return;
         }
-        let val = MqttStr::from(value);
-        for (k, v) in self.0.iter_mut() {
-            if k.as_str().eq_ignore_ascii_case(key) {
-                *v = val;
-                return;
-            }
-        }
-        self.0.push((MqttStr::from(key), val));
     }
+    props.push((MqttStr::from(key), val));
 }

@@ -9,22 +9,29 @@
 //!    into [`RbacRole`] so the Management API can mint a Dashboard HS256 JWT.
 
 use crate::rbac::RbacRole;
-use ldap3::{Ldap, LdapConnAsync, LdapConnSettings, Scope, SearchEntry, StdStream};
 use parking_lot::RwLock;
-use relayx_common::tls::{
-    load_pem_certs, load_pem_certs_from_str, load_pem_key, load_pem_key_from_str, ring_provider,
-    ClientTlsConfig, InsecureSkipVerifier,
-};
-use rustls::{ClientConfig, RootCertStore};
+use relayx_common::tls::ClientTlsConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::sync::Arc;
-use std::time::Duration;
 use thiserror::Error;
-use tokio::net::TcpStream;
-use tokio::task::JoinHandle;
+
+#[cfg(feature = "sso")]
+use {
+    ldap3::{Ldap, LdapConnAsync, LdapConnSettings, Scope, SearchEntry, StdStream},
+    relayx_common::tls::{
+        load_pem_certs, load_pem_certs_from_str, load_pem_key, load_pem_key_from_str,
+        ring_provider, InsecureSkipVerifier,
+    },
+    rustls::{ClientConfig, RootCertStore},
+    std::{sync::Arc, time::Duration},
+    tokio::{net::TcpStream, task::JoinHandle},
+};
+
+#[cfg(not(feature = "sso"))]
+const LDAP_UNAVAILABLE: &str = "LDAP SSO requires the `sso` feature of `relayx-mgmt`";
 
 const DEFAULT_LDAP_TIMEOUT_MS: u64 = 5_000;
+#[cfg(feature = "sso")]
 const LDAP_RESULT_SUCCESS: u32 = 0;
 
 /// Typed errors emitted by the Direct LDAP Dashboard SSO flow.
@@ -155,18 +162,21 @@ pub struct LdapIdentity {
     pub role: RbacRole,
 }
 
+#[cfg(feature = "sso")]
 struct LdapSessionGuard {
     ldap: Ldap,
     driver: JoinHandle<()>,
     timeout: Duration,
 }
 
+#[cfg(feature = "sso")]
 impl Drop for LdapSessionGuard {
     fn drop(&mut self) {
         self.driver.abort();
     }
 }
 
+#[cfg(feature = "sso")]
 impl LdapSessionGuard {
     async fn connect(cfg: &LdapSsoConfig) -> Result<Self, LdapSsoError> {
         let _ = rustls::crypto::CryptoProvider::install_default((*ring_provider()).clone());
@@ -311,6 +321,10 @@ impl LdapSsoManager {
 
     /// Validate and atomically update the live LDAP SSO configuration.
     pub fn update_config(&self, mut cfg: LdapSsoConfig) -> Result<LdapSsoConfigView, LdapSsoError> {
+        #[cfg(not(feature = "sso"))]
+        if cfg.enabled {
+            return Err(LdapSsoError::Misconfigured(LDAP_UNAVAILABLE.into()));
+        }
         if cfg.filter.trim().is_empty() {
             cfg.filter = "(uid=${username})".to_string();
         }
@@ -329,6 +343,7 @@ impl LdapSsoManager {
         if cfg.timeout_ms == 0 {
             cfg.timeout_ms = DEFAULT_LDAP_TIMEOUT_MS;
         }
+        #[cfg(feature = "sso")]
         if cfg.enabled {
             if cfg.server.trim().is_empty() {
                 return Err(LdapSsoError::Misconfigured("server is required".into()));
@@ -362,6 +377,17 @@ impl LdapSsoManager {
         Ok(self.config_view())
     }
 
+    /// LDAP authentication is unavailable in builds without `sso`.
+    #[cfg(not(feature = "sso"))]
+    pub async fn authenticate(&self, _: &str, _: &str) -> Result<LdapIdentity, LdapSsoError> {
+        Err(if self.is_enabled() {
+            LdapSsoError::Misconfigured(LDAP_UNAVAILABLE.into())
+        } else {
+            LdapSsoError::Disabled
+        })
+    }
+
+    #[cfg(feature = "sso")]
     /// Authenticate a Dashboard user via LDAP search + Simple Bind and resolve their [`RbacRole`].
     pub async fn authenticate(
         &self,
@@ -399,6 +425,7 @@ impl LdapSsoManager {
     }
 }
 
+#[cfg(feature = "sso")]
 async fn resolve_user_dn_and_groups(
     cfg: &LdapSsoConfig,
     username: &str,
@@ -437,11 +464,13 @@ async fn resolve_user_dn_and_groups(
     Err(LdapSsoError::InvalidCredentials)
 }
 
+#[cfg(feature = "sso")]
 fn expand_username_filter(template: &str, username: &str) -> String {
     let escaped = ldap3::ldap_escape(username);
     template.replace("${username}", escaped.as_ref())
 }
 
+#[cfg(feature = "sso")]
 fn extract_entry_groups(entry: &SearchEntry, group_attr: &str) -> Vec<String> {
     let target = group_attr.to_ascii_lowercase();
     for (attr_name, vals) in &entry.attrs {
@@ -452,6 +481,7 @@ fn extract_entry_groups(entry: &SearchEntry, group_attr: &str) -> Vec<String> {
     Vec::new()
 }
 
+#[cfg(feature = "sso")]
 /// Resolve an [`RbacRole`] from LDAP group DNs/CNs/attributes using `role_mapping` or direct parse.
 pub(crate) fn resolve_ldap_role(
     groups: &[String],
@@ -474,6 +504,7 @@ pub(crate) fn resolve_ldap_role(
     None
 }
 
+#[cfg(feature = "sso")]
 fn lookup_case_insensitive<'a>(
     mapping: &'a BTreeMap<String, String>,
     key: &str,
@@ -488,6 +519,7 @@ fn lookup_case_insensitive<'a>(
         .map(|(_, v)| v.as_str())
 }
 
+#[cfg(feature = "sso")]
 fn extract_dn_cn(dn: &str) -> Option<String> {
     for part in dn.split(',') {
         let p = part.trim();
@@ -544,6 +576,7 @@ fn split_ldap_server(server: &str, default_port: u16) -> (String, String, u16) {
     )
 }
 
+#[cfg(feature = "sso")]
 fn build_ldap_rustls_config(cfg: &ClientTlsConfig) -> std::io::Result<ClientConfig> {
     let builder = ClientConfig::builder_with_provider(ring_provider())
         .with_safe_default_protocol_versions()

@@ -10,35 +10,42 @@ use axum::routing::post;
 use axum::{Json, Router};
 use clap::Parser;
 use parking_lot::Mutex;
-use relayx_bridges::{
-    DescribeRequest, DescribeResponse, PluginCapability, ProbeRequest, ProbeResponse,
-    GRPC_PATH_DESCRIBE, GRPC_PATH_PROBE, GRPC_SERVICE_NAME,
-};
 use relayx_core::{Broker, BrokerConfig};
 use relayx_ctl::cli::Cli;
+#[cfg(any(feature = "full", feature = "wasm"))]
 use relayx_exhook::HookMessage;
 use relayx_mgmt::{serve_mgmt_with_state, MgmtAuthConfig, MgmtState};
 use reqwest::Client;
 use serde_json::{json, Value};
-use std::convert::Infallible;
-use std::future::Future;
-use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::watch;
-use tonic::body::BoxBody;
-use tonic::codec::ProstCodec;
-use tonic::codegen::{http, Service};
-use tonic::server::{Grpc, NamedService, UnaryService};
-use tonic::transport::server::TcpIncoming;
-use tonic::transport::Server;
-use tonic::{Request, Response, Status};
 
+#[cfg(any(feature = "full", feature = "grpc"))]
+use {
+    relayx_bridges::{
+        DescribeRequest, DescribeResponse, PluginCapability, ProbeRequest, ProbeResponse,
+        GRPC_PATH_DESCRIBE, GRPC_PATH_PROBE, GRPC_SERVICE_NAME,
+    },
+    std::convert::Infallible,
+    std::future::Future,
+    std::pin::Pin,
+    std::sync::atomic::{AtomicU64, Ordering},
+    std::task::{Context, Poll},
+    tonic::body::BoxBody,
+    tonic::codec::ProstCodec,
+    tonic::codegen::{http, Service},
+    tonic::server::{Grpc, NamedService, UnaryService},
+    tonic::transport::server::TcpIncoming,
+    tonic::transport::Server,
+    tonic::{Request, Response, Status},
+};
+
+#[cfg(any(feature = "full", feature = "grpc"))]
 struct UnaryFn<F>(F);
 
+#[cfg(any(feature = "full", feature = "grpc"))]
 impl<Req, Resp, F, Fut> UnaryService<Req> for UnaryFn<F>
 where
     F: Fn(Request<Req>) -> Fut + Send + 'static,
@@ -52,16 +59,19 @@ where
     }
 }
 
+#[cfg(any(feature = "full", feature = "grpc"))]
 #[derive(Clone, Default)]
 struct MockGrpcPlugin {
     describe_calls: Arc<AtomicU64>,
     probe_calls: Arc<AtomicU64>,
 }
 
+#[cfg(any(feature = "full", feature = "grpc"))]
 impl NamedService for MockGrpcPlugin {
     const NAME: &'static str = GRPC_SERVICE_NAME;
 }
 
+#[cfg(any(feature = "full", feature = "grpc"))]
 impl Service<http::Request<BoxBody>> for MockGrpcPlugin {
     type Response = http::Response<BoxBody>;
     type Error = Infallible;
@@ -145,6 +155,7 @@ impl Service<http::Request<BoxBody>> for MockGrpcPlugin {
     }
 }
 
+#[cfg(any(feature = "full", feature = "grpc"))]
 async fn start_mock_grpc_plugin() -> (String, MockGrpcPlugin, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -199,6 +210,7 @@ async fn run_ctl_json(base: &str, token: Option<&str>, args: &[&str]) -> Value {
     serde_json::from_str(&out).expect("parse ctl JSON output")
 }
 
+#[cfg(any(feature = "full", feature = "grpc"))]
 #[tokio::test]
 async fn test_phase9_connector_plugins_rest_probe_and_cli() {
     let (grpc_url, mock_plugin, grpc_handle) = start_mock_grpc_plugin().await;
@@ -286,6 +298,7 @@ async fn test_phase9_connector_plugins_rest_probe_and_cli() {
     let _ = shutdown_tx.send(true);
 }
 
+#[cfg(any(feature = "full", feature = "grpc"))]
 async fn verify_connector_plugin_cli(base: &str, http: &Client) {
     let ctl_list = run_ctl_json(base, None, &["connector-plugins", "list"]).await;
     assert_eq!(ctl_list["meta"]["count"], 1);
@@ -432,6 +445,7 @@ async fn verify_live_siem_udp_and_webhook(base: &str, http: &Client, admin_jwt: 
     wh_handle.abort();
 }
 
+#[cfg(any(feature = "full", feature = "wasm"))]
 #[tokio::test]
 async fn test_phase9_wasm_plugins_pooling_and_latency_telemetry() {
     let (base, http, state, shutdown_tx) = start_mgmt(false).await;

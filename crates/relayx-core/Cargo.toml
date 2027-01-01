@@ -6,7 +6,30 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
-default = []
+default = ["full"]
+full = [
+    "otel",
+    "relayx-bridges/full",
+    "relayx-exhook/full",
+    "relayx-gateway/full",
+    "relayx-rule-engine/full",
+    "relayx-security/full",
+]
+otel = [
+    "dep:opentelemetry",
+    "dep:opentelemetry-otlp",
+    "dep:opentelemetry_sdk",
+    "dep:reqwest",
+]
+quic = ["relayx-gateway/quic"]
+wasm = ["relayx-exhook/wasm"]
+grpc = ["relayx-exhook/grpc", "relayx-bridges/grpc", "relayx-gateway/exproto"]
+ocpp = ["relayx-gateway/ocpp"]
+bridges-full = ["relayx-bridges/full"]
+security-full = ["relayx-security/full"]
+schemas = ["relayx-rule-engine/full"]
+
+# Opt-in storage is excluded from full.
 multi-raft-ds = ["relayx-cluster/multi-raft-ds"]
 
 [dependencies]
@@ -15,19 +38,19 @@ async-trait.workspace = true
 bytes.workspace = true
 dashmap.workspace = true
 futures-util.workspace = true
-opentelemetry.workspace = true
-opentelemetry-otlp.workspace = true
-opentelemetry_sdk.workspace = true
+opentelemetry = { workspace = true, optional = true }
+opentelemetry-otlp = { workspace = true, optional = true }
+opentelemetry_sdk = { workspace = true, optional = true }
 parking_lot.workspace = true
-reqwest.workspace = true
-relayx-bridges = { path = "../relayx-bridges" }
+reqwest = { workspace = true, optional = true }
+relayx-bridges = { path = "../relayx-bridges", default-features = false }
 relayx-cluster = { path = "../relayx-cluster" }
-relayx-common = { workspace = true, features = ["http", "tls"] }
-relayx-exhook = { path = "../relayx-exhook" }
-relayx-gateway = { path = "../relayx-gateway" }
+relayx-common = { workspace = true, features = ["tls"] }
+relayx-exhook = { path = "../relayx-exhook", default-features = false }
+relayx-gateway = { path = "../relayx-gateway", default-features = false }
 relayx-proto = { path = "../relayx-proto" }
-relayx-rule-engine = { path = "../relayx-rule-engine" }
-relayx-security = { path = "../relayx-security" }
+relayx-rule-engine = { path = "../relayx-rule-engine", default-features = false }
+relayx-security = { path = "../relayx-security", default-features = false }
 relayx-storage = { path = "../relayx-storage" }
 serde.workspace = true
 serde_json.workspace = true

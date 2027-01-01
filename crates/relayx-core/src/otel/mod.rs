@@ -11,26 +11,34 @@ pub mod sdk;
 #[cfg(test)]
 mod tests;
 
+#[cfg(not(feature = "otel"))]
+mod disabled;
+#[cfg(not(feature = "otel"))]
+pub use disabled::{ActivePublishTrace, OtelTracer};
+#[cfg(feature = "otel")]
+pub use propagation::extract_context_from_user_properties;
 pub use propagation::{
-    extract_context_from_user_properties, extract_from_user_properties, extract_tracestate,
-    inject_trace_context, TraceParent,
+    extract_from_user_properties, extract_tracestate, inject_trace_context, TraceParent,
 };
 pub use sdk::{resolve_metrics_url, resolve_traces_url, MetricsSnapshotFn};
 
-use opentelemetry::trace::{
-    Span, SpanContext, SpanKind, Status, TraceContextExt, Tracer as _, TracerProvider as _,
-};
-use opentelemetry::{Context, KeyValue};
-use opentelemetry_sdk::metrics::SdkMeterProvider;
-use opentelemetry_sdk::trace::{SdkTracerProvider, Span as SdkSpan};
-use parking_lot::{Mutex, RwLock};
-use relayx_proto::MqttStr;
-use sdk::{build_meter_provider, build_tracer_provider, shutdown_providers, OtelCounters};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+#[cfg(feature = "otel")]
+use {
+    opentelemetry::trace::{
+        Span, SpanContext, SpanKind, Status, TraceContextExt, Tracer as _, TracerProvider as _,
+    },
+    opentelemetry::{Context, KeyValue},
+    opentelemetry_sdk::metrics::SdkMeterProvider,
+    opentelemetry_sdk::trace::{SdkTracerProvider, Span as SdkSpan},
+    parking_lot::{Mutex, RwLock},
+    relayx_proto::MqttStr,
+    sdk::{build_meter_provider, build_tracer_provider, shutdown_providers, OtelCounters},
+    std::sync::atomic::{AtomicBool, Ordering},
+    std::sync::Arc,
+    std::time::{Duration, Instant, SystemTime},
+};
 
 /// Alias for [`OtelTracer`] for ergonomic management references.
 pub type OtelManager = OtelTracer;
@@ -113,6 +121,7 @@ pub struct OtelStats {
     pub metrics_export_errors: u64,
 }
 
+#[cfg(feature = "otel")]
 /// Active sampled `mqtt.publish` OpenTelemetry span captured before routing so real duration and
 /// outbound W3C `traceparent` + `tracestate` headers are recorded accurately.
 #[derive(Debug)]
@@ -124,6 +133,7 @@ pub struct ActivePublishTrace {
     started_at: Instant,
 }
 
+#[cfg(feature = "otel")]
 impl ActivePublishTrace {
     /// Return the W3C [`TraceParent`] representing this broker publish span (for child spans
     /// and outbound MQTT 5.0 `User-Property` propagation).
@@ -157,6 +167,7 @@ pub struct PublishSpanSummary<'a> {
     pub dropped: usize,
 }
 
+#[cfg(feature = "otel")]
 /// Lock-free-guarded OpenTelemetry SDK tracer & metrics exporter owned by [`crate::Broker`].
 pub struct OtelTracer {
     enabled: AtomicBool,
@@ -173,6 +184,7 @@ impl Default for OtelTracer {
     }
 }
 
+#[cfg(feature = "otel")]
 impl OtelTracer {
     /// Construct a new `OtelTracer` from configuration, initializing the official OpenTelemetry
     /// SDK tracer provider immediately if enabled and running inside a Tokio runtime.
@@ -562,6 +574,7 @@ impl OtelTracer {
     }
 }
 
+#[cfg(feature = "otel")]
 impl Drop for OtelTracer {
     fn drop(&mut self) {
         self.shutdown();

@@ -1,31 +1,35 @@
 //! Official OpenTelemetry SDK provider builders, OTLP/HTTP trace & metrics exporters,
 //! metric registration, and deadlock-free shutdown orchestration.
 
-use super::OtelConfig;
 use crate::metrics::MetricsSnapshot;
-use opentelemetry::metrics::MeterProvider as _;
-use opentelemetry_otlp::{
-    MetricExporter as OtlpMetricExporter, Protocol, SpanExporter as OtlpSpanExporter,
-    WithExportConfig, WithHttpConfig,
-};
-use opentelemetry_sdk::error::OTelSdkResult;
-use opentelemetry_sdk::metrics::data::ResourceMetrics;
-use opentelemetry_sdk::metrics::exporter::PushMetricExporter;
-use opentelemetry_sdk::metrics::periodic_reader_with_async_runtime::PeriodicReader;
-use opentelemetry_sdk::metrics::{SdkMeterProvider, Temporality};
-use opentelemetry_sdk::runtime::Tokio;
-use opentelemetry_sdk::trace::span_processor_with_async_runtime::BatchSpanProcessor;
-use opentelemetry_sdk::trace::{
-    BatchConfigBuilder, Sampler, SdkTracerProvider, SpanData, SpanExporter,
-};
-use opentelemetry_sdk::Resource;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+#[cfg(feature = "otel")]
+use {
+    super::OtelConfig,
+    opentelemetry::metrics::MeterProvider as _,
+    opentelemetry_otlp::{
+        MetricExporter as OtlpMetricExporter, Protocol, SpanExporter as OtlpSpanExporter,
+        WithExportConfig, WithHttpConfig,
+    },
+    opentelemetry_sdk::error::OTelSdkResult,
+    opentelemetry_sdk::metrics::data::ResourceMetrics,
+    opentelemetry_sdk::metrics::exporter::PushMetricExporter,
+    opentelemetry_sdk::metrics::periodic_reader_with_async_runtime::PeriodicReader,
+    opentelemetry_sdk::metrics::{SdkMeterProvider, Temporality},
+    opentelemetry_sdk::runtime::Tokio,
+    opentelemetry_sdk::trace::span_processor_with_async_runtime::BatchSpanProcessor,
+    opentelemetry_sdk::trace::{
+        BatchConfigBuilder, Sampler, SdkTracerProvider, SpanData, SpanExporter,
+    },
+    opentelemetry_sdk::Resource,
+    std::sync::atomic::{AtomicU64, Ordering},
+    std::time::Duration,
+};
 
 /// Callback supplying a fresh broker [`MetricsSnapshot`] for periodic OTLP `/v1/metrics` export.
 pub type MetricsSnapshotFn = Arc<dyn Fn() -> MetricsSnapshot + Send + Sync>;
 
+#[cfg(feature = "otel")]
 #[derive(Default, Debug)]
 pub(super) struct OtelCounters {
     pub(super) spans_created: AtomicU64,
@@ -36,12 +40,14 @@ pub(super) struct OtelCounters {
     pub(super) metrics_export_errors: AtomicU64,
 }
 
+#[cfg(feature = "otel")]
 #[derive(Debug)]
 struct CountingSpanExporter {
     inner: OtlpSpanExporter,
     counters: Arc<OtelCounters>,
 }
 
+#[cfg(feature = "otel")]
 impl SpanExporter for CountingSpanExporter {
     async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
         let count = batch.len() as u64;
@@ -75,12 +81,14 @@ impl SpanExporter for CountingSpanExporter {
     }
 }
 
+#[cfg(feature = "otel")]
 #[derive(Debug)]
 struct CountingMetricExporter {
     inner: OtlpMetricExporter,
     counters: Arc<OtelCounters>,
 }
 
+#[cfg(feature = "otel")]
 impl PushMetricExporter for CountingMetricExporter {
     async fn export(&self, metrics: &mut ResourceMetrics) -> OTelSdkResult {
         match self.inner.export(metrics).await {
@@ -142,6 +150,7 @@ pub fn resolve_metrics_url(traces_endpoint: &str, metrics_override: Option<&str>
     }
 }
 
+#[cfg(feature = "otel")]
 fn build_http_client(timeout_secs: u64) -> Option<reqwest::Client> {
     let _ = (*relayx_common::tls::ring_provider())
         .clone()
@@ -153,6 +162,7 @@ fn build_http_client(timeout_secs: u64) -> Option<reqwest::Client> {
         .ok()
 }
 
+#[cfg(feature = "otel")]
 fn build_sampler(ratio: f64) -> Sampler {
     if !ratio.is_finite() || ratio <= 0.0 {
         Sampler::AlwaysOff
@@ -163,6 +173,7 @@ fn build_sampler(ratio: f64) -> Sampler {
     }
 }
 
+#[cfg(feature = "otel")]
 pub(super) fn build_tracer_provider(
     cfg: &OtelConfig,
     counters: Arc<OtelCounters>,
@@ -204,6 +215,7 @@ pub(super) fn build_tracer_provider(
     )
 }
 
+#[cfg(feature = "otel")]
 pub(super) fn build_meter_provider(
     cfg: &OtelConfig,
     provider: MetricsSnapshotFn,
@@ -239,8 +251,10 @@ pub(super) fn build_meter_provider(
     Some(meter_provider)
 }
 
+#[cfg(feature = "otel")]
 type MetricExtractor = (&'static str, fn(&MetricsSnapshot) -> u64);
 
+#[cfg(feature = "otel")]
 fn register_broker_metrics(mp: &SdkMeterProvider, provider: MetricsSnapshotFn) {
     let meter = mp.meter("relayx");
     let gauges: [MetricExtractor; 4] = [
@@ -279,6 +293,7 @@ fn register_broker_metrics(mp: &SdkMeterProvider, provider: MetricsSnapshotFn) {
     }
 }
 
+#[cfg(feature = "otel")]
 /// Shut down active SDK providers without blocking a Tokio `current_thread` runtime.
 pub(super) fn shutdown_providers(
     tracer_provider: Option<SdkTracerProvider>,

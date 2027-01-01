@@ -137,7 +137,32 @@ cargo build --release --workspace
 cargo test --workspace
 ```
 
-默认构建包含 Core Raft 副本存储，无需 `fjall`。启用 Cargo 特性 `lsm` 后，库调用方可直接使用 `LsmDurableStore`。如需运行本地 Multi-Raft 分片，请执行 `cargo build -p relayx --release --features multi-raft-ds`，启用集群并设置 `cluster.multi_raft_ds_dir`。仅设置 `data_dir` 不会打开这两种存储。
+#### Cargo 特性组合
+
+`relayx`、`relayx-core` 和 `relayx-mgmt` 均采用 `default = ["full"]`。使用 `-p relayx` 单独构建可执行文件，即可控制各依赖启用的特性。
+
+| 构建方式 | 构建命令 |
+|---|---|
+| 完整版（默认） | `cargo build -p relayx --release` |
+| 精简边缘版 | `cargo build -p relayx --release --no-default-features` |
+| 精简边缘版按需添加特性 | `cargo build -p relayx --release --no-default-features --features quic,otel,sso` |
+
+精简边缘版保留 MQTT Broker、管理 API、Dashboard 和 OIDC。可通过 `--features` 组合启用以下特性。
+
+| 特性 | 启用的功能 |
+|---|---|
+| `quic`、`ocpp` | 分别启用 MQTT over QUIC 和 OCPP 网关 |
+| `grpc` | gRPC 钩子、连接器插件和 ExProto 网关 |
+| `wasm` | WebAssembly 插件 |
+| `otel` | OpenTelemetry 链路追踪和指标导出 |
+| `sso` | LDAP 和 SAML 登录 |
+| `bridges` | 数据库、消息队列和 gRPC 桥接驱动 |
+| `security-backends` | 外部数据库和 LDAP 认证与授权后端 |
+| `schemas` | Avro 和 Protobuf 模式 |
+
+在 `x86_64-pc-windows-msvc` 上使用 Cargo 1.101.0 实测，运行 `cargo tree -p relayx --edges normal --prefix none` 并按包名和版本去重（含 `relayx`），默认构建共 **492** 个包，添加 `--no-default-features` 后为 **249** 个。若保留 Cargo 的重复标记 `(*)` 并按整行去重，则分别为 653 行和 328 行。实际数量随目标平台和锁文件而变化。
+
+**可选存储。** 两种构建均包含 Core Raft 副本存储。`full` 也不会自动启用 `lsm` 或 `multi-raft-ds`。启用 `lsm` 后，库调用方可直接使用 `LsmDurableStore`。如需运行本地 Multi-Raft 分片，请执行 `cargo build -p relayx --release --features multi-raft-ds`，启用集群并设置 `cluster.multi_raft_ds_dir`。仅设置 `data_dir` 不会打开这两种存储。
 
 ### 2. 启动单节点
 

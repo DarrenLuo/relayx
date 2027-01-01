@@ -429,3 +429,61 @@ fn exchange_cleanup_waits_for_threshold_and_reclaims_expired_codes() {
     issue();
     assert!(!store.0.lock().contains_key(&expired));
 }
+
+#[cfg(not(feature = "sso"))]
+#[tokio::test]
+async fn lean_build_keeps_oidc_and_rejects_ldap_and_saml_login() {
+    let ldap = LdapSsoManager::new(Default::default());
+    let ldap_cfg = LdapSsoConfig {
+        enabled: true,
+        server: "ldap.example.com".into(),
+        ..Default::default()
+    };
+    let ldap_error =
+        LdapSsoError::Misconfigured("LDAP SSO requires the `sso` feature of `relayx-mgmt`".into());
+    assert_eq!(
+        ldap.update_config(ldap_cfg.clone()).unwrap_err(),
+        ldap_error
+    );
+    assert!(!ldap.config_view().enabled);
+    assert_eq!(
+        ldap.authenticate("alice", "pw").await,
+        Err(LdapSsoError::Disabled)
+    );
+    let ldap = LdapSsoManager::new(ldap_cfg);
+    assert_eq!(ldap.authenticate("alice", "pw").await, Err(ldap_error));
+
+    let saml = SamlSsoManager::new(Default::default());
+    let saml_cfg = SamlSsoConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    let saml_error =
+        SamlError::Misconfigured("SAML SSO requires the `sso` feature of `relayx-mgmt`".into());
+    assert_eq!(
+        saml.update_config(saml_cfg.clone()).unwrap_err(),
+        saml_error
+    );
+    assert!(!saml.config_view().enabled);
+    assert_eq!(saml.config_view().pending_states, 0);
+    assert_eq!(saml.sp_metadata_xml().unwrap_err(), SamlError::Disabled);
+    assert_eq!(saml.start_login().unwrap_err(), SamlError::Disabled);
+    assert_eq!(
+        saml.verify_acs_response("", "").unwrap_err(),
+        SamlError::Disabled
+    );
+    let saml = SamlSsoManager::new(saml_cfg);
+    assert_eq!(saml.sp_metadata_xml().unwrap_err(), saml_error);
+    assert_eq!(saml.start_login().unwrap_err(), saml_error);
+    assert_eq!(saml.verify_acs_response("", "").unwrap_err(), saml_error);
+
+    let oidc = OidcSsoManager::new(OidcSsoConfig {
+        enabled: true,
+        issuer: "https://idp.example.com".into(),
+        client_id: "relayx-console".into(),
+        hs256_secret: Some("oidc-unit-test-secret".into()),
+        ..Default::default()
+    });
+    assert!(oidc.config_view().enabled);
+    assert!(oidc.start_login().is_ok());
+}

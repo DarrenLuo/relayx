@@ -100,6 +100,7 @@ fn test_otlp_endpoint_url_resolution() {
     );
 }
 
+#[cfg(feature = "otel")]
 #[test]
 fn test_disabled_sampling_and_nonblocking_drop_without_runtime() {
     let summary = |delivered| PublishSpanSummary {
@@ -136,6 +137,7 @@ fn test_disabled_sampling_and_nonblocking_drop_without_runtime() {
     assert_eq!(stats.spans_dropped, 1);
 }
 
+#[cfg(feature = "otel")]
 #[tokio::test]
 async fn test_shutdown_prevents_zombie_worker_respawn_and_drop_is_deadlock_free() {
     let tracer = OtelTracer::new(OtelConfig {
@@ -184,4 +186,63 @@ async fn test_shutdown_prevents_zombie_worker_respawn_and_drop_is_deadlock_free(
     });
     active_on_drop.attach_metrics_provider(Arc::new(MetricsSnapshot::default));
     drop(active_on_drop);
+}
+
+#[cfg(not(feature = "otel"))]
+#[test]
+fn disabled_export_preserves_config_and_w3c_context() {
+    let tracer = OtelTracer::new(OtelConfig {
+        enabled: true,
+        ..Default::default()
+    });
+    assert!(!tracer.is_enabled());
+    assert!(tracer.config().enabled);
+    tracer.reconfigure(OtelConfig {
+        enabled: true,
+        metrics_enabled: true,
+        endpoint: "http://collector:4318".into(),
+        service_name: "edge".into(),
+        sample_ratio: 2.0,
+        ..Default::default()
+    });
+    tracer.attach_metrics_provider(Arc::new(MetricsSnapshot::default));
+    let cfg = tracer.config();
+    assert!(cfg.enabled && cfg.metrics_enabled);
+    assert_eq!(cfg.sample_ratio, 2.0);
+    assert!(!tracer.is_enabled());
+    tracer.record_connect("test", "127.0.0.1", 5, "tcp");
+    assert!(tracer.begin_publish_trace(None).is_none());
+    let summary = PublishSpanSummary {
+        topic: "a/b",
+        qos: 0,
+        payload_len: 1,
+        client_id: None,
+        delivered: 1,
+        dropped: 0,
+    };
+    assert!(tracer.record_publish(summary, None).is_none());
+    let stats = tracer.stats();
+    assert!(!stats.enabled && !stats.metrics_enabled);
+    assert_eq!(stats.endpoint, "http://collector:4318");
+    assert_eq!(stats.service_name, "edge");
+    assert_eq!(stats.sample_ratio, 1.0);
+    assert_eq!(stats.spans_created, 0);
+    assert_eq!(stats.spans_dropped, 0);
+    assert_eq!(stats.metrics_exported, 0);
+    tracer.shutdown();
+
+    let valid = "00-00000000000000000000000000000001-0000000000000002-03";
+    assert_eq!(TraceParent::parse(valid).unwrap().format(), valid);
+    for invalid in [
+        valid.replacen("00-", "01-", 1),
+        valid.replacen("00-", "0-", 1),
+        valid.replace("-03", "-0"),
+        valid.replace("-03", "-+1"),
+        valid.replace("-03", "-gg"),
+        valid.replace("02-", "02a-"),
+        valid.replace("01-", "0z-"),
+        format!("{valid}-00"),
+    ] {
+        assert!(TraceParent::parse(&invalid).is_none(), "{invalid}");
+    }
 }

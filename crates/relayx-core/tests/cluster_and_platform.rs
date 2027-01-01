@@ -424,6 +424,7 @@ async fn missing_cert_keeps_original_tls_listener_accepting_mqtt() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[cfg(any(feature = "full", feature = "quic"))]
 #[tokio::test]
 async fn failed_same_address_quic_restart_rolls_back_to_original_spec() {
     let broker = Broker::new(Default::default());
