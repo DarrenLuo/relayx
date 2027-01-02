@@ -7,6 +7,21 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 #[test]
+fn compiled_features_reports_enabled_transports() {
+    let expected: &[&str] = match (
+        cfg!(feature = "db"),
+        cfg!(feature = "mq"),
+        cfg!(feature = "grpc"),
+    ) {
+        (false, false, false) => &[],
+        (false, false, true) => &["grpc"],
+        (_, _, false) => &["bridges"],
+        (_, _, true) => &["bridges", "grpc"],
+    };
+    assert_eq!(compiled_features(), expected);
+}
+
+#[test]
 fn test_circuit_breaker_lifecycle() {
     let cb = CircuitBreaker::new(CircuitBreakerConfig {
         enabled: true,

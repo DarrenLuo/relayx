@@ -12,13 +12,13 @@ use crate::chain::{seed_authn_chain, seed_authz_chain};
 use crate::{
     extract_x509_identity_der, hash_password_sha256, sign_jwt, verify_jwt, AlarmManager,
     AuditLogger, AuthnChain, AuthzCache, AuthzCacheConfig, AuthzChain, AutoSubscribeManager,
-    CinfoAuthConfig, CinfoAuthenticator, ExternalPluginAuthHook, FlappingConfig, FlappingDetector,
-    JwksConfig, JwtAclRule, JwtAlgorithm, JwtAuthenticator, LdapAuthConfig, MongoAuthConfig,
-    MountpointEngine, MysqlAuthConfig, NamespaceConfig, NamespaceManager, OverloadConfig,
-    OverloadDecision, OverloadProtection, PasswordHashAlgo, PgAuthConfig, RateLimitConfig,
-    RateLimiter, RedisAuthConfig, RevocationChecker, RevocationConfig, ScramCredential,
-    SecretVault, SlowSubsConfig, SlowSubsMonitor, TopicMetricsRegistry, TopicRewriteEngine,
-    VaultError, X509CertIdentity, X509Error,
+    CinfoAuthConfig, CinfoAuthenticator, ExternalPluginAuthHook, FlappingBanEvent, FlappingConfig,
+    FlappingDetector, JwksConfig, JwtAclRule, JwtAlgorithm, JwtAuthenticator, LdapAuthConfig,
+    MongoAuthConfig, MountpointEngine, MysqlAuthConfig, NamespaceConfig, NamespaceManager,
+    OverloadConfig, OverloadDecision, OverloadProtection, PasswordHashAlgo, PgAuthConfig,
+    RateLimitConfig, RateLimiter, RedisAuthConfig, RevocationChecker, RevocationConfig,
+    ScramCredential, SecretVault, SlowSubsConfig, SlowSubsMonitor, TopicMetricsRegistry,
+    TopicRewriteEngine, VaultError, X509CertIdentity, X509Error,
 };
 #[cfg(feature = "external-db")]
 use crate::{
@@ -727,10 +727,16 @@ impl SecurityEngine {
     }
 
     /// Clean up only the installed generation. A displaced connection has no side effects.
-    pub fn on_client_disconnected_gen(&self, client_id: &str, session_gen: u64) {
-        if self.discard_client_security_state(client_id, session_gen) {
-            self.record_disconnect(client_id);
+    /// Return the flapping auto-ban event for replication when the threshold is reached.
+    pub fn on_client_disconnected_gen(
+        &self,
+        client_id: &str,
+        session_gen: u64,
+    ) -> Option<FlappingBanEvent> {
+        if !self.discard_client_security_state(client_id, session_gen) {
+            return None;
         }
+        self.record_disconnect(client_id)
     }
 
     /// Release a matching generation without counting a rejected handshake as a disconnect.
@@ -750,7 +756,7 @@ impl SecurityEngine {
     /// Returns whether flapping detection auto-banned this client.
     pub fn on_client_disconnected(&self, client_id: &str) -> bool {
         self.install_untracked(client_id, None);
-        self.record_disconnect(client_id)
+        self.record_disconnect(client_id).is_some()
     }
 
     fn install_untracked(&self, client_id: &str, state: Option<PendingClientSecurityState>) {
@@ -769,10 +775,8 @@ impl SecurityEngine {
         self.rate_limiter.client.remove_client(client_id);
     }
 
-    fn record_disconnect(&self, client_id: &str) -> bool {
-        let Some(ev) = self.flapping.record_disconnect(client_id) else {
-            return false;
-        };
+    fn record_disconnect(&self, client_id: &str) -> Option<FlappingBanEvent> {
+        let ev = self.flapping.record_disconnect(client_id)?;
         self.ban(
             "clientid".to_string(),
             ev.client_id.clone(),
@@ -801,7 +805,7 @@ impl SecurityEngine {
                 "until_ms": ev.ban_until_ms,
             }),
         );
-        true
+        Some(ev)
     }
 }
 
