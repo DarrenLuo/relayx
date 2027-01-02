@@ -211,6 +211,14 @@ impl StorageBackend for WalStorage {
     }
 }
 
+/// Optional capabilities compiled into this crate.
+pub fn compiled_features() -> &'static [&'static str] {
+    &[
+        #[cfg(feature = "lsm")]
+        "lsm",
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

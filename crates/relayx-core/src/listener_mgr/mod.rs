@@ -336,7 +336,7 @@ impl ListenerManager {
 
     /// Hot-reload all running TLS/WSS listeners if every certificate validates.
     pub fn reload_all_tls(&self) -> io::Result<Option<u64>> {
-        crate::tls::reload_tls_batch(self.snapshot_running_tls().into_iter().map(|(_, acc)| acc))
+        crate::tls::reload_tls_batch(self.snapshot_running_tls(), None)
     }
 
     /// Signal every running listener task to shut down immediately (called on broker shutdown).
@@ -700,9 +700,18 @@ mod tests {
                 .unwrap();
         let current = fixed.current();
         broker.set_tls_acceptor(fixed.clone());
-        for (id, path) in [("ssl:good", &pem), ("ssl:broken", &other)] {
+        for (id, path) in [
+            ("ssl:good", &pem),
+            ("ssl:default", &pem),
+            ("wss:default", &pem),
+            ("ssl:broken", &other),
+        ] {
             mgr.create(ListenerSpec {
-                kind: ListenerKind::Tls,
+                kind: if id == "wss:default" {
+                    ListenerKind::Wss
+                } else {
+                    ListenerKind::Tls
+                },
                 tls_cert_path: Some(path.to_string_lossy().into_owned()),
                 tls_key_path: Some(key.to_string_lossy().into_owned()),
                 ..ListenerSpec::tcp(id, "127.0.0.1:0")
@@ -711,7 +720,12 @@ mod tests {
             .unwrap();
         }
         let running = mgr.snapshot_running_tls();
-        assert_eq!(running.len(), 2);
+        assert_eq!(running.len(), 4);
+        let next = root.join("next.pem");
+        std::fs::copy(&pem, &next).unwrap();
+        broker
+            .update_config(serde_json::json!({"tls_cert_path": next, "tls_key_path": key}))
+            .unwrap();
         std::fs::write(&other, "broken").unwrap();
         assert!(broker.reload_tls_certs().is_err());
         assert!(mgr.reload_all_tls().is_err());
@@ -719,10 +733,15 @@ mod tests {
         assert!(Arc::ptr_eq(&current, &fixed.current()));
         assert!(running.iter().all(|(_, acc)| acc.reload_count() == 0));
         mgr.stop("ssl:broken").await.unwrap();
-        assert_eq!(mgr.snapshot_running_tls().len(), 1);
+        assert_eq!(mgr.snapshot_running_tls().len(), 3);
         assert_eq!(mgr.reload_all_tls().unwrap(), Some(1));
         assert_eq!(broker.reload_tls_certs().unwrap(), 2);
         assert_eq!(fixed.reload_count(), 1);
+        assert_eq!(fixed.cert_path().as_deref(), next.to_str());
+        for (id, acc) in mgr.snapshot_running_tls() {
+            let expected = if id == "ssl:good" { &pem } else { &next };
+            assert_eq!(acc.cert_path().as_deref(), expected.to_str());
+        }
         mgr.shutdown_all();
         assert!(mgr.snapshot_running_tls().is_empty());
         assert!(mgr.entries.iter().all(|e| e.tls_acceptor.is_none()));

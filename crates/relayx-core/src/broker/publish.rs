@@ -14,7 +14,9 @@ use crate::router::{DispatchResult, Message};
 use crate::trace::TraceRecord;
 use relayx_bridges::BridgeMessage;
 use relayx_exhook::{HookMessage, HookPoint};
-use relayx_proto::{parse_delayed_topic, MqttStr, QoS, ReasonCode};
+use relayx_proto::{
+    is_valid_topic_name, parse_delayed_topic, MqttStr, QoS, ReasonCode, MAX_DELAY_INTERVAL_SECS,
+};
 use relayx_rule_engine::RuleEvent;
 use relayx_storage::WalOp;
 use std::sync::atomic::Ordering;
@@ -48,7 +50,79 @@ pub(crate) enum PublishError {
     Disconnect(ReasonCode),
 }
 
+fn http_message(
+    topic: &str,
+    payload: bytes::Bytes,
+    qos: u8,
+    retain: bool,
+) -> Result<Message, String> {
+    if !is_valid_topic_name(topic) {
+        return Err("invalid MQTT topic name".into());
+    }
+    Ok(Message {
+        topic: MqttStr::from(topic),
+        payload,
+        qos: QoS::from_u8(qos).ok_or("invalid MQTT QoS (expected 0, 1, or 2)")?,
+        retain,
+        sender_session_id: 0,
+        properties: None,
+        created_at: Instant::now(),
+    })
+}
+
 impl Broker {
+    /// Validate an HTTP publish and submit it through the client publish pipeline.
+    pub fn publish_http(
+        &self,
+        topic: &str,
+        payload: bytes::Bytes,
+        qos: u8,
+        retain: bool,
+        source_client: &str,
+    ) -> Result<(), String> {
+        self.publish_http_with_result(topic, payload, qos, retain, source_client)
+            .map(|_| ())
+    }
+
+    /// Publish for the single and bulk HTTP endpoints that report delivered and dropped totals.
+    pub fn publish_http_with_result(
+        &self,
+        topic: &str,
+        payload: bytes::Bytes,
+        qos: u8,
+        retain: bool,
+        source_client: &str,
+    ) -> Result<DispatchResult, String> {
+        let msg = http_message(topic, payload, qos, retain)?;
+        Ok(self.publish_from_client(Arc::new(msg), source_client, None))
+    }
+
+    /// Persist a delayed publish and return its assigned timer ID directly.
+    pub fn schedule_delayed(
+        &self,
+        topic: &str,
+        payload: bytes::Bytes,
+        qos: u8,
+        retain: bool,
+        delay_secs: u64,
+        source_client: &str,
+    ) -> Result<u64, String> {
+        if !(1..=MAX_DELAY_INTERVAL_SECS).contains(&delay_secs) {
+            return Err(format!(
+                "delay must be between 1 and {MAX_DELAY_INTERVAL_SECS} seconds"
+            ));
+        }
+        if topic.starts_with("$delayed/")
+            || topic.starts_with("$SYS/")
+            || topic.starts_with("$file/")
+        {
+            return Err("invalid delayed message target".into());
+        }
+        let msg = http_message(topic, payload, qos, retain)?;
+        self.enqueue_delayed(&msg, topic, delay_secs, source_client, None)
+            .map_err(|err| err.to_string())
+    }
+
     /// Publish an immutable `Arc<Message>` (backward-compatible helper).
     #[inline]
     pub fn publish(&self, msg: Arc<Message>) -> DispatchResult {
@@ -347,19 +421,25 @@ impl Broker {
             .retained_count
             .store(new_count as u64, Ordering::Relaxed);
         if is_local {
-            self.persist_retained(msg);
-            if self.cluster.config.enabled {
-                if msg.payload.is_empty() {
-                    self.cluster
-                        .replicate_retained_del(msg.topic.as_str().to_string());
-                } else {
-                    self.cluster.replicate_retained_put(msg_to_forwarded(
-                        msg,
-                        &self.cluster.config.node_id,
-                        client_id,
-                    ));
-                }
+            if let Err(error) = self.persist_retained(msg) {
+                tracing::error!(topic = %msg.topic, %error, "Failed to persist retained publish");
             }
+            self.replicate_retained(msg, client_id);
+        }
+    }
+
+    pub(super) fn replicate_retained(&self, msg: &Message, client_id: Option<&str>) {
+        if !self.cluster.config.enabled {
+            return;
+        }
+        if msg.payload.is_empty() {
+            self.cluster.replicate_retained_del(msg.topic.to_string());
+        } else {
+            self.cluster.replicate_retained_put(msg_to_forwarded(
+                msg,
+                &self.cluster.config.node_id,
+                client_id,
+            ));
         }
     }
 
@@ -495,41 +575,58 @@ impl Broker {
                 rule_eval,
             ));
         }
+        if let Err(err) = self.enqueue_delayed(
+            msg,
+            target_topic,
+            delay_secs,
+            client_id.unwrap_or_default(),
+            username,
+        ) {
+            self.metrics
+                .messages_dropped
+                .fetch_add(1, Ordering::Relaxed);
+            let rc = if err.kind() == std::io::ErrorKind::WouldBlock {
+                ReasonCode::QuotaExceeded
+            } else {
+                tracing::warn!(%err, "Failed to schedule delayed publish");
+                ReasonCode::ImplementationSpecificError
+            };
+            return Some(Err(PublishError::RejectAck(rc)));
+        }
+        Some(Ok(DispatchResult {
+            delivered: 1,
+            dropped: 0,
+        }))
+    }
+
+    fn enqueue_delayed(
+        &self,
+        msg: &Message,
+        target_topic: &str,
+        delay_secs: u64,
+        cid: &str,
+        username: Option<&str>,
+    ) -> std::io::Result<u64> {
         let weak = self.self_weak.get().expect("broker initialized");
-        let cid = client_id.unwrap_or("").to_string();
-        let msgid = match self.delayed.schedule_checked(DelayedPublishRequest {
+        let msgid = self.delayed.schedule_checked(DelayedPublishRequest {
             broker_weak: weak.clone(),
             node: self.cluster.config.node_id.clone(),
             target_topic: target_topic.to_string(),
             payload: msg.payload.clone(),
             qos: msg.qos,
             retain: msg.retain,
-            from_clientid: cid.clone(),
+            from_clientid: cid.to_owned(),
             username: username.map(str::to_owned),
             delay_secs,
             properties: msg.properties.clone(),
-        }) {
-            Ok(id) => id,
-            Err(err) => {
-                self.metrics
-                    .messages_dropped
-                    .fetch_add(1, Ordering::Relaxed);
-                let rc = if err.kind() == std::io::ErrorKind::WouldBlock {
-                    ReasonCode::QuotaExceeded
-                } else {
-                    tracing::warn!(%err, "Failed to schedule delayed publish");
-                    ReasonCode::ImplementationSpecificError
-                };
-                return Some(Err(PublishError::RejectAck(rc)));
-            }
-        };
+        })?;
         self.metrics
             .messages_received
             .fetch_add(1, Ordering::Relaxed);
         if self.trace.is_active() {
             let detail = format!("msgid={} delay_secs={}", msgid, delay_secs);
             self.trace.record(TraceRecord {
-                clientid: &cid,
+                clientid: cid,
                 peer_ip: None,
                 topic: Some(target_topic),
                 event: "message.delayed",
@@ -538,10 +635,7 @@ impl Broker {
                 detail: Some(&detail),
             });
         }
-        Some(Ok(DispatchResult {
-            delivered: 1,
-            dropped: 0,
-        }))
+        Ok(msgid)
     }
 
     #[cold]
@@ -649,15 +743,15 @@ impl Broker {
         existed
     }
 
-    fn persist_retained(&self, msg: &Message) {
-        let Some(st) = &self.storage else { return };
+    pub(super) fn persist_retained(&self, msg: &Message) -> std::io::Result<()> {
+        let Some(st) = &self.storage else {
+            return Ok(());
+        };
         let op = if msg.payload.is_empty() {
             WalOp::DelRetained(msg.topic.to_string())
         } else {
             WalOp::PutRetained(Retainer::to_stored(msg))
         };
-        if let Err(error) = st.append(&op) {
-            tracing::error!(topic = %msg.topic, %error, "Failed to persist retained publish");
-        }
+        st.append(&op)
     }
 }

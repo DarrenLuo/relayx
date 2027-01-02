@@ -9,10 +9,10 @@ use crate::router::{Delivery, DeliverySubIds, DispatchResult, Message, SessionId
 use crate::session::{SessionDelivery, StreamOffset};
 use ahash::{AHashMap, RandomState};
 use bytes::Bytes;
-use dashmap::{DashMap, DashSet};
+use dashmap::DashMap;
 use relayx_cluster::{
-    parse_queue_topic, parse_stream_topic, NackOutcome, QueueLease, QueueMessage, ReplayCursor,
-    StreamRecord,
+    parse_queue_topic, parse_stream_topic, ClusterError, NackOutcome, QueueLease, QueueMessage,
+    ReplayCursor, StreamRecord,
 };
 use relayx_proto::{MqttStr, PublishProperties, QoS, SubOptions, SubscribeProperties};
 use std::collections::BTreeMap;
@@ -59,7 +59,9 @@ impl ConsumerSnapshot {
 /// Active `$q/{name}` MQTT consumer registry owned by [`Broker`].
 pub(super) struct MqStreamBridge {
     queue_consumers: DashMap<String, Arc<ConsumerSnapshot>, RandomState>,
-    dispatch_scheduled: DashSet<String, RandomState>,
+    dispatch_scheduled: DashMap<String, tokio::sync::oneshot::Sender<()>, RandomState>,
+    // Deletion waits for registrations and dispatches using the old queue generation.
+    pub(super) lifecycle: parking_lot::RwLock<()>,
 }
 
 impl Default for MqStreamBridge {
@@ -72,7 +74,8 @@ impl MqStreamBridge {
     pub(super) fn new() -> Self {
         Self {
             queue_consumers: DashMap::with_hasher(RandomState::new()),
-            dispatch_scheduled: DashSet::with_hasher(RandomState::new()),
+            dispatch_scheduled: DashMap::with_hasher(RandomState::new()),
+            lifecycle: parking_lot::RwLock::new(()),
         }
     }
 
@@ -195,6 +198,30 @@ pub(super) fn wire_mq_dlq_callback(broker: &Arc<Broker>) {
 }
 
 impl Broker {
+    /// Delete a queue and detach its consumers before the name can be reused.
+    pub async fn delete_queue(&self, name: &str) -> Result<bool, ClusterError> {
+        let removed = self.cluster.mq.delete_queue(name)?;
+        if removed {
+            self.cleanup_queue_consumers(name);
+        }
+        Ok(removed)
+    }
+
+    /// Detach queue subscriptions after a local or replicated deletion.
+    pub fn cleanup_queue_consumers(&self, queue_name: &str) {
+        let _guard = self.mq_streams.lifecycle.write();
+        self.mq_streams.dispatch_scheduled.remove(queue_name);
+        if let Some((_, snapshot)) = self.mq_streams.queue_consumers.remove(queue_name) {
+            self.metrics
+                .subscriptions_active
+                .fetch_sub(snapshot.consumers.len() as u64, Ordering::Relaxed);
+        }
+        // Queue subscriptions bypass the MQTT router. Closed consumers can still have metadata.
+        let filter = format!("$q/{queue_name}");
+        self.subscriptions
+            .retain(|(_, topic), _| topic.as_str() != filter);
+    }
+
     /// Intercept direct publishes to `$q/{name}` or `$s/{name}`.
     #[cold]
     pub(super) fn try_intercept_mq_or_stream_publish(
@@ -299,6 +326,7 @@ impl Broker {
         if !mq.has_ready_messages(queue) {
             return;
         }
+        let _guard = self.mq_streams.lifecycle.read();
         let Some(snap) = self.mq_streams.snapshot_consumers(queue) else {
             return;
         };
@@ -363,27 +391,41 @@ impl Broker {
     }
 
     fn schedule_queue_dispatch(&self, queue: &str, blocked: Option<(String, &QueueConsumerEntry)>) {
-        if !self.mq_streams.dispatch_scheduled.insert(queue.to_owned()) {
+        let dashmap::mapref::entry::Entry::Vacant(slot) =
+            self.mq_streams.dispatch_scheduled.entry(queue.to_owned())
+        else {
             return;
-        }
+        };
+        let (cancel, mut cancelled) = tokio::sync::oneshot::channel();
+        slot.insert(cancel);
         let broker = self.self_weak.get().expect("broker initialized").clone();
         let queue = queue.to_owned();
         let wait = blocked.map(|(cid, target)| (cid, target.session_id, target.tx.clone()));
         tokio::spawn(async move {
             let mut closed = None;
             if let Some((cid, id, tx)) = wait {
-                match tx.reserve().await {
-                    Ok(permit) => drop(permit),
-                    Err(_) => closed = Some((cid, id)),
+                tokio::select! {
+                    _ = &mut cancelled => return,
+                    permit = tx.reserve() => if permit.is_err() {
+                        closed = Some((cid, id));
+                    }
                 }
             } else {
                 tokio::task::yield_now().await;
             }
             if let Some(broker) = broker.upgrade() {
+                let guard = broker.mq_streams.lifecycle.read();
+                if !matches!(
+                    cancelled.try_recv(),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                ) {
+                    return;
+                }
                 if let Some((cid, id)) = closed {
                     broker.remove_session_queue_consumer(&queue, &cid, id);
                 }
                 broker.mq_streams.dispatch_scheduled.remove(&queue);
+                drop(guard);
                 broker.dispatch_queue_leases(&queue);
             }
         });
@@ -717,4 +759,54 @@ fn queue_snapshot_is_shared_sorted_and_isolated_from_membership_changes() {
     assert_eq!(next.consumers["a"].session_id, 2);
     assert_eq!(snap.consumers["a"].session_id, 1);
     assert_eq!(snap.consumers.len(), 3);
+}
+
+#[tokio::test]
+async fn deleted_queues_do_not_keep_consumers_or_deliver_after_recreation() {
+    use relayx_cluster::{ClusterCallbacks, QueueConfig};
+    let broker = Broker::new(Default::default());
+    let cfg = QueueConfig {
+        name: "jobs".into(),
+        topic_filter: "work".into(),
+        ..Default::default()
+    };
+    let mq = &broker.cluster.mq;
+    for remote in [false, true] {
+        mq.create_queue(cfg.clone()).unwrap();
+        let (tx, mut rx) = mpsc::channel(1);
+        for id in ["first", "second"] {
+            broker
+                .subscribe_client(
+                    &id.into(),
+                    &"$q/jobs".into(),
+                    1,
+                    SubOptions::default(),
+                    tx.clone(),
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            broker.metrics.subscriptions_active.load(Ordering::Relaxed),
+            2
+        );
+        if remote {
+            mq.delete_queue("jobs").unwrap();
+            broker.on_remote_queue_deleted("jobs");
+        } else {
+            assert!(broker.delete_queue("jobs").await.unwrap());
+        }
+        broker.on_remote_queue_deleted("jobs");
+        assert!(broker.mq_streams.snapshot_consumers("jobs").is_none());
+        assert!(broker.list_subscriptions().is_empty());
+        assert_eq!(
+            broker.metrics.subscriptions_active.load(Ordering::Relaxed),
+            0
+        );
+        mq.create_queue(cfg.clone()).unwrap();
+        mq.enqueue_for_topic("work", vec![1], 0, BTreeMap::new());
+        broker.dispatch_queue_leases("jobs");
+        assert!(mq.has_ready_messages("jobs"));
+        assert!(rx.try_recv().is_err());
+        mq.delete_queue("jobs").unwrap();
+    }
 }

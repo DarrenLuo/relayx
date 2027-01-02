@@ -1865,7 +1865,7 @@ fn spill_drop_oldest_with_memory_head_and_disk_head() {
             assert_eq!(topics(&buf.pop_batch(10)), ["b", "c", "d"]);
         } else {
             assert_eq!(buf.len(), 2);
-            drop(buf);
+            buf.stop();
             let buf = HybridBuffer::new(cfg).unwrap();
             assert_eq!(topics(&buf.pop_batch(10)), ["c", "d"]);
             assert_eq!((buf.len(), buf.disk_bytes()), (0, 0));
@@ -1895,7 +1895,7 @@ fn spill_lease_abort_retry_and_restart_preserve_prefix_order() {
     assert_eq!(topics(lease.messages()), ["c", "d"]);
     assert!(buf.disk_bytes() > 0);
     drop(lease);
-    drop(buf);
+    buf.stop();
     let buf = HybridBuffer::new(cfg).unwrap();
     assert_eq!(topics(&buf.pop_batch(5)), ["c", "d"]);
     assert!(buf.is_empty());
@@ -1925,7 +1925,7 @@ fn spill_oversize_transient_failure_and_truncated_tail() {
     assert_eq!(buf.len(), 2);
     std::fs::rename(&hidden, &path).unwrap();
     let bytes = buf.disk_bytes();
-    drop(buf);
+    buf.stop();
     std::fs::OpenOptions::new()
         .write(true)
         .open(&path)
@@ -2092,7 +2092,7 @@ fn lease_commit_preserves_concurrent_tail_append_and_failed_cursor_write() {
     assert_eq!(topics(lease.messages()), ["a", "b", "c"]);
     assert_eq!(buf.push(spill_message("d")), PushResult::SpilledToDisk);
     lease.commit_lease().unwrap();
-    drop(buf);
+    buf.stop();
     let buf = HybridBuffer::new(cfg).unwrap();
     assert_eq!(topics(&buf.pop_batch(5)), ["d"]);
     std::fs::remove_dir_all(dir).unwrap();
@@ -2155,7 +2155,7 @@ fn spill_eviction_advances_in_place_and_rolls_back_on_failed_cursor_swap() {
     assert_eq!(buf.disk_bytes(), bytes * 2);
     std::fs::remove_dir(dir.join("cursor.tmp")).unwrap();
     assert_eq!(std::fs::metadata(&path).unwrap().len(), bytes * 5);
-    drop(buf);
+    buf.stop();
     let buf = HybridBuffer::new(cfg).unwrap();
     assert_eq!(topics(&buf.pop_batch(1)), ["e"]);
     assert_eq!(buf.disk_bytes(), bytes);

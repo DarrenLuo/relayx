@@ -5,6 +5,7 @@
 //! - SQL Rule Engine & Bridges (`relayx-rule-engine`, `relayx-bridges`)
 //! - `$SYS/brokers/{node}/...` system topics and OpenTelemetry tracing/metrics.
 
+mod admin;
 mod backup;
 mod cluster_cb;
 mod enterprise;
@@ -17,6 +18,10 @@ mod plugin_auth_bridge;
 mod publish;
 mod storage_init;
 
+pub use backup::{
+    BackupImportCounts, BackupImportError, BackupRetainedItem, BrokerBackupBundle,
+    BACKUP_BUNDLE_FORMAT,
+};
 pub(crate) use publish::PublishError;
 pub use publish::{PublishOrigin, RuleEvalPolicy};
 
@@ -26,7 +31,7 @@ use self::mq_streams::{wire_mq_dlq_callback, MqStreamBridge};
 use self::plugin_auth_bridge::GrpcPluginAuthBridge;
 use self::storage_init::{hydrate_from_all_stores, open_all_durable_stores};
 use crate::cm::ConnectionManager;
-use crate::config::{validate_hot_config, BrokerConfig, HOT_RELOADABLE_CONFIG_KEYS};
+use crate::config::{BrokerConfig, HOT_RELOADABLE_CONFIG_KEYS};
 use crate::delayed::DelayedManager;
 use crate::exclusive::ExclusiveRegistry;
 use crate::listener_mgr::ListenerManager;
@@ -80,7 +85,7 @@ pub struct SubscriptionView {
 
 pub(super) struct GatewaySessionState {
     pub(super) session_id: SessionId,
-    pub(super) _info: Option<GatewayClientInfo>,
+    pub(super) info: Option<GatewayClientInfo>,
     pub(super) subs: DashMap<String, tokio::task::JoinHandle<()>, RandomState>,
 }
 
@@ -164,10 +169,10 @@ pub struct Broker {
 }
 
 impl Broker {
-    /// Construct a new `Broker` (infallible convenience wrapper around [`Broker::try_new`]).
+    /// Construct a broker, panicking on invalid runtime limits.
     /// Storage or cluster initialization errors are logged and surfaced on `cluster.start()`.
     pub fn new(config: BrokerConfig) -> Arc<Self> {
-        Self::build_inner(config, false).expect("infallible broker init")
+        Self::build_inner(config, false).expect("invalid broker configuration")
     }
 
     /// Fallible production constructor validating durable storage, Raft WAL, and inter-node mTLS
@@ -177,6 +182,9 @@ impl Broker {
     }
 
     fn build_inner(mut config: BrokerConfig, strict: bool) -> std::io::Result<Arc<Self>> {
+        config
+            .validate()
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
         if config.security.node_name == "relayx@127.0.0.1"
             && config.cluster.node_id != "relayx@127.0.0.1"
         {
@@ -352,6 +360,13 @@ impl Broker {
         (*self.config_snapshot()).clone()
     }
 
+    /// Update slow subscriber tracking and the runtime snapshot in the same write.
+    pub fn sync_slow_subs_config(&self, cfg: &relayx_security::SlowSubsConfig) {
+        let mut config = self.runtime_config.write();
+        self.security.slow_subs.update_config(cfg);
+        Arc::make_mut(&mut config).security.slow_subs = self.security.slow_subs.config_snapshot();
+    }
+
     /// Validate a partial or full configuration against the current runtime snapshot.
     pub fn validate_config_patch(&self, patch: &serde_json::Value) -> Result<BrokerConfig, String> {
         Self::validated_config(&self.config_snapshot(), patch)
@@ -376,8 +391,8 @@ impl Broker {
                 *prev = value.clone();
             }
         }
-        let updated = serde_json::from_value(current).map_err(|e| e.to_string())?;
-        validate_hot_config(&updated)?;
+        let updated: BrokerConfig = serde_json::from_value(current).map_err(|e| e.to_string())?;
+        updated.validate()?;
         Ok(updated)
     }
 
@@ -414,6 +429,7 @@ impl Broker {
             return Err(ReasonCode::TopicFilterInvalid);
         }
         if let Some(qname) = parse_queue_topic(filter.as_str()) {
+            let guard = self.mq_streams.lifecycle.read();
             if self.cluster.mq.get_queue(qname).is_none() {
                 return Err(ReasonCode::TopicFilterInvalid);
             }
@@ -427,6 +443,7 @@ impl Broker {
             }
             self.subscriptions
                 .insert((client_id.to_compact(), filter.to_compact()), opts);
+            drop(guard);
             self.dispatch_queue_leases(qname);
             return Ok(is_new);
         }
@@ -789,6 +806,7 @@ mod tests {
             json!({"max_packet_size":255}),
             json!({"receive_maximum":0}),
             json!({"max_inflight":0}),
+            json!({"max_mqueue_len":0}),
             json!({"keepalive_multiplier":0.0}),
             json!({"retry_interval_secs":0}),
             json!({"handshake_timeout_secs":0}),
@@ -823,13 +841,15 @@ mod tests {
         broker.apply_cluster_config_patch(
             &[
                 ("max_packet_size".into(), "2".into()),
+                ("tls_cert_path".into(), "other.pem".into()),
                 ("auto_subscribe_check_acl".into(), "false".into()),
             ]
             .into(),
         );
         let cfg = broker.config_snapshot();
         assert_eq!(cfg.max_packet_size, 512);
-        assert!(cfg.auto_subscribe_check_acl);
+        assert!(!cfg.auto_subscribe_check_acl);
+        assert!(cfg.tls_cert_path.is_none());
         assert_eq!(cfg.listen_addr, startup.listen_addr);
     }
 

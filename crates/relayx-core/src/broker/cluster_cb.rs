@@ -268,6 +268,10 @@ impl ClusterCallbacks for Broker {
         self.cm.receive_evicted_session(session, self).await
     }
 
+    fn on_remote_queue_deleted(&self, name: &str) {
+        self.cleanup_queue_consumers(name);
+    }
+
     fn on_remote_cluster_config(&self, patch: BTreeMap<String, String>) {
         self.apply_cluster_config_patch(&patch);
     }

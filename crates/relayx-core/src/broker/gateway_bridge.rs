@@ -5,11 +5,15 @@ use crate::router::{Delivery, Message};
 use ahash::RandomState;
 use bytes::Bytes;
 use dashmap::DashMap;
-use relayx_gateway::{GatewayBridge, GatewayClientInfo, GatewayError, GatewayMessage};
+use relayx_gateway::{
+    a2a_presence_topic, AgentCard, GatewayBridge, GatewayClientInfo, GatewayError, GatewayMessage,
+    GatewayType,
+};
 use relayx_proto::{
     is_valid_topic_filter, is_valid_topic_name, parse_exclusive_filter, MqttStr, PublishProperties,
     QoS, SubOptions,
 };
+use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::mpsc;
@@ -29,6 +33,106 @@ fn gateway_message(msg: &Message, qos: QoS, retain: bool) -> GatewayMessage {
             .flat_map(|p| &p.user_properties)
             .map(|(key, value)| (key.to_string(), value.to_string()))
             .collect(),
+    }
+}
+
+impl Broker {
+    /// Register a card and publish the same retained presence as an MQTT card update.
+    pub fn register_a2a_agent(&self, card: AgentCard) -> Result<AgentCard, String> {
+        let saved = self.a2a.register(card).map_err(|err| err.to_string())?;
+        let body = json!({
+            "status": "online", "agent_id": saved.agent_id, "namespace": saved.namespace,
+            "ttl_secs": saved.ttl_secs, "last_heartbeat_ms": saved.last_heartbeat_ms,
+        });
+        GatewayBridge::publish(
+            self,
+            &a2a_presence_topic(&saved.namespace, &saved.agent_id),
+            body.to_string().into(),
+            QoS::AtMostOnce,
+            true,
+            "a2a-registry",
+        )
+        .map_err(|err| err.to_string())?;
+        Ok(saved)
+    }
+
+    /// Remove a registered agent and retain its offline presence.
+    pub fn unregister_a2a_agent(&self, namespace: &str, agent_id: &str) -> bool {
+        let Some(card) = self.a2a.unregister(namespace, agent_id) else {
+            return false;
+        };
+        GatewayBridge::publish(
+            self,
+            &a2a_presence_topic(&card.namespace, &card.agent_id),
+            Bytes::from_static(br#"{"status":"offline"}"#),
+            QoS::AtMostOnce,
+            true,
+            "a2a-registry",
+        )
+        .expect("registered agent has a valid presence topic");
+        true
+    }
+
+    /// Start a gateway using node configuration for fields omitted by the caller.
+    pub async fn start_gateway_from_config(
+        &self,
+        gw_type: GatewayType,
+        raw_config: Value,
+    ) -> Result<(), GatewayError> {
+        let Value::Object(mut overrides) = raw_config else {
+            return Err(GatewayError::Protocol(
+                "gateway configuration must be an object".into(),
+            ));
+        };
+        let mut defaults = json!(self.config_snapshot().gateways);
+        if let Some(fields) = defaults
+            .get_mut(gw_type.as_str())
+            .and_then(Value::as_object_mut)
+        {
+            for (key, value) in std::mem::take(fields) {
+                overrides.entry(key).or_insert(value);
+            }
+        }
+        let config = Value::Object(overrides);
+        fn decode<T: serde::de::DeserializeOwned>(config: Value) -> Result<T, GatewayError> {
+            serde_json::from_value(config).map_err(|err| GatewayError::Protocol(err.to_string()))
+        }
+
+        let gw = &self.gateways;
+        match gw_type {
+            GatewayType::Quic => gw.start_quic(decode(config)?).await?.0,
+            GatewayType::MqttSn => gw.start_mqttsn(decode(config)?).await?,
+            GatewayType::Coap => gw.start_coap(decode(config)?).await?,
+            GatewayType::Stomp => gw.start_stomp(decode(config)?).await?,
+            GatewayType::Jt808 => gw.start_jt808(decode(config)?).await?,
+            GatewayType::LwM2m => gw.start_lwm2m(decode(config)?).await?,
+            GatewayType::ExProto => gw.start_exproto(decode(config)?).await?,
+            GatewayType::Gbt32960 => gw.start_gbt32960(decode(config)?).await?,
+            GatewayType::Ocpp => gw.start_ocpp(decode(config)?).await?,
+            GatewayType::Nats => gw.start_nats(decode(config)?).await?,
+            GatewayType::Psk => gw.start_psk(decode(config)?).await?,
+        };
+        Ok(())
+    }
+
+    /// Stop the listener and detach its registered clients and subscriptions.
+    pub fn stop_gateway(&self, gw_type: GatewayType) -> Result<(), GatewayError> {
+        self.gateways.stop(gw_type)?;
+        let clients: Vec<_> = self
+            .gateway_sessions
+            .iter()
+            .filter(|s| {
+                s.info
+                    .as_ref()
+                    .and_then(|info| GatewayType::parse(&info.protocol))
+                    == Some(gw_type)
+            })
+            .map(|s| s.key().clone())
+            .collect();
+        for client in clients {
+            self.unregister_client(&client);
+        }
+        Ok(())
     }
 }
 
@@ -100,7 +204,7 @@ impl GatewayBridge for Broker {
             .or_insert_with(|| {
                 Arc::new(GatewaySessionState {
                     session_id: self.cm.gen_session_id(),
-                    _info: None,
+                    info: None,
                     subs: DashMap::with_hasher(RandomState::new()),
                 })
             })
@@ -151,7 +255,7 @@ impl GatewayBridge for Broker {
         self.gateway_sessions.entry(cid).or_insert_with(|| {
             Arc::new(GatewaySessionState {
                 session_id: self.cm.gen_session_id(),
-                _info: Some(info),
+                info: Some(info),
                 subs: DashMap::with_hasher(RandomState::new()),
             })
         });

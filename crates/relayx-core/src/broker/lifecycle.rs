@@ -15,6 +15,7 @@ impl Broker {
         self.accepting.load(Ordering::Acquire)
             && !self.shutting_down.load(Ordering::Acquire)
             && !self.security.overload.is_overloaded()
+            && !self.cluster.eviction.is_evicting()
     }
 
     /// Returns `true` if listeners should accept new inbound connections.
@@ -50,16 +51,21 @@ impl Broker {
     /// Returns the new certificate generation counter on success. If loading fails, the
     /// previously active certificate remains in service.
     pub fn reload_tls_certs(&self) -> std::io::Result<u64> {
-        let managed = self.listeners.snapshot_running_tls();
+        let cfg = self.config_snapshot();
+        let defaults = cfg
+            .tls_cert_path
+            .as_deref()
+            .zip(cfg.tls_key_path.as_deref())
+            .map(|(cert, key)| (cert, key, cfg.tls_ca_cert_path.as_deref()));
         let acceptors = self
             .get_tls_acceptor()
             .into_iter()
-            .chain(managed.into_iter().map(|(_, acc)| acc));
-        if let Some(generation) = crate::tls::reload_tls_batch(acceptors)? {
+            .map(|acc| ("ssl:default".to_owned(), acc))
+            .chain(self.listeners.snapshot_running_tls());
+        if let Some(generation) = crate::tls::reload_tls_batch(acceptors, defaults)? {
             tracing::info!(generation, "Hot-reloaded TLS/mTLS certificates");
             return Ok(generation);
         }
-        let cfg = self.config_snapshot();
         let cert = cfg.tls_cert_path.as_deref().ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::NotFound,

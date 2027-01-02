@@ -156,5 +156,15 @@ pub use types::{
 };
 pub use webhook::{WebhookSink, WebhookSinkConfig};
 
+/// Optional bridge backends compiled into this crate.
+pub fn compiled_features() -> &'static [&'static str] {
+    &[
+        #[cfg(any(feature = "db", feature = "mq"))]
+        "bridges",
+        #[cfg(feature = "grpc")]
+        "grpc",
+    ]
+}
+
 #[cfg(test)]
 mod tests;

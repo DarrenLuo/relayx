@@ -103,3 +103,11 @@ pub use transport::{
     topic_shard_index, DataChannelShard, EnqueueOutcome, ShardedPeerPool, TransportConfig,
     TransportMetrics, TransportMetricsView, DEFAULT_DATA_CHANNELS,
 };
+
+/// Optional capabilities compiled into this crate.
+pub fn compiled_features() -> &'static [&'static str] {
+    &[
+        #[cfg(feature = "multi-raft-ds")]
+        "multi-raft-ds",
+    ]
+}

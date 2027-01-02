@@ -500,7 +500,7 @@ pub(super) enum Command {
         mpsc::Sender<Result<(), BridgeError>>,
     ),
     Flush(mpsc::Sender<Result<(), BridgeError>>),
-    Stop(mpsc::Sender<Result<(), BridgeError>>),
+    Stop(Reply<()>),
     #[cfg(test)]
     Pause(mpsc::Sender<()>, mpsc::Receiver<()>),
 }
@@ -557,7 +557,13 @@ impl DiskSpillState {
         loop {
             let cmd = match rx.recv_timeout(Duration::from_secs(1)) {
                 Ok(cmd) => cmd,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    // The buffer was dropped without an explicit stop. Drain and sync here.
+                    if let Err(err) = self.flush(inner) {
+                        tracing::error!(%err, "failed to flush dropped spill queue");
+                    }
+                    break;
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     if let Err(e) = self.sync_tail() {
                         inner.lock().record_failure(e);
@@ -614,7 +620,8 @@ impl DiskSpillState {
                 Command::Stop(tx) => {
                     let result = self.flush(inner);
                     self.tail_file = None;
-                    let _ = tx.send(result);
+                    inner.lock().release();
+                    tx.send(result);
                     break;
                 }
                 #[cfg(test)]

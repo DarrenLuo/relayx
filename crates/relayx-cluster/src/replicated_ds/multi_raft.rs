@@ -766,6 +766,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn replicated_ds_rejects_peers_and_replicants() {
+        use crate::{ClusterConfig, ClusterEngine, ClusterOptions, NodeRole};
+        for (role, seeds, voters) in [
+            (NodeRole::Replicant, vec![], vec![]),
+            (NodeRole::Core, vec!["127.0.0.1:1234".into()], vec![]),
+            (NodeRole::Core, vec![], vec!["one".into(), "two".into()]),
+        ] {
+            let eng = ClusterEngine::open_with_options(
+                ClusterConfig {
+                    enabled: true,
+                    bind_addr: "127.0.0.1:0".into(),
+                    role,
+                    seeds,
+                    ..Default::default()
+                },
+                ClusterOptions {
+                    core_voters: voters,
+                    multi_raft_ds_dir: Some(fresh_dir("invalid-peers")),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let (_tx, rx) = tokio::sync::watch::channel(false);
+            let err = eng.start(rx).await.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(err.to_string().contains("single-Core local testing"));
+            assert!(eng.multi_raft_ds().is_none());
+        }
+    }
+
+    #[tokio::test]
     async fn test_cluster_engine_auto_opens_and_shuts_down_multi_raft_ds() {
         let dir = fresh_dir("engine-wire");
         let addr = std::net::TcpListener::bind("127.0.0.1:0")

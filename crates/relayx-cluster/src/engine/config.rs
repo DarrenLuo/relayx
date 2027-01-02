@@ -217,6 +217,8 @@ pub trait ClusterCallbacks: Send + Sync + 'static {
     fn on_remote_rule_del(&self, _rule_id: String) {}
     /// Apply a replicated cluster-wide shared subscription dispatch strategy update.
     fn on_remote_shared_strategy(&self, _strategy: SharedDispatchStrategy) {}
+    /// Remove local consumers when a replicated queue is deleted.
+    fn on_remote_queue_deleted(&self, _name: &str) {}
     /// Apply a Raft-replicated live cluster configuration patch received from Core.
     fn on_remote_cluster_config(&self, _patch: BTreeMap<String, String>) {}
 
