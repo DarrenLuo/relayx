@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { fmtBytes } from '../lib/format';
 import { useI18n } from '../lib/i18n';
-import type { RuntimeConfigModel } from '../lib/configDiff';
+import { STARTUP_KEYS, type RuntimeConfigModel } from '../lib/configDiff';
 import type { LocaleDict } from '../locales/en';
 import { Field, KvGrid, ToggleSwitch } from './UiPrimitives';
 
@@ -13,7 +13,7 @@ interface SectionProps {
 type NumericBrokerKey =
   | 'max_packet_size' | 'receive_maximum' | 'max_inflight' | 'max_mqueue_len'
   | 'topic_alias_maximum' | 'keepalive_multiplier' | 'retry_interval_secs'
-  | 'handshake_timeout_secs' | 'sys_interval_secs' | 'graceful_shutdown_timeout_secs'
+  | 'handshake_timeout_secs' | 'graceful_shutdown_timeout_secs'
   | 'channel_capacity';
 
 const MQTT_NUM_FIELDS: Array<{
@@ -32,7 +32,6 @@ const MQTT_NUM_FIELDS: Array<{
   { key: 'keepalive_multiplier', labelKey: 'keepaliveMul', min: 1, step: '0.1' },
   { key: 'retry_interval_secs', labelKey: 'retryInterval', min: 1 },
   { key: 'handshake_timeout_secs', labelKey: 'handshakeTimeout', min: 1 },
-  { key: 'sys_interval_secs', labelKey: 'sysInterval', min: 0 },
   { key: 'graceful_shutdown_timeout_secs', labelKey: 'gracefulShutdown', min: 1 },
   { key: 'channel_capacity', labelKey: 'channelCap', min: 16 },
 ];
@@ -68,6 +67,7 @@ export function RuntimeConfigSections({ draft, onChange }: SectionProps) {
   };
 
   const kvEntries = Object.entries(draft.cluster_config);
+  const startupOverride = STARTUP_KEYS.has(kvKey.trim());
 
   return (
     <div className="flex flex-col gap-6">
@@ -193,46 +193,32 @@ export function RuntimeConfigSections({ draft, onChange }: SectionProps) {
 
       <div className="pt-5 border-t border-line">
         <h3 className="t-body font-semibold text-ink-1">{t.configs.secNetTitle}</h3>
-        <p className="t-sm text-ink-2 mt-0.5 mb-3">{t.configs.secNetSub}</p>
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-3">
-          <ToggleSwitch
-            label="TCP_NODELAY"
-            description={t.configs.tcpNodelayDesc}
-            checked={draft.tcp_nodelay}
-            onChange={(v) => setField('tcp_nodelay', v)}
-          />
-          <ToggleSwitch
-            label={t.configs.proxyProtocol}
-            description={t.configs.proxyProtoDesc}
-            checked={draft.proxy_protocol}
-            onChange={(v) => setField('proxy_protocol', v)}
-          />
-        </div>
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-4">
-          <Field label={t.configs.tcpBacklog}>
-            <input
-              type="number"
-              min={16}
-              className="tabular-nums"
-              value={draft.tcp_backlog}
-              onChange={(e) => setField('tcp_backlog', parseNum(e.target.value, draft.tcp_backlog))}
-            />
-          </Field>
-          <Field label={t.configs.wsMountPath}>
-            <input className="font-mono" value={draft.ws_path} onChange={(e) => setField('ws_path', e.target.value)} />
-          </Field>
-        </div>
+        <ToggleSwitch
+          label="TCP_NODELAY"
+          description={t.configs.tcpNodelayDesc}
+          checked={draft.tcp_nodelay}
+          onChange={(v) => setField('tcp_nodelay', v)}
+        />
+      </div>
+
+      <section className="pt-5 border-t border-line">
+        <h3 className="t-body font-semibold text-ink-1">{t.configs.secStartupTitle}</h3>
+        <p className="t-sm text-ink-2 mt-0.5 mb-3">{t.configs.secStartupSub}</p>
         <KvGrid
           cols={3}
           items={[
             { label: t.configs.mqttTcpBind, value: draft.listen_addr, mono: true },
-            { label: t.configs.mqttTlsBind, value: draft.tls_listen_addr, mono: true },
-            { label: t.configs.wsBind, value: draft.ws_listen_addr, mono: true },
-            { label: t.configs.mgmtHttp, value: draft.stats_addr, mono: true },
-            { label: t.configs.dataDir, value: draft.data_dir, mono: true },
+            { label: t.configs.mqttTlsBind, value: draft.tls_listen_addr || t.common.disabled, mono: true },
+            { label: t.configs.wsBind, value: draft.ws_listen_addr || t.common.disabled, mono: true },
+            { label: t.configs.mgmtHttp, value: draft.stats_addr || t.common.disabled, mono: true },
+            { label: t.configs.dataDir, value: draft.data_dir || t.configs.memoryOnly, mono: true },
+            { label: t.configs.wsMountPath, value: draft.ws_path, mono: true },
+            { label: t.configs.proxyProtocol, value: draft.proxy_protocol ? t.common.enabled : t.common.disabled },
+            { label: t.configs.tcpBacklog, value: String(draft.tcp_backlog), numeric: true },
+            { label: t.configs.sysInterval, value: String(draft.sys_interval_secs), numeric: true },
           ]}
         />
-      </div>
+      </section>
 
       <div className="pt-5 border-t border-line">
         <h3 className="t-body font-semibold text-ink-1">{t.configs.secKvTitle}</h3>
@@ -244,10 +230,11 @@ export function RuntimeConfigSections({ draft, onChange }: SectionProps) {
           <Field label={t.configs.configValue}>
             <input className="font-mono" value={kvVal} onChange={(e) => setKvVal(e.target.value)} placeholder="64" />
           </Field>
-          <button type="button" className="btn" onClick={addKvOverride}>
+          <button type="button" className="btn" disabled={startupOverride} onClick={addKvOverride}>
             {t.configs.addOverride}
           </button>
         </div>
+        {startupOverride && <p role="status" className="t-sm text-warn mb-3">{t.configs.secStartupSub}</p>}
         {kvEntries.length ? (
           <div className="overflow-x-auto">
             <table className="data-table">

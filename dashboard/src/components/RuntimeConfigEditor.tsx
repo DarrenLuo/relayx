@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import { api } from '../lib/api';
-import { buildConfigPatch, parseConfigModel, type RuntimeConfigModel } from '../lib/configDiff';
+import {
+  buildConfigPatch, editableConfig, parseConfigModel, STARTUP_KEYS, type RuntimeConfigModel,
+} from '../lib/configDiff';
 import { fmtJson } from '../lib/format';
 import { useI18n } from '../lib/i18n';
 import { SegmentedControl } from './SegmentedControl';
@@ -35,26 +37,37 @@ export function RuntimeConfigEditor({ serverConfig, onReload, onUpdated }: Runti
     setBaseModel(parsed);
     if (changeCount === 0 && !rawDirty) {
       setDraft(parsed);
-      setRawJson(fmtJson(serverConfig));
+      setRawJson(fmtJson(editableConfig(serverConfig)));
     }
   }, [serverConfig, changeCount, rawDirty]);
+
+  const parseRawConfig = (): Record<string, unknown> => {
+    const raw = JSON.parse(rawJson) as Record<string, unknown>;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error(t.configs.invalidJson);
+    const overrides = raw.cluster_config ?? {};
+    for (const key of STARTUP_KEYS) {
+      if (key in raw || Object.hasOwn(overrides, key)) {
+        throw new Error(`${key} — ${t.configs.secStartupSub}`);
+      }
+    }
+    return raw;
+  };
 
   const switchMode = (nextMode: 'form' | 'json') => {
     if (nextMode === mode) return;
     if (nextMode === 'json') {
       const merged = serverConfig ? { ...serverConfig, ...patch } : patch;
-      setRawJson(fmtJson(merged));
+      setRawJson(fmtJson(editableConfig(merged)));
       setRawDirty(changeCount > 0);
       setMode('json');
       return;
     }
     try {
-      const parsedObj = JSON.parse(rawJson) as Record<string, unknown>;
-      setDraft(parseConfigModel(parsedObj));
+      setDraft(parseConfigModel({ ...serverConfig, ...parseRawConfig() }));
       setRawDirty(false);
       setMode('form');
     } catch (err) {
-      notify(err instanceof Error ? `${t.configs.invalidJson}: ${err.message}` : t.configs.invalidJson, 'error');
+      notify(err instanceof Error ? err.message : t.configs.invalidJson, 'error');
     }
   };
 
@@ -63,7 +76,7 @@ export function RuntimeConfigEditor({ serverConfig, onReload, onUpdated }: Runti
     const parsed = parseConfigModel(serverConfig);
     setBaseModel(parsed);
     setDraft(parsed);
-    setRawJson(fmtJson(serverConfig));
+    setRawJson(fmtJson(editableConfig(serverConfig)));
     setRawDirty(false);
   };
 
@@ -79,7 +92,7 @@ export function RuntimeConfigEditor({ serverConfig, onReload, onUpdated }: Runti
         }
         body = patch;
       } else {
-        body = JSON.parse(rawJson) as Record<string, unknown>;
+        body = parseRawConfig();
       }
       const updated = await api<Record<string, unknown>>('/api/v5/configs', {
         method: 'PUT',
@@ -88,7 +101,7 @@ export function RuntimeConfigEditor({ serverConfig, onReload, onUpdated }: Runti
       const parsed = parseConfigModel(updated);
       setBaseModel(parsed);
       setDraft(parsed);
-      setRawJson(fmtJson(updated));
+      setRawJson(fmtJson(editableConfig(updated)));
       setRawDirty(false);
       onUpdated(updated);
       notify(t.configs.configUpdated);
@@ -150,6 +163,7 @@ export function RuntimeConfigEditor({ serverConfig, onReload, onUpdated }: Runti
         )
       ) : (
         <textarea
+          aria-label={t.configs.modeJson}
           rows={14}
           value={rawJson}
           onChange={(e) => {

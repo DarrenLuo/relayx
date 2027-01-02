@@ -8,7 +8,6 @@ export interface RuntimeConfigModel {
   keepalive_multiplier: number;
   retry_interval_secs: number;
   handshake_timeout_secs: number;
-  sys_interval_secs: number;
   graceful_shutdown_timeout_secs: number;
   channel_capacity: number;
   mqueue_store_qos0: boolean;
@@ -29,17 +28,18 @@ export interface RuntimeConfigModel {
     expire_interval_secs: number;
     stats_type: 'whole' | 'internal' | 'response';
   };
-  // 4. Network and listener options (Node-local)
+  // 4. Network and listener options
   tcp_nodelay: boolean;
-  proxy_protocol: boolean;
-  tcp_backlog: number;
-  ws_path: string;
-  // Read-only node-local bind info
-  listen_addr: string;
-  tls_listen_addr: string;
-  ws_listen_addr: string;
-  stats_addr: string;
-  data_dir: string;
+  // Read-only node-local startup settings
+  readonly sys_interval_secs: number;
+  readonly proxy_protocol: boolean;
+  readonly tcp_backlog: number;
+  readonly ws_path: string;
+  readonly listen_addr: string;
+  readonly tls_listen_addr: string;
+  readonly ws_listen_addr: string;
+  readonly stats_addr: string;
+  readonly data_dir: string;
   // 5. Raft cluster KV overrides
   cluster_config: Record<string, string>;
 }
@@ -80,7 +80,6 @@ export function parseConfigModel(raw: Record<string, unknown>): RuntimeConfigMod
     keepalive_multiplier: num(raw.keepalive_multiplier, 1.5),
     retry_interval_secs: num(raw.retry_interval_secs, 30),
     handshake_timeout_secs: num(raw.handshake_timeout_secs, 15),
-    sys_interval_secs: num(raw.sys_interval_secs, 60),
     graceful_shutdown_timeout_secs: num(raw.graceful_shutdown_timeout_secs, 10),
     channel_capacity: num(raw.channel_capacity, 1024),
     mqueue_store_qos0: bool(raw.mqueue_store_qos0, true),
@@ -100,14 +99,15 @@ export function parseConfigModel(raw: Record<string, unknown>): RuntimeConfigMod
       stats_type,
     },
     tcp_nodelay: bool(raw.tcp_nodelay, true),
+    sys_interval_secs: num(raw.sys_interval_secs, 60),
     proxy_protocol: bool(raw.proxy_protocol, false),
     tcp_backlog: num(raw.tcp_backlog, 1024),
     ws_path: str(raw.ws_path, '/mqtt'),
     listen_addr: str(raw.listen_addr, '-'),
-    tls_listen_addr: str(raw.tls_listen_addr, 'Disabled'),
-    ws_listen_addr: str(raw.ws_listen_addr, 'Disabled'),
-    stats_addr: str(raw.stats_addr, '-'),
-    data_dir: str(raw.data_dir, 'Memory only'),
+    tls_listen_addr: str(raw.tls_listen_addr),
+    ws_listen_addr: str(raw.ws_listen_addr),
+    stats_addr: str(raw.stats_addr),
+    data_dir: str(raw.data_dir),
     cluster_config,
   };
 }
@@ -121,15 +121,28 @@ const SCALAR_KEYS = [
   'keepalive_multiplier',
   'retry_interval_secs',
   'handshake_timeout_secs',
-  'sys_interval_secs',
   'graceful_shutdown_timeout_secs',
   'channel_capacity',
   'mqueue_store_qos0',
   'tcp_nodelay',
-  'proxy_protocol',
-  'tcp_backlog',
-  'ws_path',
 ] as const;
+
+export const STARTUP_KEYS = new Set([
+  'sys_interval_secs', 'proxy_protocol', 'tcp_backlog', 'ws_path',
+  'listen_addr', 'tls_listen_addr', 'ws_listen_addr', 'stats_addr', 'data_dir',
+]);
+
+// The API treats cluster overrides named after broker settings as broker updates.
+export function editableConfig(raw: Record<string, unknown>): Record<string, unknown> {
+  const editable = { ...raw };
+  const overrides = { ...obj(raw.cluster_config) };
+  for (const key of STARTUP_KEYS) {
+    delete editable[key];
+    delete overrides[key];
+  }
+  if (raw.cluster_config) editable.cluster_config = overrides;
+  return editable;
+}
 
 export function buildConfigPatch(
   base: RuntimeConfigModel,
@@ -170,7 +183,7 @@ export function buildConfigPatch(
 
   const kvPatch: Record<string, string> = {};
   for (const [k, v] of Object.entries(draft.cluster_config)) {
-    if (base.cluster_config[k] !== v) {
+    if (!STARTUP_KEYS.has(k) && base.cluster_config[k] !== v) {
       kvPatch[k] = v;
       changeCount += 1;
     }
