@@ -131,6 +131,12 @@ fn open_session_store(
 }
 
 pub(super) fn hydrate_from_all_stores(broker: &Arc<Broker>, strict: bool) -> std::io::Result<()> {
+    if let Err(error) = broker.hydrate_runtime_config(strict) {
+        if strict {
+            return Err(error);
+        }
+        tracing::error!(%error, "Failed to load runtime_config.json");
+    }
     if let Some(st) = &broker.storage {
         if let Err(error) = hydrate_legacy_wal(broker, st.as_ref()) {
             if strict {

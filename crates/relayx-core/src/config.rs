@@ -309,8 +309,27 @@ impl BrokerConfig {
 
     /// Load and parse a [`BrokerConfig`] from a TOML file on disk.
     pub fn from_toml_file(path: &str) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::from_toml_file_with_default_stats(path, None)
+    }
+
+    /// Load TOML, using the caller's management listener default only when omitted.
+    pub fn from_toml_file_with_default_stats(
+        path: &str,
+        default_stats_addr: Option<&str>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let content = std::fs::read_to_string(path)?;
-        let cfg: Self = toml::from_str(&content)?;
+        let table: toml::Table = toml::from_str(&content)?;
+        let explicit = table.contains_key("stats_addr");
+        let mut cfg: Self = table.try_into()?;
+        cfg.stats_addr = if explicit {
+            cfg.stats_addr
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+                .map(str::to_owned)
+        } else {
+            default_stats_addr.map(str::to_owned)
+        };
         cfg.validate()?;
         Ok(cfg)
     }

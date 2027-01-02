@@ -59,6 +59,12 @@ pub enum RetainerLimitError {
     Bytes,
 }
 
+impl From<RetainerLimitError> for std::io::Error {
+    fn from(err: RetainerLimitError) -> Self {
+        Self::other(err)
+    }
+}
+
 /// Concurrent in-memory retained message store with expiry enforcement.
 pub struct Retainer {
     messages: DashMap<MqttStr, RetainedEntry, RandomState>,
@@ -172,81 +178,94 @@ impl Retainer {
 
     /// Store a retained publish, reclaiming expired entries once on contention for space.
     pub fn try_store(&self, msg: Arc<Message>) -> Result<usize, RetainerLimitError> {
+        self.store_with(msg, |_| Ok(()))
+    }
+
+    /// Reserve capacity and persist a retained mutation before making it visible.
+    /// The callback runs under the topic shard lock and must not access the retainer.
+    pub fn try_store_persisted(
+        &self,
+        msg: Arc<Message>,
+        persist: impl FnOnce(&Message) -> std::io::Result<()>,
+    ) -> std::io::Result<usize> {
+        self.store_with(msg, persist)
+    }
+
+    fn store_with<E: From<RetainerLimitError>>(
+        &self,
+        msg: Arc<Message>,
+        persist: impl FnOnce(&Message) -> Result<(), E>,
+    ) -> Result<usize, E> {
         if msg.payload.is_empty() {
+            persist(&msg)?;
             self.delete(&msg.topic);
             return Ok(self.len());
+        }
+
+        let slot = match self.reserve_entry(&msg) {
+            Err(_) if self.expiring_count.load(Ordering::Relaxed) != 0 => {
+                self.purge_expired();
+                self.reserve_entry(&msg)?
+            }
+            result => result?,
+        };
+        let (old_len, was_expiring) = match &slot {
+            Entry::Occupied(old) => (old.get().msg.payload.len(), old.get().expires_at.is_some()),
+            Entry::Vacant(_) => (0, false),
+        };
+        let new_len = msg.payload.len();
+        if let Err(err) = persist(&msg) {
+            if matches!(slot, Entry::Vacant(_)) {
+                self.count.fetch_sub(1, Ordering::Relaxed);
+            }
+            if new_len > old_len {
+                self.total_bytes
+                    .fetch_sub(new_len - old_len, Ordering::Relaxed);
+            }
+            return Err(err);
         }
         let expires_at = msg
             .properties
             .as_deref()
             .and_then(|p| p.message_expiry_interval)
             .map(|secs| msg.created_at + Duration::from_secs(u64::from(secs)));
-        let result = self.insert(&msg, expires_at);
-        if result.is_err() && self.expiring_count.load(Ordering::Relaxed) != 0 {
-            self.purge_expired();
-            return self.insert(&msg, expires_at);
+        if old_len > new_len {
+            self.total_bytes
+                .fetch_sub(old_len - new_len, Ordering::Relaxed);
         }
-        result
-    }
-
-    fn insert(
-        &self,
-        msg: &Arc<Message>,
-        expires_at: Option<Instant>,
-    ) -> Result<usize, RetainerLimitError> {
-        let entry = RetainedEntry {
-            msg: msg.clone(),
-            expires_at,
-        };
-        // Keep the compact key on replacement. A racing insert can win after the miss.
-        if let Some(mut slot) = self.messages.get_mut(&msg.topic) {
-            return self.replace(&mut slot, entry);
-        }
-        match self.messages.entry(msg.topic.to_compact()) {
-            Entry::Occupied(mut slot) => self.replace(slot.get_mut(), entry),
-            Entry::Vacant(slot) => {
-                let count = reserve(&self.count, 1, self.max_messages)
-                    .ok_or(RetainerLimitError::Messages)?;
-                if let Err(err) = self.resize(0, msg.payload.len()) {
-                    self.count.fetch_sub(1, Ordering::Relaxed);
-                    return Err(err);
-                }
-                if expires_at.is_some() {
-                    self.expiring_count.fetch_add(1, Ordering::Relaxed);
-                }
-                slot.insert(entry);
-                Ok(count)
-            }
-        }
-    }
-
-    fn resize(&self, old: usize, new: usize) -> Result<(), RetainerLimitError> {
-        if new <= old {
-            self.total_bytes.fetch_sub(old - new, Ordering::Relaxed);
-        } else {
-            reserve(&self.total_bytes, new - old, self.max_bytes)
-                .ok_or(RetainerLimitError::Bytes)?;
-        }
-        Ok(())
-    }
-
-    fn replace(
-        &self,
-        old: &mut RetainedEntry,
-        new: RetainedEntry,
-    ) -> Result<usize, RetainerLimitError> {
-        self.resize(old.msg.payload.len(), new.msg.payload.len())?;
-        match (old.expires_at, new.expires_at) {
-            (None, Some(_)) => {
+        match (was_expiring, expires_at.is_some()) {
+            (false, true) => {
                 self.expiring_count.fetch_add(1, Ordering::Relaxed);
             }
-            (Some(_), None) => {
+            (true, false) => {
                 self.expiring_count.fetch_sub(1, Ordering::Relaxed);
             }
             _ => {}
         }
-        *old = new;
+        slot.insert(RetainedEntry { msg, expires_at });
         Ok(self.len())
+    }
+
+    fn reserve_entry(
+        &self,
+        msg: &Message,
+    ) -> Result<Entry<'_, MqttStr, RetainedEntry>, RetainerLimitError> {
+        let slot = self.messages.entry(msg.topic.to_compact());
+        let old_len = match &slot {
+            Entry::Occupied(old) => old.get().msg.payload.len(),
+            Entry::Vacant(_) => {
+                reserve(&self.count, 1, self.max_messages).ok_or(RetainerLimitError::Messages)?;
+                0
+            }
+        };
+        let growth = msg.payload.len().saturating_sub(old_len);
+        if growth > 0 && reserve(&self.total_bytes, growth, self.max_bytes).is_none() {
+            if matches!(slot, Entry::Vacant(_)) {
+                self.count.fetch_sub(1, Ordering::Relaxed);
+            }
+            return Err(RetainerLimitError::Bytes);
+        }
+        Ok(slot)
     }
 
     fn release(&self, entry: &RetainedEntry) {
@@ -441,6 +460,56 @@ mod tests {
     }
 
     #[test]
+    fn persisted_failures_leave_payload_expiry_and_budgets_unchanged() {
+        let store = Retainer::with_limits(2, 12);
+        let original = retained("a", Some(60));
+        store.try_store(original.clone()).unwrap();
+        for (topic, bytes) in [("b", 4), ("a", 8), ("a", 2), ("a", 0)] {
+            let mut msg = retained(topic, None);
+            Arc::get_mut(&mut msg).unwrap().payload = Bytes::from(vec![0; bytes]);
+            let err = store
+                .try_store_persisted(msg, |_| Err(std::io::Error::other("WAL failed")))
+                .unwrap_err();
+            assert_eq!(err.to_string(), "WAL failed");
+            assert_eq!(store.len(), 1);
+            assert_eq!(store.total_bytes.load(Ordering::Relaxed), 4);
+            assert_eq!(store.expiring_count.load(Ordering::Relaxed), 1);
+            assert!(Arc::ptr_eq(&original, &store.match_filter("a")[0]));
+            assert!(store.get("b").is_none());
+        }
+        let mut smaller = retained("a", None);
+        Arc::get_mut(&mut smaller).unwrap().payload = Bytes::from_static(b"x");
+        store.try_store_persisted(smaller, |_| Ok(())).unwrap();
+        assert_eq!(store.total_bytes.load(Ordering::Relaxed), 1);
+        assert_eq!(store.expiring_count.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn persisted_store_reclaims_once_before_writing_and_never_writes_over_limit() {
+        let store = Retainer::with_limits(1, 4);
+        store.store(retained("stale", Some(0)));
+        let mut writes = 0;
+        store
+            .try_store_persisted(retained("fresh", None), |_| {
+                writes += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(writes, 1);
+        assert!(store
+            .try_store_persisted(retained("other", None), |_| panic!("over limit"))
+            .is_err());
+        let mut larger = retained("fresh", None);
+        Arc::get_mut(&mut larger).unwrap().payload = Bytes::from_static(b"12345");
+        assert!(store
+            .try_store_persisted(larger, |_| panic!("over limit"))
+            .is_err());
+        let mut delete = retained("fresh", None);
+        Arc::get_mut(&mut delete).unwrap().payload = Bytes::new();
+        assert_eq!(store.try_store_persisted(delete, |_| Ok(())).unwrap(), 0);
+    }
+
+    #[test]
     fn retained_limits_replace_reclaim_and_delete() {
         let store = Retainer::with_limits(1, 5);
         let msg = retained("a", None);
@@ -504,6 +573,40 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn flapping_windows_expire_on_sys_retainer_and_fallback_ticks() {
+        let setup = |sys, sweep| {
+            let mut cfg = crate::BrokerConfig {
+                sys_interval_secs: sys,
+                retainer_expiry_sweep_interval_secs: sweep,
+                ..Default::default()
+            };
+            cfg.security.flapping.enabled = true;
+            cfg.security.flapping.window_time_secs = 1;
+            let broker = crate::Broker::new(cfg);
+            broker.security.flapping.record_disconnect("stale");
+            broker
+        };
+        let sys = setup(2, 60);
+        let regular = setup(0, 2);
+        let fallback = setup(0, 0);
+        fallback.retainer.store(retained("expired", Some(0)));
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        sys.spawn_sys_publisher(rx);
+        tokio::task::yield_now().await;
+        // The security window uses std::time::Instant, independent of Tokio's paused timers.
+        std::thread::sleep(Duration::from_millis(1050));
+        tokio::time::advance(Duration::from_secs(3)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(sys.security.flapping.tracked_clients(), 0);
+        assert_eq!(regular.security.flapping.tracked_clients(), 0);
+        assert_eq!(fallback.security.flapping.tracked_clients(), 1);
+        tokio::time::advance(Duration::from_secs(28)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(fallback.security.flapping.tracked_clients(), 0);
+        assert_eq!(fallback.retainer.len(), 1);
     }
 
     #[test]

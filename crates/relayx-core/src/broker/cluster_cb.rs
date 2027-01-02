@@ -9,7 +9,7 @@ use relayx_cluster::{
     ReplicatedBanned, ReplicatedDashboardUser, ReplicatedRule, ReplicatedUser, SessionTransfer,
 };
 use relayx_proto::{MqttStr, PublishProperties, QoS};
-use relayx_storage::{StoredApiKey, StoredDashboardUser, StoredUser, WalOp};
+use relayx_storage::{StoredUser, WalOp};
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -109,14 +109,7 @@ impl ClusterCallbacks for Broker {
 
     fn on_remote_dashboard_user_put(&self, user: ReplicatedDashboardUser) {
         let hook = self.persist_mgmt_auth(|| {
-            WalOp::PutDashboardUser(StoredDashboardUser {
-                username: user.username.clone(),
-                password_hash: user.password_hash.clone(),
-                salt: user.salt.clone(),
-                role: user.role.clone(),
-                description: user.description.clone(),
-                password_version: user.password_version,
-            })
+            WalOp::PutDashboardUser(Self::stored_dashboard_user_from_replicated(user.clone()))
         });
         if let Some(hook) = hook {
             hook.on_dashboard_user_put(user);
@@ -140,18 +133,7 @@ impl ClusterCallbacks for Broker {
 
     fn on_remote_api_key_put(&self, key: ReplicatedApiKey) {
         let hook = self.persist_mgmt_auth(|| {
-            WalOp::PutApiKey(StoredApiKey {
-                name: key.name.clone(),
-                app_id: key.app_id.clone(),
-                secret_hash: key.secret_hash.clone(),
-                salt: key.salt.clone(),
-                rbac_role: key.rbac_role.clone(),
-                permissions_json: key.permissions_json.clone(),
-                enable: key.enable,
-                expired_at: key.expired_at,
-                desc: key.desc.clone(),
-                created_at: key.created_at,
-            })
+            WalOp::PutApiKey(Self::stored_api_key_from_replicated(key.clone()))
         });
         if let Some(hook) = hook {
             hook.on_api_key_put(key);
@@ -274,6 +256,10 @@ impl ClusterCallbacks for Broker {
 
     fn on_remote_cluster_config(&self, patch: BTreeMap<String, String>) {
         self.apply_cluster_config_patch(&patch);
+    }
+
+    fn on_remote_cluster_config_del(&self, keys: Vec<String>) {
+        self.revert_cluster_config_keys(&keys);
     }
 }
 

@@ -1,13 +1,19 @@
 //! Broker administrative writes. Replication follows successful local persistence.
 
 use super::Broker;
-use relayx_cluster::{ReplicatedAclRule, ReplicatedBanned, ReplicatedRule, ReplicatedUser};
+use relayx_cluster::{
+    ReplicatedAclRule, ReplicatedApiKey, ReplicatedBanned, ReplicatedDashboardUser, ReplicatedRule,
+    ReplicatedUser,
+};
 use relayx_rule_engine::RuleView;
 use relayx_security::{
     normalize_and_validate_acl_rule, normalize_and_validate_ban, CsvImportReport,
     SecurityAdminError,
 };
-use relayx_storage::{StoredAclRule, StoredRule, StoredUser};
+use relayx_storage::{
+    StoredAclRule, StoredApiKey, StoredDashboardUser, StoredRule, StoredUser, WalOp,
+};
+use std::io;
 
 fn replicated_user(user: StoredUser) -> ReplicatedUser {
     ReplicatedUser {
@@ -31,6 +37,112 @@ fn replicated_acl(rule: StoredAclRule) -> ReplicatedAclRule {
 }
 
 impl Broker {
+    /// Append a management credential mutation when durable storage is configured.
+    pub fn persist_mgmt_auth_wal(&self, op: &WalOp) -> io::Result<()> {
+        if let Some(storage) = &self.storage {
+            storage.append(op)?;
+        }
+        Ok(())
+    }
+
+    /// Convert a replicated dashboard record to the management WAL representation.
+    pub fn stored_dashboard_user_from_replicated(
+        user: ReplicatedDashboardUser,
+    ) -> StoredDashboardUser {
+        StoredDashboardUser {
+            username: user.username,
+            password_hash: user.password_hash,
+            salt: user.salt,
+            role: user.role,
+            description: user.description,
+            password_version: user.password_version,
+        }
+    }
+
+    /// Persist a dashboard user before replicating its credentials and role.
+    pub fn put_dashboard_user_replicated(&self, user: StoredDashboardUser) -> io::Result<()> {
+        self.persist_mgmt_auth_wal(&WalOp::PutDashboardUser(user.clone()))?;
+        if self.cluster.config.enabled {
+            self.cluster
+                .replicate_dashboard_user_put(ReplicatedDashboardUser {
+                    username: user.username,
+                    password_hash: user.password_hash,
+                    salt: user.salt,
+                    role: user.role,
+                    description: user.description,
+                    password_version: user.password_version,
+                });
+        }
+        Ok(())
+    }
+
+    /// Persist and replicate the removal of a dashboard account.
+    pub fn delete_dashboard_user_replicated(&self, username: &str) -> io::Result<()> {
+        self.persist_mgmt_auth_wal(&WalOp::DelDashboardUser(username.into()))?;
+        if self.cluster.config.enabled {
+            self.cluster.replicate_dashboard_user_del(username);
+        }
+        Ok(())
+    }
+
+    /// Persist and replicate a JWT revocation until its Unix expiration in seconds.
+    pub fn revoke_jwt_jti_replicated(&self, jti: &str, expires_at_secs: u64) -> io::Result<()> {
+        self.persist_mgmt_auth_wal(&WalOp::RevokeJwtJti {
+            jti: jti.into(),
+            expires_at_secs,
+        })?;
+        if self.cluster.config.enabled {
+            self.cluster
+                .replicate_jwt_revoke(jti.into(), expires_at_secs);
+        }
+        Ok(())
+    }
+
+    /// Convert a replicated API key to the management WAL representation.
+    pub fn stored_api_key_from_replicated(key: ReplicatedApiKey) -> StoredApiKey {
+        StoredApiKey {
+            name: key.name,
+            app_id: key.app_id,
+            secret_hash: key.secret_hash,
+            salt: key.salt,
+            rbac_role: key.rbac_role,
+            permissions_json: key.permissions_json,
+            enable: key.enable,
+            expired_at: key.expired_at,
+            desc: key.desc,
+            created_at: key.created_at,
+        }
+    }
+
+    /// Persist a management API key before replicating its digest and policy.
+    pub fn put_api_key_replicated(&self, key: StoredApiKey) -> io::Result<()> {
+        self.persist_mgmt_auth_wal(&WalOp::PutApiKey(key.clone()))?;
+        if self.cluster.config.enabled {
+            self.cluster.replicate_api_key_put(ReplicatedApiKey {
+                name: key.name,
+                app_id: key.app_id,
+                secret_hash: key.secret_hash,
+                salt: key.salt,
+                rbac_role: key.rbac_role,
+                permissions_json: key.permissions_json,
+                enable: key.enable,
+                expired_at: key.expired_at,
+                desc: key.desc,
+                created_at: key.created_at,
+            });
+        }
+        Ok(())
+    }
+
+    /// Persist and replicate the removal of a management API key.
+    pub fn delete_api_key_replicated(&self, app_id: &str) -> io::Result<()> {
+        self.persist_mgmt_auth_wal(&WalOp::DelApiKey(app_id.into()))?;
+        if self.cluster.config.enabled {
+            self.cluster.replicate_api_key_del(app_id);
+        }
+        Ok(())
+    }
+
     /// Set credentials and replicate the stored digest, never the password.
     pub fn upsert_user_replicated(
         &self,

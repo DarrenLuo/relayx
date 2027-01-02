@@ -12,7 +12,7 @@ use relayx_proto::{
     ProtocolVersion, PublishPacket, QoS, ReasonCode, SubOptions, SubscribePacket,
 };
 use relayx_security::{sign_hs256_jwt, SecurityConfig};
-use relayx_storage::{StoredAclRule, StoredRule};
+use relayx_storage::{StoredAclRule, StoredApiKey, StoredDashboardUser, StoredRule};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -36,6 +36,15 @@ impl Drop for NodeHandle {
 }
 
 async fn spawn_cluster_node(node_id: &str, role: NodeRole, seeds: Vec<String>) -> NodeHandle {
+    spawn_configured_node(node_id, role, seeds, BrokerConfig::default()).await
+}
+
+async fn spawn_configured_node(
+    node_id: &str,
+    role: NodeRole,
+    seeds: Vec<String>,
+    config: BrokerConfig,
+) -> NodeHandle {
     // Pick free ports by pre-binding ephemeral listeners
     let mqtt_listener = bind_addr("127.0.0.1:0", 128).unwrap();
     let mqtt_addr = mqtt_listener.local_addr().unwrap();
@@ -58,7 +67,7 @@ async fn spawn_cluster_node(node_id: &str, role: NodeRole, seeds: Vec<String>) -
             peer_timeout_secs: 8,
             ..ClusterSection::default()
         },
-        ..BrokerConfig::default()
+        ..config
     };
 
     let broker = Broker::new(cfg);
@@ -144,6 +153,194 @@ fn mk_connect(version: ProtocolVersion, client_id: &str, clean_start: bool) -> C
         will: None,
         properties: None,
     }
+}
+
+#[tokio::test]
+async fn cluster_unset_restores_each_nodes_startup_limits() {
+    let (core, replica) = runtime_pair().await;
+    let key = "max_packet_size";
+    let index = core
+        .broker
+        .update_cluster_config([(key.to_owned(), "65536".into())].into())
+        .await
+        .unwrap();
+    assert!(index > 0);
+    wait_for(|| {
+        [&core, &replica]
+            .iter()
+            .all(|node| node.broker.config_snapshot().max_packet_size == 65536)
+    })
+    .await;
+    let unset_index = core
+        .broker
+        .unset_cluster_config(vec![key.into()])
+        .await
+        .unwrap();
+    assert!(unset_index > index);
+    wait_for(|| {
+        core.broker.config_snapshot().max_packet_size == 16384
+            && replica.broker.config_snapshot().max_packet_size == 32768
+    })
+    .await;
+    for node in [&core, &replica] {
+        assert!(!node.broker.cluster_config().contains_key(key));
+    }
+}
+
+async fn wait_for(condition: impl Fn() -> bool) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !condition() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for broker state");
+}
+
+async fn runtime_pair() -> (NodeHandle, NodeHandle) {
+    let mut cfg = BrokerConfig {
+        max_packet_size: 16384,
+        ..Default::default()
+    };
+    cfg.security.flapping.enabled = true;
+    cfg.security.flapping.max_count = 2;
+    let core = spawn_configured_node("runtime-core", NodeRole::Core, vec![], cfg).await;
+    let replica = spawn_configured_node(
+        "runtime-replica",
+        NodeRole::Replicant,
+        vec![core.cluster_addr.to_string()],
+        BrokerConfig {
+            max_packet_size: 32768,
+            ..Default::default()
+        },
+    )
+    .await;
+    wait_for(|| {
+        core.broker.cluster.is_raft_leader()
+            && core.broker.cluster.connected_peer_count() == 1
+            && replica.broker.cluster.connected_peer_count() == 1
+    })
+    .await;
+    (core, replica)
+}
+
+#[tokio::test]
+async fn management_writes_reach_the_replica_with_complete_records() {
+    let (core, replica) = runtime_pair().await;
+    let user = StoredDashboardUser {
+        username: "admin".into(),
+        password_hash: "hash".into(),
+        salt: "salt".into(),
+        role: "admin".into(),
+        description: "dashboard".into(),
+        password_version: 2,
+    };
+    let key = StoredApiKey {
+        name: "dashboard".into(),
+        app_id: "app".into(),
+        secret_hash: "digest".into(),
+        salt: "salt".into(),
+        rbac_role: "reader".into(),
+        permissions_json: "[]".into(),
+        enable: true,
+        expired_at: Some(9_999_999_999),
+        desc: "policy".into(),
+        created_at: 20,
+    };
+    core.broker
+        .put_dashboard_user_replicated(user.clone())
+        .unwrap();
+    core.broker.put_api_key_replicated(key.clone()).unwrap();
+    core.broker
+        .revoke_jwt_jti_replicated("token", 9_999_999_999)
+        .unwrap();
+    let mirror = &replica.broker.cluster;
+    wait_for(|| {
+        !mirror.list_replicated_dashboard_users().is_empty()
+            && !mirror.list_replicated_api_keys().is_empty()
+            && !mirror.list_replicated_revoked_jtis().is_empty()
+    })
+    .await;
+    let mirrored_user = mirror.list_replicated_dashboard_users().pop().unwrap();
+    let mirrored_key = mirror.list_replicated_api_keys().pop().unwrap();
+    assert_eq!(
+        Broker::stored_dashboard_user_from_replicated(mirrored_user),
+        user
+    );
+    assert_eq!(Broker::stored_api_key_from_replicated(mirrored_key), key);
+    assert_eq!(
+        mirror.list_replicated_revoked_jtis(),
+        [("token".to_string(), 9_999_999_999)]
+    );
+    core.broker
+        .delete_dashboard_user_replicated(&user.username)
+        .unwrap();
+    core.broker.delete_api_key_replicated(&key.app_id).unwrap();
+    wait_for(|| {
+        mirror.list_replicated_dashboard_users().is_empty()
+            && mirror.list_replicated_api_keys().is_empty()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn flapping_ban_rejects_reconnect_on_another_node() {
+    let (core, replica) = runtime_pair().await;
+    let connect = || mk_connect(ProtocolVersion::V5, "flapping-client", true);
+    for _ in 0..2 {
+        let (client, ack) = connect_tcp(core.mqtt_addr, connect()).await;
+        assert!(matches!(ack, Packet::ConnAck(a) if a.reason_code == ReasonCode::Success));
+        drop(client);
+        wait_for(|| core.broker.metrics.snapshot().connections_active == 0).await;
+    }
+    wait_for(|| !replica.broker.security.list_banned().is_empty()).await;
+    let local = core.broker.security.list_banned().pop().unwrap();
+    let remote = replica.broker.security.list_banned().pop().unwrap();
+    assert_eq!(remote.who, "flapping-client");
+    assert_eq!(remote.reason, local.reason);
+    assert_eq!(remote.until_ms, local.until_ms);
+    let (_, ack) = connect_tcp(replica.mqtt_addr, connect()).await;
+    assert!(matches!(ack, Packet::ConnAck(a) if a.reason_code == ReasonCode::Banned));
+}
+
+#[tokio::test]
+async fn server_eviction_and_shutdown_do_not_record_flaps() {
+    let mut cfg = BrokerConfig::default();
+    cfg.security.flapping.enabled = true;
+    cfg.security.flapping.max_count = 1;
+    let node = spawn_configured_node("drain", NodeRole::Core, vec![], cfg).await;
+    let broker = &node.broker;
+    let (_evicted, ack) = connect_tcp(
+        node.mqtt_addr,
+        mk_connect(ProtocolVersion::V5, "evicted", true),
+    )
+    .await;
+    assert!(matches!(ack, Packet::ConnAck(a) if a.reason_code == ReasonCode::Success));
+    broker
+        .cm
+        .evict_local_client("evicted", None, broker)
+        .await
+        .unwrap();
+    let (_shutdown, ack) = connect_tcp(
+        node.mqtt_addr,
+        mk_connect(ProtocolVersion::V5, "shutdown", true),
+    )
+    .await;
+    assert!(matches!(ack, Packet::ConnAck(a) if a.reason_code == ReasonCode::Success));
+    broker.cm.shutdown_all();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    assert_eq!(broker.cm.wait_connection_tasks_drain(deadline).await, 0);
+    assert_eq!(broker.metrics.snapshot().connections_active, 0);
+    assert_eq!(broker.security.flapping.tracked_clients(), 0);
+    assert_eq!(
+        broker
+            .security
+            .flapping
+            .flapping_detected_cnt
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+    assert!(broker.security.list_banned().is_empty());
 }
 
 #[tokio::test]

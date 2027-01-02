@@ -10,6 +10,8 @@ use super::cluster_cb::forwarded_to_msg;
 use super::{Broker, PublishOrigin, RuleEvalPolicy};
 use crate::config::{is_node_local_config_key, HOT_RELOADABLE_CONFIG_KEYS};
 use crate::otel::{OtelConfig, OtelStats};
+use futures_util::FutureExt;
+use parking_lot::RwLockUpgradableReadGuard;
 use relayx_cluster::{
     ClusterError, ClusterLinkCallback, ClusterLinkConfig, ClusterLinkMetricsView, ClusterLinkView,
     ForwardedMessage, RebalanceConfig, RebalanceStatus, ReplicatedDsStore,
@@ -17,7 +19,7 @@ use relayx_cluster::{
 use relayx_security::RevocationError;
 use relayx_storage::FileTransferStats;
 use std::collections::BTreeMap;
-use std::sync::Weak;
+use std::sync::{Arc, Weak};
 
 /// Weak-referenced bridge delivering inbound Cluster Link messages into the local [`Broker`].
 pub(super) struct ClusterLinkInboundBridge {
@@ -140,7 +142,10 @@ impl Broker {
         &self,
         patch: BTreeMap<String, String>,
     ) -> Result<u64, ClusterError> {
-        let current = serde_json::to_value(&*self.config_snapshot())
+        if patch.is_empty() {
+            return Ok(0);
+        }
+        let current = serde_json::to_value(&*self.base_config)
             .map_err(|err| ClusterError::InvalidConfig(err.to_string()))?;
         let mut hot = serde_json::Map::new();
         for (key, raw) in &patch {
@@ -151,23 +156,90 @@ impl Broker {
                 let value = serde_json::from_str(raw)
                     .map_err(|err| ClusterError::InvalidConfig(format!("{key}: {err}")))?;
                 hot.insert(key.clone(), value);
-            } else if current.get(key).is_some() {
+            } else if !super::runtime_config::is_custom_cluster_key(&current, key) {
                 return Err(ClusterError::InvalidConfig(format!(
                     "changing {key} requires a restart"
                 )));
             }
         }
-        let apply_local = !self.cluster.config.enabled && !hot.is_empty();
         let hot = serde_json::Value::Object(hot);
-        self.validate_config_patch(&hot)
-            .map_err(ClusterError::InvalidConfig)?;
-        let index = self.cluster.replicate_cluster_config(patch).await?;
-        // Clustered nodes receive the committed patch in Raft order via the callback.
-        if apply_local {
-            self.update_config(hot)
+        if self.cluster.config.enabled {
+            self.validate_config_patch(&hot)
                 .map_err(ClusterError::InvalidConfig)?;
+            return self.cluster.replicate_cluster_config(patch).await;
         }
+        let cfg = self.runtime_config.upgradable_read();
+        let updated = Self::validated_config(&cfg, &hot).map_err(ClusterError::InvalidConfig)?;
+        if let Some(path) = self.runtime_config_path() {
+            let mut entries = self.cluster_config();
+            entries.extend(patch.clone());
+            self.persist_runtime_config(&path, &updated, entries)?;
+        }
+        // Standalone replication completes synchronously. Never suspend with the updater guard.
+        let index = self
+            .cluster
+            .replicate_cluster_config(patch)
+            .now_or_never()
+            .expect("standalone config update is synchronous")?;
+        *RwLockUpgradableReadGuard::upgrade(cfg) = Arc::new(updated);
         Ok(index)
+    }
+
+    /// Remove cluster overrides, restoring each node's own startup values.
+    pub async fn unset_cluster_config(&self, keys: Vec<String>) -> Result<u64, ClusterError> {
+        let mut keys: Vec<_> = keys
+            .into_iter()
+            .map(|key| key.trim().to_owned())
+            .filter(|key| !key.is_empty())
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        if let Some(key) = keys.iter().find(|key| is_node_local_config_key(key)) {
+            return Err(ClusterError::InvalidConfig(format!("{key} is node-local")));
+        }
+        if self.cluster.config.enabled {
+            return self.cluster.replicate_cluster_config_unset(keys).await;
+        }
+        let cfg = self.runtime_config.upgradable_read();
+        let updated = Self::validated_config(&cfg, &self.revert_patch(&keys))
+            .map_err(ClusterError::InvalidConfig)?;
+        if let Some(path) = self.runtime_config_path() {
+            let mut entries = self.cluster_config();
+            for key in &keys {
+                entries.remove(key);
+            }
+            self.persist_runtime_config(&path, &updated, entries)?;
+        }
+        let index = self
+            .cluster
+            .replicate_cluster_config_unset(keys)
+            .now_or_never()
+            .expect("standalone config removal is synchronous")?;
+        *RwLockUpgradableReadGuard::upgrade(cfg) = Arc::new(updated);
+        Ok(index)
+    }
+
+    fn revert_patch(&self, keys: &[String]) -> serde_json::Value {
+        let base = serde_json::to_value(&*self.base_config).expect("validated startup config");
+        let mut patch = serde_json::Map::new();
+        for key in keys {
+            if !is_node_local_config_key(key) && HOT_RELOADABLE_CONFIG_KEYS.contains(&key.as_str())
+            {
+                patch.insert(key.clone(), base[key].clone());
+            }
+        }
+        serde_json::Value::Object(patch)
+    }
+
+    /// Apply a committed override deletion in memory without writing a standalone file.
+    pub fn revert_cluster_config_keys(&self, keys: &[String]) {
+        let cfg = self.runtime_config.upgradable_read();
+        let updated = Self::validated_config(&cfg, &self.revert_patch(keys))
+            .expect("startup values are valid runtime settings");
+        *RwLockUpgradableReadGuard::upgrade(cfg) = Arc::new(updated);
     }
 
     /// Read the authoritative Raft-replicated cluster configuration key-value map.

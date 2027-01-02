@@ -498,16 +498,15 @@ impl Broker {
 
     // Portable imports merge individual records. A full snapshot has already been compacted.
     fn hydrate_backup_retained(&self, msg: Arc<Message>, append_wal: bool) -> std::io::Result<()> {
-        let count = self
-            .retainer
-            .try_store(Arc::clone(&msg))
-            .map_err(std::io::Error::other)?;
+        let count = if append_wal {
+            self.retainer
+                .try_store_persisted(Arc::clone(&msg), |m| self.persist_retained(m))?
+        } else {
+            self.retainer.try_store(Arc::clone(&msg))?
+        };
         self.metrics
             .retained_count
             .store(count as u64, Ordering::Relaxed);
-        if append_wal {
-            self.persist_retained(&msg)?;
-        }
         self.replicate_retained(&msg, None);
         Ok(())
     }

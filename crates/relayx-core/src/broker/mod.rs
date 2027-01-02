@@ -16,6 +16,7 @@ mod mq_streams;
 mod pipelines;
 mod plugin_auth_bridge;
 mod publish;
+mod runtime_config;
 mod storage_init;
 
 pub use backup::{
@@ -107,6 +108,7 @@ pub trait MgmtAuthSyncHook: Send + Sync + 'static {
 /// persistence, SQL rules, data bridges, gateways, ExHook/plugins, and telemetry.
 pub struct Broker {
     mgmt_auth_hook: RwLock<Option<Arc<dyn MgmtAuthSyncHook>>>,
+    base_config: Arc<BrokerConfig>,
     runtime_config: RwLock<Arc<BrokerConfig>>,
     /// Hybrid exact-map + wildcard trie + shared subscription topic router.
     pub router: Router,
@@ -214,6 +216,7 @@ impl Broker {
         let file_transfer = init_file_transfer(&config, strict)?;
         let otel = OtelTracer::new(config.otel.clone());
 
+        let config = Arc::new(config);
         let broker = Arc::new(Self {
             mgmt_auth_hook: RwLock::new(None),
             file_io_sem: Arc::new(tokio::sync::Semaphore::new(
@@ -227,7 +230,8 @@ impl Broker {
                 config.max_retained_messages,
                 config.max_retained_bytes,
             ),
-            runtime_config: RwLock::new(Arc::new(config)),
+            runtime_config: RwLock::new(Arc::clone(&config)),
+            base_config: config,
             router: Router::new(),
             delayed: DelayedManager::with_timer_store(
                 100_000,
@@ -401,6 +405,10 @@ impl Broker {
         // Serialize read-modify-write so concurrent partial patches compose.
         let cfg = self.runtime_config.upgradable_read();
         let updated = Self::validated_config(&cfg, &patch)?;
+        if let Some(path) = self.runtime_config_path() {
+            self.persist_runtime_config(&path, &updated, self.cluster_config())
+                .map_err(|err| err.to_string())?;
+        }
         let next = Arc::new(updated.clone());
         *parking_lot::RwLockUpgradableReadGuard::upgrade(cfg) = next;
         Ok(updated)

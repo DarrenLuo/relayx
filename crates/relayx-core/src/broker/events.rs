@@ -149,7 +149,22 @@ impl Broker {
         peer_ip: &str,
         reason: &str,
     ) {
-        self.security.on_client_disconnected_gen(client_id, conn_id);
+        if reason == "server_shutting_down" {
+            self.security
+                .discard_client_security_state(client_id, conn_id);
+        } else if let Some(ev) = self.security.on_client_disconnected_gen(client_id, conn_id) {
+            if self.cluster.config.enabled {
+                self.cluster.replicate_banned_put(
+                    format!("clientid:{}", ev.client_id),
+                    relayx_cluster::ReplicatedBanned {
+                        as_type: "clientid".into(),
+                        who: ev.client_id,
+                        reason: ev.reason,
+                        until_ms: Some(ev.ban_until_ms),
+                    },
+                );
+            }
+        }
         self.emit_disconnect_events(client_id, username, peer_ip, reason);
     }
 
@@ -252,11 +267,12 @@ impl Broker {
     }
 
     pub(super) fn spawn_retainer_sweeper(self: &Arc<Self>) {
-        let interval =
-            Duration::from_secs(self.config_snapshot().retainer_expiry_sweep_interval_secs);
-        if interval.is_zero() {
-            return;
-        }
+        let secs = self.config_snapshot().retainer_expiry_sweep_interval_secs;
+        let interval = match secs {
+            0 if !self.security.flapping.is_enabled() => return,
+            0 => Duration::from_secs(30),
+            secs => Duration::from_secs(secs),
+        };
         let weak = Arc::downgrade(self);
         let mut stop = self.sweepers_stop.subscribe();
         let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
@@ -268,8 +284,11 @@ impl Broker {
                     _ = stop.changed() => break,
                     _ = timer.tick() => {
                         let Some(broker) = weak.upgrade() else { break };
-                        broker.retainer.purge_expired();
-                        broker.metrics.retained_count.store(broker.retainer.len() as u64, Ordering::Relaxed);
+                        broker.security.flapping.prune_expired();
+                        if secs != 0 {
+                            broker.retainer.purge_expired();
+                            broker.metrics.retained_count.store(broker.retainer.len() as u64, Ordering::Relaxed);
+                        }
                     }
                 }
             }
@@ -289,6 +308,7 @@ impl Broker {
             loop {
                 tokio::select! {
                     _ = interval.tick() => {
+                        broker.security.flapping.prune_expired();
                         broker.retainer.purge_expired();
                         broker.metrics.retained_count
                             .store(broker.retainer.len() as u64, Ordering::Relaxed);
