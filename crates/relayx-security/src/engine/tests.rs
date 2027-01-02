@@ -393,6 +393,43 @@ async fn failed_and_staged_takeovers_preserve_installed_state() {
     assert_eq!(engine.jwt_acl_count.load(Ordering::Acquire), 0);
 }
 
+#[test]
+fn only_current_disconnects_count_toward_the_returned_flapping_ban() {
+    let engine = SecurityEngine::new(
+        SecurityConfig {
+            flapping: FlappingConfig {
+                enabled: true,
+                max_count: 2,
+                window_time_secs: 30,
+                ban_time_secs: 60,
+            },
+            ..Default::default()
+        },
+        None,
+    );
+    let req = request();
+    let id = req.client_id;
+    engine.commit_client_security_state(id, 2, PendingClientSecurityState::default());
+    assert!(engine.on_client_disconnected_gen(id, 1).is_none());
+    assert_eq!(engine.flapping.tracked_clients(), 0);
+    assert!(engine.on_client_disconnected_gen(id, 2).is_none());
+    assert!(!engine.is_banned(&req));
+
+    engine.commit_client_security_state(id, 3, PendingClientSecurityState::default());
+    let before = now_epoch_ms();
+    let event = engine.on_client_disconnected_gen(id, 3).unwrap();
+    assert_eq!(event.client_id, id);
+    assert_eq!(event.disconnect_count, 2);
+    assert_eq!(event.reason, "flapping detected: 2 disconnects in 30s");
+    assert!((before + 60_000..=now_epoch_ms() + 60_000).contains(&event.ban_until_ms));
+    assert!(engine.is_banned(&req));
+    let bans = engine.list_banned();
+    assert_eq!(bans.len(), 1);
+    assert_eq!(bans[0].who, event.client_id);
+    assert_eq!(bans[0].reason, event.reason);
+    assert_eq!(bans[0].until_ms, Some(event.ban_until_ms));
+}
+
 #[tokio::test]
 async fn bans_normalize_addresses_and_index_only_active_networks() {
     let engine = SecurityEngine::new(SecurityConfig::default(), None);

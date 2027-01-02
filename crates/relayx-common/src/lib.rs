@@ -9,6 +9,7 @@
 //! - [`scram`]: RFC 5802 / RFC 7677 SCRAM-SHA-256 key derivation (`ring::pbkdf2`, `hmac`, `sha2`,
 //!   `subtle`) and client handshake state machine.
 //! - [`time`]: Unix epoch millisecond / second clock helpers.
+//! - [`token`]: stateless AES-256-GCM tokens for short-lived, cross-replica exchanges.
 //! - [`url`]: strict HTTP(S) URL validation and RFC 3986 percent-encoding helpers.
 //!
 //! Optional feature-gated modules:
@@ -27,4 +28,5 @@ pub mod scram;
 pub mod time;
 #[cfg(feature = "tls")]
 pub mod tls;
+pub mod token;
 pub mod url;
