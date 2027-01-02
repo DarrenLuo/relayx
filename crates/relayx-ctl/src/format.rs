@@ -104,6 +104,12 @@ fn scalar_str(val: &Value) -> String {
         Value::Bool(b) => b.to_string(),
         Value::Number(n) => n.to_string(),
         Value::String(s) => s.clone(),
+        Value::Array(a) if a.is_empty() => "none".to_string(),
+        Value::Array(a) if a.iter().all(Value::is_string) => a
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(", "),
         Value::Array(a) => format!("[{} items]", a.len()),
         Value::Object(_) => serde_json::to_string(val).unwrap_or_else(|_| "{}".into()),
     }
@@ -113,6 +119,34 @@ fn scalar_str(val: &Value) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn empty_array_renders_as_none() {
+        assert_eq!(scalar_str(&json!([])), "none");
+    }
+
+    #[test]
+    fn string_array_lists_values_in_order() {
+        assert_eq!(
+            scalar_str(&json!(["bridges", "grpc", "quic"])),
+            "bridges, grpc, quic"
+        );
+    }
+
+    #[test]
+    fn object_and_mixed_arrays_keep_item_counts() {
+        assert_eq!(scalar_str(&json!([{"id": 1}, {"id": 2}])), "[2 items]");
+        assert_eq!(scalar_str(&json!(["grpc", 1])), "[2 items]");
+    }
+
+    #[test]
+    fn status_lists_features_alongside_profile() {
+        let status = json!({"profile": "custom", "features": ["bridges", "grpc", "quic"]});
+        assert_eq!(
+            format_kv(&status),
+            "features : bridges, grpc, quic\nprofile  : custom"
+        );
+    }
 
     #[test]
     fn test_format_table_multibyte_utf8_truncation() {

@@ -89,6 +89,11 @@ jobs:
       - name: Run tests without default features
         run: cargo test $PACKAGES --no-default-features
 
+      - name: Release build verification (lean edge)
+        run: |
+          cargo build -p relayx --release --no-default-features
+          ./target/release/relayx --help >/dev/null
+
   opt-in-storage:
     name: Opt-in storage features
     runs-on: ubuntu-latest
