@@ -339,6 +339,13 @@ impl ClusterEngine {
                 self.apply_rlog_locally(&entry, true);
                 rlog_to_replicants.push(entry);
             }
+            ApplyOutcome::ClusterConfigKeysDeleted { keys } => {
+                if !keys.is_empty() {
+                    let entry = RlogEntry::ClusterConfigDel(keys);
+                    self.apply_rlog_locally(&entry, true);
+                    rlog_to_replicants.push(entry);
+                }
+            }
             ApplyOutcome::SharedStrategyChanged(strategy) => {
                 let entry = RlogEntry::SharedStrategySet(strategy);
                 self.apply_rlog_locally(&entry, true);
@@ -624,6 +631,14 @@ impl ClusterEngine {
                     c.on_remote_cluster_config(patch.clone());
                 }
             }
+            RlogEntry::ClusterConfigDel(keys) => {
+                for key in keys {
+                    self.replicated_config.remove(key);
+                }
+                if let Some(c) = cb {
+                    c.on_remote_cluster_config_del(keys.clone());
+                }
+            }
             RlogEntry::QueuePut(cfg) => self.mq.apply_replicated_upsert(cfg.clone()),
             RlogEntry::QueueDel(name) => {
                 self.mq.apply_replicated_delete(name);
@@ -732,7 +747,15 @@ impl ClusterEngine {
                 }
             },
         );
-        replace_map(&self.replicated_config, snap.cluster_config.iter(), |_| {});
+        let mut deleted = Vec::new();
+        replace_map(&self.replicated_config, snap.cluster_config.iter(), |key| {
+            deleted.push(key);
+        });
+        if !deleted.is_empty() {
+            if let Some(cb) = cb {
+                cb.on_remote_cluster_config_del(deleted);
+            }
+        }
         if self.config.role == NodeRole::Replicant {
             self.replace_stream_definitions(&snap, caps);
         }
@@ -871,6 +894,7 @@ impl ClusterEngine {
             & (CapabilityFlags::MQ_QUEUES
                 | CapabilityFlags::STREAMS
                 | CapabilityFlags::MGMT_AUTH_SYNC
+                | CapabilityFlags::CLUSTER_CONFIG_UNSET
                 | CapabilityFlags::COMPRESSED_SYNC);
         let frame = cache.entry(caps).or_insert_with(|| {
             maybe_compress_rlog_frame(

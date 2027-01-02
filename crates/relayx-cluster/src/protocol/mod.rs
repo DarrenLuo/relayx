@@ -385,7 +385,7 @@ pub enum ClusterFrame {
         /// Key-value configuration overrides to replicate cluster-wide.
         patch: BTreeMap<String, String>,
     },
-    /// Response to `ConfigPatchReq` after Raft quorum commit.
+    /// Response to `ConfigPatchReq` or `ConfigUnsetReq` after Raft quorum commit.
     ConfigPatchResp {
         /// Correlation ID matching the request.
         req_id: u64,
@@ -421,5 +421,12 @@ pub enum ClusterFrame {
         total_crc32: u32,
         /// Fragment of at most 4 MiB.
         data: Vec<u8>,
+    },
+    /// Forward a request to unset live configuration overrides to the Core Raft leader.
+    ConfigUnsetReq {
+        /// Correlation ID for the `ConfigPatchResp` reply.
+        req_id: u64,
+        /// Configuration keys to unset.
+        keys: Vec<String>,
     },
 }

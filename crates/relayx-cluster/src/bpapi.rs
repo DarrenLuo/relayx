@@ -57,6 +57,8 @@ impl CapabilityFlags {
     pub const CHUNKED_SNAPSHOT: Self = Self(1 << 8);
     /// Dedicated dashboard users, token revocations and API key replication.
     pub const MGMT_AUTH_SYNC: Self = Self(1 << 9);
+    /// Unset live configuration overrides via Raft and replicate their deletion.
+    pub const CLUSTER_CONFIG_UNSET: Self = Self(1 << 10);
 
     /// Full capability set supported by the current RelayX release.
     pub const ALL_CURRENT: Self = Self(
@@ -69,7 +71,8 @@ impl CapabilityFlags {
             | Self::EXACT_SCHEMA_V2.0
             | Self::COMPRESSED_SYNC.0
             | Self::CHUNKED_SNAPSHOT.0
-            | Self::MGMT_AUTH_SYNC.0,
+            | Self::MGMT_AUTH_SYNC.0
+            | Self::CLUSTER_CONFIG_UNSET.0,
     );
 
     /// Baseline capabilities assumed for legacy v1 peers that omit `bpapi` fields.
@@ -125,7 +128,7 @@ impl CapabilityFlags {
 
     /// Return canonical human-readable names for every set capability flag.
     pub fn names(self) -> Vec<&'static str> {
-        const TABLE: [(CapabilityFlags, &str); 10] = [
+        const TABLE: [(CapabilityFlags, &str); 11] = [
             (CapabilityFlags::OPENRAFT_V2, "OPENRAFT_V2"),
             (CapabilityFlags::MQ_QUEUES, "MQ_QUEUES"),
             (CapabilityFlags::STREAMS, "STREAMS"),
@@ -136,6 +139,10 @@ impl CapabilityFlags {
             (CapabilityFlags::CHUNKED_SNAPSHOT, "CHUNKED_SNAPSHOT"),
             (CapabilityFlags::MGMT_AUTH_SYNC, "MGMT_AUTH_SYNC"),
             (CapabilityFlags::COMPRESSED_SYNC, "COMPRESSED_SYNC"),
+            (
+                CapabilityFlags::CLUSTER_CONFIG_UNSET,
+                "CLUSTER_CONFIG_UNSET",
+            ),
         ];
         TABLE
             .iter()
@@ -299,6 +306,7 @@ pub fn required_capability_for_rlog(entry: &RlogEntry) -> CapabilityFlags {
         | RlogEntry::JwtRevoke { .. }
         | RlogEntry::ApiKeyPut(_)
         | RlogEntry::ApiKeyDel(_) => CapabilityFlags::MGMT_AUTH_SYNC,
+        RlogEntry::ClusterConfigDel(_) => CapabilityFlags::CLUSTER_CONFIG_UNSET,
         RlogEntry::QueuePut(_) | RlogEntry::QueueDel(_) => CapabilityFlags::MQ_QUEUES,
         RlogEntry::StreamPut(_) | RlogEntry::StreamDel(_) => CapabilityFlags::STREAMS,
         _ => CapabilityFlags::empty(),
@@ -309,6 +317,7 @@ pub fn required_capability_for_rlog(entry: &RlogEntry) -> CapabilityFlags {
 pub fn required_capability_for_frame(frame: &ClusterFrame) -> CapabilityFlags {
     match frame {
         ClusterFrame::MetadataWrite { entry, .. } => required_capability_for_rlog(entry),
+        ClusterFrame::ConfigUnsetReq { .. } => CapabilityFlags::CLUSTER_CONFIG_UNSET,
         ClusterFrame::RaftRpcReq { .. } | ClusterFrame::RaftRpcResp { .. } => {
             CapabilityFlags::OPENRAFT_V2
         }
@@ -423,8 +432,21 @@ mod tests {
             Err(ClusterError::IncompatibleProtocol { .. })
         ));
 
-        // All 8 current flags reported by name
-        assert_eq!(CapabilityFlags::ALL_CURRENT.names().len(), 10);
+        assert_eq!(CapabilityFlags::ALL_CURRENT.bits(), (1 << 11) - 1);
+        assert_eq!(CapabilityFlags::ALL_CURRENT.names().len(), 11);
+    }
+
+    #[test]
+    fn cluster_config_unset_requires_negotiation() {
+        let flag = CapabilityFlags::CLUSTER_CONFIG_UNSET;
+        assert_eq!(flag.bits(), 1 << 10);
+        assert_eq!(flag.names(), ["CLUSTER_CONFIG_UNSET"]);
+        let keys = vec!["mqtt.max_inflight".into()];
+        let entry = RlogEntry::ClusterConfigDel(keys.clone());
+        let frame = ClusterFrame::ConfigUnsetReq { req_id: 7, keys };
+        assert_eq!(required_capability_for_rlog(&entry), flag);
+        assert_eq!(required_capability_for_frame(&frame), flag);
+        assert!(filter_rlog_for_peer(&[entry], CapabilityFlags::LEGACY_V1).is_empty());
     }
 
     #[test]

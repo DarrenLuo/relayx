@@ -367,6 +367,11 @@ pub enum RaftCommand {
     },
     /// Update cluster-wide shared subscription dispatch strategy.
     SetSharedStrategy(SharedDispatchStrategy),
+    /// Remove live cluster-wide configuration overrides via Raft quorum.
+    DeleteClusterConfigKeys {
+        /// Configuration keys to unset.
+        keys: Vec<String>,
+    },
 }
 
 /// Side effect produced by applying a committed [`RaftCommand`] to [`CoreStateMachine`].
@@ -441,6 +446,11 @@ pub enum ApplyOutcome {
     },
     /// Cluster-wide shared subscription dispatch strategy changed.
     SharedStrategyChanged(SharedDispatchStrategy),
+    /// Live cluster-wide configuration overrides removed by this commit.
+    ClusterConfigKeysDeleted {
+        /// Only keys that were present before deletion.
+        keys: Vec<String>,
+    },
 }
 
 /// Serializable state machine snapshot payload stored inside OpenRaft snapshots.

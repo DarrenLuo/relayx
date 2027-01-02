@@ -1,11 +1,11 @@
 //! Enterprise cluster operations on [`ClusterEngine`]:
 //! - Dynamic OpenRaft §6 voter membership (`add_raft_voter`, `remove_raft_voter`)
-//! - Raft-replicated live cluster configuration (`replicate_cluster_config`)
+//! - Raft-replicated live configuration (`replicate_cluster_config`, `replicate_cluster_config_unset`)
 //! - Automatic connection rebalance (`collect_cluster_loads`, `start_rebalance`)
 //! - Linearizable OpenRaft command proposal and strict leader link lookup.
 
 use super::{ClusterCallbacks, ClusterEngine, PeerLink};
-use crate::bpapi::CapabilityFlags;
+use crate::bpapi::{required_capability_for_frame, CapabilityFlags};
 use crate::error::ClusterError;
 use crate::protocol::{ClusterFrame, NodeInfo, NodeRole, SessionTransfer};
 use crate::raft::{ApplyOutcome, RaftCommand};
@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const VOTER_CHANGE_TIMEOUT: Duration = Duration::from_secs(5);
+const UNSET_UNSUPPORTED: &str = "peer does not support CLUSTER_CONFIG_UNSET";
 
 impl ClusterEngine {
     /// Dynamically add a Core voting node via OpenRaft §6 (`add_learner` + `change_membership`).
@@ -78,7 +79,9 @@ impl ClusterEngine {
             return Ok(0);
         }
         if self.config.role == NodeRole::Core && self.is_raft_leader() {
-            return self.commit_config_patch_on_leader(patch).await;
+            return self
+                .commit_config_on_leader(RaftCommand::UpdateClusterConfig { patch })
+                .await;
         }
         let resp = self
             .rpc_ds_write(
@@ -86,21 +89,54 @@ impl ClusterEngine {
                 VOTER_CHANGE_TIMEOUT,
             )
             .await?;
-        match resp {
-            ClusterFrame::ConfigPatchResp {
-                ok: true,
-                raft_index,
-                ..
-            } => Ok(raft_index),
-            ClusterFrame::ConfigPatchResp { error, .. } => {
-                Err(ClusterError::Operation(error.unwrap_or_else(|| {
-                    "remote Core config patch rejected".into()
-                })))
-            }
-            _ => Err(ClusterError::Operation(
-                "unexpected RPC response to ConfigPatchReq".into(),
-            )),
+        config_rpc_result(resp)
+    }
+
+    /// Remove runtime overrides and return the committed Raft index, or zero for
+    /// an empty request or standalone operation. Replicants can use a Core relay.
+    /// A follower Core returns [`ClusterError::NotLeader`] to local callers.
+    /// Upgrade Core voters before issuing unsets during a rolling upgrade.
+    pub async fn replicate_cluster_config_unset(
+        &self,
+        keys: Vec<String>,
+    ) -> Result<u64, ClusterError> {
+        let mut keys: Vec<_> = keys
+            .into_iter()
+            .map(|key| key.trim().to_owned())
+            .filter(|key| !key.is_empty())
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        if keys.is_empty() {
+            return Ok(0);
         }
+        if !self.config.enabled {
+            for key in keys {
+                self.replicated_config.remove(&key);
+            }
+            return Ok(0);
+        }
+        if self.config.role == NodeRole::Core {
+            return self
+                .commit_config_on_leader(RaftCommand::DeleteClusterConfigKeys { keys })
+                .await;
+        }
+        let core = self
+            .pick_core_link_with_cap(CapabilityFlags::CLUSTER_CONFIG_UNSET)
+            .ok_or_else(|| {
+                if self.pick_core_link().is_some() {
+                    ClusterError::Operation(UNSET_UNSUPPORTED.into())
+                } else {
+                    ClusterError::Operation("no Core peer available for config unset".into())
+                }
+            })?;
+        let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
+        let frame = ClusterFrame::ConfigUnsetReq { req_id, keys };
+        let resp = self
+            .rpc_call(&core, req_id, frame, VOTER_CHANGE_TIMEOUT)
+            .await
+            .ok_or_else(|| ClusterError::Timeout("Core config unset RPC timed out".into()))?;
+        config_rpc_result(resp)
     }
 
     /// Collect live connection and session loads across the local node and all connected peers.
@@ -190,12 +226,22 @@ impl ClusterEngine {
             .map(|(_, outcome)| outcome)
     }
 
-    pub(super) fn spawn_config_patch_handler(
+    pub(super) fn spawn_config_handler(
         self: &Arc<Self>,
         link: &Arc<PeerLink>,
         req_id: u64,
-        patch: BTreeMap<String, String>,
+        frame: ClusterFrame,
     ) {
+        if !link
+            .negotiation
+            .negotiated_capabilities
+            .contains(required_capability_for_frame(&frame))
+        {
+            let _ = link
+                .ctrl_tx
+                .try_send(cfg_err_resp(req_id, UNSET_UNSUPPORTED.into()));
+            return;
+        }
         let eng = Arc::clone(self);
         let link_c = Arc::clone(link);
         self.spawn_general_rpc(
@@ -203,7 +249,7 @@ impl ClusterEngine {
             || Some(cfg_err_resp(req_id, "cluster RPC overload".into())),
             async move {
                 let resp = eng
-                    .execute_or_forward_config_patch(req_id, &link_c.info, patch)
+                    .execute_or_forward_config(req_id, &link_c.info, frame)
                     .await;
                 let _ = link_c.ctrl_tx.try_send(resp);
             },
@@ -238,30 +284,49 @@ impl ClusterEngine {
         self.links.get(&leader_id).map(|l| Arc::clone(l.value()))
     }
 
-    async fn commit_config_patch_on_leader(
-        &self,
-        patch: BTreeMap<String, String>,
-    ) -> Result<u64, ClusterError> {
+    async fn commit_config_on_leader(&self, cmd: RaftCommand) -> Result<u64, ClusterError> {
         let Some(handle) = self.raft_handle() else {
-            return Err(ClusterError::NotCoreNode);
+            return Err(ClusterError::NotLeader { leader_hint: None });
         };
-        let (index, _) = handle
-            .propose(
-                RaftCommand::UpdateClusterConfig { patch },
-                VOTER_CHANGE_TIMEOUT,
-            )
-            .await?;
+        if !handle.is_leader() {
+            return Err(ClusterError::NotLeader {
+                leader_hint: handle.leader_id(),
+            });
+        }
+        // AppendEntries cannot filter commands like a Replicant's rlog feed.
+        // Reject the proposal if a connected voter cannot decode the command.
+        let required = CapabilityFlags::CLUSTER_CONFIG_UNSET;
+        if matches!(cmd, RaftCommand::DeleteClusterConfigKeys { .. })
+            && handle
+                .voters()
+                .iter()
+                .filter_map(|id| self.links.get(id))
+                .any(|peer| !peer.negotiation.negotiated_capabilities.contains(required))
+        {
+            return Err(ClusterError::Operation(UNSET_UNSUPPORTED.into()));
+        }
+        let (index, _) = handle.propose(cmd, VOTER_CHANGE_TIMEOUT).await?;
         Ok(index)
     }
 
-    async fn execute_or_forward_config_patch(
+    async fn execute_or_forward_config(
         &self,
         req_id: u64,
         sender: &NodeInfo,
-        patch: BTreeMap<String, String>,
+        mut frame: ClusterFrame,
     ) -> ClusterFrame {
         if self.is_raft_leader() {
-            return match self.commit_config_patch_on_leader(patch).await {
+            let result = match frame {
+                ClusterFrame::ConfigPatchReq { patch, .. } => {
+                    self.commit_config_on_leader(RaftCommand::UpdateClusterConfig { patch })
+                        .await
+                }
+                ClusterFrame::ConfigUnsetReq { keys, .. } => {
+                    self.replicate_cluster_config_unset(keys).await
+                }
+                _ => unreachable!(),
+            };
+            return match result {
                 Ok(raft_index) => ClusterFrame::ConfigPatchResp {
                     req_id,
                     ok: true,
@@ -272,16 +337,24 @@ impl ClusterEngine {
             };
         }
         if sender.role != NodeRole::Replicant {
-            return cfg_err_resp(req_id, "no Raft leader available for config patch".into());
+            return cfg_err_resp(req_id, "no Raft leader available for config change".into());
         }
         let Some(leader_link) = self.pick_strict_leader_link(Some(sender.node_id.as_str())) else {
             return cfg_err_resp(req_id, "no Raft leader elected".into());
         };
+        if !leader_link
+            .negotiation
+            .negotiated_capabilities
+            .contains(required_capability_for_frame(&frame))
+        {
+            return cfg_err_resp(req_id, UNSET_UNSUPPORTED.into());
+        }
         let fwd_req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
-        let frame = ClusterFrame::ConfigPatchReq {
-            req_id: fwd_req_id,
-            patch,
-        };
+        match &mut frame {
+            ClusterFrame::ConfigPatchReq { req_id, .. }
+            | ClusterFrame::ConfigUnsetReq { req_id, .. } => *req_id = fwd_req_id,
+            _ => unreachable!(),
+        }
         match self
             .rpc_call(&leader_link, fwd_req_id, frame, VOTER_CHANGE_TIMEOUT)
             .await
@@ -297,7 +370,7 @@ impl ClusterEngine {
                 raft_index,
                 error,
             },
-            _ => cfg_err_resp(req_id, "leader config patch RPC failed or timed out".into()),
+            _ => cfg_err_resp(req_id, "leader config RPC failed or timed out".into()),
         }
     }
 
@@ -310,6 +383,22 @@ impl ClusterEngine {
         if !dyn_seeds.iter().any(|s| s == trimmed) {
             dyn_seeds.push(trimmed.to_string());
         }
+    }
+}
+
+fn config_rpc_result(resp: ClusterFrame) -> Result<u64, ClusterError> {
+    match resp {
+        ClusterFrame::ConfigPatchResp {
+            ok: true,
+            raft_index,
+            ..
+        } => Ok(raft_index),
+        ClusterFrame::ConfigPatchResp { error, .. } => {
+            Err(ClusterError::Operation(error.unwrap_or_else(|| {
+                "remote Core config change rejected".into()
+            })))
+        }
+        _ => unreachable!("config RPCs require a ConfigPatchResp"),
     }
 }
 

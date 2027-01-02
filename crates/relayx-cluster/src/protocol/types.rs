@@ -433,6 +433,8 @@ pub enum RlogEntry {
     ApiKeyPut(ReplicatedApiKey),
     /// Delete a management API key by application ID.
     ApiKeyDel(String),
+    /// Remove live configuration overrides replicated from Raft consensus.
+    ClusterConfigDel(Vec<String>),
 }
 
 /// Full metadata snapshot sent by Core when a Replicant joins or reconnects.

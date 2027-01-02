@@ -221,6 +221,8 @@ pub trait ClusterCallbacks: Send + Sync + 'static {
     fn on_remote_queue_deleted(&self, _name: &str) {}
     /// Apply a Raft-replicated live cluster configuration patch received from Core.
     fn on_remote_cluster_config(&self, _patch: BTreeMap<String, String>) {}
+    /// Called when cluster-replicated runtime config overrides are unset/deleted via Raft.
+    fn on_remote_cluster_config_del(&self, _keys: Vec<String>) {}
 
     /// List client IDs currently connected or holding persistent sessions on this node.
     async fn on_evict_list_clients(&self) -> Vec<String> {
