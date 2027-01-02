@@ -33,9 +33,14 @@ impl MgmtAuthManager {
                     auth.dashboard_users.insert(user.username.clone(), user);
                 }
                 for key in snapshot.api_keys.into_values() {
-                    auth.apply_key(
-                        ApiKeyRecord::try_from(key).expect("invalid stored API key policy"),
-                    );
+                    let app_id = key.app_id.clone();
+                    match ApiKeyRecord::try_from(key) {
+                        Ok(record) => auth.apply_key(record),
+                        Err(err) => {
+                            tracing::error!(%err, %app_id, "Skipping invalid stored API key policy");
+                            let _ = broker.persist_mgmt_auth_wal(&WalOp::DelApiKey(app_id));
+                        }
+                    }
                 }
                 for (jti, exp) in snapshot.revoked_jtis {
                     auth.revoke(&jti, exp);

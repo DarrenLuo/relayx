@@ -195,6 +195,12 @@ async fn concurrent_config_updates_compose_on_disk() {
     }
     let settings = broker.cluster_config();
     assert_eq!(settings.len(), 4);
+    for invalid_key in ["", " ", " flag.1 ", " security.jwt_secret", ".flag"] {
+        assert!(broker
+            .update_cluster_config([(invalid_key.to_owned(), "bad".into())].into())
+            .await
+            .is_err());
+    }
     let inflight = broker.config_snapshot().max_inflight;
     drop(broker);
     let broker = Broker::try_new(cfg).unwrap();

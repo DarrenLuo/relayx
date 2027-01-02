@@ -92,6 +92,15 @@ pub async fn update_configs(
         Ok(request) => request,
         Err(err) => return api_error(StatusCode::BAD_REQUEST, "BAD_CONFIG", err.to_string()),
     };
+    for key in request.cluster_config.keys() {
+        if key.is_empty() || key.trim() != key {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "BAD_CONFIG",
+                format!("invalid cluster config key '{key}'"),
+            );
+        }
+    }
     let current = json!(state.broker.get_config());
     let (cluster_patch, unsets) = collect_cluster_patch(
         &mut request.broker,

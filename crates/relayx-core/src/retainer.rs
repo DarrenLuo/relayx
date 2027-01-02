@@ -197,8 +197,12 @@ impl Retainer {
         persist: impl FnOnce(&Message) -> Result<(), E>,
     ) -> Result<usize, E> {
         if msg.payload.is_empty() {
+            let slot = self.messages.entry(msg.topic.to_compact());
             persist(&msg)?;
-            self.delete(&msg.topic);
+            if let Entry::Occupied(entry) = slot {
+                let removed = entry.remove();
+                self.release(&removed);
+            }
             return Ok(self.len());
         }
 

@@ -176,7 +176,7 @@ cargo test --workspace
 | `wasm` | WebAssembly 插件 |
 | `otel` | OpenTelemetry 链路追踪和指标导出 |
 | `sso` | LDAP 和 SAML 登录 |
-| `bridges` | 数据库、消息队列和 gRPC 桥接驱动 |
+| `bridges` | 数据库和消息队列桥接驱动 |
 | `security-backends` | 外部数据库和 LDAP 认证与授权后端 |
 | `schemas` | Avro 和 Protobuf 模式 |
 

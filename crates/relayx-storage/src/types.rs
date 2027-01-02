@@ -513,9 +513,7 @@ pub fn apply_wal_op(snap: &mut StorageSnapshot, op: WalOp) {
         WalOp::DelSession(cid) => {
             snap.sessions.remove(&cid);
         }
-        WalOp::PutDashboardUser(user) => {
-            snap.dashboard_users.insert(user.username.clone(), user);
-        }
+        WalOp::PutDashboardUser(user) => put_dashboard_user(snap, user),
         WalOp::DelDashboardUser(username) => {
             snap.dashboard_users.remove(&username);
         }
@@ -596,6 +594,16 @@ pub fn apply_wal_op(snap: &mut StorageSnapshot, op: WalOp) {
             snap.stream_cursors.insert(key, cursor);
         }
         WalOp::DelStreamCursor(key) => delete_stream_cursor(snap, &key),
+    }
+}
+
+fn put_dashboard_user(snap: &mut StorageSnapshot, user: StoredDashboardUser) {
+    if snap
+        .dashboard_users
+        .get(&user.username)
+        .is_none_or(|cur| cur.password_version <= user.password_version)
+    {
+        snap.dashboard_users.insert(user.username.clone(), user);
     }
 }
 

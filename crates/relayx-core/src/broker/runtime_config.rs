@@ -16,8 +16,11 @@ const VERSION: u32 = 1;
 
 // Namespaced flags are custom only outside broker sections, which may contain credentials.
 pub(super) fn is_custom_cluster_key(base: &Value, key: &str) -> bool {
+    if key.is_empty() || key.trim() != key {
+        return false;
+    }
     let root = key.split_once('.').map_or(key, |(root, _)| root);
-    root != "gateway" && base.get(root).is_none()
+    !root.is_empty() && root != "gateway" && base.get(root).is_none()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

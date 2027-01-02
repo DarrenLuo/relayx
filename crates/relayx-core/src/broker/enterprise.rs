@@ -149,6 +149,11 @@ impl Broker {
             .map_err(|err| ClusterError::InvalidConfig(err.to_string()))?;
         let mut hot = serde_json::Map::new();
         for (key, raw) in &patch {
+            if key.is_empty() || key.trim() != key {
+                return Err(ClusterError::InvalidConfig(
+                    "cluster config key must be non-empty without surrounding whitespace".into(),
+                ));
+            }
             if is_node_local_config_key(key) {
                 return Err(ClusterError::InvalidConfig(format!("{key} is node-local")));
             }

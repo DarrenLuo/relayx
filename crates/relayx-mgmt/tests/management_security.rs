@@ -810,6 +810,10 @@ async fn null_cluster_values_unset_after_echo_filtering_and_validate_before_writ
     for invalid in [
         json!({"max_packet_size":32768,"cluster_config":{"max_packet_size":null,"custom":"no"}}),
         json!({"max_packet_size":32768,"cluster_config":{"data_dir":null,"custom":"no"}}),
+        json!({"cluster_config":{"":"no"}}),
+        json!({"cluster_config":{" foo ":"no"}}),
+        json!({"cluster_config":{".foo":"no"}}),
+        json!({"cluster_config":{" max_packet_size ":"65536","max_packet_size":null}}),
     ] {
         let response = http.put(&url).json(&invalid).send().await.unwrap();
         assert_eq!(response.status(), 400);
@@ -873,4 +877,62 @@ async fn nested_hot_settings_preserve_omitted_fields_on_update() {
     let cluster: Value =
         serde_json::from_str(&state.broker.cluster_config()["force_shutdown"]).unwrap();
     assert_eq!(cluster, json!(effective));
+}
+
+#[test]
+fn headless_startup_wal_ignores_stale_password_and_invalid_api_key() {
+    let root = std::env::temp_dir().join(format!("relayx-headless-auth-{}", std::process::id()));
+    let cfg = BrokerConfig {
+        data_dir: Some(root.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
+    let auth = MgmtAuthConfig {
+        admin_password: "original".into(),
+        ..Default::default()
+    };
+    let state = MgmtState::new(Broker::try_new(cfg.clone()).unwrap(), auth.clone());
+    state
+        .auth
+        .change_password("admin", "original", "updated")
+        .unwrap();
+    drop(state);
+
+    // Simulate headless/startup-window callbacks arriving before MgmtState attaches.
+    let broker = Broker::try_new(cfg.clone()).unwrap();
+    broker.on_remote_dashboard_user_put(ReplicatedDashboardUser {
+        username: "admin".into(),
+        password_hash: "stale-hash".into(),
+        salt: "stale-salt".into(),
+        role: "administrator".into(),
+        description: String::new(),
+        password_version: 1,
+    });
+    broker.on_remote_api_key_put(ReplicatedApiKey {
+        name: "corrupt".into(),
+        app_id: "ak_corrupt".into(),
+        secret_hash: "hash".into(),
+        salt: "salt".into(),
+        rbac_role: "not-a-role".into(),
+        permissions_json: "{".into(),
+        enable: true,
+        expired_at: None,
+        desc: String::new(),
+        created_at: 1,
+    });
+
+    let restored = MgmtState::new(broker, auth.clone());
+    assert!(restored.auth.login("admin", "updated").is_some());
+    assert!(restored.auth.login("admin", "original").is_none());
+    assert!(restored.auth.get_api_key("corrupt").is_none());
+    let wal_snap = restored
+        .broker
+        .storage
+        .as_ref()
+        .unwrap()
+        .load_snapshot()
+        .unwrap();
+    assert!(!wal_snap.api_keys.contains_key("ak_corrupt"));
+    assert_eq!(wal_snap.dashboard_users["admin"].password_version, 2);
+    drop(restored);
+    std::fs::remove_dir_all(root).unwrap();
 }

@@ -176,7 +176,7 @@ Lean edge keeps the broker, management API, Dashboard and OIDC. Use `--features`
 | `wasm` | WebAssembly plugins |
 | `otel` | OpenTelemetry trace and metric export |
 | `sso` | LDAP and SAML login |
-| `bridges` | Database, messaging and gRPC bridge drivers |
+| `bridges` | Database and messaging bridge drivers |
 | `security-backends` | External database and LDAP authentication and authorization backends |
 | `schemas` | Avro and Protobuf schemas |
 
