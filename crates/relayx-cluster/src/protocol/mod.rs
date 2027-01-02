@@ -429,4 +429,26 @@ pub enum ClusterFrame {
         /// Configuration keys to unset.
         keys: Vec<String>,
     },
+    /// Correlated Multi-Raft DS shard RPC (`AppendEntries`, `Vote`, or `InstallSnapshot`).
+    ShardRaftRpcReq {
+        /// Correlation ID for `ShardRaftRpcResp` reply matching.
+        req_id: u64,
+        /// Target DS shard index (`0..shard_count`).
+        shard_id: u16,
+        /// Originating Core node identifier.
+        from_node: String,
+        /// Bincode-serialized `ShardRaftRpcReqPayload` bytes (opaque to default builds).
+        payload: Vec<u8>,
+    },
+    /// Correlated response matching `ShardRaftRpcReq`.
+    ShardRaftRpcResp {
+        /// Correlation ID matching the originating `ShardRaftRpcReq`.
+        req_id: u64,
+        /// Responding DS shard index.
+        shard_id: u16,
+        /// Bincode-serialized `ShardRaftRpcRespPayload` bytes (empty when `error.is_some()`).
+        payload: Vec<u8>,
+        /// Remote transport, feature, or availability error.
+        error: Option<String>,
+    },
 }

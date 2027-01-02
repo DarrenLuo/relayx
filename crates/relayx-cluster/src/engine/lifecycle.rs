@@ -1,15 +1,23 @@
 //! Cluster engine startup, OpenRaft bootstrapping, manual `join`/`leave`, and graceful eviction.
 
 use super::{ClusterCallbacks, ClusterEngine, PeerLink};
-use crate::discovery::{EvictionConfig, EvictionReport};
+#[cfg(feature = "multi-raft-ds")]
+use crate::bpapi::CapabilityFlags;
+use crate::discovery::{DiscoveryStrategy, EvictionConfig, EvictionReport};
 use crate::error::ClusterError;
 use crate::protocol::{ClusterFrame, NodeInfo, NodeRole, SessionTransfer};
+#[cfg(feature = "multi-raft-ds")]
+use crate::raft::{raft_node_id, EmqxRaftNode};
 use crate::raft::{
     ApplyCallback, ClusterRaftNetworkFactory, CoreRaftHandle, EmqxStateMachine, SnapshotCallback,
 };
 #[cfg(feature = "multi-raft-ds")]
-use crate::replicated_ds::MultiRaftDsEngine;
+use crate::replicated_ds::lsm_store::ShardRaftRpcReqPayload;
+#[cfg(feature = "multi-raft-ds")]
+use crate::replicated_ds::{MultiRaftDsConfig, MultiRaftDsEngine};
 use relayx_common::time::now_epoch_ms;
+#[cfg(feature = "multi-raft-ds")]
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
@@ -37,7 +45,10 @@ impl ClusterEngine {
             ClusterError::Io(err) => err,
             other => io::Error::other(other),
         })?;
-        self.start_openraft(shutdown_rx.clone()).await?;
+        if let Err(err) = self.start_openraft(shutdown_rx.clone()).await {
+            self.rollback_multi_raft_ds().await;
+            return Err(err);
+        }
 
         tracing::info!(
             "Cluster engine started: node={} role={} bind={} advertise={} data_channels={} tls={}",
@@ -53,6 +64,8 @@ impl ClusterEngine {
         self.spawn_route_syncer_task(shutdown_rx.clone());
         self.spawn_raft_writer_task(shutdown_rx.clone());
         self.spawn_mq_streams_maintenance_task(shutdown_rx.clone());
+        #[cfg(feature = "multi-raft-ds")]
+        self.spawn_shard_voter_reconciler(shutdown_rx.clone());
 
         let eng_hb = Arc::clone(self);
         tokio::spawn(async move {
@@ -60,6 +73,16 @@ impl ClusterEngine {
         });
 
         Ok(local_addr)
+    }
+
+    async fn rollback_multi_raft_ds(&self) {
+        #[cfg(feature = "multi-raft-ds")]
+        {
+            let ds = self.multi_raft_ds.write().take();
+            if let Some(ds) = ds {
+                ds.shutdown().await;
+            }
+        }
     }
 
     async fn start_openraft(
@@ -115,7 +138,7 @@ impl ClusterEngine {
             .maybe_bootstrap_cluster(
                 &self.options.core_voters,
                 &self.config.advertise_addr,
-                !self.config.seeds.is_empty(),
+                self.has_external_peers(),
             )
             .await?;
 
@@ -138,8 +161,19 @@ impl ClusterEngine {
         Ok(())
     }
 
+    pub(super) fn has_external_peers(&self) -> bool {
+        if !self.config.seeds.is_empty() {
+            return true;
+        }
+        match &self.options.discovery {
+            Some(DiscoveryStrategy::Dns { .. }) => true,
+            Some(DiscoveryStrategy::Static { seeds }) => !seeds.is_empty(),
+            Some(DiscoveryStrategy::Manual) | None => false,
+        }
+    }
+
     #[cfg(feature = "multi-raft-ds")]
-    async fn start_multi_raft_ds(&self) -> Result<(), ClusterError> {
+    async fn start_multi_raft_ds(self: &Arc<Self>) -> Result<(), ClusterError> {
         let Some(ref dir) = self.options.multi_raft_ds_dir else {
             return Ok(());
         };
@@ -147,33 +181,216 @@ impl ClusterEngine {
         if shard_count == 0 || self.multi_raft_ds.read().is_some() {
             return Ok(());
         }
-        let has_peer_discovery = match &self.options.discovery {
-            Some(crate::DiscoveryStrategy::Dns { .. }) => true,
-            Some(crate::DiscoveryStrategy::Static { seeds }) => !seeds.is_empty(),
-            Some(crate::DiscoveryStrategy::Manual) | None => false,
-        };
-        if self.config.role != NodeRole::Core
-            || !self.config.seeds.is_empty()
-            || has_peer_discovery
-            || self
-                .options
-                .core_voters
-                .iter()
-                .any(|v| v != &self.config.node_id)
-        {
+        if self.config.role != NodeRole::Core {
             return Err(ClusterError::InvalidConfig(
-                "multi_raft_ds_dir is limited to single-Core local testing until cross-node Multi-Raft transport is wired".into(),
+                "multi_raft_ds_dir is only supported on Core nodes".into(),
             ));
         }
-        let engine = MultiRaftDsEngine::open_with_sync(
-            self.config.node_id.clone(),
+        let cfg = MultiRaftDsConfig {
+            node_id: self.config.node_id.clone(),
+            advertise_addr: self.config.advertise_addr.clone(),
             shard_count,
-            dir,
-            self.options.raft_fsync,
-        )
-        .await?;
+            data_dir: dir.clone(),
+            initial_voters: self.options.core_voters.clone(),
+            has_external_peers: self.has_external_peers(),
+            sync_writes: self.options.raft_fsync,
+            raft_config: self.options.raft.clone(),
+        };
+        let engine = MultiRaftDsEngine::open_for_cluster(cfg, Arc::downgrade(self)).await?;
         *self.multi_raft_ds.write() = Some(engine);
         Ok(())
+    }
+
+    #[cfg(feature = "multi-raft-ds")]
+    fn spawn_shard_voter_reconciler(self: &Arc<Self>, mut shutdown_rx: watch::Receiver<bool>) {
+        if self.config.role != NodeRole::Core {
+            return;
+        }
+        let Some(meta_raft) = self.raft_handle() else {
+            return;
+        };
+        let eng = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut meta_metrics = meta_raft.inner().metrics();
+            let mut last_dial: HashMap<String, tokio::time::Instant> = HashMap::new();
+            let mut retry = tokio::time::interval(Duration::from_millis(200));
+            retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                if let Some(ds) = eng.multi_raft_ds() {
+                    tokio::select! {
+                        biased;
+                        res = shutdown_rx.changed() => {
+                            if res.is_err() || *shutdown_rx.borrow() {
+                                break;
+                            }
+                        }
+                        _ = eng.reconcile_shard_voters(&meta_raft, &ds, &mut last_dial) => {}
+                    }
+                }
+                let has_ds = eng.multi_raft_ds().is_some();
+                tokio::select! {
+                    biased;
+                    res = shutdown_rx.changed() => {
+                        if res.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    res = meta_metrics.changed() => {
+                        if res.is_err() {
+                            break;
+                        }
+                    }
+                    _ = eng.shard_reconcile_notify.notified() => {}
+                    _ = retry.tick(), if has_ds => {}
+                }
+            }
+        });
+    }
+
+    #[cfg(feature = "multi-raft-ds")]
+    async fn reconcile_shard_voters(
+        self: &Arc<Self>,
+        meta_raft: &CoreRaftHandle,
+        ds: &Arc<MultiRaftDsEngine>,
+        last_dial: &mut HashMap<String, tokio::time::Instant>,
+    ) {
+        if self.left_cluster.load(Ordering::Acquire) {
+            return;
+        }
+        let metrics = meta_raft.inner().metrics().borrow().clone();
+        if metrics.current_leader.is_none() {
+            return;
+        }
+        let mem = metrics.membership_config.membership();
+        if mem.get_joint_config().len() != 1 {
+            return;
+        }
+        let desired: Arc<BTreeMap<u64, EmqxRaftNode>> = Arc::new(
+            mem.voter_ids()
+                .filter_map(|id| {
+                    mem.get_node(&id)
+                        .cloned()
+                        .or_else(|| {
+                            (id == raft_node_id(&self.config.node_id)).then(|| {
+                                EmqxRaftNode::new(
+                                    self.config.node_id.clone(),
+                                    self.config.advertise_addr.clone(),
+                                )
+                            })
+                        })
+                        .map(|node| (id, node))
+                })
+                .collect(),
+        );
+        if desired.is_empty() {
+            return;
+        }
+
+        let self_raft_id = raft_node_id(&self.config.node_id);
+        let now = tokio::time::Instant::now();
+        for (&tid, node) in desired.iter() {
+            if tid == self_raft_id
+                || self.links.contains_key(&node.node_id)
+                || node.addr.trim().is_empty()
+            {
+                continue;
+            }
+            let due = last_dial
+                .get(&node.node_id)
+                .is_none_or(|prev| now.duration_since(*prev) >= Duration::from_secs(1));
+            if due {
+                last_dial.insert(node.node_id.clone(), now);
+                self.register_dynamic_seed(&node.addr);
+                let eng = Arc::clone(self);
+                let addr = node.addr.clone();
+                tokio::spawn(async move {
+                    let _ = eng.dial_peer(&addr).await;
+                });
+            }
+        }
+        last_dial.retain(|id, _| desired.values().any(|n| n.node_id == *id));
+
+        let meta_applied = metrics
+            .last_applied
+            .map_or((0, 0), |id| (id.leader_id.term, id.index));
+        let mut tasks = tokio::task::JoinSet::new();
+        for sid in 0..ds.shard_count() {
+            if tasks.len() >= 8 {
+                let _ = tasks.join_next().await;
+            }
+            let eng = Arc::clone(self);
+            let ds_c = Arc::clone(ds);
+            let desired_c = Arc::clone(&desired);
+            tasks.spawn(async move {
+                eng.reconcile_single_shard(&ds_c, sid, self_raft_id, &desired_c, meta_applied)
+                    .await;
+            });
+        }
+        while tasks.join_next().await.is_some() {}
+    }
+
+    #[cfg(feature = "multi-raft-ds")]
+    async fn reconcile_single_shard(
+        self: &Arc<Self>,
+        ds: &MultiRaftDsEngine,
+        sid: u16,
+        self_raft_id: u64,
+        desired: &BTreeMap<u64, EmqxRaftNode>,
+        meta_applied: (u64, u64),
+    ) {
+        let timeout = Duration::from_secs(3);
+        if ds.is_shard_leader(sid) {
+            let current = ds.shard_voter_ids(sid);
+            for (&tid, node) in desired {
+                if tid == self_raft_id || current.contains(&tid) {
+                    continue;
+                }
+                let ready = self.links.get(&node.node_id).is_some_and(|l| {
+                    l.negotiation
+                        .negotiated_capabilities
+                        .contains(CapabilityFlags::MULTI_RAFT_DS)
+                });
+                if ready {
+                    let _ = ds
+                        .add_shard_voter(sid, node.node_id.clone(), node.addr.clone(), timeout)
+                        .await;
+                }
+            }
+            let current = ds.shard_voter_ids(sid);
+            for tid in current {
+                if !desired.contains_key(&tid) && ds.shard_voter_ids(sid).len() > 1 {
+                    let _ = ds.remove_shard_voter_id(sid, tid, timeout).await;
+                }
+            }
+            return;
+        }
+
+        // If an evicted Core still leads this shard (because retain=false stopped its metadata
+        // Raft updates), ask it to step down / remove itself using our committed metadata cursor.
+        if !desired.contains_key(&self_raft_id) {
+            return;
+        }
+        let Some(lid) = ds.shard_leader_id(sid) else {
+            return;
+        };
+        if desired.contains_key(&lid) {
+            return;
+        }
+        let Some(leader_name) = ds.shard_node_name(sid, lid) else {
+            return;
+        };
+        let _ = self
+            .send_shard_raft_rpc(
+                &leader_name,
+                sid,
+                ShardRaftRpcReqPayload::SyncRemoveVoter {
+                    target_raft_id: lid,
+                    meta_applied_term: meta_applied.0,
+                    meta_applied_index: meta_applied.1,
+                },
+                timeout,
+            )
+            .await;
     }
 
     /// Manually join a cluster by dialing peer `addr` (`host:port`), returning typed [`ClusterError`].
@@ -181,6 +398,10 @@ impl ClusterEngine {
         self.left_cluster.store(false, Ordering::Release);
         if let Some(h) = self.raft_handle() {
             h.resume_activity();
+        }
+        #[cfg(feature = "multi-raft-ds")]
+        if let Some(ds) = self.multi_raft_ds() {
+            ds.resume_activity();
         }
         let peer = self.dial_peer(addr).await.map_err(ClusterError::from)?;
         {
@@ -206,6 +427,10 @@ impl ClusterEngine {
         self.dynamic_seeds.write().clear();
         if let Some(h) = self.raft_handle() {
             h.pause_activity();
+        }
+        #[cfg(feature = "multi-raft-ds")]
+        if let Some(ds) = self.multi_raft_ds() {
+            ds.pause_activity();
         }
 
         let active_links: Vec<(String, Arc<PeerLink>)> = self

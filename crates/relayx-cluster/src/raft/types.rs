@@ -26,13 +26,13 @@ enum SnapshotBuffer {
 }
 
 impl SnapshotCursor {
-    pub(super) fn shared(data: Arc<Vec<u8>>) -> Self {
+    pub(crate) fn shared(data: Arc<Vec<u8>>) -> Self {
         Self(SnapshotBuffer::Shared(Cursor::new(data)))
     }
-    pub(super) fn receive() -> Self {
+    pub(crate) fn receive() -> Self {
         Self(SnapshotBuffer::Owned(Cursor::new(Vec::new())))
     }
-    pub(super) fn into_inner(self) -> Arc<Vec<u8>> {
+    pub(crate) fn into_inner(self) -> Arc<Vec<u8>> {
         match self.0 {
             SnapshotBuffer::Shared(c) => c.into_inner(),
             SnapshotBuffer::Owned(c) => Arc::new(c.into_inner()),

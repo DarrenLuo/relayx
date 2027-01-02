@@ -21,6 +21,7 @@ impl RpcResponseKind {
             ClusterFrame::KickClientReq { .. } => Self::KickClient,
             ClusterFrame::EvictSessionReq { .. } => Self::EvictSession,
             ClusterFrame::RaftRpcReq { .. } => Self::Raft,
+            ClusterFrame::ShardRaftRpcReq { shard_id, .. } => Self::ShardRaft(*shard_id),
             ClusterFrame::DsAppendReq { .. } | ClusterFrame::DsAckReq { .. } => Self::DsWrite,
             ClusterFrame::DsReadReq { .. } | ClusterFrame::DsTimeRangeReq { .. } => Self::DsRead,
             ClusterFrame::ConfigPatchReq { .. } | ClusterFrame::ConfigUnsetReq { .. } => {
@@ -31,19 +32,20 @@ impl RpcResponseKind {
     }
 
     fn matches(&self, frame: &ClusterFrame) -> bool {
-        matches!(
-            (self, frame),
-            (
-                Self::RegisterClient,
-                ClusterFrame::RegisterClientResp { .. }
-            ) | (Self::Takeover, ClusterFrame::TakeoverResp { .. })
-                | (Self::KickClient, ClusterFrame::KickClientResp { .. })
-                | (Self::EvictSession, ClusterFrame::EvictSessionResp { .. })
-                | (Self::Raft, ClusterFrame::RaftRpcResp { .. })
-                | (Self::DsWrite, ClusterFrame::DsWriteResp { .. })
-                | (Self::DsRead, ClusterFrame::DsReadResp { .. })
-                | (Self::ConfigPatch, ClusterFrame::ConfigPatchResp { .. })
-        )
+        match (self, frame) {
+            (Self::RegisterClient, ClusterFrame::RegisterClientResp { .. })
+            | (Self::Takeover, ClusterFrame::TakeoverResp { .. })
+            | (Self::KickClient, ClusterFrame::KickClientResp { .. })
+            | (Self::EvictSession, ClusterFrame::EvictSessionResp { .. })
+            | (Self::Raft, ClusterFrame::RaftRpcResp { .. })
+            | (Self::DsWrite, ClusterFrame::DsWriteResp { .. })
+            | (Self::DsRead, ClusterFrame::DsReadResp { .. })
+            | (Self::ConfigPatch, ClusterFrame::ConfigPatchResp { .. }) => true,
+            (Self::ShardRaft(expected), ClusterFrame::ShardRaftRpcResp { shard_id, .. }) => {
+                expected == shard_id
+            }
+            _ => false,
+        }
     }
 }
 
@@ -411,6 +413,30 @@ impl ClusterEngine {
         frame: ClusterFrame,
         timeout: Duration,
     ) -> Option<ClusterFrame> {
+        self.rpc_call_on(link, &link.ctrl_tx, req_id, frame, timeout)
+            .await
+    }
+
+    #[cfg(any(test, feature = "multi-raft-ds"))]
+    pub(super) async fn rpc_call_shard(
+        &self,
+        link: &Arc<PeerLink>,
+        req_id: u64,
+        frame: ClusterFrame,
+        timeout: Duration,
+    ) -> Option<ClusterFrame> {
+        self.rpc_call_on(link, &link.shard_raft_tx, req_id, frame, timeout)
+            .await
+    }
+
+    async fn rpc_call_on(
+        &self,
+        link: &Arc<PeerLink>,
+        tx_chan: &mpsc::Sender<ClusterFrame>,
+        req_id: u64,
+        frame: ClusterFrame,
+        timeout: Duration,
+    ) -> Option<ClusterFrame> {
         let deadline = tokio::time::Instant::now() + timeout;
         let (tx, mut rx) = oneshot::channel();
         let expected = RpcResponseKind::for_request(&frame);
@@ -420,10 +446,10 @@ impl ClusterEngine {
         if link.closed.load(Ordering::Acquire) {
             return None;
         }
-        // Closing the link also wakes calls queued behind a full control channel.
+        // Closing the link also wakes calls queued behind a full channel.
         tokio::time::timeout_at(deadline, async {
             tokio::select! {
-                result = link.ctrl_tx.send(frame) => result.ok()?,
+                result = tx_chan.send(frame) => result.ok()?,
                 result = &mut rx => return result.ok(),
             }
             rx.await.ok()

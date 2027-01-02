@@ -53,9 +53,42 @@ impl ClusterEngine {
         if !self.links.contains_key(&node_id) && !cluster_addr.trim().is_empty() {
             let _ = self.dial_peer(&cluster_addr).await;
         }
-        handle
-            .add_voter(node_id, cluster_addr, VOTER_CHANGE_TIMEOUT)
-            .await
+        let idx = handle
+            .add_voter(node_id.clone(), cluster_addr, VOTER_CHANGE_TIMEOUT)
+            .await?;
+        #[cfg(feature = "multi-raft-ds")]
+        if let Some(ds) = self.multi_raft_ds() {
+            self.shard_reconcile_notify.notify_one();
+            let deadline = tokio::time::Instant::now() + VOTER_CHANGE_TIMEOUT;
+            loop {
+                let peer_lacks_cap = self.links.get(&node_id).is_some_and(|l| {
+                    !l.negotiation
+                        .negotiated_capabilities
+                        .contains(CapabilityFlags::MULTI_RAFT_DS)
+                });
+                if peer_lacks_cap {
+                    tracing::warn!(
+                        node = %node_id,
+                        "Added Core voter without MULTI_RAFT_DS capability; skipping shard voter sync"
+                    );
+                    break;
+                }
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if ds
+                    .wait_for_voter_state(&node_id, true, rem.min(Duration::from_millis(100)))
+                    .await
+                    .is_ok()
+                {
+                    break;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(ClusterError::Timeout(format!(
+                        "timed out waiting for Multi-Raft DS shards to add voter '{node_id}'"
+                    )));
+                }
+            }
+        }
+        Ok(idx)
     }
 
     /// Dynamically remove a Core voting node via OpenRaft §6 `change_membership`.
@@ -66,7 +99,20 @@ impl ClusterEngine {
         let Some(handle) = self.raft_handle() else {
             return Err(ClusterError::NotCoreNode);
         };
-        handle.remove_voter(node_id, VOTER_CHANGE_TIMEOUT).await
+        let idx = handle
+            .remove_voter(node_id.clone(), VOTER_CHANGE_TIMEOUT)
+            .await?;
+        #[cfg(feature = "multi-raft-ds")]
+        if let Some(ds) = self.multi_raft_ds() {
+            if node_id == self.config.node_id {
+                ds.remove_self_from_led_shards(VOTER_CHANGE_TIMEOUT).await;
+            } else {
+                self.shard_reconcile_notify.notify_one();
+                ds.wait_for_voter_state(&node_id, false, VOTER_CHANGE_TIMEOUT)
+                    .await?;
+            }
+        }
+        Ok(idx)
     }
 
     /// Linearizably replicate a live cluster configuration key-value patch through Core Raft
@@ -384,7 +430,7 @@ impl ClusterEngine {
         }
     }
 
-    fn register_dynamic_seed(&self, addr: &str) {
+    pub(super) fn register_dynamic_seed(&self, addr: &str) {
         let trimmed = addr.trim();
         if trimmed.is_empty() {
             return;

@@ -59,6 +59,8 @@ impl CapabilityFlags {
     pub const MGMT_AUTH_SYNC: Self = Self(1 << 9);
     /// Unset live configuration overrides via Raft and replicate their deletion.
     pub const CLUSTER_CONFIG_UNSET: Self = Self(1 << 10);
+    /// Sharded Multi-Raft LSM Durable Storage cross-node consensus (`ShardRaftRpcReq`/`Resp`).
+    pub const MULTI_RAFT_DS: Self = Self(1 << 11);
 
     /// Full capability set supported by the current RelayX release.
     pub const ALL_CURRENT: Self = Self(
@@ -72,7 +74,17 @@ impl CapabilityFlags {
             | Self::COMPRESSED_SYNC.0
             | Self::CHUNKED_SNAPSHOT.0
             | Self::MGMT_AUTH_SYNC.0
-            | Self::CLUSTER_CONFIG_UNSET.0,
+            | Self::CLUSTER_CONFIG_UNSET.0
+            | {
+                #[cfg(feature = "multi-raft-ds")]
+                {
+                    Self::MULTI_RAFT_DS.0
+                }
+                #[cfg(not(feature = "multi-raft-ds"))]
+                {
+                    0
+                }
+            },
     );
 
     /// Baseline capabilities assumed for legacy v1 peers that omit `bpapi` fields.
@@ -128,7 +140,7 @@ impl CapabilityFlags {
 
     /// Return canonical human-readable names for every set capability flag.
     pub fn names(self) -> Vec<&'static str> {
-        const TABLE: [(CapabilityFlags, &str); 11] = [
+        const TABLE: [(CapabilityFlags, &str); 12] = [
             (CapabilityFlags::OPENRAFT_V2, "OPENRAFT_V2"),
             (CapabilityFlags::MQ_QUEUES, "MQ_QUEUES"),
             (CapabilityFlags::STREAMS, "STREAMS"),
@@ -143,6 +155,7 @@ impl CapabilityFlags {
                 CapabilityFlags::CLUSTER_CONFIG_UNSET,
                 "CLUSTER_CONFIG_UNSET",
             ),
+            (CapabilityFlags::MULTI_RAFT_DS, "MULTI_RAFT_DS"),
         ];
         TABLE
             .iter()
@@ -321,6 +334,9 @@ pub fn required_capability_for_frame(frame: &ClusterFrame) -> CapabilityFlags {
         ClusterFrame::RaftRpcReq { .. } | ClusterFrame::RaftRpcResp { .. } => {
             CapabilityFlags::OPENRAFT_V2
         }
+        ClusterFrame::ShardRaftRpcReq { .. } | ClusterFrame::ShardRaftRpcResp { .. } => {
+            CapabilityFlags::MULTI_RAFT_DS
+        }
         ClusterFrame::DsAppendReq { .. }
         | ClusterFrame::DsAckReq { .. }
         | ClusterFrame::DsWriteResp { .. }
@@ -432,8 +448,39 @@ mod tests {
             Err(ClusterError::IncompatibleProtocol { .. })
         ));
 
-        assert_eq!(CapabilityFlags::ALL_CURRENT.bits(), (1 << 11) - 1);
-        assert_eq!(CapabilityFlags::ALL_CURRENT.names().len(), 11);
+        #[cfg(feature = "multi-raft-ds")]
+        {
+            assert_eq!(CapabilityFlags::ALL_CURRENT.bits(), (1 << 12) - 1);
+            assert_eq!(CapabilityFlags::ALL_CURRENT.names().len(), 12);
+            assert!(CapabilityFlags::ALL_CURRENT.contains(CapabilityFlags::MULTI_RAFT_DS));
+        }
+        #[cfg(not(feature = "multi-raft-ds"))]
+        {
+            assert_eq!(CapabilityFlags::ALL_CURRENT.bits(), (1 << 11) - 1);
+            assert_eq!(CapabilityFlags::ALL_CURRENT.names().len(), 11);
+            assert!(!CapabilityFlags::ALL_CURRENT.contains(CapabilityFlags::MULTI_RAFT_DS));
+        }
+    }
+
+    #[test]
+    fn multi_raft_ds_capability_bit_and_frame_gate() {
+        let flag = CapabilityFlags::MULTI_RAFT_DS;
+        assert_eq!(flag.bits(), 1 << 11);
+        assert_eq!(flag.names(), ["MULTI_RAFT_DS"]);
+        let req = ClusterFrame::ShardRaftRpcReq {
+            req_id: 1,
+            shard_id: 0,
+            from_node: "c1".into(),
+            payload: vec![1, 2, 3],
+        };
+        let resp = ClusterFrame::ShardRaftRpcResp {
+            req_id: 1,
+            shard_id: 0,
+            payload: Vec::new(),
+            error: Some("disabled".into()),
+        };
+        assert_eq!(required_capability_for_frame(&req), flag);
+        assert_eq!(required_capability_for_frame(&resp), flag);
     }
 
     #[test]

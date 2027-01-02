@@ -17,13 +17,19 @@ pub use state_machine::ShardLsmStateMachine;
 
 use super::types::{DsInputRecord, DsRecord, DEFAULT_DS_MAX_READ_LIMIT};
 use crate::error::ClusterError;
+use crate::raft::types::SnapshotCursor;
 use crate::raft::EmqxRaftNode;
 use fjall::{
     Config as FjallConfig, Keyspace, PartitionCreateOptions, PartitionHandle, PersistMode,
+    Snapshot as FjallSnapshot,
+};
+use openraft::raft::{
+    AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
+    VoteRequest, VoteResponse,
 };
 use openraft::{ErrorSubject, ErrorVerb, LogId, StorageError};
 use serde::{Deserialize, Serialize};
-use std::io::{self, Cursor};
+use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -34,6 +40,8 @@ pub(super) const META_KEY_PURGED: &[u8] = b"purged";
 pub(super) const META_KEY_LAST_APPLIED: &[u8] = b"last_applied";
 pub(super) const META_KEY_LAST_MEMBERSHIP: &[u8] = b"last_membership";
 pub(super) const META_KEY_SNAPSHOT: &[u8] = b"snapshot";
+pub(super) const META_KEY_SNAPSHOT_META: &[u8] = b"snapshot_meta";
+pub(super) const META_KEY_SNAPSHOT_DATA: &[u8] = b"snapshot_data";
 pub(super) const META_KEY_RECORD_COUNT: &[u8] = b"record_count";
 
 /// Command committed through a single shard's independent OpenRaft consensus group.
@@ -104,8 +112,47 @@ openraft::declare_raft_types!(
         NodeId = u64,
         Node = EmqxRaftNode,
         Entry = openraft::Entry<ShardRaftTypeConfig>,
-        SnapshotData = Cursor<Vec<u8>>,
+        SnapshotData = SnapshotCursor,
 );
+
+/// Serializable error returned by a remote shard's `InstallSnapshot` RPC handler.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) enum ShardInstallSnapshotErr {
+    /// Remote follower rejected an out-of-order chunk; lets OpenRaft reset immediately to offset 0.
+    SnapshotMismatch(openraft::error::SnapshotMismatch),
+    /// Generic remote error string.
+    Other(String),
+}
+
+/// Wire RPC request payload for a single Multi-Raft DS shard consensus group.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) enum ShardRaftRpcReqPayload {
+    /// OpenRaft `AppendEntries` RPC.
+    AppendEntries(AppendEntriesRequest<ShardRaftTypeConfig>),
+    /// OpenRaft `Vote` RPC.
+    Vote(VoteRequest<u64>),
+    /// OpenRaft `InstallSnapshot` RPC.
+    InstallSnapshot(InstallSnapshotRequest<ShardRaftTypeConfig>),
+    /// Authenticated Core-to-Core request asking an evicted shard leader to remove itself.
+    SyncRemoveVoter {
+        target_raft_id: u64,
+        meta_applied_term: u64,
+        meta_applied_index: u64,
+    },
+}
+
+/// Wire RPC response payload matching [`ShardRaftRpcReqPayload`].
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) enum ShardRaftRpcRespPayload {
+    /// Reply to `AppendEntries`.
+    AppendEntries(Result<AppendEntriesResponse<u64>, String>),
+    /// Reply to `Vote`.
+    Vote(Result<VoteResponse<u64>, String>),
+    /// Reply to `InstallSnapshot`.
+    InstallSnapshot(Result<InstallSnapshotResponse<u64>, ShardInstallSnapshotErr>),
+    /// Reply to `SyncRemoveVoter`.
+    SyncRemoveVoter(Result<(), String>),
+}
 
 /// Shared handle to one shard's isolated `fjall` LSM-Tree keyspace and its 5 partitions.
 #[derive(Clone)]
@@ -227,14 +274,17 @@ impl ShardLsmPartitions {
         }
         let lo = encode_time_index_key(stream_id, start_ms, 0);
         let hi = encode_time_index_key(stream_id, end_ms, u64::MAX);
+        // Capture one MVCC instant so time_index and records never tear across concurrent applies/snapshots.
+        let instant = self.keyspace.instant();
+        let time_snap = self.time_index.snapshot_at(instant);
+        let records_snap = self.records.snapshot_at(instant);
         let mut out = Vec::new();
-        for item in self.time_index.range(lo..=hi).take(bounded) {
+        for item in time_snap.range(lo..=hi).take(bounded) {
             let (k, _) =
                 item.map_err(|e| ClusterError::Storage(format!("time_index range: {e}")))?;
             if let Some(offset) = decode_trailing_u64(&k) {
                 let rec_key = encode_record_key(stream_id, offset);
-                if let Some(raw) = self
-                    .records
+                if let Some(raw) = records_snap
                     .get(rec_key)
                     .map_err(|e| ClusterError::Storage(format!("records get: {e}")))?
                 {
@@ -364,26 +414,80 @@ pub(super) fn read_bincode<T: serde::de::DeserializeOwned>(
     Ok(Some(val))
 }
 
-pub(super) fn log_io_err(verb: ErrorVerb, err: impl std::fmt::Display) -> StorageError<u64> {
-    StorageError::from_io_error(ErrorSubject::Logs, verb, io::Error::other(err.to_string()))
+pub(super) fn read_snapshot_u64_be(snap: &FjallSnapshot, key: &[u8]) -> io::Result<Option<u64>> {
+    snap.get(key)
+        .map_err(io::Error::other)?
+        .map(|raw| {
+            decode_u64_key(&raw).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("expected 8-byte shard integer, found {} bytes", raw.len()),
+                )
+            })
+        })
+        .transpose()
 }
 
-pub(super) fn vote_io_err(verb: ErrorVerb, err: impl std::fmt::Display) -> StorageError<u64> {
-    StorageError::from_io_error(ErrorSubject::Vote, verb, io::Error::other(err.to_string()))
+pub(super) fn read_snapshot_bincode<T: serde::de::DeserializeOwned>(
+    snap: &FjallSnapshot,
+    key: &[u8],
+) -> io::Result<Option<T>> {
+    let Some(raw) = snap.get(key).map_err(|e| io::Error::other(e.to_string()))? else {
+        return Ok(None);
+    };
+    let val =
+        bincode::deserialize(&raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    Ok(Some(val))
 }
 
-pub(super) fn sm_io_err(verb: ErrorVerb, err: impl std::fmt::Display) -> StorageError<u64> {
-    StorageError::from_io_error(
+pub(super) type BoxStorageError = Box<StorageError<u64>>;
+
+pub(super) async fn run_blocking<F, T>(
+    subject: ErrorSubject<u64>,
+    verb: ErrorVerb,
+    f: F,
+) -> Result<T, BoxStorageError>
+where
+    F: FnOnce() -> Result<T, BoxStorageError> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(f).await.map_err(|err| {
+        Box::new(StorageError::from_io_error(
+            subject,
+            verb,
+            io::Error::other(err.to_string()),
+        ))
+    })?
+}
+
+pub(super) fn log_io_err(verb: ErrorVerb, err: impl std::fmt::Display) -> BoxStorageError {
+    Box::new(StorageError::from_io_error(
+        ErrorSubject::Logs,
+        verb,
+        io::Error::other(err.to_string()),
+    ))
+}
+
+pub(super) fn vote_io_err(verb: ErrorVerb, err: impl std::fmt::Display) -> BoxStorageError {
+    Box::new(StorageError::from_io_error(
+        ErrorSubject::Vote,
+        verb,
+        io::Error::other(err.to_string()),
+    ))
+}
+
+pub(super) fn sm_io_err(verb: ErrorVerb, err: impl std::fmt::Display) -> BoxStorageError {
+    Box::new(StorageError::from_io_error(
         ErrorSubject::StateMachine,
         verb,
         io::Error::other(err.to_string()),
-    )
+    ))
 }
 
-pub(super) fn snap_io_err(verb: ErrorVerb, err: impl std::fmt::Display) -> StorageError<u64> {
-    StorageError::from_io_error(
+pub(super) fn snap_io_err(verb: ErrorVerb, err: impl std::fmt::Display) -> BoxStorageError {
+    Box::new(StorageError::from_io_error(
         ErrorSubject::Snapshot(None),
         verb,
         io::Error::other(err.to_string()),
-    )
+    ))
 }

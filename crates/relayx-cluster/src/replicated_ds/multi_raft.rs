@@ -2,35 +2,63 @@
 //!
 //! Runs `shard_count` independent `openraft 0.9` consensus groups, each backed by its own
 //! isolated `fjall 2.11` LSM-Tree keyspace (`raft_log`, `raft_meta`, `records`, `time_index`,
-//! `stream_meta`). Eliminates both single-Raft write bottlenecks and full-RAM index limits for
-//! high-throughput `$q/` MQTT Queues and `$s/` MQTT Streams.
+//! `stream_meta`). Replicates across Core peers over [`ClusterEngine`]'s authenticated mTLS
+//! transport via isolated `ShardRaftRpcReq`/`ShardRaftRpcResp` frames.
 
 use super::lsm_store::{
-    validate_stream_id, ShardDsCommand, ShardDsOutcome, ShardLsmLogStore, ShardLsmPartitions,
-    ShardLsmStateMachine, ShardRaftTypeConfig,
+    validate_stream_id, ShardDsCommand, ShardDsOutcome, ShardInstallSnapshotErr, ShardLsmLogStore,
+    ShardLsmPartitions, ShardLsmStateMachine, ShardRaftRpcReqPayload, ShardRaftRpcRespPayload,
+    ShardRaftTypeConfig,
 };
 use super::types::{ds_shard_for_stream, DsInputRecord, DsRecord, DEFAULT_DS_MAX_BATCH_RECORDS};
+use crate::engine::{ClusterEngine, MAX_CLUSTER_FRAME_SIZE};
 use crate::error::ClusterError;
-use crate::raft::{raft_node_id, EmqxRaftNode};
-use openraft::error::{InstallSnapshotError, RPCError, RaftError, Unreachable};
-use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
+use crate::raft::{raft_node_id, EmqxRaftNode, RaftConfig};
+use bincode::Options;
+use openraft::error::{
+    ChangeMembershipError, ClientWriteError, InstallSnapshotError, NetworkError, RPCError,
+    RaftError, RemoteError, Unreachable,
+};
+use openraft::network::{Backoff, RPCOption, RaftNetwork, RaftNetworkFactory};
 use openraft::raft::{
     AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
     VoteRequest, VoteResponse,
 };
-use openraft::{Raft, ServerState, SnapshotPolicy};
+use openraft::{ChangeMembers, Raft, ServerState};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 /// Default maximum shards allowed per [`MultiRaftDsEngine`] instance (`64`).
 pub const MAX_MULTI_RAFT_SHARDS: u16 = 64;
 
 const SHARD_COMMIT_TIMEOUT: Duration = Duration::from_secs(5);
+const SHARD_SNAPSHOT_MAX_CHUNK_BYTES: u64 = 1024 * 1024;
+
+/// Configuration for opening a [`MultiRaftDsEngine`] attached to a Core [`ClusterEngine`].
+#[derive(Debug, Clone)]
+pub struct MultiRaftDsConfig {
+    /// Unique Core node identifier (e.g. `"core-1"`).
+    pub node_id: String,
+    /// Advertised inter-node cluster address stored in shard Raft membership metadata.
+    pub advertise_addr: String,
+    /// Number of independent OpenRaft shard groups (`1..=MAX_MULTI_RAFT_SHARDS`).
+    pub shard_count: u16,
+    /// Root directory hosting `ds_manifest.json` and `shard-XXXX` `fjall` keyspaces.
+    pub data_dir: PathBuf,
+    /// Initial Core Raft voting member node IDs for deterministic multi-Core bootstrap.
+    pub initial_voters: Vec<String>,
+    /// Whether this node is configured with external seeds or DNS discovery (prevents 1-node split-brain).
+    pub has_external_peers: bool,
+    /// Call `SyncData` on every Raft log/meta commit (default `true`).
+    pub sync_writes: bool,
+    /// OpenRaft heartbeat/election/snapshot parameters inherited from [`crate::ClusterOptions::raft`].
+    pub raft_config: RaftConfig,
+}
 
 /// Per-shard OpenRaft consensus & `fjall` LSM storage diagnostics.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,60 +71,145 @@ pub struct ShardRaftMetrics {
     pub term: u64,
     /// Highest committed / applied Raft log index for this shard.
     pub commit_index: u64,
+    /// Last log index covered by the most recent installed or built snapshot.
+    pub snapshot_index: u64,
     /// Persisted durable record count stored in this shard's `fjall` LSM.
     pub records: u64,
     /// Disk bytes currently consumed by this shard's `fjall` keyspace.
     pub disk_bytes: u64,
 }
 
-#[derive(Clone, Default)]
-struct LocalShardNetworkFactory;
+#[derive(Clone)]
+struct ClusterShardNetworkFactory {
+    shard_id: u16,
+    engine: Weak<ClusterEngine>,
+}
 
-struct LocalShardNetwork;
+struct ClusterShardNetwork {
+    shard_id: u16,
+    target_id: u64,
+    engine: Weak<ClusterEngine>,
+    target_name: String,
+}
 
-impl RaftNetworkFactory<ShardRaftTypeConfig> for LocalShardNetworkFactory {
-    type Network = LocalShardNetwork;
+impl RaftNetworkFactory<ShardRaftTypeConfig> for ClusterShardNetworkFactory {
+    type Network = ClusterShardNetwork;
 
-    async fn new_client(&mut self, _target: u64, _node: &EmqxRaftNode) -> Self::Network {
-        LocalShardNetwork
+    async fn new_client(&mut self, target: u64, node: &EmqxRaftNode) -> Self::Network {
+        ClusterShardNetwork {
+            shard_id: self.shard_id,
+            target_id: target,
+            engine: Weak::clone(&self.engine),
+            target_name: node.node_id.clone(),
+        }
     }
 }
 
-impl RaftNetwork<ShardRaftTypeConfig> for LocalShardNetwork {
+impl ClusterShardNetwork {
+    async fn dispatch_rpc(
+        &self,
+        req: ShardRaftRpcReqPayload,
+        option: RPCOption,
+    ) -> io::Result<ShardRaftRpcRespPayload> {
+        let Some(engine) = self.engine.upgrade() else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "cluster engine unavailable",
+            ));
+        };
+        let timeout = option
+            .hard_ttl()
+            .clamp(Duration::from_millis(250), Duration::from_secs(5));
+        engine
+            .send_shard_raft_rpc(&self.target_name, self.shard_id, req, timeout)
+            .await
+    }
+}
+
+fn map_shard_io_error<E: std::error::Error>(err: io::Error) -> RPCError<u64, EmqxRaftNode, E> {
+    match err.kind() {
+        io::ErrorKind::NotConnected | io::ErrorKind::Unsupported | io::ErrorKind::NotFound => {
+            RPCError::Unreachable(Unreachable::new(&err))
+        }
+        _ => RPCError::Network(NetworkError::new(&err)),
+    }
+}
+
+impl RaftNetwork<ShardRaftTypeConfig> for ClusterShardNetwork {
     async fn append_entries(
         &mut self,
-        _rpc: AppendEntriesRequest<ShardRaftTypeConfig>,
-        _option: RPCOption,
+        rpc: AppendEntriesRequest<ShardRaftTypeConfig>,
+        option: RPCOption,
     ) -> Result<AppendEntriesResponse<u64>, RPCError<u64, EmqxRaftNode, RaftError<u64>>> {
-        Err(RPCError::Unreachable(Unreachable::new(&io::Error::new(
-            io::ErrorKind::NotConnected,
-            "local shard network",
-        ))))
+        match self
+            .dispatch_rpc(ShardRaftRpcReqPayload::AppendEntries(rpc), option)
+            .await
+            .map_err(map_shard_io_error)?
+        {
+            ShardRaftRpcRespPayload::AppendEntries(Ok(resp)) => Ok(resp),
+            ShardRaftRpcRespPayload::AppendEntries(Err(msg)) => {
+                Err(RPCError::Network(NetworkError::new(&io::Error::other(msg))))
+            }
+            _ => Err(RPCError::Network(NetworkError::new(&io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected shard RPC response to AppendEntries",
+            )))),
+        }
     }
 
     async fn install_snapshot(
         &mut self,
-        _rpc: InstallSnapshotRequest<ShardRaftTypeConfig>,
-        _option: RPCOption,
+        rpc: InstallSnapshotRequest<ShardRaftTypeConfig>,
+        option: RPCOption,
     ) -> Result<
         InstallSnapshotResponse<u64>,
         RPCError<u64, EmqxRaftNode, RaftError<u64, InstallSnapshotError>>,
     > {
-        Err(RPCError::Unreachable(Unreachable::new(&io::Error::new(
-            io::ErrorKind::NotConnected,
-            "local shard network",
-        ))))
+        match self
+            .dispatch_rpc(ShardRaftRpcReqPayload::InstallSnapshot(rpc), option)
+            .await
+            .map_err(map_shard_io_error)?
+        {
+            ShardRaftRpcRespPayload::InstallSnapshot(Ok(resp)) => Ok(resp),
+            ShardRaftRpcRespPayload::InstallSnapshot(Err(
+                ShardInstallSnapshotErr::SnapshotMismatch(mismatch),
+            )) => Err(RPCError::RemoteError(RemoteError::new(
+                self.target_id,
+                RaftError::APIError(InstallSnapshotError::SnapshotMismatch(mismatch)),
+            ))),
+            ShardRaftRpcRespPayload::InstallSnapshot(Err(ShardInstallSnapshotErr::Other(msg))) => {
+                Err(RPCError::Network(NetworkError::new(&io::Error::other(msg))))
+            }
+            _ => Err(RPCError::Network(NetworkError::new(&io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected shard RPC response to InstallSnapshot",
+            )))),
+        }
     }
 
     async fn vote(
         &mut self,
-        _rpc: VoteRequest<u64>,
-        _option: RPCOption,
+        rpc: VoteRequest<u64>,
+        option: RPCOption,
     ) -> Result<VoteResponse<u64>, RPCError<u64, EmqxRaftNode, RaftError<u64>>> {
-        Err(RPCError::Unreachable(Unreachable::new(&io::Error::new(
-            io::ErrorKind::NotConnected,
-            "local shard network",
-        ))))
+        match self
+            .dispatch_rpc(ShardRaftRpcReqPayload::Vote(rpc), option)
+            .await
+            .map_err(map_shard_io_error)?
+        {
+            ShardRaftRpcRespPayload::Vote(Ok(resp)) => Ok(resp),
+            ShardRaftRpcRespPayload::Vote(Err(msg)) => {
+                Err(RPCError::Network(NetworkError::new(&io::Error::other(msg))))
+            }
+            _ => Err(RPCError::Network(NetworkError::new(&io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected shard RPC response to Vote",
+            )))),
+        }
+    }
+
+    fn backoff(&self) -> Backoff {
+        Backoff::new(std::iter::repeat(Duration::from_millis(50)))
     }
 }
 
@@ -190,8 +303,8 @@ pub struct MultiRaftDsEngine {
 }
 
 impl MultiRaftDsEngine {
-    /// Open (or recover from disk) a `MultiRaftDsEngine` with `shard_count` independent OpenRaft
-    /// consensus groups stored under `data_dir/shard-XXXX`.
+    /// Open (or recover from disk) a standalone `MultiRaftDsEngine` with `shard_count` independent
+    /// OpenRaft consensus groups stored under `data_dir/shard-XXXX`.
     pub async fn open(
         node_id: impl Into<String>,
         shard_count: u16,
@@ -200,51 +313,95 @@ impl MultiRaftDsEngine {
         Self::open_with_sync(node_id, shard_count, data_dir, true).await
     }
 
-    /// Open the shard groups with the configured Raft journal flush policy.
+    /// Open a standalone `MultiRaftDsEngine` with the configured Raft journal flush policy.
     pub async fn open_with_sync(
         node_id: impl Into<String>,
         shard_count: u16,
         data_dir: impl AsRef<Path>,
         sync_writes: bool,
     ) -> Result<Arc<Self>, ClusterError> {
-        let node_id = node_id.into();
-        if node_id.trim().is_empty() {
+        let cfg = MultiRaftDsConfig {
+            node_id: node_id.into(),
+            advertise_addr: String::new(),
+            shard_count,
+            data_dir: data_dir.as_ref().to_path_buf(),
+            initial_voters: Vec::new(),
+            has_external_peers: false,
+            sync_writes,
+            raft_config: RaftConfig::default(),
+        };
+        Self::open_for_cluster(cfg, Weak::new()).await
+    }
+
+    /// Open (or recover from disk) a cluster-attached `MultiRaftDsEngine` replicating shard Raft
+    /// consensus over `engine`'s inter-node transport.
+    pub async fn open_for_cluster(
+        cfg: MultiRaftDsConfig,
+        engine: Weak<ClusterEngine>,
+    ) -> Result<Arc<Self>, ClusterError> {
+        if cfg.node_id.trim().is_empty() {
             return Err(ClusterError::InvalidConfig(
                 "MultiRaftDsEngine node_id cannot be empty".into(),
             ));
         }
-        if shard_count == 0 || shard_count > MAX_MULTI_RAFT_SHARDS {
+        if cfg.shard_count == 0 || cfg.shard_count > MAX_MULTI_RAFT_SHARDS {
             return Err(ClusterError::InvalidConfig(format!(
-                "shard_count {shard_count} must be in 1..={MAX_MULTI_RAFT_SHARDS}"
+                "shard_count {} must be in 1..={MAX_MULTI_RAFT_SHARDS}",
+                cfg.shard_count
             )));
         }
-        let data_dir = data_dir.as_ref().to_path_buf();
-        std::fs::create_dir_all(&data_dir)?;
-        verify_layout(&data_dir, shard_count)?;
-        let raft_id = raft_node_id(&node_id);
+        let dir_for_layout = cfg.data_dir.clone();
+        let sc = cfg.shard_count;
+        tokio::task::spawn_blocking(move || -> io::Result<()> {
+            fs::create_dir_all(&dir_for_layout)?;
+            verify_layout(&dir_for_layout, sc)
+        })
+        .await
+        .map_err(|e| ClusterError::Storage(format!("manifest check join failed: {e}")))??;
 
-        let mut handles = Vec::with_capacity(usize::from(shard_count));
-        for sid in 0..shard_count {
-            let shard_dir = data_dir.join(format!("shard-{sid:04}"));
-            let nid = node_id.clone();
+        let raft_id = raft_node_id(&cfg.node_id);
+        let shared_cfg = Arc::new(cfg);
+
+        let mut handles = Vec::with_capacity(usize::from(shared_cfg.shard_count));
+        for sid in 0..shared_cfg.shard_count {
+            let cfg_c = Arc::clone(&shared_cfg);
+            let eng_c = Weak::clone(&engine);
             handles.push(tokio::spawn(async move {
-                open_single_shard(sid, nid, raft_id, shard_dir, sync_writes).await
+                open_single_shard(sid, raft_id, cfg_c, eng_c).await
             }));
         }
 
-        let mut shards = Vec::with_capacity(usize::from(shard_count));
+        let mut shards = Vec::with_capacity(usize::from(shared_cfg.shard_count));
+        let mut first_err: Option<ClusterError> = None;
         for jh in handles {
-            let shard = jh
-                .await
-                .map_err(|e| ClusterError::Storage(format!("shard boot join failed: {e}")))??;
-            shards.push(shard);
+            match jh.await {
+                Ok(Ok(shard)) => shards.push(shard),
+                Ok(Err(err)) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(ClusterError::Storage(format!(
+                            "shard boot join failed: {err}"
+                        )));
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            for shard in &shards {
+                let _ = shard.raft.shutdown().await;
+            }
+            return Err(err);
         }
         shards.sort_by_key(|s| s.shard_id);
 
         Ok(Arc::new(Self {
-            node_id,
+            node_id: shared_cfg.node_id.clone(),
             raft_id,
-            data_dir,
+            data_dir: shared_cfg.data_dir.clone(),
             shards,
         }))
     }
@@ -264,6 +421,321 @@ impl MultiRaftDsEngine {
     #[inline]
     pub fn shard_for_stream(&self, stream_id: &str) -> u16 {
         ds_shard_for_stream(stream_id, self.shard_count())
+    }
+
+    /// Return the recognized leader node ID for `shard_id`, if any.
+    pub fn shard_leader(&self, shard_id: u16) -> Option<String> {
+        let shard = self.shards.get(usize::from(shard_id))?;
+        let m = shard.raft.metrics().borrow().clone();
+        let lid = m.current_leader?;
+        if lid == self.raft_id {
+            return Some(self.node_id.clone());
+        }
+        m.membership_config
+            .membership()
+            .get_node(&lid)
+            .map(|n| n.node_id.clone())
+    }
+
+    /// Return `true` when this Core node currently leads `shard_id`.
+    pub fn is_shard_leader(&self, shard_id: u16) -> bool {
+        self.shards
+            .get(usize::from(shard_id))
+            .is_some_and(|s| s.raft.metrics().borrow().state == ServerState::Leader)
+    }
+
+    /// Return the OpenRaft numeric leader ID currently recognized for `shard_id`, if any.
+    pub(crate) fn shard_leader_id(&self, shard_id: u16) -> Option<u64> {
+        self.shards
+            .get(usize::from(shard_id))
+            .and_then(|s| s.raft.metrics().borrow().current_leader)
+    }
+
+    /// Resolve a shard member's string `node_id` from its OpenRaft numeric ID.
+    pub(crate) fn shard_node_name(&self, shard_id: u16, nid: u64) -> Option<String> {
+        if nid == self.raft_id {
+            return Some(self.node_id.clone());
+        }
+        let shard = self.shards.get(usize::from(shard_id))?;
+        shard
+            .raft
+            .metrics()
+            .borrow()
+            .membership_config
+            .membership()
+            .get_node(&nid)
+            .map(|n| n.node_id.clone())
+    }
+
+    /// Remove this node from every shard it currently leads (used when removing self as a voter).
+    pub(crate) async fn remove_self_from_led_shards(&self, timeout: Duration) {
+        let mut futs = tokio::task::JoinSet::new();
+        for shard in &self.shards {
+            if shard.raft.metrics().borrow().state != ServerState::Leader {
+                continue;
+            }
+            let raft = shard.raft.clone();
+            let self_id = self.raft_id;
+            let voters: BTreeSet<u64> = raft
+                .metrics()
+                .borrow()
+                .membership_config
+                .membership()
+                .voter_ids()
+                .collect();
+            if voters.len() <= 1 || !voters.contains(&self_id) {
+                continue;
+            }
+            futs.spawn(async move {
+                let _ = tokio::time::timeout(
+                    timeout,
+                    raft.change_membership(
+                        ChangeMembers::RemoveVoters(BTreeSet::from([self_id])),
+                        false,
+                    ),
+                )
+                .await;
+            });
+        }
+        while futs.join_next().await.is_some() {}
+    }
+
+    /// Return sorted voting member node IDs for `shard_id`.
+    pub fn shard_voters(&self, shard_id: u16) -> Vec<String> {
+        let Some(shard) = self.shards.get(usize::from(shard_id)) else {
+            return Vec::new();
+        };
+        let m = shard.raft.metrics().borrow().clone();
+        let mem = m.membership_config.membership();
+        let mut out: Vec<String> = mem
+            .voter_ids()
+            .filter_map(|id| {
+                mem.get_node(&id)
+                    .map(|n| n.node_id.clone())
+                    .or_else(|| (id == self.raft_id).then(|| self.node_id.clone()))
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// Return the OpenRaft numeric voter IDs currently configured on `shard_id`.
+    pub(crate) fn shard_voter_ids(&self, shard_id: u16) -> BTreeSet<u64> {
+        let Some(shard) = self.shards.get(usize::from(shard_id)) else {
+            return BTreeSet::new();
+        };
+        shard
+            .raft
+            .metrics()
+            .borrow()
+            .membership_config
+            .membership()
+            .voter_ids()
+            .collect()
+    }
+
+    /// Add `node_id` as learner and promote it to voter on `shard_id`.
+    pub(crate) async fn add_shard_voter(
+        &self,
+        shard_id: u16,
+        node_id: String,
+        addr: String,
+        timeout: Duration,
+    ) -> Result<(), ClusterError> {
+        let shard = self
+            .shards
+            .get(usize::from(shard_id))
+            .ok_or_else(|| ClusterError::Storage(format!("shard {shard_id} out of bounds")))?;
+        let tid = raft_node_id(&node_id);
+        let deadline = tokio::time::Instant::now() + timeout;
+        let rem = || {
+            deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .max(Duration::from_millis(50))
+        };
+        tokio::time::timeout(
+            rem(),
+            shard
+                .raft
+                .add_learner(tid, EmqxRaftNode::new(node_id, addr), true),
+        )
+        .await
+        .map_err(|_| ClusterError::Timeout(format!("shard {shard_id} add_learner timed out")))?
+        .map_err(map_shard_write_error)?;
+
+        tokio::time::timeout(
+            rem(),
+            shard
+                .raft
+                .change_membership(ChangeMembers::AddVoterIds(BTreeSet::from([tid])), false),
+        )
+        .await
+        .map_err(|_| {
+            ClusterError::Timeout(format!("shard {shard_id} change_membership timed out"))
+        })?
+        .map_err(map_shard_write_error)?;
+        Ok(())
+    }
+
+    /// Remove voting member `tid` from `shard_id`.
+    pub(crate) async fn remove_shard_voter_id(
+        &self,
+        shard_id: u16,
+        tid: u64,
+        timeout: Duration,
+    ) -> Result<(), ClusterError> {
+        let shard = self
+            .shards
+            .get(usize::from(shard_id))
+            .ok_or_else(|| ClusterError::Storage(format!("shard {shard_id} out of bounds")))?;
+        let voters = self.shard_voter_ids(shard_id);
+        if !voters.contains(&tid) {
+            return Ok(());
+        }
+        if voters.len() <= 1 {
+            return Err(ClusterError::InvalidConfig(
+                "cannot remove the last shard voter".into(),
+            ));
+        }
+        tokio::time::timeout(
+            timeout,
+            shard
+                .raft
+                .change_membership(ChangeMembers::RemoveVoters(BTreeSet::from([tid])), false),
+        )
+        .await
+        .map_err(|_| ClusterError::Timeout(format!("shard {shard_id} remove voter timed out")))?
+        .map_err(map_shard_write_error)?;
+        Ok(())
+    }
+
+    /// Wait up to `timeout` until every shard reflects `node_id` as present or absent in voters.
+    pub(crate) async fn wait_for_voter_state(
+        &self,
+        node_id: &str,
+        present: bool,
+        timeout: Duration,
+    ) -> Result<(), ClusterError> {
+        let tid = raft_node_id(node_id);
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let converged = (0..self.shard_count())
+                .all(|sid| self.shard_voter_ids(sid).contains(&tid) == present);
+            if converged {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(ClusterError::Timeout(format!(
+                    "timed out waiting for Multi-Raft DS shards to {} voter '{node_id}'",
+                    if present { "add" } else { "remove" }
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    /// Pause heartbeat and election timers across every shard (used during `leave()`).
+    pub fn pause_activity(&self) {
+        for shard in &self.shards {
+            shard.raft.runtime_config().heartbeat(false);
+            shard.raft.runtime_config().elect(false);
+        }
+    }
+
+    /// Resume heartbeat and election timers across every shard (used during `try_join()`).
+    pub fn resume_activity(&self) {
+        for shard in &self.shards {
+            shard.raft.runtime_config().heartbeat(true);
+            shard.raft.runtime_config().elect(true);
+        }
+    }
+
+    /// Decode and dispatch an inbound shard OpenRaft RPC payload.
+    pub(crate) async fn handle_rpc_payload(
+        &self,
+        shard_id: u16,
+        payload: &[u8],
+        from_core: bool,
+        local_meta_applied: (u64, u64),
+    ) -> Result<Vec<u8>, String> {
+        let shard = self
+            .shards
+            .get(usize::from(shard_id))
+            .ok_or_else(|| format!("shard {shard_id} out of range"))?;
+        let codec = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .with_limit((MAX_CLUSTER_FRAME_SIZE - 1024) as u64);
+        let req: ShardRaftRpcReqPayload = codec
+            .deserialize(payload)
+            .map_err(|e| format!("invalid shard RPC payload: {e}"))?;
+        let resp = match req {
+            ShardRaftRpcReqPayload::AppendEntries(rpc) => ShardRaftRpcRespPayload::AppendEntries(
+                shard
+                    .raft
+                    .append_entries(rpc)
+                    .await
+                    .map_err(|e| e.to_string()),
+            ),
+            ShardRaftRpcReqPayload::Vote(rpc) => {
+                ShardRaftRpcRespPayload::Vote(shard.raft.vote(rpc).await.map_err(|e| e.to_string()))
+            }
+            ShardRaftRpcReqPayload::InstallSnapshot(rpc) => {
+                ShardRaftRpcRespPayload::InstallSnapshot(
+                    shard
+                        .raft
+                        .install_snapshot(rpc)
+                        .await
+                        .map_err(|err| match err {
+                            RaftError::APIError(InstallSnapshotError::SnapshotMismatch(m)) => {
+                                ShardInstallSnapshotErr::SnapshotMismatch(m)
+                            }
+                            other => ShardInstallSnapshotErr::Other(other.to_string()),
+                        }),
+                )
+            }
+            ShardRaftRpcReqPayload::SyncRemoveVoter {
+                target_raft_id,
+                meta_applied_term,
+                meta_applied_index,
+            } => ShardRaftRpcRespPayload::SyncRemoveVoter(
+                self.handle_sync_remove_voter(
+                    shard_id,
+                    target_raft_id,
+                    (meta_applied_term, meta_applied_index),
+                    from_core,
+                    local_meta_applied,
+                )
+                .await,
+            ),
+        };
+        codec
+            .serialize(&resp)
+            .map_err(|e| format!("failed to encode shard RPC response: {e}"))
+    }
+
+    async fn handle_sync_remove_voter(
+        &self,
+        shard_id: u16,
+        target_raft_id: u64,
+        remote_meta_applied: (u64, u64),
+        from_core: bool,
+        local_meta_applied: (u64, u64),
+    ) -> Result<(), String> {
+        if !from_core {
+            return Err("SyncRemoveVoter requires Core peer".into());
+        }
+        if target_raft_id != self.raft_id {
+            return Err("SyncRemoveVoter target must match local shard leader".into());
+        }
+        if remote_meta_applied < local_meta_applied {
+            return Err("stale metadata cursor for SyncRemoveVoter".into());
+        }
+        if !self.is_shard_leader(shard_id) {
+            return Ok(());
+        }
+        self.remove_shard_voter_id(shard_id, target_raft_id, Duration::from_secs(3))
+            .await
+            .map_err(|e| e.to_string())
     }
 
     /// Durably append a single payload at `ts_ms` through `stream_id`'s owning OpenRaft shard,
@@ -452,6 +924,7 @@ impl MultiRaftDsEngine {
                     leader,
                     term: m.current_term,
                     commit_index: m.last_applied.map(|id| id.index).unwrap_or(0),
+                    snapshot_index: m.snapshot.map(|id| id.index).unwrap_or(0),
                     records: s.parts.record_count(),
                     disk_bytes: s.parts.disk_bytes(),
                 }
@@ -471,7 +944,8 @@ impl MultiRaftDsEngine {
     pub async fn shutdown(&self) {
         for shard in &self.shards {
             let _ = shard.raft.shutdown().await;
-            let _ = shard.parts.flush();
+            let parts = shard.parts.clone();
+            let _ = tokio::task::spawn_blocking(move || parts.flush()).await;
         }
     }
 
@@ -485,47 +959,80 @@ impl MultiRaftDsEngine {
 
 async fn open_single_shard(
     shard_id: u16,
-    node_id: String,
     raft_id: u64,
-    shard_dir: PathBuf,
-    sync_writes: bool,
+    cfg: Arc<MultiRaftDsConfig>,
+    engine: Weak<ClusterEngine>,
 ) -> Result<ShardHandle, ClusterError> {
-    let parts = ShardLsmPartitions::open(shard_id, &shard_dir, sync_writes)?;
-    let replay_target = parts.persisted_replay_target()?;
+    let shard_dir = cfg.data_dir.join(format!("shard-{shard_id:04}"));
+    let sync_writes = cfg.sync_writes;
+    let (parts, replay_target) = tokio::task::spawn_blocking(move || {
+        let parts = ShardLsmPartitions::open(shard_id, &shard_dir, sync_writes)?;
+        let replay_target = parts.persisted_replay_target()?;
+        Ok::<_, ClusterError>((parts, replay_target))
+    })
+    .await
+    .map_err(|e| ClusterError::Storage(format!("shard {shard_id} open join failed: {e}")))??;
+
     let log_store = ShardLsmLogStore::new(parts.clone());
     let sm = ShardLsmStateMachine::new(parts.clone());
+    let mut openraft_cfg = cfg
+        .raft_config
+        .to_openraft_config(format!("relayx-ds-shard-{shard_id}"));
+    openraft_cfg.snapshot_max_chunk_size = SHARD_SNAPSHOT_MAX_CHUNK_BYTES;
+    let openraft_cfg = openraft_cfg
+        .validate()
+        .map_err(|e| ClusterError::InvalidConfig(e.to_string()))?;
 
-    let cfg = openraft::Config {
-        cluster_name: format!("relayx-ds-shard-{shard_id}"),
-        heartbeat_interval: 40,
-        election_timeout_min: 80,
-        election_timeout_max: 160,
-        max_payload_entries: 256,
-        snapshot_policy: SnapshotPolicy::LogsSinceLast(2_000),
-        max_in_snapshot_log_to_keep: 64,
-        ..Default::default()
+    let net_factory = ClusterShardNetworkFactory { shard_id, engine };
+    let raft = Raft::new(raft_id, Arc::new(openraft_cfg), net_factory, log_store, sm)
+        .await
+        .map_err(|e| {
+            ClusterError::Storage(format!("openraft shard {shard_id} start failed: {e}"))
+        })?;
+
+    bootstrap_shard_raft(&raft, shard_id, &cfg, replay_target).await?;
+
+    Ok(ShardHandle {
+        shard_id,
+        raft,
+        parts,
+    })
+}
+
+async fn bootstrap_shard_raft(
+    raft: &Raft<ShardRaftTypeConfig>,
+    shard_id: u16,
+    cfg: &MultiRaftDsConfig,
+    replay_target: u64,
+) -> Result<(), ClusterError> {
+    let mut voters = cfg.initial_voters.clone();
+    if !voters.iter().any(|v| v == &cfg.node_id) {
+        voters.push(cfg.node_id.clone());
     }
-    .validate()
-    .map_err(|e| ClusterError::InvalidConfig(e.to_string()))?;
-
-    let raft = Raft::new(
-        raft_id,
-        Arc::new(cfg),
-        LocalShardNetworkFactory,
-        log_store,
-        sm,
-    )
-    .await
-    .map_err(|e| ClusterError::Storage(format!("openraft shard {shard_id} start failed: {e}")))?;
+    voters.sort();
+    voters.dedup();
 
     let initialized = raft
         .is_initialized()
         .await
         .map_err(|e| ClusterError::Storage(format!("shard {shard_id} init check failed: {e}")))?;
     if !initialized {
-        let mut members = BTreeMap::new();
-        members.insert(raft_id, EmqxRaftNode::new(node_id, String::new()));
-        let _ = raft.initialize(members).await;
+        let joining_solo = voters.len() == 1 && cfg.has_external_peers;
+        let is_coordinator = voters.first().is_some_and(|first| first == &cfg.node_id);
+        if !joining_solo && is_coordinator {
+            let members: BTreeMap<u64, EmqxRaftNode> = voters
+                .iter()
+                .map(|id| {
+                    let addr = if id == &cfg.node_id {
+                        cfg.advertise_addr.clone()
+                    } else {
+                        String::new()
+                    };
+                    (raft_node_id(id), EmqxRaftNode::new(id.clone(), addr))
+                })
+                .collect();
+            let _ = raft.initialize(members).await;
+        }
     } else if replay_target > 0 {
         let _ = raft
             .wait(Some(Duration::from_secs(5)))
@@ -536,17 +1043,23 @@ async fn open_single_shard(
             .await;
     }
 
-    let _ = raft.trigger().elect().await;
-    let _ = raft
-        .wait(Some(Duration::from_secs(5)))
-        .metrics(|m| m.state == ServerState::Leader, "shard-leader-ready")
-        .await;
-
-    Ok(ShardHandle {
-        shard_id,
-        raft,
-        parts,
-    })
+    // Only block for immediate leadership in strictly single-node mode; multi-Core clusters
+    // must return promptly so ClusterEngine::start can bind listeners and dial peers.
+    let persisted_voters = raft
+        .metrics()
+        .borrow()
+        .membership_config
+        .membership()
+        .voter_ids()
+        .count();
+    if voters.len() == 1 && !cfg.has_external_peers && persisted_voters <= 1 {
+        let _ = raft.trigger().elect().await;
+        let _ = raft
+            .wait(Some(Duration::from_secs(5)))
+            .metrics(|m| m.state == ServerState::Leader, "shard-leader-ready")
+            .await;
+    }
+    Ok(())
 }
 
 async fn commit_shard_command(
@@ -556,8 +1069,25 @@ async fn commit_shard_command(
     let resp = tokio::time::timeout(SHARD_COMMIT_TIMEOUT, raft.client_write(cmd))
         .await
         .map_err(|_| ClusterError::Timeout("Multi-Raft DS shard commit timed out".into()))?
-        .map_err(|e| ClusterError::Operation(format!("Multi-Raft DS write failed: {e}")))?;
+        .map_err(map_shard_write_error)?;
     Ok(resp.data)
+}
+
+fn map_shard_write_error(err: RaftError<u64, ClientWriteError<u64, EmqxRaftNode>>) -> ClusterError {
+    match err {
+        RaftError::APIError(ClientWriteError::ForwardToLeader(fwd)) => ClusterError::NotLeader {
+            leader_hint: fwd.leader_node.map(|n| n.node_id),
+        },
+        RaftError::APIError(ClientWriteError::ChangeMembershipError(
+            ChangeMembershipError::InProgress(ip),
+        )) => ClusterError::ConfChangeInProgress {
+            pending_index: ip.membership_log_id.map(|id| id.index).unwrap_or(0),
+        },
+        RaftError::APIError(ClientWriteError::ChangeMembershipError(other)) => {
+            ClusterError::InvalidConfig(other.to_string())
+        }
+        RaftError::Fatal(fatal) => ClusterError::Operation(format!("Multi-Raft DS fatal: {fatal}")),
+    }
 }
 
 #[cfg(test)]
@@ -646,8 +1176,6 @@ mod tests {
         engine.ack_cursor("s", "reader", 2).await.unwrap();
         engine.shutdown().await;
 
-        // Model loss of the latest unsynced apply batch while retaining the
-        // synced log and commit watermark, including the consumer cursor.
         sm.install_snapshot(&earlier.meta, earlier.snapshot)
             .await
             .unwrap();
@@ -672,7 +1200,6 @@ mod tests {
         let engine = MultiRaftDsEngine::open("core-mr-1", 4, &dir).await.unwrap();
         assert_eq!(engine.shard_count(), 4);
 
-        // Append records across 8 distinct streams hitting multiple independent Raft shards
         for s in 0..8 {
             let sid = format!("$s:sensor-group-{s}");
             for k in 0..5u64 {
@@ -690,7 +1217,6 @@ mod tests {
             assert_eq!(acked, 3);
         }
 
-        // Verify O(log N + K) offset range & time range queries directly on fjall disk partitions
         let off_recs = engine
             .query_offset_range("$s:sensor-group-2", 3, 10)
             .unwrap();
@@ -706,17 +1232,14 @@ mod tests {
             vec![2, 3, 4]
         );
 
-        // Verify independent shard metrics report elected leaders, terms, commits, records, disk bytes
         let metrics = engine.shard_metrics();
         assert_eq!(metrics.len(), 4);
-        let total_recs: u64 = metrics.iter().map(|m| m.records).sum();
-        assert_eq!(total_recs, 40);
+        assert_eq!(metrics.iter().map(|m| m.records).sum::<u64>(), 40);
         assert!(metrics
             .iter()
             .all(|m| m.leader.as_deref() == Some("core-mr-1")));
         assert!(metrics.iter().all(|m| m.term >= 1 && m.commit_index >= 1));
 
-        // Prune records strictly older than 12_000ms on sensor-group-2 -> removes offsets 1 & 2
         let pruned = engine
             .prune_before("$s:sensor-group-2", 12_000)
             .await
@@ -729,36 +1252,28 @@ mod tests {
             remaining.iter().map(|r| r.seq).collect::<Vec<_>>(),
             vec![3, 4, 5]
         );
-        let after_prune_time = engine
+        assert!(engine
             .query_time_range("$s:sensor-group-2", 0, 11_999, 10)
-            .unwrap();
-        assert!(after_prune_time.is_empty());
+            .unwrap()
+            .is_empty());
 
-        // Flush, shut down cleanly, and REOPEN from disk -> verify 100% restart durability across shards!
         engine.shutdown().await;
         drop(engine);
 
         let reopened = MultiRaftDsEngine::open("core-mr-1", 4, &dir).await.unwrap();
         let recovered_metrics = reopened.shard_metrics();
-        let recovered_total: u64 = recovered_metrics.iter().map(|m| m.records).sum();
-        assert_eq!(recovered_total, 38);
+        assert_eq!(recovered_metrics.iter().map(|m| m.records).sum::<u64>(), 38);
         assert_eq!(
             reopened.read_cursor("$s:sensor-group-2", "grp-a").unwrap(),
             3
         );
-        let recovered_recs = reopened
-            .query_offset_range("$s:sensor-group-2", 1, 10)
-            .unwrap();
         assert_eq!(
-            recovered_recs.iter().map(|r| r.seq).collect::<Vec<_>>(),
-            vec![3, 4, 5]
+            reopened
+                .append("$s:sensor-group-2", b"post-restart".to_vec(), 20_000)
+                .await
+                .unwrap(),
+            6
         );
-        // Continuing appends after restart MUST preserve strictly monotonic offset (next = 6)
-        let next_off = reopened
-            .append("$s:sensor-group-2", b"post-restart".to_vec(), 20_000)
-            .await
-            .unwrap();
-        assert_eq!(next_off, 6);
 
         reopened.shutdown().await;
         drop(reopened);
@@ -766,61 +1281,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replicated_ds_rejects_peers_and_replicants() {
-        use crate::discovery::{DiscoveryStrategy, DnsRecordType};
+    async fn replicated_ds_rejects_replicants_and_allows_disabled_shards() {
         use crate::{ClusterConfig, ClusterEngine, ClusterOptions, NodeRole};
-        for (role, seeds, voters, discovery) in [
-            (NodeRole::Replicant, vec![], vec![], None),
-            (NodeRole::Core, vec!["127.0.0.1:1234".into()], vec![], None),
-            (
-                NodeRole::Core,
-                vec![],
-                vec!["one".into(), "two".into()],
-                None,
-            ),
-            (NodeRole::Core, vec![], vec!["other-core".into()], None),
-            (
-                NodeRole::Core,
-                vec![],
-                vec![],
-                Some(DiscoveryStrategy::Dns {
-                    name: "relayx-headless.default.svc.cluster.local".into(),
-                    port: 5369,
-                    record_type: DnsRecordType::A,
-                    dns_server: None,
-                }),
-            ),
-            (
-                NodeRole::Core,
-                vec![],
-                vec![],
-                Some(DiscoveryStrategy::Static {
-                    seeds: vec!["127.0.0.1:5370".into()],
-                }),
-            ),
-        ] {
-            let eng = ClusterEngine::open_with_options(
-                ClusterConfig {
-                    enabled: true,
-                    bind_addr: "127.0.0.1:0".into(),
-                    role,
-                    seeds,
-                    ..Default::default()
-                },
-                ClusterOptions {
-                    core_voters: voters,
-                    discovery,
-                    multi_raft_ds_dir: Some(fresh_dir("invalid-peers")),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-            let (_tx, rx) = tokio::sync::watch::channel(false);
-            let err = eng.start(rx).await.unwrap_err();
-            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
-            assert!(err.to_string().contains("single-Core local testing"));
-            assert!(eng.multi_raft_ds().is_none());
-        }
+
+        let dir = fresh_dir("rep-reject");
+        let eng = ClusterEngine::open_with_options(
+            ClusterConfig {
+                enabled: true,
+                bind_addr: "127.0.0.1:0".into(),
+                role: NodeRole::Replicant,
+                ..Default::default()
+            },
+            ClusterOptions {
+                multi_raft_ds_dir: Some(dir.clone()),
+                multi_raft_ds_shards: 2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let err = eng.start(rx).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("Core nodes"));
+        assert!(eng.multi_raft_ds().is_none());
+        assert!(matches!(
+            eng.enable_multi_raft_ds(2, &dir).await,
+            Err(ClusterError::NotCoreNode)
+        ));
 
         // Explicitly setting shards = 0 disables Multi-Raft DS even on a Replicant.
         let disabled = ClusterEngine::open_with_options(

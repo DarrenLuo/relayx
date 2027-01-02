@@ -87,8 +87,9 @@ pub use replicated_ds::{
 };
 #[cfg(feature = "multi-raft-ds")]
 pub use replicated_ds::{
-    MultiRaftDsEngine, ShardDsCommand, ShardDsOutcome, ShardLsmLogStore, ShardLsmPartitions,
-    ShardLsmStateMachine, ShardRaftMetrics, ShardRaftTypeConfig, MAX_MULTI_RAFT_SHARDS,
+    MultiRaftDsConfig, MultiRaftDsEngine, ShardDsCommand, ShardDsOutcome, ShardLsmLogStore,
+    ShardLsmPartitions, ShardLsmStateMachine, ShardRaftMetrics, ShardRaftTypeConfig,
+    MAX_MULTI_RAFT_SHARDS,
 };
 pub use route_table::{fnv1a_hash, ClusterRouteTable, RemoteRouteMatch};
 pub use streams::{

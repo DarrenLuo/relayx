@@ -58,6 +58,8 @@ impl ClusterEngine {
             | ClusterFrame::RaftRpc(_)
             | ClusterFrame::RaftRpcReq { .. }
             | ClusterFrame::RaftRpcResp { .. }
+            | ClusterFrame::ShardRaftRpcReq { .. }
+            | ClusterFrame::ShardRaftRpcResp { .. }
             | ClusterFrame::ClusterLeave { .. } => {
                 self.handle_metadata_and_membership_frame(remote_id, link, frame)
             }
@@ -228,10 +230,96 @@ impl ClusterEngine {
                     });
                 }
             }
-            ClusterFrame::RaftRpcResp { req_id, .. } => link.complete_rpc(req_id, frame),
+            ClusterFrame::RaftRpcResp { req_id, .. }
+            | ClusterFrame::ShardRaftRpcResp { req_id, .. } => link.complete_rpc(req_id, frame),
+            ClusterFrame::ShardRaftRpcReq {
+                req_id,
+                shard_id,
+                payload,
+                ..
+            } => self.handle_shard_raft_rpc_req(remote_id, link, req_id, shard_id, payload),
             ClusterFrame::ClusterLeave { node_id } => self.handle_cluster_leave(node_id),
             _ => {}
         }
+    }
+
+    #[cfg(not(feature = "multi-raft-ds"))]
+    fn handle_shard_raft_rpc_req(
+        &self,
+        _remote_id: &str,
+        link: &Arc<PeerLink>,
+        req_id: u64,
+        shard_id: u16,
+        _payload: Vec<u8>,
+    ) {
+        let _ = link.shard_raft_tx.try_send(ClusterFrame::ShardRaftRpcResp {
+            req_id,
+            shard_id,
+            payload: Vec::new(),
+            error: Some("peer built without multi-raft-ds feature".into()),
+        });
+    }
+
+    #[cfg(feature = "multi-raft-ds")]
+    fn handle_shard_raft_rpc_req(
+        &self,
+        remote_id: &str,
+        link: &Arc<PeerLink>,
+        req_id: u64,
+        shard_id: u16,
+        payload: Vec<u8>,
+    ) {
+        let Some(ds) = self.multi_raft_ds() else {
+            let _ = link.shard_raft_tx.try_send(ClusterFrame::ShardRaftRpcResp {
+                req_id,
+                shard_id,
+                payload: Vec::new(),
+                error: Some("multi-raft-ds not enabled on peer".into()),
+            });
+            return;
+        };
+        let Ok(permit) = Arc::clone(&self.shard_raft_rpc_sem).try_acquire_owned() else {
+            tracing::warn!(
+                peer = remote_id,
+                req_id,
+                shard_id,
+                "Shard Raft RPC overload"
+            );
+            let _ = link.shard_raft_tx.try_send(ClusterFrame::ShardRaftRpcResp {
+                req_id,
+                shard_id,
+                payload: Vec::new(),
+                error: Some("shard raft RPC overload".into()),
+            });
+            return;
+        };
+        let from_core = link.info.role == NodeRole::Core;
+        let local_meta_applied = self
+            .raft_handle()
+            .and_then(|h| h.inner().metrics().borrow().last_applied)
+            .map_or((0, 0), |id| (id.leader_id.term, id.index));
+        let link_c = Arc::clone(link);
+        tokio::spawn(async move {
+            let _permit = permit;
+            let resp = match ds
+                .handle_rpc_payload(shard_id, &payload, from_core, local_meta_applied)
+                .await
+            {
+                Ok(bytes) => ClusterFrame::ShardRaftRpcResp {
+                    req_id,
+                    shard_id,
+                    payload: bytes,
+                    error: None,
+                },
+                Err(err) => ClusterFrame::ShardRaftRpcResp {
+                    req_id,
+                    shard_id,
+                    payload: Vec::new(),
+                    error: Some(err),
+                },
+            };
+            let _ = link_c.shard_raft_tx.try_send(resp);
+        });
     }
 
     fn handle_cluster_leave(&self, node_id: String) {

@@ -153,6 +153,7 @@ fn add_core_link(
     caps: CapabilityFlags,
 ) -> (Arc<PeerLink>, mpsc::Receiver<ClusterFrame>) {
     let (ctrl_tx, rx) = mpsc::channel(1);
+    let (shard_raft_tx, _shard_rx) = mpsc::channel(1);
     let link = Arc::new(PeerLink {
         pending_rpcs: Default::default(),
         data_session_token: 0,
@@ -164,6 +165,7 @@ fn add_core_link(
         },
         negotiation: PeerNegotiation::new(id.into(), 2, 1, 2, caps, caps),
         ctrl_tx,
+        shard_raft_tx,
         snapshot_rx: Default::default(),
         pool: Arc::new(ShardedPeerPool::new(
             &engine.options.transport,
@@ -2598,4 +2600,205 @@ async fn management_auth_snapshot_and_delta_reach_only_negotiated_peers() {
     assert!(ignored.management_events.lock().is_empty());
     assert!(current.cluster_config().is_empty());
     assert!(legacy.cluster_config().is_empty());
+}
+
+#[tokio::test]
+async fn shard_raft_rpc_bincode_tags_and_unavailable_reply() {
+    let unset_tag = u32::from_le_bytes(
+        bincode::serialize(&ClusterFrame::ConfigUnsetReq {
+            req_id: 1,
+            keys: vec![],
+        })
+        .unwrap()[..4]
+            .try_into()
+            .unwrap(),
+    );
+    let req = ClusterFrame::ShardRaftRpcReq {
+        req_id: 77,
+        shard_id: 3,
+        from_node: "core-a".into(),
+        payload: vec![1, 2, 3, 4],
+    };
+    let resp = ClusterFrame::ShardRaftRpcResp {
+        req_id: 77,
+        shard_id: 3,
+        payload: Vec::new(),
+        error: Some("disabled".into()),
+    };
+    let req_bytes = bincode::serialize(&req).unwrap();
+    let resp_bytes = bincode::serialize(&resp).unwrap();
+    assert_eq!(
+        u32::from_le_bytes(req_bytes[..4].try_into().unwrap()),
+        unset_tag + 1
+    );
+    assert_eq!(
+        u32::from_le_bytes(resp_bytes[..4].try_into().unwrap()),
+        unset_tag + 2
+    );
+    let decoded: ClusterFrame = bincode::deserialize(&req_bytes).unwrap();
+    assert!(matches!(
+        decoded,
+        ClusterFrame::ShardRaftRpcReq {
+            req_id: 77,
+            shard_id: 3,
+            ..
+        }
+    ));
+
+    // Receiving ShardRaftRpcReq when Multi-Raft DS is absent replies immediately with error on shard_raft_tx.
+    let engine = ClusterEngine::new(ClusterConfig::default());
+    let (ctrl_tx, mut ctrl_rx) = mpsc::channel(4);
+    let (shard_raft_tx, mut shard_rx) = mpsc::channel(4);
+    let link = Arc::new(PeerLink {
+        pending_rpcs: Default::default(),
+        data_session_token: 0,
+        link_id: 1,
+        info: NodeInfo {
+            node_id: "core-a".into(),
+            role: NodeRole::Core,
+            ..engine.self_info.clone()
+        },
+        negotiation: PeerNegotiation::new(
+            "core-a".into(),
+            2,
+            1,
+            2,
+            CapabilityFlags::ALL_CURRENT,
+            CapabilityFlags::ALL_CURRENT,
+        ),
+        ctrl_tx,
+        shard_raft_tx,
+        snapshot_rx: Default::default(),
+        pool: Arc::new(ShardedPeerPool::new(
+            &engine.options.transport,
+            Arc::clone(&engine.transport_metrics),
+        )),
+        last_seen: Mutex::new(Instant::now()),
+        stats: Mutex::default(),
+        closed: AtomicBool::new(false),
+        close_tx: watch::channel(false).0,
+    });
+    engine.handle_peer_frame("core-a", &link, req).await;
+    assert!(ctrl_rx.try_recv().is_err());
+    match shard_rx.try_recv().unwrap() {
+        ClusterFrame::ShardRaftRpcResp {
+            req_id: 77,
+            shard_id: 3,
+            payload,
+            error: Some(err),
+        } => {
+            assert!(payload.is_empty());
+            assert!(!err.is_empty());
+        }
+        other => panic!("unexpected shard reply: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn shard_raft_channel_saturation_isolates_ctrl_and_validates_shard_id() {
+    let engine = ClusterEngine::new(ClusterConfig::default());
+    let (ctrl_tx, mut ctrl_rx) = mpsc::channel(2);
+    let (shard_raft_tx, mut shard_rx) = mpsc::channel(1);
+    let link = Arc::new(PeerLink {
+        pending_rpcs: Default::default(),
+        data_session_token: 0,
+        link_id: 1,
+        info: NodeInfo {
+            node_id: "core-b".into(),
+            role: NodeRole::Core,
+            ..engine.self_info.clone()
+        },
+        negotiation: PeerNegotiation::new(
+            "core-b".into(),
+            2,
+            1,
+            2,
+            CapabilityFlags::ALL_CURRENT,
+            CapabilityFlags::ALL_CURRENT,
+        ),
+        ctrl_tx,
+        shard_raft_tx,
+        snapshot_rx: Default::default(),
+        pool: Arc::new(ShardedPeerPool::new(
+            &engine.options.transport,
+            Arc::clone(&engine.transport_metrics),
+        )),
+        last_seen: Mutex::new(Instant::now()),
+        stats: Mutex::default(),
+        closed: AtomicBool::new(false),
+        close_tx: watch::channel(false).0,
+    });
+
+    // Fill shard_raft_tx completely.
+    link.shard_raft_tx
+        .try_send(ClusterFrame::ShardRaftRpcReq {
+            req_id: 1,
+            shard_id: 0,
+            from_node: "local".into(),
+            payload: vec![],
+        })
+        .unwrap();
+    // Control channel MUST stay completely unaffected while shard_raft_tx is saturated.
+    link.ctrl_tx
+        .try_send(ClusterFrame::Heartbeat {
+            node: engine.self_info.clone(),
+            stats: NodeStatsSummary::default(),
+        })
+        .unwrap();
+    assert!(!link.closed.load(Ordering::Acquire));
+    assert!(matches!(
+        ctrl_rx.try_recv(),
+        Ok(ClusterFrame::Heartbeat { .. })
+    ));
+
+    // Drain shard_rx, then verify mismatched shard_id response does NOT complete waiter.
+    let _ = shard_rx.try_recv().unwrap();
+    let link_c = Arc::clone(&link);
+    let call = tokio::spawn(async move {
+        engine
+            .rpc_call_shard(
+                &link_c,
+                99,
+                ClusterFrame::ShardRaftRpcReq {
+                    req_id: 99,
+                    shard_id: 2,
+                    from_node: "local".into(),
+                    payload: vec![],
+                },
+                Duration::from_secs(1),
+            )
+            .await
+    });
+    let _ = shard_rx.recv().await.unwrap();
+    // Wrong shard_id (1 != 2) must be ignored.
+    link.complete_rpc(
+        99,
+        ClusterFrame::ShardRaftRpcResp {
+            req_id: 99,
+            shard_id: 1,
+            payload: vec![9],
+            error: None,
+        },
+    );
+    assert!(link.pending_rpcs.contains_key(&99));
+    // Matching shard_id (2) completes cleanly.
+    link.complete_rpc(
+        99,
+        ClusterFrame::ShardRaftRpcResp {
+            req_id: 99,
+            shard_id: 2,
+            payload: vec![42],
+            error: None,
+        },
+    );
+    let reply = call.await.unwrap().unwrap();
+    assert!(matches!(
+        reply,
+        ClusterFrame::ShardRaftRpcResp {
+            req_id: 99,
+            shard_id: 2,
+            payload,
+            error: None
+        } if payload == vec![42]
+    ));
 }

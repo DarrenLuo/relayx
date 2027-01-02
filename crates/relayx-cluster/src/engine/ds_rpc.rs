@@ -1,17 +1,25 @@
 //! Replicated Durable Storage (`emqx_ds`) local accessors and Core RPC handlers on [`ClusterEngine`].
 
 use super::route_sync::SyncCompressionMetricsView;
+#[cfg(feature = "multi-raft-ds")]
+use super::MAX_CLUSTER_FRAME_SIZE;
 use super::{ClusterEngine, PeerLink};
 use crate::bpapi::CapabilityFlags;
 use crate::error::ClusterError;
 use crate::protocol::{ClusterFrame, NodeInfo, NodeRole};
 use crate::raft::{ApplyOutcome, RaftCommand};
 #[cfg(feature = "multi-raft-ds")]
-use crate::replicated_ds::MultiRaftDsEngine;
+use crate::replicated_ds::lsm_store::{ShardRaftRpcReqPayload, ShardRaftRpcRespPayload};
 use crate::replicated_ds::{
     DsRecord, DsShardStatsView, DsState, DsStatsView, ReplicatedDsStore,
     DEFAULT_DS_MAX_BATCH_RECORDS, DEFAULT_DS_SHARDS,
 };
+#[cfg(feature = "multi-raft-ds")]
+use crate::replicated_ds::{MultiRaftDsConfig, MultiRaftDsEngine};
+#[cfg(feature = "multi-raft-ds")]
+use bincode::Options;
+#[cfg(feature = "multi-raft-ds")]
+use std::io;
 #[cfg(feature = "multi-raft-ds")]
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -42,25 +50,121 @@ impl ClusterEngine {
         self.multi_raft_ds.read().clone()
     }
 
-    /// Open (or replace) the sharded Multi-Raft `fjall` Durable Storage engine on this node.
+    /// Open (or replace) the sharded Multi-Raft `fjall` Durable Storage engine on this Core node.
     #[cfg(feature = "multi-raft-ds")]
     pub async fn enable_multi_raft_ds(
-        &self,
+        self: &Arc<Self>,
         shard_count: u16,
         data_dir: impl AsRef<Path>,
     ) -> Result<Arc<MultiRaftDsEngine>, ClusterError> {
-        let engine = MultiRaftDsEngine::open_with_sync(
-            self.config.node_id.clone(),
+        if self.config.role != NodeRole::Core {
+            return Err(ClusterError::NotCoreNode);
+        }
+        let cfg = MultiRaftDsConfig {
+            node_id: self.config.node_id.clone(),
+            advertise_addr: self.config.advertise_addr.clone(),
             shard_count,
-            data_dir,
-            self.options.raft_fsync,
-        )
-        .await?;
+            data_dir: data_dir.as_ref().to_path_buf(),
+            initial_voters: self.options.core_voters.clone(),
+            has_external_peers: self.has_external_peers(),
+            sync_writes: self.options.raft_fsync,
+            raft_config: self.options.raft.clone(),
+        };
+        let engine = MultiRaftDsEngine::open_for_cluster(cfg, Arc::downgrade(self)).await?;
         let prev = self.multi_raft_ds.write().replace(Arc::clone(&engine));
         if let Some(old) = prev {
             old.shutdown().await;
         }
+        self.shard_reconcile_notify.notify_one();
         Ok(engine)
+    }
+
+    #[cfg(feature = "multi-raft-ds")]
+    pub(crate) async fn send_shard_raft_rpc(
+        &self,
+        target_node_id: &str,
+        shard_id: u16,
+        req: ShardRaftRpcReqPayload,
+        timeout: Duration,
+    ) -> io::Result<ShardRaftRpcRespPayload> {
+        if self.left_cluster.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "local node left cluster",
+            ));
+        }
+        let Some(link) = self
+            .links
+            .get(target_node_id)
+            .map(|l| Arc::clone(l.value()))
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                format!("peer '{target_node_id}' is not connected"),
+            ));
+        };
+        if !link
+            .negotiation
+            .negotiated_capabilities
+            .contains(CapabilityFlags::MULTI_RAFT_DS)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("peer '{target_node_id}' does not support MULTI_RAFT_DS"),
+            ));
+        }
+        let codec = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .with_limit((MAX_CLUSTER_FRAME_SIZE - 1024) as u64);
+        let payload = codec
+            .serialize(&req)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
+        let frame = ClusterFrame::ShardRaftRpcReq {
+            req_id,
+            shard_id,
+            from_node: self.config.node_id.clone(),
+            payload,
+        };
+        let resp_frame = self
+            .rpc_call_shard(&link, req_id, frame, timeout)
+            .await
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("Shard {shard_id} Raft RPC to '{target_node_id}' timed out"),
+                )
+            })?;
+        match resp_frame {
+            ClusterFrame::ShardRaftRpcResp {
+                payload,
+                error: Some(msg),
+                ..
+            } => {
+                let kind = if msg.contains("overload") {
+                    io::ErrorKind::WouldBlock
+                } else if msg.contains("out of range") {
+                    io::ErrorKind::NotFound
+                } else if msg.contains("not enabled") || msg.contains("without multi-raft-ds") {
+                    io::ErrorKind::Unsupported
+                } else {
+                    io::ErrorKind::Other
+                };
+                let _ = payload;
+                Err(io::Error::new(kind, msg))
+            }
+            ClusterFrame::ShardRaftRpcResp {
+                payload,
+                error: None,
+                ..
+            } => codec
+                .deserialize(&payload)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected frame in response to ShardRaftRpcReq",
+            )),
+        }
     }
 
     pub(crate) fn read_local_ds_after(

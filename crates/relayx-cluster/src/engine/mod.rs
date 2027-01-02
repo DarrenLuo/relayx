@@ -66,6 +66,7 @@ enum RpcResponseKind {
     KickClient,
     EvictSession,
     Raft,
+    ShardRaft(u16),
     DsWrite,
     DsRead,
     ConfigPatch,
@@ -79,6 +80,7 @@ pub(super) struct PeerLink {
     pub(super) negotiation: PeerNegotiation,
     snapshot_rx: parking_lot::Mutex<Option<route_sync::SnapshotRx>>,
     pub(super) ctrl_tx: mpsc::Sender<ClusterFrame>,
+    pub(super) shard_raft_tx: mpsc::Sender<ClusterFrame>,
     pub(super) pool: Arc<ShardedPeerPool>,
     pub(super) last_seen: parking_lot::Mutex<Instant>,
     pub(super) stats: parking_lot::Mutex<NodeStatsSummary>,
@@ -168,6 +170,8 @@ pub struct ClusterEngine {
     pub(super) raft_write_rx: parking_lot::Mutex<Option<mpsc::Receiver<RaftCommand>>>,
     handshake_sem: Arc<Semaphore>,
     raft_rpc_sem: Arc<Semaphore>,
+    #[cfg(feature = "multi-raft-ds")]
+    pub(super) shard_raft_rpc_sem: Arc<Semaphore>,
     general_rpc_sem: Arc<Semaphore>,
     #[cfg(test)]
     snapshot_inline_limit: AtomicU64,
@@ -182,6 +186,9 @@ pub struct ClusterEngine {
     /// Optional sharded Multi-Raft `fjall` LSM Durable Storage engine.
     #[cfg(feature = "multi-raft-ds")]
     pub(super) multi_raft_ds: parking_lot::RwLock<Option<Arc<MultiRaftDsEngine>>>,
+    /// Wakes the per-Core shard voter reconciler after metadata membership changes.
+    #[cfg(feature = "multi-raft-ds")]
+    pub(super) shard_reconcile_notify: tokio::sync::Notify,
     /// Deferred initialization error surfaced by `start()`.
     pub(super) init_error: parking_lot::Mutex<Option<io::Error>>,
     pub(super) callbacks: parking_lot::RwLock<Option<Weak<dyn ClusterCallbacks>>>,
@@ -232,6 +239,20 @@ impl ClusterEngine {
                 "multi_raft_ds_dir is configured, but relayx-cluster was built without the `multi-raft-ds` feature",
             ));
         }
+        #[cfg(feature = "multi-raft-ds")]
+        let options = {
+            let mut options = options;
+            if config.role != NodeRole::Core
+                || options.multi_raft_ds_dir.is_none()
+                || options.multi_raft_ds_shards == 0
+            {
+                options
+                    .bpapi
+                    .capabilities
+                    .remove(crate::bpapi::CapabilityFlags::MULTI_RAFT_DS);
+            }
+            options
+        };
         let tls = match &options.tls {
             Some(tls_cfg) => Some(Arc::new(ClusterTlsContext::from_config(tls_cfg)?)),
             None => None,
@@ -425,6 +446,8 @@ impl ClusterEngine {
             raft_write_rx: parking_lot::Mutex::new(Some(raft_write_rx)),
             handshake_sem: Arc::new(Semaphore::new(128)),
             raft_rpc_sem: Arc::new(Semaphore::new(256)),
+            #[cfg(feature = "multi-raft-ds")]
+            shard_raft_rpc_sem: Arc::new(Semaphore::new(512)),
             general_rpc_sem: Arc::new(Semaphore::new(512)),
             #[cfg(test)]
             snapshot_inline_limit: AtomicU64::new(route_sync::MAX_DECOMPRESSED_FRAME_SIZE as u64),
@@ -436,6 +459,8 @@ impl ClusterEngine {
             tls,
             #[cfg(feature = "multi-raft-ds")]
             multi_raft_ds: parking_lot::RwLock::new(None),
+            #[cfg(feature = "multi-raft-ds")]
+            shard_reconcile_notify: tokio::sync::Notify::new(),
             init_error: parking_lot::Mutex::new(None),
             callbacks: parking_lot::RwLock::new(None),
         })

@@ -68,6 +68,7 @@ impl ClusterEngine {
 
         let (rd, wr) = stream.into_split();
         let (ctrl_tx, ctrl_rx) = mpsc::channel::<ClusterFrame>(4096);
+        let (shard_raft_tx, shard_raft_rx) = mpsc::channel::<ClusterFrame>(2048);
         let (close_tx, close_rx) = watch::channel(false);
         let pool = Arc::new(ShardedPeerPool::new(
             &self.options.transport,
@@ -82,6 +83,7 @@ impl ClusterEngine {
             info: remote_info.clone(),
             negotiation,
             ctrl_tx,
+            shard_raft_tx,
             snapshot_rx: Default::default(),
             pool: Arc::clone(&pool),
             last_seen: parking_lot::Mutex::new(Instant::now()),
@@ -102,9 +104,18 @@ impl ClusterEngine {
             self.tls.is_some()
         );
 
-        self.spawn_primary_link_io(&remote_id, &link, rd, wr, ctrl_rx, close_rx);
+        self.spawn_primary_link_io(&link, rd, wr, ctrl_rx, shard_raft_rx, close_rx);
         if dial_data_channels {
             self.spawn_outbound_data_channels(&remote_info, &link);
+        }
+        #[cfg(feature = "multi-raft-ds")]
+        if remote_info.role == crate::protocol::NodeRole::Core
+            && link
+                .negotiation
+                .negotiated_capabilities
+                .contains(crate::bpapi::CapabilityFlags::MULTI_RAFT_DS)
+        {
+            self.shard_reconcile_notify.notify_one();
         }
         link
     }
@@ -143,24 +154,26 @@ impl ClusterEngine {
 
     fn spawn_primary_link_io(
         self: &Arc<Self>,
-        remote_id: &str,
         link: &Arc<PeerLink>,
         mut rd: ClusterReadHalf,
         mut wr: ClusterWriteHalf,
         mut ctrl_rx: mpsc::Receiver<ClusterFrame>,
+        mut shard_raft_rx: mpsc::Receiver<ClusterFrame>,
         close_rx: watch::Receiver<bool>,
     ) {
         let link_id = link.link_id;
         let caps = link.negotiation.negotiated_capabilities;
         let eng_w = Arc::clone(self);
-        let rid_w = remote_id.to_string();
+        let rid_w = link.info.node_id.clone();
         let mut close_w = close_rx.clone();
         let pool = Arc::clone(&link.pool);
         tokio::spawn(async move {
             loop {
                 let frame = tokio::select! {
+                    biased;
                     _ = close_w.changed() => break,
                     control = ctrl_rx.recv() => control,
+                    shard_raft = shard_raft_rx.recv() => shard_raft,
                     shared = pool.next_shared() => shared,
                 };
                 let Some(frame) = frame else { break };
@@ -180,7 +193,7 @@ impl ClusterEngine {
         });
 
         let eng_r = Arc::clone(self);
-        let rid_r = remote_id.to_string();
+        let rid_r = link.info.node_id.clone();
         let link_r = Arc::clone(link);
         let mut close_r = close_rx;
         tokio::spawn(async move {

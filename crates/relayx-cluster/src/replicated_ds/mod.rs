@@ -24,7 +24,9 @@ pub use lsm_store::{
     ShardRaftTypeConfig,
 };
 #[cfg(feature = "multi-raft-ds")]
-pub use multi_raft::{MultiRaftDsEngine, ShardRaftMetrics, MAX_MULTI_RAFT_SHARDS};
+pub use multi_raft::{
+    MultiRaftDsConfig, MultiRaftDsEngine, ShardRaftMetrics, MAX_MULTI_RAFT_SHARDS,
+};
 pub use shard::{DsState, DsStreamState};
 pub use types::{
     ds_shard_for_stream, offline_session_stream_id, DsInputRecord, DsRecord, DsRetentionPolicy,
