@@ -22,6 +22,21 @@ fn test_role_parsing_preserves_backward_compatibility() {
 }
 
 #[test]
+fn deleting_cluster_config_requires_administrator() {
+    let policy = RbacPolicy::new();
+    let path = "/api/v5/configs/cluster/max_packet_size";
+    assert_eq!(ResourceDomain::from_api_path(path), ResourceDomain::Configs);
+    assert_eq!(
+        AccessLevel::required_for_request(&Method::DELETE, ResourceDomain::Configs, path),
+        AccessLevel::Admin
+    );
+    for role in [RbacRole::Operator, RbacRole::Viewer, RbacRole::Auditor] {
+        assert!(!policy.allows_request(&role, &[], &Method::DELETE, path));
+    }
+    assert!(policy.allows_request(&RbacRole::Administrator, &[], &Method::DELETE, path));
+}
+
+#[test]
 fn test_builtin_role_matrix_enforces_domain_and_level() {
     let policy = RbacPolicy::new();
 

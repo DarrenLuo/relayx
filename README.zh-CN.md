@@ -15,12 +15,12 @@
 
 ---
 
-**RelayX** 是一款使用 **100% 纯 Rust** 编写的企业级分布式物联网消息平台，**零 OpenSSL / C 依赖**（底层基于 `rustls`、`ring`、`tokio`、`openraft`、`tonic`、`wasmtime` 与 `quinn`）。平台采用对齐 EMQX Mria 模型的 **Core + Replicant 分层集群架构**，完整兼容 **EMQX v5 REST API、CLI 运维体系、SQL 规则引擎、多协议物联网网关、企业级数据桥接以及内置 React Web 管理台**，同时实现了数量级领先的吞吐性能、亚毫秒级尾延迟以及 **< 1 MiB 的空载内存占用**。
+**RelayX** 是一款使用 **100% 纯 Rust** 编写的企业级分布式物联网消息平台，**零 OpenSSL / C 依赖**（底层基于 `rustls`、`ring`、`tokio`、`openraft`、`tonic`、`wasmtime` 与 `quinn`）。平台采用对齐 EMQX Mria 模型的 **Core + Replicant 分层集群架构**，完整兼容 **EMQX v5 REST API、CLI 运维体系、SQL 规则引擎、多协议物联网网关、企业级数据桥接以及内置 React Web 管理台**。Docker 预热后，Full 的空载 `RssAnon` 为 **2.91 MiB**，Lean Edge 为 **1.50 MiB**。
 
 ## 核心特性
 
 - **100% 纯 Rust，零 C/OpenSSL 依赖**：基于无 GC 异步运行时 `tokio`、`rustls 0.23` (`ring`)、`openraft 0.9`、可选的 `fjall 2` LSM 存储、`sqlparser 0.55`、`tonic 0.12`、`quinn 0.11` 与 `wasmtime 29`。无需系统 OpenSSL、`protoc` 或 Node.js 即可离线可复现构建。
-- **极致性能与极低资源占用**：在 4 vCPU Docker 同规格对比下，单机 QoS 0 (1:1) 达 **719 万 msg/s**、QoS 0 扇出达 **1131 万 recv/s**、QoS 1 达 **291 万 msg/s**；空载内存仅 **0.86 MiB**，10k msg/s 受控压测端到端延迟 **p50 168 µs / p99 372 µs**（详见 [性能基准测试](#与-emqx-性能基准对比)）。
+- **Docker 性能** 在 4 vCPU 下，Full 的 QoS 0 一对一峰值为 **8,185,394 recv/s**，QoS 0 扇出为 **12,224,272 recv/s**，QoS 1 一对一为 **2,978,151 recv/s**。在 10k msg/s 的 QoS 1 受控压测中，Full 和 Lean Edge 的 p99 延迟分别为 **343 µs** 和 **336 µs**。详见[性能基准测试](#与-emqx-性能基准对比)。
 - **Core + Replicant 水平扩展集群**：奇数节点 **OpenRaft 0.9** Core 强一致控制面（带崩溃安全 CRC32 WAL/Snapshot 与 Raft §6 动态成员变更）+ 无状态可水平自动扩缩容的 Replicant 接入层；支持 `rlog` 增量流与 zlib 压缩同步、`bpapi` 滚动升级能力协商、4 通道按主题哈希保序的分片数据面、跨节点两阶段 Session Takeover (`0x8E`)、7 种共享订阅分发策略、多集群跨地域 WAN Links、自动负载均衡（Auto Rebalance）与优雅驱逐（Eviction `0x9D`）。
 - **全功能 MQTT 3.1 / 3.1.1 / 5.0 与企业级消息能力**：全部 15 种控制报文、全部 27 个 MQTT 5.0 属性、SWAR 通配符引擎、Exact DashMap + Wildcard Trie 混合路由、保留消息、`$delayed/` 延迟发布、`$exclusive/` 独占订阅、`$share/` 共享订阅、`$SYS` 系统主题、`$file/` 分片 SHA-256 文件传输、持久化队列 `$q/`（可见性租约 + 死信队列 DLQ）、追加式持久化流 `$s/`（支持游标/偏移量/时间戳回放）、MQTT 5.0 增强认证（`PLAIN` / `JWT` / `CHALLENGE-PLAIN` / `SCRAM-SHA-256`）、Proxy Protocol v1/v2 与零中断 TLS 证书热重载。
 - **纵深安全与多租户治理**：10 种认证（AuthN）后端（ClientInfo、内置数据库 + CSV 批量导入、JWT/JWKS RS256 自动轮换、Redis、PostgreSQL Wire v3、MySQL 4.1 Wire、MongoDB、LDAP/LDAPS/StartTLS + RFC 2696 分页、HTTP Webhook、外部 gRPC 插件）、X.509 mTLS + CRL/OCSP 吊销检查、多源鉴权（AuthZ）+ 每客户端 LRU 缓存、多租户硬隔离命名空间、令牌桶限流、抖动检测（Flapping）、过载迟滞保护、慢订阅监控、外部 KMS 密钥库（本地 AES-256-GCM / HashiCorp Vault / AWS KMS）、管理面细粒度 RBAC + 作用域 API Key + 企业 SSO（OIDC / SAML 2.0 XMLDSig / LDAP v3）以及 SIEM 审计导出（RFC 5424 Syslog + Webhook）。
@@ -32,34 +32,54 @@
 
 ## 与 EMQX 性能基准对比
 
-在相同 Docker 资源配额下使用 `relayx-bench` 实测（Linux 可通过 [`scripts/bench_docker.sh`](scripts/bench_docker.sh) / [`scripts/bench_cluster_3node.sh`](scripts/bench_cluster_3node.sh) 复现，Windows 可通过 [`scripts/bench_docker.ps1`](scripts/bench_docker.ps1) / [`scripts/bench_cluster_3node.ps1`](scripts/bench_cluster_3node.ps1) 复现，原始 JSON 报告均位于仓库根目录，完整分析见 [docs/zh-CN/deployment-and-benchmarks.md](docs/zh-CN/deployment-and-benchmarks.md)）。
+以下数据来自接通交流电源时的 Docker 实测，RelayX 版本为 `1b80360`，沿用 `emqx/emqx:latest` 的对比基准。吞吐量按每秒收到的消息数计算，**p** 表示发布者，**s** 表示订阅者。横线表示未提供该项数据。
+
+### 构建产物与资源占用（Linux amd64 Docker 发布版）
+
+| 指标 | RelayX Full | RelayX Lean Edge | EMQX |
+|---|---:|---:|---:|
+| 去除符号后的 `/usr/local/bin/relayx` | 50.11 MiB | **25.37 MiB** (比 Full 小 49.4%) | — |
+| Docker 镜像 | 142.90 MB | **110.72 MB** (比 EMQX 小 58.7%) | 268 MB |
+| 预热后空载内存 (`/proc/1/status` · `RssAnon`) | 2.91 MiB | **1.50 MiB** | — |
+| 预热后空载内存 (`docker stats`) | 3.91 MiB | **2.11 MiB** | 396.4 MiB |
+
+独立的 `relayx-ctl` 可执行文件大小为 4.50 MiB。
 
 ### 单节点 Docker 对比（4 vCPU，2 GiB 内存）
 
-| 测试场景 | RelayX | EMQX (`emqx/emqx:latest`) | 对比提升 |
-|---|---:|---:|---:|
-| 冷启动就绪时间 | **1.12 s** | 9.03 s | **快 8.1 倍** |
-| 空载内存占用 | **0.86 MiB** | 396.4 MiB | **低 460 倍** |
-| 2,000 并发连接内存 | **18.88 MiB** | 399.9 MiB | **低 21.2 倍** |
-| QoS 0 1:1 峰值吞吐 (50p/50s, 64 B) | **7,189,234 recv/s** | 478,863 recv/s | **15.0x 吞吐** |
-| QoS 1 1:1 峰值吞吐 (50p/50s, 64 B) | **2,914,473 recv/s** | 114,777 recv/s | **25.4x 吞吐** |
-| QoS 0 扇出吞吐 (1p → 50s, 64 B) | **11,312,519 recv/s** | 978,900 recv/s | **11.6x 吞吐** |
-| 通配符 `+/+` QoS 1 (50p/50s, 64 B) | **2,332,685 recv/s** | 115,661 recv/s | **20.2x 吞吐** |
-| MQTT 5.0 共享订阅 QoS 1 (20p/20s) | **2,012,137 recv/s** | 112,409 recv/s | **17.9x 吞吐** |
-| 受控延迟 (10k msg/s QoS 1, 256 B, v5) | **p50 168 µs / p99 372 µs** (CPU 23.1%, 12.7 MiB) | p50 271 µs / p99 652 µs (CPU 75.2%, 387.5 MiB) | **p99 降 1.8 倍，内存低 30.5 倍** |
+| 测试场景 | RelayX Full | RelayX Lean Edge | EMQX | 相对 EMQX |
+|---|---:|---:|---:|---:|
+| 冷启动就绪时间 | 1.29 s | 1.26 s | 9.03 s | — |
+| QoS 0 1:1 峰值吞吐 (50p/50s, 64 B) | **8,185,394 recv/s** | 8,017,128 recv/s | 478,863 recv/s | Full 17.1× |
+| QoS 1 1:1 峰值吞吐 (50p/50s, 64 B) | **2,978,151 recv/s** | 2,788,888 recv/s | 114,777 recv/s | Full 25.9× |
+| QoS 0 扇出 (1p → 50s, 64 B) | **12,224,272 recv/s** | 11,678,333 recv/s | 978,900 recv/s | Full 12.5× |
+| 通配符 `+/+` QoS 1 (50p/50s, 64 B) | **2,526,321 recv/s** | 2,334,409 recv/s | 115,661 recv/s | Full 21.8× |
+| MQTT 5.0 共享订阅 QoS 1 (20p/20s) | 1,612,925 recv/s | **2,048,742 recv/s** | 112,409 recv/s | Edge 18.2× |
+| 受控延迟 (10k msg/s QoS 1, 256 B, v5) | p50 140 µs / p99 343 µs (29.8% CPU) | p50 127 µs / p99 336 µs (26.0% CPU) | p50 271 µs / p99 652 µs (75.2% CPU) | — |
 
 ### 3 节点 Docker 集群对比（每节点 2 vCPU，1.5 GiB 内存）
 
-> RelayX 采用 **1 Core + 2 Replicants** 拓扑；EMQX 开源版因 Replicant 角色仅限企业版，采用 **3 Core** 拓扑。
+RelayX 使用 **1 Core + 2 Replicants** 拓扑，EMQX 开源版使用 **3 Core** 拓扑。
 
-| 测试场景 | RelayX（3 节点） | EMQX（3 节点） | 对比提升 |
-|---|---:|---:|---:|
-| 集群启动就绪时间 | **4.79 s** | 10.39 s | **快 2.2 倍** |
-| 3 节点空载总内存 | **3.58 MiB** | 673.4 MiB | **低 188 倍** |
-| 3 节点均衡网格 QoS 1 (60p/60s, v5) | **3,010,164 recv/s** (34.6 MiB) | 125,867 recv/s (802.8 MiB) | **23.9x 吞吐** |
-| 100% 跨节点 QoS 0 (30p@rep1 → 30s@rep2) | **1,328,904 recv/s** (49.8 MiB) | 93,535 recv/s (964.8 MiB) | **14.2x 吞吐** |
-| 100% 跨节点 QoS 1 (30p@rep1 → 30s@rep2) | **786,194 recv/s** (38.9 MiB) | 59,518 recv/s (811.9 MiB) | **13.2x 吞吐** |
-| 100% 跨节点端到端延迟 (6k msg/s QoS 1, 256 B, v5) | **p50 249 µs / p99 547 µs** (33.6 MiB) | p50 535 µs / p99 1,600 µs (778.9 MiB) | **p99 降 2.9 倍，内存低 23.2 倍** |
+| 测试场景 | RelayX Full | RelayX Lean Edge | EMQX | 相对 EMQX |
+|---|---:|---:|---:|---:|
+| 集群就绪时间 | 5.35 s | 5.40 s | 10.39 s | — |
+| 3 节点空载总内存 | — | **8.63 MiB** (每节点约 2.88 MiB) | 673.4 MiB | Edge 为基准的 1/78 |
+| 100% 跨节点 QoS 0 (30p@rep1 → 30s@rep2) | **2,122,803 recv/s** | 2,115,256 recv/s | 93,535 recv/s | Full 22.7× |
+| 100% 跨节点 QoS 1 (30p@rep1 → 30s@rep2) | **1,311,397 recv/s** (p99 2.05 ms) | 1,303,970 recv/s (p99 2.19 ms) | 59,518 recv/s | Full 22.0× |
+| 均衡网格 QoS 1 (60p/60s, v5) | **1,430,438 recv/s** | 1,331,194 recv/s | 125,867 recv/s | Full 11.4× |
+| 100% 跨节点延迟 (6k msg/s QoS 1, 256 B, v5) | p50 202 µs / p99 475 µs | p50 235 µs / p99 495 µs | p50 535 µs / p99 1,600 µs | Full p99 为基准的 1/3.4 |
+
+### MQTT 5.0 频繁重连稳定性测试（60 秒）
+
+两种构建均使用 2,000 个连接，以 5,000 msg/s 发送消息，期间重连 1,000 次。测试结束时 Lean Edge 的 RSS 比 Full 低 17.1%。
+
+| 构建 | 消息送达 | 丢失 / 错误 | RSS | 延迟 | 结果 |
+|---|---:|---:|---:|---:|---|
+| Full | 300,000 / 300,000 | 0 / 0 | 39.44 → 43.77 MiB | p50 225 µs / p99 660 µs | pass |
+| Lean Edge | 300,000 / 300,000 | 0 / 0 | 33.56 → 36.30 MiB | p50 254 µs / p99 691 µs / max 1.59 ms | pass |
+
+可使用 Linux [单节点脚本](scripts/bench_docker.sh)和[集群脚本](scripts/bench_cluster_3node.sh)，或 Windows [单节点脚本](scripts/bench_docker.ps1)和[集群脚本](scripts/bench_cluster_3node.ps1)运行 `relayx-bench`。
 
 ---
 

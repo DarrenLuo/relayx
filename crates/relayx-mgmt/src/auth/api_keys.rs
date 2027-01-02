@@ -1,5 +1,6 @@
 //! Scoped API Key CRUD (`app_id` / `secret_key`), Basic Auth verification, and `Authorization` parsing.
 
+use super::sync::storage_error;
 use super::AuthError;
 use super::{
     generate_hex_token, now_ms, sha256_salted, ApiKeyRole, AuthPrincipal, MgmtAuthManager,
@@ -8,7 +9,6 @@ use crate::rbac::{RbacRole, RbacRule};
 use axum::http::StatusCode;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use relayx_storage::WalOp;
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
@@ -254,11 +254,12 @@ impl MgmtAuthManager {
             .get(name)
             .map(|key| key.app_id.clone())
             .ok_or_else(|| key_not_found(name))?;
-        self.persist(WalOp::DelApiKey(app_id.clone()))?;
-        self.remove_key(&app_id);
-        if let Some(cluster) = &self.cluster {
-            cluster.replicate_api_key_del(&app_id);
+        if let Some(broker) = self.broker() {
+            broker
+                .delete_api_key_replicated(&app_id)
+                .map_err(storage_error)?;
         }
+        self.remove_key(&app_id);
         Ok(())
     }
 

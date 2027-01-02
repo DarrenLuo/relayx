@@ -22,14 +22,14 @@ pub use users::DashboardUserView;
 use crate::rbac::{RbacRole, RbacRule};
 use api_keys::ApiKeyRecord;
 use dashmap::DashMap;
-use relayx_cluster::ClusterEngine;
 use relayx_common::time::{now_epoch_ms, now_epoch_secs};
-use relayx_storage::{StorageBackend, StoredDashboardUser};
+use relayx_core::Broker;
+use relayx_storage::StoredDashboardUser;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::Weak;
 
 /// HTTP status, error code and message for management credential mutations.
 pub type AuthError = (axum::http::StatusCode, &'static str, String);
@@ -200,8 +200,7 @@ pub struct MgmtAuthManager {
     api_keys_by_key: DashMap<String, String>,
     revoked_tokens: DashMap<String, u64>,
     last_prune_secs: AtomicU64,
-    storage: Option<Arc<dyn StorageBackend>>,
-    cluster: Option<Arc<ClusterEngine>>,
+    broker: Option<Weak<Broker>>,
     // Serialize credential changes across the WAL and both API key indexes.
     writes: parking_lot::Mutex<()>,
 }
@@ -218,8 +217,7 @@ impl MgmtAuthManager {
             api_keys_by_key: DashMap::new(),
             revoked_tokens: DashMap::new(),
             last_prune_secs: AtomicU64::new(0),
-            storage: None,
-            cluster: None,
+            broker: None,
             writes: parking_lot::Mutex::new(()),
         };
         mgr.upsert_dashboard_user(

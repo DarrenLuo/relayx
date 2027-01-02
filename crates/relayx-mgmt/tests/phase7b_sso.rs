@@ -21,10 +21,12 @@ use ldap3::asn1::{
     parse_tag, parse_uint, write as ber_write, ASNTag, Enumerated, Integer, OctetString, Sequence,
     Set, StructureTag, Tag, TagClass, PL,
 };
+use relayx_cluster::NodeRole;
 use relayx_common::time::now_epoch_secs;
 use relayx_core::{Broker, BrokerConfig};
 use relayx_mgmt::{
-    serve_mgmt_with_config, MgmtAuthConfig, SamlError, SamlSsoConfig, SamlSsoManager,
+    serve_mgmt_with_config, serve_mgmt_with_state, MgmtAuthConfig, MgmtState, SamlError,
+    SamlSsoConfig, SamlSsoManager,
 };
 use reqwest::Client;
 use ring::rand::SystemRandom;
@@ -34,6 +36,7 @@ use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -489,6 +492,16 @@ async fn test_phase7b_saml2_metadata_redirect_xmldsig_and_enforcement() {
     let _ = shutdown_tx.send(true);
 }
 
+fn handoff_code<'a>(response: &'a reqwest::Response, provider: &str) -> &'a str {
+    assert_eq!(response.status(), 303);
+    let location = response.headers()["location"].to_str().unwrap();
+    location
+        .strip_prefix("/#sso-callback?code=")
+        .unwrap()
+        .strip_suffix(&format!("&provider={provider}"))
+        .unwrap()
+}
+
 async fn verify_browser_exchange(
     base: &str,
     http: &Client,
@@ -496,14 +509,8 @@ async fn verify_browser_exchange(
     provider: &str,
     subject: &str,
 ) {
-    assert_eq!(response.status(), 303);
-    let location = response.headers()["location"].to_str().unwrap();
-    let code = location
-        .strip_prefix("/#sso-callback?code=")
-        .unwrap()
-        .strip_suffix(&format!("&provider={provider}"))
-        .unwrap();
-    assert_eq!(URL_SAFE_NO_PAD.decode(code).unwrap().len(), 32);
+    let code = handoff_code(&response, provider);
+    assert!(URL_SAFE_NO_PAD.decode(code).is_ok());
     let exchange = || {
         http.post(format!("{base}/api/v5/sso/exchange"))
             .json(&json!({"code":code}))
@@ -527,7 +534,7 @@ async fn verify_browser_exchange(
             .status(),
         200
     );
-    assert!(!location.contains(jwt));
+    assert!(!code.contains(jwt));
     assert_eq!(
         http.get(format!("{base}/api/v5/clients"))
             .bearer_auth(jwt)
@@ -537,7 +544,16 @@ async fn verify_browser_exchange(
             .status(),
         200
     );
-    assert_eq!(exchange().send().await.unwrap().status(), 401);
+    assert_invalid_exchange(exchange()).await;
+}
+
+async fn assert_invalid_exchange(request: reqwest::RequestBuilder) {
+    let replay = request.send().await.unwrap();
+    assert_eq!(replay.status(), 401);
+    assert_eq!(
+        replay.json::<Value>().await.unwrap()["code"],
+        "INVALID_SSO_CODE"
+    );
 }
 
 fn browser_client() -> Client {
@@ -556,6 +572,161 @@ fn oidc_token(nonce: &Value) -> String {
         b"oidc-test-signing-secret",
     )
     .unwrap()
+}
+
+async fn wait_for_cluster(mut ready: impl FnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !ready() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("cluster did not converge");
+}
+
+async fn wait_for_claims(node: &MgmtState, prefix: &str, count: usize) {
+    wait_for_cluster(|| {
+        node.broker
+            .cluster
+            .list_replicated_revoked_jtis()
+            .iter()
+            .filter(|(jti, _)| jti.starts_with(prefix))
+            .count()
+            == count
+    })
+    .await;
+}
+
+async fn sso_cluster(rx: watch::Receiver<bool>) -> [Arc<MgmtState>; 3] {
+    let mut cfg = BrokerConfig::default();
+    cfg.cluster.enabled = true;
+    cfg.cluster.bind_addr = "127.0.0.1:0".into();
+    cfg.cluster.node_id = "sso-core@127.0.0.1".into();
+    cfg.cluster.role = NodeRole::Core;
+    let core = Broker::new(cfg.clone());
+    let seed = core.cluster.start(rx.clone()).await.unwrap();
+    cfg.cluster.role = NodeRole::Replicant;
+    cfg.cluster.node_id = "sso-rep@127.0.0.1".into();
+    cfg.cluster.seeds = vec![seed.to_string()];
+    let rep = Broker::new(cfg);
+    rep.cluster.start(rx).await.unwrap();
+    wait_for_cluster(|| {
+        core.cluster.connected_peer_count() == 1 && rep.cluster.connected_peer_count() == 1
+    })
+    .await;
+    let shared = MgmtAuthConfig {
+        enforce_auth: true,
+        jwt_secret: "cluster-sso-test-secret".into(),
+        ..Default::default()
+    };
+    [
+        MgmtState::new(core, shared.clone()),
+        MgmtState::new(rep, shared.clone()),
+        MgmtState::new(
+            Broker::new(BrokerConfig::default()),
+            MgmtAuthConfig {
+                jwt_secret: "wrong-sso-secret".into(),
+                ..shared
+            },
+        ),
+    ]
+}
+
+async fn serve_sso_node(state: &Arc<MgmtState>, rx: watch::Receiver<bool>) -> String {
+    let addr = serve_mgmt_with_state(state.clone(), "127.0.0.1:0", rx)
+        .await
+        .unwrap();
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn non_sticky_sso_consumes_state_and_handoff_across_replicas() {
+    let (shutdown, rx) = watch::channel(false);
+    let [core, rep, wrong] = sso_cluster(rx.clone()).await;
+    let a = serve_sso_node(&core, rx.clone()).await;
+    let b = serve_sso_node(&rep, rx.clone()).await;
+    let other = serve_sso_node(&wrong, rx).await;
+    let http = browser_client();
+    let kp = load_idp_rsa_keypair();
+    let entity = "https://relayx.example.com/saml/metadata";
+    let acs = format!("{b}/api/v5/sso/saml/acs");
+    let saml = SamlSsoConfig {
+        enabled: true,
+        entity_id: entity.into(),
+        idp_sso_url: "https://idp.example.com/login".into(),
+        acs_url: acs.clone(),
+        idp_cert_pem: Some(build_idp_cert_pem(&kp)),
+        role_mapping: [("iot-ops".into(), "operator".into())].into(),
+        ..Default::default()
+    };
+    for node in [&core, &rep, &wrong] {
+        node.saml.update_config(saml.clone()).unwrap();
+        node.sso
+            .update_config(relayx_mgmt::OidcSsoConfig {
+                enabled: true,
+                issuer: "https://idp.example".into(),
+                client_id: "relayx".into(),
+                hs256_secret: Some("oidc-test-signing-secret".into()),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    let login: Value = http
+        .get(format!("{a}/api/v5/sso/oidc/login"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (id, relay) = start_saml_login_pair(&a, &http).await;
+    assert_eq!(relay.len(), 71);
+    assert!(relay.is_ascii());
+    assert_eq!(core.sso.config_view().pending_states, 0);
+    assert_eq!(core.saml.config_view().pending_states, 0);
+    let xml = build_signed_saml_response(
+        &kp,
+        &id,
+        &acs,
+        entity,
+        "alice@corp.io",
+        "iot-ops",
+        now_epoch_secs() + 300,
+    );
+    let oidc = [
+        ("state", login["state"].as_str().unwrap().to_owned()),
+        ("id_token", oidc_token(&login["nonce"])),
+    ];
+    let saml = [
+        ("RelayState", relay),
+        ("SAMLResponse", BASE64_STD.encode(xml)),
+    ];
+    for (provider, path, form, subject, prefix) in [
+        ("oidc", "oidc/callback", oidc, "alice", "sso_oidc:"),
+        ("saml", "saml/acs", saml, "alice@corp.io", "sso_saml:"),
+    ] {
+        let submit = |base: &str| http.post(format!("{base}/api/v5/sso/{path}")).form(&form);
+        assert_eq!(submit(&other).send().await.unwrap().status(), 401);
+        let response = submit(&b)
+            .header("accept", "text/html")
+            .send()
+            .await
+            .unwrap();
+        let code = handoff_code(&response, provider).to_owned();
+        assert_eq!(submit(&b).send().await.unwrap().status(), 401);
+        wait_for_claims(&core, prefix, 1).await;
+        assert_eq!(submit(&a).send().await.unwrap().status(), 401);
+        let exchange = |base: &str| {
+            http.post(format!("{base}/api/v5/sso/exchange"))
+                .json(&json!({"code":code}))
+        };
+        assert_invalid_exchange(exchange(&other)).await;
+        verify_browser_exchange(&a, &http, response, provider, subject).await;
+        let expected = if provider == "oidc" { 1 } else { 2 };
+        wait_for_claims(&rep, "ssox:", expected).await;
+        assert_invalid_exchange(exchange(&b)).await;
+    }
+    shutdown.send(true).unwrap();
 }
 
 #[tokio::test]

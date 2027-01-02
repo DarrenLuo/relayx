@@ -111,10 +111,10 @@ impl MgmtState {
         });
         Arc::new(Self {
             broker,
-            auth,
             rbac: RbacPolicy::new(),
-            sso: OidcSsoManager::new(OidcSsoConfig::default()),
-            saml: SamlSsoManager::new(SamlSsoConfig::default()),
+            sso: OidcSsoManager::with_auth(OidcSsoConfig::default(), Arc::clone(&auth)),
+            saml: SamlSsoManager::with_auth(SamlSsoConfig::default(), Arc::clone(&auth)),
+            auth,
             ldap_sso: LdapSsoManager::new(LdapSsoConfig::default()),
             exhook,
             csv_import_sem: Arc::new(tokio::sync::Semaphore::new(4)),

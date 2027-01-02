@@ -1,24 +1,24 @@
 //! OIDC SSO configuration, CSRF state store, and HS256/RS256 ID Token verification.
 
 use super::token::{extract_identity, validate_oidc_claims, verify_id_token};
+use crate::auth::MgmtAuthManager;
 use crate::rbac::RbacRole;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use dashmap::DashMap;
 use parking_lot::RwLock;
-use relayx_common::time::{now_epoch_ms, now_epoch_secs};
+use relayx_common::time::now_epoch_secs;
+use relayx_common::token::{open_ephemeral_token, seal_ephemeral_token};
 use relayx_common::url::{percent_encode_segment, validate_optional_http_url as validate_url};
 use relayx_security::jwks::{JwksCache, JwksConfig, RsaPublicKey};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hasher};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use thiserror::Error;
 
 const DEFAULT_STATE_TTL_SECS: u64 = 300;
 const DEFAULT_MAX_PENDING_STATES: usize = 4096;
+const STATE_DOMAIN: &str = "relayx:sso:oidc_state:v1";
+const STATE_AAD: &[u8] = b"sso:oidc_state";
 
 /// Typed errors emitted by the OIDC SSO flow.
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
@@ -187,18 +187,25 @@ struct PendingOidcState {
     expires_at_secs: u64,
 }
 
+#[derive(Serialize, Deserialize)]
+struct SealedOidcState {
+    id: String,
+    n: String,
+    exp: u64,
+}
+
 enum OidcResponse<'a> {
     Token(&'a str),
     Code(&'a str),
 }
 
-/// Thread-safe Enterprise OIDC SSO manager with bounded CSRF state store & JWKS cache.
+/// OIDC manager with sealed CSRF state or a bounded standalone state store.
 pub struct OidcSsoManager {
     config: RwLock<OidcSsoConfig>,
     client: Result<reqwest::Client, reqwest::Error>,
     jwks: RwLock<Arc<JwksCache>>,
     pending_states: DashMap<String, PendingOidcState>,
-    seq: AtomicU64,
+    auth: Option<Arc<MgmtAuthManager>>,
 }
 
 impl OidcSsoManager {
@@ -214,7 +221,14 @@ impl OidcSsoManager {
                 .build(),
             jwks: RwLock::new(jwks),
             pending_states: DashMap::new(),
-            seq: AtomicU64::new(1),
+            auth: None,
+        }
+    }
+
+    pub(crate) fn with_auth(cfg: OidcSsoConfig, auth: Arc<MgmtAuthManager>) -> Self {
+        Self {
+            auth: Some(auth),
+            ..Self::new(cfg)
         }
     }
 
@@ -317,19 +331,34 @@ impl OidcSsoManager {
         }
         let auth_base = resolve_authorize_endpoint(&cfg)?;
         let now = now_epoch_secs();
-        self.evict_expired_or_excess_states(now, cfg.max_pending_states.max(16));
-
-        let state = self.generate_nonce_token("st");
-        let nonce = self.generate_nonce_token("nc");
+        let nonce = generate_nonce_token("nc")?;
         let ttl = cfg.state_ttl_secs.clamp(30, 3600);
-
-        self.pending_states.insert(
-            state.clone(),
-            PendingOidcState {
-                nonce: nonce.clone(),
-                expires_at_secs: now.saturating_add(ttl),
-            },
-        );
+        let exp = now + ttl;
+        let state = if let Some(auth) = &self.auth {
+            let mut id = [0; 16];
+            getrandom::getrandom(&mut id)
+                .map_err(|err| OidcError::Misconfigured(err.to_string()))?;
+            let payload = SealedOidcState {
+                id: hex::encode(id),
+                n: nonce.clone(),
+                exp,
+            };
+            let key = auth.derive_ephemeral_key(STATE_DOMAIN);
+            let plaintext = serde_json::to_vec(&payload).expect("OIDC state serializes");
+            seal_ephemeral_token(&key, STATE_AAD, &plaintext)
+                .map_err(|err| OidcError::Misconfigured(err.into()))?
+        } else {
+            self.evict_expired_or_excess_states(now, cfg.max_pending_states.max(16));
+            let state = generate_nonce_token("st")?;
+            self.pending_states.insert(
+                state.clone(),
+                PendingOidcState {
+                    nonce: nonce.clone(),
+                    expires_at_secs: exp,
+                },
+            );
+            state
+        };
 
         let sep = if auth_base.contains('?') { '&' } else { '?' };
         let authorize_url = format!(
@@ -379,17 +408,8 @@ impl OidcSsoManager {
             return Err(OidcError::Disabled);
         }
 
-        let now = now_epoch_secs();
-        let pending = self
-            .pending_states
-            .remove(state)
-            .map(|(_, v)| v)
-            .ok_or(OidcError::InvalidState)?;
-        if now >= pending.expires_at_secs {
-            return Err(OidcError::InvalidState);
-        }
-
         // Consume the state before contacting the IdP, including concurrent callbacks.
+        let nonce = self.consume_state(state).ok_or(OidcError::InvalidState)?;
         let redeemed;
         let token = match response {
             OidcResponse::Token(token) => token,
@@ -403,8 +423,21 @@ impl OidcSsoManager {
         };
         let now = now_epoch_secs();
         let claims = verify_id_token(token, &cfg, &jwks, now).await?;
-        validate_oidc_claims(&claims, &cfg, &pending.nonce, now)?;
+        validate_oidc_claims(&claims, &cfg, &nonce, now)?;
         extract_identity(&claims, &cfg)
+    }
+
+    fn consume_state(&self, state: &str) -> Option<String> {
+        if let Some(auth) = &self.auth {
+            let key = auth.derive_ephemeral_key(STATE_DOMAIN);
+            let plaintext = open_ephemeral_token(&key, STATE_AAD, state)?;
+            let payload: SealedOidcState = serde_json::from_slice(&plaintext).ok()?;
+            return auth
+                .consume_ephemeral_jti(&format!("sso_oidc:{}", payload.id), payload.exp)
+                .then_some(payload.n);
+        }
+        let (_, pending) = self.pending_states.remove(state)?;
+        (now_epoch_secs() < pending.expires_at_secs).then_some(pending.nonce)
     }
 
     fn evict_expired_or_excess_states(&self, now: u64, cap: usize) {
@@ -419,24 +452,12 @@ impl OidcSsoManager {
             self.pending_states.remove(&victim);
         }
     }
+}
 
-    fn generate_nonce_token(&self, prefix: &str) -> String {
-        let mut bytes = [0u8; 32];
-        if getrandom::getrandom(&mut bytes).is_ok() {
-            return format!("{}_{}", prefix, URL_SAFE_NO_PAD.encode(bytes));
-        }
-        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
-        let r1 = RandomState::new().build_hasher().finish();
-        let r2 = RandomState::new().build_hasher().finish();
-        let mut seed = Vec::with_capacity(48);
-        seed.extend_from_slice(prefix.as_bytes());
-        seed.extend_from_slice(&seq.to_le_bytes());
-        seed.extend_from_slice(&now_epoch_ms().to_le_bytes());
-        seed.extend_from_slice(&r1.to_le_bytes());
-        seed.extend_from_slice(&r2.to_le_bytes());
-        let digest = Sha256::digest(&seed);
-        format!("{}_{}", prefix, URL_SAFE_NO_PAD.encode(digest))
-    }
+fn generate_nonce_token(prefix: &str) -> Result<String, OidcError> {
+    let mut bytes = [0u8; 32];
+    getrandom::getrandom(&mut bytes).map_err(|err| OidcError::Misconfigured(err.to_string()))?;
+    Ok(format!("{}_{}", prefix, URL_SAFE_NO_PAD.encode(bytes)))
 }
 
 async fn redeem_code(

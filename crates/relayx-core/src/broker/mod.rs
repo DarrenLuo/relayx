@@ -90,7 +90,7 @@ pub(super) struct GatewaySessionState {
     pub(super) subs: DashMap<String, tokio::task::JoinHandle<()>, RandomState>,
 }
 
-/// Applies cluster management credential changes to the local management service.
+/// Validates, persists and applies replicated credentials while management is attached.
 pub trait MgmtAuthSyncHook: Send + Sync + 'static {
     /// Create or replace a dashboard user.
     fn on_dashboard_user_put(&self, user: relayx_cluster::ReplicatedDashboardUser);
@@ -107,7 +107,7 @@ pub trait MgmtAuthSyncHook: Send + Sync + 'static {
 /// Central MQTT broker instance coordinating routing, sessions, clustering, security,
 /// persistence, SQL rules, data bridges, gateways, ExHook/plugins, and telemetry.
 pub struct Broker {
-    mgmt_auth_hook: RwLock<Option<Arc<dyn MgmtAuthSyncHook>>>,
+    mgmt_auth_hook: RwLock<Option<Weak<dyn MgmtAuthSyncHook>>>,
     base_config: Arc<BrokerConfig>,
     runtime_config: RwLock<Arc<BrokerConfig>>,
     /// Hybrid exact-map + wildcard trie + shared subscription topic router.
@@ -349,7 +349,7 @@ impl Broker {
     }
 
     /// Attach the local management service to replicated credential callbacks.
-    pub fn set_mgmt_auth_sync_hook(&self, hook: Arc<dyn MgmtAuthSyncHook>) {
+    pub fn set_mgmt_auth_sync_hook(&self, hook: Weak<dyn MgmtAuthSyncHook>) {
         *self.mgmt_auth_hook.write() = Some(hook);
     }
 

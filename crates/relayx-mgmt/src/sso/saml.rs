@@ -3,18 +3,20 @@
 //! Architecture & invariants:
 //! - Generates SAML 2.0 SP Metadata XML (`GET /api/v5/sso/saml/metadata`) via `quick-xml`.
 //! - Initiates HTTP-Redirect login (`GET /api/v5/sso/saml/login`): builds `<samlp:AuthnRequest>`,
-//!   raw-deflates with `flate2`, base64url-encodes `SAMLRequest`, and stores a bounded,
-//!   TTL-expiring single-use CSRF `RelayState` -> `request_id` mapping.
+//!   raw-deflates with `flate2`, base64url-encodes `SAMLRequest`, and binds a single-use
+//!   `RelayState` to the request ID and expiry.
 //! - Verifies ACS responses (`POST /api/v5/sso/saml/acs`): consumes `RelayState` once, validates
 //!   `StatusCode`, `InResponseTo`, `Destination`, `Conditions` (`NotBefore`/`NotOnOrAfter` with
 //!   `clock_skew_secs`), `Audience`, and cryptographic XMLDSig `ds:Signature` (`x509-parser` +
 //!   `ring`), then maps `NameID` + `role_attribute` to [`RbacRole`].
 
+use crate::auth::MgmtAuthManager;
 use crate::rbac::RbacRole;
 use parking_lot::RwLock;
 use relayx_common::url::validate_http_url;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use thiserror::Error;
 
 #[cfg(feature = "sso")]
@@ -30,7 +32,11 @@ use {
     },
     dashmap::DashMap,
     flate2::{write::DeflateEncoder, Compression},
-    relayx_common::{time::now_epoch_secs, url::percent_encode_segment},
+    relayx_common::{
+        time::now_epoch_secs,
+        token::{open_ephemeral_token, seal_ephemeral_token},
+        url::percent_encode_segment,
+    },
     std::io::Write,
     subtle::ConstantTimeEq,
 };
@@ -199,9 +205,11 @@ struct PendingSamlState {
     expires_at_secs: u64,
 }
 
-/// Thread-safe Enterprise SAML 2.0 SP manager with bounded CSRF state store & XMLDSig verifier.
+/// SAML service provider with sealed RelayState or a bounded standalone state store.
 pub struct SamlSsoManager {
     config: RwLock<SamlSsoConfig>,
+    #[cfg(feature = "sso")]
+    auth: Option<Arc<MgmtAuthManager>>,
     #[cfg(feature = "sso")]
     pending_states: DashMap<String, PendingSamlState>,
 }
@@ -211,6 +219,8 @@ impl SamlSsoManager {
     pub fn new(cfg: SamlSsoConfig) -> Self {
         Self {
             config: RwLock::new(cfg),
+            #[cfg(feature = "sso")]
+            auth: None,
             #[cfg(feature = "sso")]
             pending_states: DashMap::new(),
         }
@@ -302,6 +312,10 @@ impl SamlSsoManager {
 
 #[cfg(not(feature = "sso"))]
 impl SamlSsoManager {
+    pub(crate) fn with_auth(cfg: SamlSsoConfig, _: Arc<MgmtAuthManager>) -> Self {
+        Self::new(cfg)
+    }
+
     fn unavailable(&self) -> SamlError {
         if self.is_enabled() {
             SamlError::Misconfigured(SAML_UNAVAILABLE.into())
@@ -325,6 +339,16 @@ impl SamlSsoManager {
 
 #[cfg(feature = "sso")]
 impl SamlSsoManager {
+    const RELAY_DOMAIN: &'static str = "relayx:sso:saml_relay:v1";
+    const RELAY_AAD: &'static [u8] = b"sso:saml_relay";
+
+    pub(crate) fn with_auth(cfg: SamlSsoConfig, auth: Arc<MgmtAuthManager>) -> Self {
+        Self {
+            auth: Some(auth),
+            ..Self::new(cfg)
+        }
+    }
+
     /// Render the Service Provider SAML 2.0 metadata XML (`GET /api/v5/sso/saml/metadata`).
     pub fn sp_metadata_xml(&self) -> Result<String, SamlError> {
         let cfg = self.config.read().clone();
@@ -349,10 +373,11 @@ impl SamlSsoManager {
         cfg.validate()?;
 
         let now = now_epoch_secs();
-        self.evict_expired(now, cfg.max_pending_states);
-
-        let request_id = format!("_rx_{}", crate::auth::generate_hex_token::<24>());
-        let relay_state = crate::auth::generate_hex_token::<24>();
+        let exp = now.saturating_add(cfg.state_ttl_secs);
+        let mut req_bytes = [0; 16];
+        getrandom::getrandom(&mut req_bytes)
+            .map_err(|err| SamlError::Misconfigured(err.to_string()))?;
+        let request_id = format!("_rx_{}", hex::encode(req_bytes));
         let issue_instant = format_iso8601_utc(now);
 
         let xml = build_authn_request_xml(
@@ -364,13 +389,26 @@ impl SamlSsoManager {
         )?;
         let saml_request_param = deflate_and_encode_b64url(xml.as_bytes())?;
 
-        self.pending_states.insert(
-            relay_state.clone(),
-            PendingSamlState {
-                request_id: request_id.clone(),
-                expires_at_secs: now.saturating_add(cfg.state_ttl_secs),
-            },
-        );
+        let relay_state = if let Some(auth) = &self.auth {
+            // 24 plaintext bytes seal to 71 base64url characters, below the 80-byte limit.
+            let mut plaintext = [0; 24];
+            plaintext[..16].copy_from_slice(&req_bytes);
+            plaintext[16..].copy_from_slice(&exp.to_le_bytes());
+            let key = auth.derive_ephemeral_key(Self::RELAY_DOMAIN);
+            seal_ephemeral_token(&key, Self::RELAY_AAD, &plaintext)
+                .map_err(|err| SamlError::Misconfigured(err.into()))?
+        } else {
+            self.evict_expired(now, cfg.max_pending_states);
+            let relay = crate::auth::generate_hex_token::<24>();
+            self.pending_states.insert(
+                relay.clone(),
+                PendingSamlState {
+                    request_id: request_id.clone(),
+                    expires_at_secs: exp,
+                },
+            );
+            relay
+        };
 
         let sep = if cfg.idp_sso_url.contains('?') {
             '&'
@@ -406,13 +444,9 @@ impl SamlSsoManager {
         let now = now_epoch_secs();
 
         // Single-use RelayState consumption prevents CSRF and assertion replay.
-        let (_, pending) = self
-            .pending_states
-            .remove(relay_state)
+        let request_id = self
+            .consume_relay_state(relay_state, now)
             .ok_or(SamlError::InvalidRelayState)?;
-        if now > pending.expires_at_secs {
-            return Err(SamlError::InvalidRelayState);
-        }
 
         let xml = decode_saml_response_xml(saml_response_b64)?;
         let parsed = parse_saml_response(&xml)?;
@@ -435,9 +469,26 @@ impl SamlSsoManager {
             SamlError::SignatureVerificationFailed("signed SAML element requires an ID".into())
         })?;
         verify_xml_signature(&xml, sig, target_id, &key)?;
-        validate_parsed_response(&parsed, &cfg, &pending.request_id, now)?;
+        validate_parsed_response(&parsed, &cfg, &request_id, now)?;
 
         extract_saml_identity(&parsed, &cfg)
+    }
+
+    fn consume_relay_state(&self, relay: &str, now: u64) -> Option<String> {
+        if let Some(auth) = &self.auth {
+            let key = auth.derive_ephemeral_key(Self::RELAY_DOMAIN);
+            let plaintext = open_ephemeral_token(&key, Self::RELAY_AAD, relay)?;
+            if plaintext.len() != 24 {
+                return None;
+            }
+            let req_hex = hex::encode(&plaintext[..16]);
+            let exp = u64::from_le_bytes(plaintext[16..].try_into().expect("8-byte expiry"));
+            return auth
+                .consume_ephemeral_jti(&format!("sso_saml:{req_hex}"), exp)
+                .then(|| format!("_rx_{req_hex}"));
+        }
+        let (_, pending) = self.pending_states.remove(relay)?;
+        (now < pending.expires_at_secs).then_some(pending.request_id)
     }
 
     fn evict_expired(&self, now_secs: u64, cap: usize) {

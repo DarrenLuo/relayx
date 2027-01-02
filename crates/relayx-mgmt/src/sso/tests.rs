@@ -9,21 +9,44 @@ fn sign_test_hs256(claims: &serde_json::Value, secret: &str) -> String {
 }
 
 #[test]
-fn exchange_codes_expire_and_are_isolated_by_router() {
-    let store = SsoExchangeStore::default();
-    let code = store
-        .issue(
-            "jwt".into(),
-            "user".into(),
-            "viewer".into(),
-            "saml",
-            "sub".into(),
-        )
-        .unwrap();
-    assert!(SsoExchangeStore::default().consume(&code).is_none());
-    store.0.lock().get_mut(&code).unwrap().expires_at = Instant::now();
-    assert!(store.consume(&code).is_none());
-    assert!(store.0.lock().is_empty());
+fn exchange_codes_contain_only_identity_and_expire_after_sixty_seconds() {
+    let auth = MgmtAuthManager::new(Default::default());
+    let now = now_secs();
+    let code =
+        SsoExchange::issue(&auth, "user".into(), "viewer".into(), "saml", "sub".into()).unwrap();
+    let key = auth.derive_ephemeral_key(EXCHANGE_DOMAIN);
+    let plaintext = open_ephemeral_token(&key, EXCHANGE_AAD, &code).unwrap();
+    let payload: serde_json::Value = serde_json::from_slice(&plaintext).unwrap();
+    let exp = payload["exp"].as_u64().unwrap();
+    assert!((now + 60..=now_secs() + 60).contains(&exp));
+    assert_eq!(
+        payload,
+        json!({
+            "id": payload["id"], "username":"user", "role":"viewer",
+            "provider":"saml", "subject":"sub", "exp":exp
+        })
+    );
+    assert!(SsoExchange::consume(&auth, &code).is_some());
+    assert!(SsoExchange::consume(&auth, &code).is_none());
+}
+
+#[test]
+fn expired_and_invalid_exchange_payloads_do_not_claim_the_id() {
+    let auth = MgmtAuthManager::new(Default::default());
+    let key = auth.derive_ephemeral_key(EXCHANGE_DOMAIN);
+    let seal = |provider: &str, role: &str, exp: u64| {
+        let payload = json!({"id":"one", "username":"user", "role":role, "provider":provider, "subject":"sub", "exp":exp});
+        seal_ephemeral_token(&key, EXCHANGE_AAD, &serde_json::to_vec(&payload).unwrap()).unwrap()
+    };
+    let exp = now_secs() + 60;
+    for code in [
+        seal("oidc", "viewer", now_secs()),
+        seal("ldap", "viewer", exp),
+        seal("saml", "bad", exp),
+    ] {
+        assert!(SsoExchange::consume(&auth, &code).is_none());
+    }
+    assert!(SsoExchange::consume(&auth, &seal("oidc", "viewer", exp)).is_some());
 }
 
 #[test]
@@ -407,27 +430,27 @@ fn saml_normalizes_binding_and_optional_issuer() {
 }
 
 #[test]
-fn exchange_cleanup_waits_for_threshold_and_reclaims_expired_codes() {
-    let store = SsoExchangeStore::default();
-    let issue = || {
-        store
-            .issue(
-                "jwt".into(),
-                "user".into(),
-                "viewer".into(),
-                "oidc",
-                "sub".into(),
-            )
-            .unwrap()
-    };
-    let expired = issue();
-    store.0.lock().get_mut(&expired).unwrap().expires_at = Instant::now();
-    for _ in 1..EXCHANGE_CAPACITY / 2 {
-        issue();
-    }
-    assert!(store.0.lock().contains_key(&expired));
-    issue();
-    assert!(!store.0.lock().contains_key(&expired));
+fn concurrent_exchange_redemptions_have_one_winner() {
+    let auth = MgmtAuthManager::new(Default::default());
+    let code =
+        SsoExchange::issue(&auth, "user".into(), "viewer".into(), "oidc", "sub".into()).unwrap();
+    let barrier = std::sync::Barrier::new(8);
+    std::thread::scope(|scope| {
+        let attempts: Vec<_> = (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    SsoExchange::consume(&auth, &code).is_some()
+                })
+            })
+            .collect();
+        let wins = attempts
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .filter(|ok| *ok)
+            .count();
+        assert_eq!(wins, 1);
+    });
 }
 
 #[cfg(not(feature = "sso"))]
