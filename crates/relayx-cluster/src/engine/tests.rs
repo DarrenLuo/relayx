@@ -25,6 +25,7 @@ struct MockNodeCallbacks {
     received_rules: Mutex<Vec<ReplicatedRule>>,
     received_strategy: Mutex<Option<SharedDispatchStrategy>>,
     received_cluster_config: Mutex<Vec<BTreeMap<String, String>>>,
+    deleted_cluster_config: Mutex<Vec<Vec<String>>>,
     local_sessions: Mutex<HashMap<String, SessionTransfer>>,
     evicted_redirects: Mutex<Vec<(String, Option<String>)>>,
 }
@@ -40,6 +41,7 @@ impl MockNodeCallbacks {
             received_rules: Mutex::new(Vec::new()),
             received_strategy: Mutex::new(None),
             received_cluster_config: Mutex::new(Vec::new()),
+            deleted_cluster_config: Mutex::default(),
             local_sessions: Mutex::new(HashMap::new()),
             evicted_redirects: Mutex::new(Vec::new()),
         })
@@ -115,6 +117,9 @@ impl ClusterCallbacks for MockNodeCallbacks {
     }
     fn on_remote_cluster_config(&self, patch: BTreeMap<String, String>) {
         self.received_cluster_config.lock().push(patch);
+    }
+    fn on_remote_cluster_config_del(&self, keys: Vec<String>) {
+        self.deleted_cluster_config.lock().push(keys);
     }
     async fn on_evict_list_clients(&self) -> Vec<String> {
         self.local_sessions.lock().keys().cloned().collect()
@@ -1520,6 +1525,242 @@ async fn test_live_dynamic_raft_add_and_remove_voter() {
     let _ = sd3.send(true);
     let _ = sd2.send(true);
     let _ = sd1.send(true);
+}
+
+#[test]
+fn cluster_config_unset_bincode_tags_and_round_trips() {
+    use crate::raft::ApplyOutcome;
+
+    let keys = vec!["mqtt.max_inflight".to_string()];
+    let frame = ClusterFrame::ConfigUnsetReq {
+        req_id: 9,
+        keys: keys.clone(),
+    };
+    let wire = bincode::serialize(&frame).unwrap();
+    assert_eq!(&wire[..4], &38_u32.to_le_bytes());
+    assert!(matches!(
+        bincode::deserialize::<ClusterFrame>(&wire).unwrap(),
+        ClusterFrame::ConfigUnsetReq { req_id: 9, keys: decoded } if decoded == keys
+    ));
+    let entry = RlogEntry::ClusterConfigDel(keys.clone());
+    let wire = bincode::serialize(&entry).unwrap();
+    assert_eq!(&wire[..4], &27_u32.to_le_bytes());
+    assert_eq!(bincode::deserialize::<RlogEntry>(&wire).unwrap(), entry);
+    let command = RaftCommand::DeleteClusterConfigKeys { keys: keys.clone() };
+    let wire = bincode::serialize(&command).unwrap();
+    assert_eq!(&wire[..4], &12_u32.to_le_bytes());
+    assert_eq!(bincode::deserialize::<RaftCommand>(&wire).unwrap(), command);
+    let outcome = ApplyOutcome::ClusterConfigKeysDeleted { keys };
+    let wire = bincode::serialize(&outcome).unwrap();
+    assert_eq!(&wire[..4], &12_u32.to_le_bytes());
+    assert_eq!(
+        bincode::deserialize::<ApplyOutcome>(&wire).unwrap(),
+        outcome
+    );
+}
+
+#[tokio::test]
+async fn standalone_cluster_config_unset_normalizes_keys() {
+    let engine = ClusterEngine::new(ClusterConfig::default());
+    let patch = BTreeMap::from([("a".into(), "1".into()), ("b".into(), "2".into())]);
+    engine.replicate_cluster_config(patch).await.unwrap();
+    let keys = vec![" a ".into(), "a".into(), "".into(), "missing".into()];
+    assert_eq!(
+        engine.replicate_cluster_config_unset(keys).await.unwrap(),
+        0
+    );
+    assert_eq!(
+        engine.cluster_config(),
+        BTreeMap::from([("b".into(), "2".into())])
+    );
+}
+
+#[tokio::test]
+async fn cluster_config_unset_skips_legacy_peers_and_preserves_rlog_cursors() {
+    let rep = ClusterEngine::new(ClusterConfig {
+        enabled: true,
+        role: NodeRole::Replicant,
+        ..Default::default()
+    });
+    let mut old_caps = CapabilityFlags::ALL_CURRENT;
+    old_caps.remove(CapabilityFlags::CLUSTER_CONFIG_UNSET);
+    let (legacy, mut legacy_rx) = add_core_link(&rep, "legacy", old_caps);
+    assert_eq!(
+        rep.replicate_cluster_config_unset(vec![" ".into()])
+            .await
+            .unwrap(),
+        0
+    );
+    let result = rep.replicate_cluster_config_unset(vec!["a".into()]).await;
+    assert!(
+        matches!(result, Err(ClusterError::Operation(msg)) if msg.contains("CLUSTER_CONFIG_UNSET"))
+    );
+    assert!(legacy_rx.is_empty());
+
+    let (current, mut current_rx) = add_core_link(&rep, "current", CapabilityFlags::ALL_CURRENT);
+    let entries = [RlogEntry::ClusterConfigDel(vec!["a".into()])];
+    let mut cache = HashMap::new();
+    let mut state = rep.replication.lock();
+    for link in [&legacy, &current] {
+        state.sent.insert(link.link_id, 0);
+        rep.send_rlog(&mut state, link, 1, &entries, &mut cache);
+        assert_eq!(state.sent[&link.link_id], 1);
+    }
+    assert!(matches!(legacy_rx.try_recv().unwrap(),
+        ClusterFrame::RlogBatch { seq: 1, entries } if entries.is_empty()));
+    assert!(matches!(current_rx.try_recv().unwrap(),
+        ClusterFrame::RlogBatch { seq: 1, entries: got } if got == entries));
+}
+
+#[test]
+fn core_snapshot_reports_only_removed_cluster_config_keys() {
+    let core = ClusterEngine::new(ClusterConfig::default());
+    let cb = MockNodeCallbacks::new();
+    core.set_callbacks(Arc::downgrade(&cb) as Weak<dyn ClusterCallbacks>);
+    let mut sm = crate::raft::CoreStateMachine::default();
+    sm.cluster_config.insert("keep".into(), "1".into());
+    sm.cluster_config.insert("remove".into(), "2".into());
+    core.apply_installed_state_machine(&sm);
+    sm.cluster_config.remove("remove");
+    sm.cluster_config.insert("keep".into(), "3".into());
+    core.apply_installed_state_machine(&sm);
+    core.apply_installed_state_machine(&sm);
+    assert_eq!(core.cluster_config(), sm.cluster_config);
+    assert_eq!(*cb.deleted_cluster_config.lock(), [vec!["remove"]]);
+}
+
+async fn wait_until(ready: impl Fn() -> bool) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !ready() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn cluster_config_unset_does_not_propose_to_a_legacy_voter() {
+    let opts = fast_raft_opts(vec!["cfg-new".into(), "cfg-old".into()], None, 1000);
+    let mut older = opts.clone();
+    older
+        .bpapi
+        .capabilities
+        .remove(CapabilityFlags::CLUSTER_CONFIG_UNSET);
+    let (new, _cb1, addr, _sd1) = spawn_engine("cfg-new", NodeRole::Core, vec![], opts).await;
+    let (old, _cb2, _, _sd2) =
+        spawn_engine("cfg-old", NodeRole::Core, vec![addr.to_string()], older).await;
+    let nodes = [(&new, "cfg-new"), (&old, "cfg-old")];
+    let id = wait_for_leader(&nodes, 1).await;
+    let leader = nodes.iter().find(|(_, name)| *name == id).unwrap().0;
+    let patch = BTreeMap::from([("keep".into(), "1".into())]);
+    leader
+        .replicate_cluster_config(patch.clone())
+        .await
+        .unwrap();
+    let result = leader
+        .replicate_cluster_config_unset(vec!["keep".into()])
+        .await;
+    assert!(
+        matches!(result, Err(ClusterError::Operation(msg)) if msg.contains("CLUSTER_CONFIG_UNSET"))
+    );
+    assert_eq!(leader.cluster_config(), patch);
+}
+
+#[tokio::test]
+async fn cluster_config_unset_via_leader_relay_and_reconnect_snapshot() {
+    let voters = vec!["cfg-a".into(), "cfg-b".into(), "cfg-c".into()];
+    let opts = fast_raft_opts(voters, None, 1000);
+    let (a, cb_a, addr_a, _sd_a) =
+        spawn_engine("cfg-a", NodeRole::Core, vec![], opts.clone()).await;
+    let seeds = vec![addr_a.to_string()];
+    let (b, cb_b, addr_b, _sd_b) = spawn_engine("cfg-b", NodeRole::Core, seeds, opts.clone()).await;
+    let seeds = vec![addr_a.to_string(), addr_b.to_string()];
+    let (c, cb_c, _, _sd_c) = spawn_engine("cfg-c", NodeRole::Core, seeds, opts).await;
+    let cores = [(&a, "cfg-a"), (&b, "cfg-b"), (&c, "cfg-c")];
+    let leader_id = wait_for_leader(&cores, 2).await;
+    let leader = cores.iter().find(|(_, id)| *id == leader_id).unwrap().0;
+    let follower = cores.iter().find(|(_, id)| *id != leader_id).unwrap().0;
+
+    // Dial only a follower, without background mesh discovery or automatic reconnects.
+    let rep = ClusterEngine::new(ClusterConfig {
+        enabled: true,
+        node_id: "cfg-rep".into(),
+        role: NodeRole::Replicant,
+        advertise_addr: "127.0.0.1:1".into(),
+        ..Default::default()
+    });
+    let cb = MockNodeCallbacks::new();
+    rep.set_callbacks(Arc::downgrade(&cb) as Weak<dyn ClusterCallbacks>);
+    rep.dial_peer(&follower.config.advertise_addr)
+        .await
+        .unwrap();
+    let patch = BTreeMap::from([
+        ("direct".into(), "1".into()),
+        ("relayed".into(), "2".into()),
+        ("offline".into(), "3".into()),
+        ("keep".into(), "4".into()),
+    ]);
+    let set = leader
+        .replicate_cluster_config(patch.clone())
+        .await
+        .unwrap();
+    wait_until(|| cb.received_cluster_config.lock().contains(&patch)).await;
+    assert_eq!(rep.cluster_config(), patch);
+    assert!(matches!(
+        follower.replicate_cluster_config_unset(vec!["direct".into()]).await,
+        Err(ClusterError::NotLeader { leader_hint: Some(id) }) if id == leader_id
+    ));
+
+    let direct = leader
+        .replicate_cluster_config_unset(vec!["direct".into(), "direct".into(), "missing".into()])
+        .await
+        .unwrap();
+    let repeated = leader
+        .replicate_cluster_config_unset(vec!["direct".into()])
+        .await
+        .unwrap();
+    let relayed = rep
+        .replicate_cluster_config_unset(vec!["relayed".into()])
+        .await
+        .unwrap();
+    assert!(set < direct && direct < repeated && repeated < relayed);
+    wait_until(|| {
+        [&cb_a, &cb_b, &cb_c, &cb]
+            .iter()
+            .all(|c| c.deleted_cluster_config.lock().len() >= 2)
+    })
+    .await;
+    for callbacks in [&cb_a, &cb_b, &cb_c, &cb] {
+        assert_eq!(
+            *callbacks.deleted_cluster_config.lock(),
+            [vec!["direct"], vec!["relayed"]]
+        );
+    }
+    for engine in [&a, &b, &c, &rep] {
+        assert_eq!(
+            engine.cluster_config(),
+            BTreeMap::from([("offline".into(), "3".into()), ("keep".into(), "4".into())])
+        );
+    }
+
+    rep.links.get(&follower.config.node_id).unwrap().close();
+    wait_until(|| rep.connected_peer_count() == 0).await;
+    leader
+        .replicate_cluster_config_unset(vec!["offline".into()])
+        .await
+        .unwrap();
+    assert!(rep.cluster_config().contains_key("offline"));
+    assert_eq!(cb.deleted_cluster_config.lock().len(), 2);
+    rep.dial_peer(&leader.config.advertise_addr).await.unwrap();
+    assert_eq!(
+        rep.cluster_config(),
+        BTreeMap::from([("keep".into(), "4".into())])
+    );
+    assert_eq!(
+        *cb.deleted_cluster_config.lock(),
+        [vec!["direct"], vec!["relayed"], vec!["offline"]]
+    );
 }
 
 fn assert_expected_cluster_config(cfg: &BTreeMap<String, String>) {

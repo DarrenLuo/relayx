@@ -44,7 +44,7 @@ pub struct CoreStateMachine {
     /// Replicated durable message streams & offline QoS 1/2 session queues.
     #[serde(default)]
     pub ds: DsState,
-    /// Authoritative live cluster-wide configuration key-value map (`UpdateClusterConfig`).
+    /// Authoritative live cluster-wide configuration overrides.
     #[serde(default)]
     pub cluster_config: BTreeMap<String, String>,
     /// Replicated MQTT Queue (`$q/`) definitions.
@@ -182,6 +182,17 @@ impl CoreStateMachine {
                 self.shared_strategy = *strategy;
                 self.rlog_seq += 1;
                 ApplyOutcome::SharedStrategyChanged(*strategy)
+            }
+            RaftCommand::DeleteClusterConfigKeys { keys } => {
+                let removed: Vec<_> = keys
+                    .iter()
+                    .filter(|key| self.cluster_config.remove(*key).is_some())
+                    .cloned()
+                    .collect();
+                if !removed.is_empty() {
+                    self.rlog_seq += 1;
+                }
+                ApplyOutcome::ClusterConfigKeysDeleted { keys: removed }
             }
         }
     }
@@ -393,6 +404,11 @@ impl CoreStateMachine {
             RlogEntry::ClusterConfigPatch(patch) => {
                 for (k, v) in patch {
                     self.cluster_config.insert(k.clone(), v.clone());
+                }
+            }
+            RlogEntry::ClusterConfigDel(keys) => {
+                for key in keys {
+                    self.cluster_config.remove(key);
                 }
             }
             RlogEntry::QueuePut(cfg) => {

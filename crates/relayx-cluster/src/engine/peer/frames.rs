@@ -77,6 +77,7 @@ impl ClusterEngine {
             | ClusterFrame::DsTimeRangeReq { .. }
             | ClusterFrame::DsReadResp { .. }
             | ClusterFrame::ConfigPatchReq { .. }
+            | ClusterFrame::ConfigUnsetReq { .. }
             | ClusterFrame::ConfigPatchResp { .. } => self.handle_ds_rpc_frame(link, frame),
             ClusterFrame::HelloAck {
                 node,

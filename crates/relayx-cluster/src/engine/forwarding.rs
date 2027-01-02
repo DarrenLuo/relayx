@@ -23,7 +23,9 @@ impl RpcResponseKind {
             ClusterFrame::RaftRpcReq { .. } => Self::Raft,
             ClusterFrame::DsAppendReq { .. } | ClusterFrame::DsAckReq { .. } => Self::DsWrite,
             ClusterFrame::DsReadReq { .. } | ClusterFrame::DsTimeRangeReq { .. } => Self::DsRead,
-            ClusterFrame::ConfigPatchReq { .. } => Self::ConfigPatch,
+            ClusterFrame::ConfigPatchReq { .. } | ClusterFrame::ConfigUnsetReq { .. } => {
+                Self::ConfigPatch
+            }
             _ => unreachable!("rpc_call requires a request frame"),
         }
     }

@@ -274,8 +274,9 @@ impl ClusterEngine {
             ClusterFrame::DsReadReq { .. } | ClusterFrame::DsTimeRangeReq { .. } => {
                 self.handle_ds_read(link, frame)
             }
-            ClusterFrame::ConfigPatchReq { req_id, patch } => {
-                self.spawn_config_patch_handler(link, req_id, patch);
+            ClusterFrame::ConfigPatchReq { req_id, .. }
+            | ClusterFrame::ConfigUnsetReq { req_id, .. } => {
+                self.spawn_config_handler(link, req_id, frame);
             }
             ClusterFrame::DsWriteResp { req_id, .. }
             | ClusterFrame::DsReadResp { req_id, .. }

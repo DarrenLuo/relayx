@@ -18,6 +18,34 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[test]
+fn cluster_config_unset_advances_rlog_only_for_actual_deletions() {
+    let mut sm = CoreStateMachine::default();
+    sm.cluster_config.insert("a".into(), "1".into());
+    sm.cluster_config.insert("b".into(), "2".into());
+    let cmd = RaftCommand::DeleteClusterConfigKeys {
+        keys: vec!["a".into(), "missing".into(), "a".into()],
+    };
+    assert_eq!(
+        sm.apply(&cmd),
+        ApplyOutcome::ClusterConfigKeysDeleted {
+            keys: vec!["a".into()]
+        }
+    );
+    assert_eq!(sm.rlog_seq, 1);
+    assert_eq!(
+        sm.cluster_config,
+        BTreeMap::from([("b".into(), "2".into())])
+    );
+    assert_eq!(
+        sm.apply(&cmd),
+        ApplyOutcome::ClusterConfigKeysDeleted { keys: vec![] }
+    );
+    assert_eq!(sm.rlog_seq, 1);
+    sm.apply_rlog_entry(&RlogEntry::ClusterConfigDel(vec!["b".into()]));
+    assert!(sm.cluster_config.is_empty());
+}
+
 /// In-memory OpenRaft RPC router supporting deterministic partition/isolation injection.
 #[derive(Default)]
 struct InMemRouter {
@@ -514,6 +542,14 @@ async fn test_openraft_wal_crash_recovery_and_storage_io_fault() {
             .await
             .unwrap();
     }
+    node.propose(
+        RaftCommand::DeleteClusterConfigKeys {
+            keys: vec!["k0".into()],
+        },
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap();
     let term_before = node.current_term();
     node.shutdown().await;
     drop(node);
@@ -524,6 +560,7 @@ async fn test_openraft_wal_crash_recovery_and_storage_io_fault() {
     let reopened =
         OpenRaftHarness::spawn_node(&router, "c1", &cfg, Some(Arc::clone(&storage2))).await;
     reopened.shared_state().with_state(|s| {
+        assert!(!s.cluster_config.contains_key("k0"));
         assert_eq!(s.cluster_config.get("k3").map(String::as_str), Some("v3"));
     });
     let other_id = raft_node_id("c-other");
