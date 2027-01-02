@@ -9,12 +9,9 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
 use bytes::Bytes;
-use relayx_core::router::Message;
-use relayx_proto::{is_valid_topic_name, MqttStr, QoS, MAX_DELAY_INTERVAL_SECS};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
-use std::time::Instant;
 
 /// Request body for `POST /api/v5/publish` and items inside `POST /api/v5/publish/bulk`.
 #[derive(Deserialize)]
@@ -49,24 +46,19 @@ pub async fn http_publish(
     State(state): State<Arc<MgmtState>>,
     Json(req): Json<PublishReq>,
 ) -> impl IntoResponse {
-    if !is_valid_topic_name(&req.topic) {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "BAD_TOPIC",
-            "invalid MQTT topic name (wildcards +/#, NUL, or empty topics are not allowed)",
-        );
-    }
-    let qos = QoS::from_u8(req.qos).unwrap_or(QoS::AtMostOnce);
-    let msg = Arc::new(Message {
-        topic: MqttStr::from(req.topic),
-        payload: Bytes::from(req.payload.into_bytes()),
-        qos,
-        retain: req.retain,
-        sender_session_id: 0,
-        properties: None,
-        created_at: Instant::now(),
-    });
-    let res = state.broker.publish_from_client(msg, "http_api", None);
+    let res = match state.broker.publish_http_with_result(
+        &req.topic,
+        req.payload.into(),
+        req.qos,
+        req.retain,
+        "http_api",
+    ) {
+        Ok(res) => res,
+        Err(err) => {
+            let code = if req.qos > 2 { "BAD_QOS" } else { "BAD_TOPIC" };
+            return api_error(StatusCode::BAD_REQUEST, code, err);
+        }
+    };
     (
         StatusCode::OK,
         Json(json!({
@@ -92,38 +84,24 @@ pub async fn http_publish_bulk(
     let mut dropped_total = 0usize;
 
     for req in items {
-        if !is_valid_topic_name(&req.topic) {
-            results.push(json!({
-                "topic": req.topic,
-                "status": "error",
-                "reason": "invalid MQTT topic name",
-            }));
-            continue;
-        }
-        let Some(qos) = QoS::from_u8(req.qos) else {
-            results.push(json!({
-                "topic": req.topic,
-                "status": "error",
-                "reason": "invalid MQTT QoS (expected 0, 1, or 2)",
-            }));
-            continue;
+        let res = match state.broker.publish_http_with_result(
+            &req.topic,
+            req.payload.into(),
+            req.qos,
+            req.retain,
+            "http_api_bulk",
+        ) {
+            Ok(res) => res,
+            Err(err) => {
+                results.push(json!({ "topic": req.topic, "status": "error", "reason": err }));
+                continue;
+            }
         };
-        let topic_str = req.topic.clone();
-        let msg = Arc::new(Message {
-            topic: MqttStr::from(req.topic),
-            payload: Bytes::from(req.payload.into_bytes()),
-            qos,
-            retain: req.retain,
-            sender_session_id: 0,
-            properties: None,
-            created_at: Instant::now(),
-        });
-        let res = state.broker.publish_from_client(msg, "http_api_bulk", None);
         published += 1;
         delivered_total += res.delivered;
         dropped_total += res.dropped;
         results.push(json!({
-            "topic": topic_str,
+            "topic": req.topic,
             "status": "ok",
             "delivered_local": res.delivered,
             "dropped": res.dropped,
@@ -246,61 +224,40 @@ pub async fn list_delayed_messages(
     Json(paginated_json(data, p.page, p.limit))
 }
 
-/// Schedule a delayed MQTT publish message (`POST /api/v5/delayed/messages`).
+/// Schedule a delayed MQTT publish via `/api/v5/publish/delayed` or `/api/v5/delayed/messages`.
 pub async fn create_delayed_message(
     State(state): State<Arc<MgmtState>>,
     Json(req): Json<CreateDelayedReq>,
 ) -> impl IntoResponse {
-    if !is_valid_topic_name(&req.topic)
-        || req.topic.starts_with("$delayed/")
-        || req.delay_interval == 0
-        || req.delay_interval > MAX_DELAY_INTERVAL_SECS
-    {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "BAD_REQUEST",
-            format!(
-                "invalid delayed message: topic must be a valid non-$delayed MQTT topic and 1 <= delay_interval <= {}",
-                MAX_DELAY_INTERVAL_SECS
-            ),
-        );
-    }
-    let delayed_topic = format!("$delayed/{}/{}", req.delay_interval, req.topic);
-    let msg = Arc::new(Message {
-        topic: MqttStr::from(delayed_topic),
-        payload: Bytes::from(req.payload.into_bytes()),
-        qos: QoS::from_u8(req.qos).unwrap_or(QoS::AtMostOnce),
-        retain: req.retain,
-        sender_session_id: 0,
-        properties: None,
-        created_at: Instant::now(),
-    });
-    let res = state.broker.publish_from_client(msg, "http_api", None);
-    if res.delivered == 0 {
-        return api_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "DELAYED_LIMIT",
-            "Failed to schedule delayed message",
-        );
-    }
-    let latest = state
-        .broker
-        .delayed
-        .list_delayed()
-        .into_iter()
-        .rev()
-        .find(|m| m.topic == req.topic);
-    let body = match latest {
-        Some(m) => json!({
-            "msgid": m.msgid,
-            "id": m.msgid.to_string(),
-            "topic": m.topic,
-            "qos": m.qos,
-            "delay_interval": m.delayed_interval,
-            "payload": m.payload,
-        }),
-        None => json!({ "topic": req.topic, "delay_interval": req.delay_interval }),
+    let msgid = match state.broker.schedule_delayed(
+        &req.topic,
+        Bytes::copy_from_slice(req.payload.as_bytes()),
+        req.qos,
+        req.retain,
+        req.delay_interval,
+        "http_api",
+    ) {
+        Ok(id) => id,
+        Err(err) if err.starts_with("invalid ") || err.starts_with("delay must be ") => {
+            return api_error(StatusCode::BAD_REQUEST, "BAD_REQUEST", err);
+        }
+        Err(err) => {
+            tracing::warn!(%err, "Failed to schedule delayed message");
+            return api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "DELAYED_LIMIT",
+                "Failed to schedule delayed message",
+            );
+        }
     };
+    let body = json!({
+        "msgid": msgid,
+        "id": msgid.to_string(),
+        "topic": req.topic,
+        "qos": req.qos,
+        "delay_interval": req.delay_interval,
+        "payload": req.payload,
+    });
     (StatusCode::CREATED, Json(body))
 }
 
@@ -309,25 +266,10 @@ pub async fn delete_delayed_message(
     State(state): State<Arc<MgmtState>>,
     Path(key): Path<String>,
 ) -> impl IntoResponse {
-    let mut removed = false;
-    if let Ok(msgid) = key.parse::<u64>() {
-        removed = state.broker.delayed.delete_delayed(msgid);
-    }
-    if !removed {
-        let ids: Vec<u64> = state
-            .broker
-            .delayed
-            .list_delayed()
-            .into_iter()
-            .filter(|m| m.topic == key)
-            .map(|m| m.msgid)
-            .collect();
-        for id in ids {
-            if state.broker.delayed.delete_delayed(id) {
-                removed = true;
-            }
-        }
-    }
+    let removed = key
+        .parse::<u64>()
+        .is_ok_and(|id| state.broker.delayed.delete_delayed(id))
+        || state.broker.delayed.cancel_topic(&key) > 0;
     if removed {
         state.record_audit("delayed.delete", &key, "ok", json!({}));
         (StatusCode::NO_CONTENT, Json(json!({})))

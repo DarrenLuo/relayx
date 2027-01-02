@@ -164,6 +164,19 @@ cargo test --workspace
 
 **可选存储。** 两种构建均包含 Core Raft 副本存储。`full` 也不会自动启用 `lsm` 或 `multi-raft-ds`。启用 `lsm` 后，库调用方可直接使用 `LsmDurableStore`。如需运行本地 Multi-Raft 分片，请执行 `cargo build -p relayx --release --features multi-raft-ds`，启用集群并设置 `cluster.multi_raft_ds_dir`。仅设置 `data_dir` 不会打开这两种存储。
 
+#### 构建并检查边缘版镜像
+
+Docker 的 `edge` 目标只打包 Broker。设置 `RELAYX_NO_DEFAULT_FEATURES=true` 即可构建精简版，还可以通过 `RELAYX_FEATURES` 按需添加特性。
+
+```bash
+docker build --target edge --build-arg RELAYX_NO_DEFAULT_FEATURES=true -t relayx:edge .
+docker build --target edge --build-arg RELAYX_NO_DEFAULT_FEATURES=true \
+  --build-arg RELAYX_FEATURES=quic,otel,sso -t relayx:custom .
+docker run --rm relayx:edge --version
+```
+
+运行 `relayx --version`（或 `-V`）可查看本地二进制文件的构建信息。对于运行中的节点，`GET /api/v5/status` 和 `relayx-ctl status` 会返回相同的 `profile` 和 `features`。默认特性组合对应 `full`，未启用任何可选特性时为 `lean-edge`（命令行显示 `features=none`，JSON 返回 `[]`）。其他组合均为 `custom`，包括在 `full` 基础上启用可选存储的构建。
+
 ### 2. 启动单节点
 
 ```bash
@@ -180,6 +193,8 @@ cp relayx.toml.example relayx.toml
   --storage-sync-mode always \
   --sys-interval 10
 ```
+
+设置 `RUST_LOG=info,relayx_core=debug` 可开启 Broker 核心模块的调试日志。显式指定的 `--log-level` 优先于 `RUST_LOG`。两者均未设置时，日志级别默认为 `info`。
 
 在浏览器打开 **`http://127.0.0.1:18083/`** 即可进入内置 **RelayX Web Dashboard**（包含内置 MQTT WebSocket 调试客户端、SQL 规则工作室和实时集群拓扑图）。
 

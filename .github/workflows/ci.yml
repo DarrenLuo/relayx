@@ -93,6 +93,8 @@ jobs:
         run: |
           cargo build -p relayx --release --no-default-features
           ./target/release/relayx --help >/dev/null
+          version=$(./target/release/relayx --version)
+          echo "$version" | grep -F '(profile=lean-edge, features=none)'
 
   opt-in-storage:
     name: Opt-in storage features

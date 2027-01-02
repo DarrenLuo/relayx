@@ -293,7 +293,7 @@ pub async fn register_a2a_agent(
     State(state): State<Arc<MgmtState>>,
     Json(card): Json<AgentCard>,
 ) -> impl IntoResponse {
-    match state.broker.a2a.register(card) {
+    match state.broker.register_a2a_agent(card) {
         Ok(registered) => {
             state.record_audit(
                 "a2a.register",
@@ -303,7 +303,7 @@ pub async fn register_a2a_agent(
             );
             (StatusCode::CREATED, Json(json!(registered)))
         }
-        Err(err) => map_gateway_error(err),
+        Err(err) => api_error(StatusCode::BAD_REQUEST, "BAD_REQUEST", err),
     }
 }
 
@@ -320,7 +320,7 @@ pub async fn delete_a2a_agent_query(
         );
     };
     let ns = q.namespace.as_deref().unwrap_or("default");
-    if state.broker.a2a.unregister(ns, agent_id).is_some() {
+    if state.broker.unregister_a2a_agent(ns, agent_id) {
         state.record_audit(
             "a2a.unregister",
             format!("{ns}/{agent_id}"),
@@ -363,7 +363,7 @@ pub async fn delete_a2a_agent(
 ) -> impl IntoResponse {
     let id = percent_decode(&id);
     let ns = q.namespace.as_deref().unwrap_or("default");
-    if state.broker.a2a.unregister(ns, &id).is_some() {
+    if state.broker.unregister_a2a_agent(ns, &id) {
         state.record_audit("a2a.unregister", format!("{ns}/{id}"), "ok", json!({}));
         (StatusCode::NO_CONTENT, Json(json!({})))
     } else {

@@ -1,14 +1,55 @@
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use relayx_cluster::{ClusterTlsConfig, NodeRole};
 use relayx_core::BrokerConfig;
 use relayx_storage::SyncMode;
 use std::io::{Read, Write};
 use std::net::TcpStream as StdTcpStream;
+use std::sync::OnceLock;
 use std::time::Duration;
+
+fn version_string() -> &'static str {
+    static VERSION: OnceLock<String> = OnceLock::new();
+    VERSION.get_or_init(|| {
+        let features = relayx_mgmt::compiled_features();
+        let names = if features.is_empty() {
+            "none".into()
+        } else {
+            features.join(", ")
+        };
+        format!(
+            "{} (profile={}, features={names})",
+            env!("CARGO_PKG_VERSION"),
+            relayx_mgmt::compiled_profile()
+        )
+    })
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum Role {
+    Core,
+    Replicant,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+#[value(rename_all = "snake_case")]
+enum SharedStrategy {
+    #[value(alias = "round-robin")]
+    RoundRobin,
+    #[value(alias = "round-robin-per-group")]
+    RoundRobinPerGroup,
+    Local,
+    Random,
+    Sticky,
+    #[value(name = "hash_clientid", aliases = ["hash-clientid", "hash_client_id", "hash-client-id"])]
+    HashClientId,
+    #[value(alias = "hash-topic")]
+    HashTopic,
+}
 
 #[derive(Debug, Parser)]
 #[command(
     name = "relayx",
+    version = version_string(),
     about = "Distributed Core+Replicant MQTT 3.1.1 / 5.0 IoT Platform in Rust (EMQX replacement)"
 )]
 pub(crate) struct Args {
@@ -97,8 +138,8 @@ pub(crate) struct Args {
     pub otel_endpoint: Option<String>,
 
     /// Enable HAProxy / NLB Proxy Protocol v1/v2 parsing on TCP/TLS listeners
-    #[arg(long, default_value_t = false)]
-    pub proxy_protocol: bool,
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    pub proxy_protocol: Option<bool>,
 
     /// EMQX v5 REST API + Prometheus endpoint address (pass "none" to disable)
     #[arg(long)]
@@ -121,16 +162,16 @@ pub(crate) struct Args {
     pub storage_stream_retention_ms: Option<u64>,
 
     /// Enable Core+Replicant clustering
-    #[arg(long, default_value_t = false)]
-    pub cluster: bool,
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    pub cluster: Option<bool>,
 
     /// Cluster node identifier (e.g. relayx@node1)
     #[arg(long)]
     pub node_id: Option<String>,
 
-    /// Cluster node role: core | replicant
-    #[arg(long)]
-    pub role: Option<String>,
+    /// Cluster node role
+    #[arg(long, value_enum, ignore_case = true)]
+    role: Option<Role>,
 
     /// Cluster inter-node TCP bind address (default 0.0.0.0:5369)
     #[arg(long)]
@@ -184,9 +225,9 @@ pub(crate) struct Args {
     #[arg(long)]
     pub cluster_tls_server_name: Option<String>,
 
-    /// Cluster-wide shared subscription dispatch strategy (round_robin|local|random|sticky|hash_clientid|hash_topic)
-    #[arg(long)]
-    pub shared_strategy: Option<String>,
+    /// Cluster-wide shared subscription dispatch strategy
+    #[arg(long, value_enum, ignore_case = true)]
+    shared_strategy: Option<SharedStrategy>,
 
     /// `$SYS` system topic publish interval in seconds (0 = disabled)
     #[arg(long)]
@@ -232,9 +273,9 @@ pub(crate) struct Args {
     #[arg(long)]
     pub channel_capacity: Option<usize>,
 
-    /// Log filter level (error, warn, info, debug, trace)
-    #[arg(long, default_value = "info")]
-    pub log_level: String,
+    /// Log filter overriding RUST_LOG (defaults to info when neither is set)
+    #[arg(long)]
+    pub log_level: Option<String>,
 }
 
 impl Args {
@@ -244,7 +285,8 @@ impl Args {
     ) -> Result<(BrokerConfig, Option<usize>), Box<dyn std::error::Error>> {
         let workers = self.workers;
         let mut config = match self.config.as_deref() {
-            Some(path) => BrokerConfig::from_toml_file(path)?,
+            Some(path) => BrokerConfig::from_toml_file(path)
+                .map_err(|e| format!("invalid configuration: {e}"))?,
             None => BrokerConfig {
                 stats_addr: Some("127.0.0.1:18083".to_string()),
                 ..BrokerConfig::default()
@@ -257,6 +299,9 @@ impl Args {
         apply_cluster_overrides(&mut config, &self)?;
         apply_broker_overrides(&mut config, &self);
 
+        config
+            .validate()
+            .map_err(|e| format!("invalid configuration: {e}"))?;
         Ok((config, workers))
     }
 }
@@ -287,8 +332,8 @@ fn apply_transport_overrides(config: &mut BrokerConfig, args: &Args) {
         config.otel.enabled = true;
         config.otel.endpoint = v.clone();
     }
-    if args.proxy_protocol {
-        config.proxy_protocol = true;
+    if let Some(enabled) = args.proxy_protocol {
+        config.proxy_protocol = enabled;
     }
     if let Some(v) = &args.stats_addr {
         let t = v.trim();
@@ -406,16 +451,13 @@ fn apply_cluster_overrides(
     config: &mut BrokerConfig,
     args: &Args,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if args.cluster {
-        config.cluster.enabled = true;
-    }
     if let Some(v) = &args.node_id {
         config.cluster.node_id = v.clone();
     }
-    if let Some(v) = &args.role {
-        config.cluster.role = match v.to_ascii_lowercase().as_str() {
-            "replicant" => NodeRole::Replicant,
-            _ => NodeRole::Core,
+    if let Some(role) = args.role {
+        config.cluster.role = match role {
+            Role::Core => NodeRole::Core,
+            Role::Replicant => NodeRole::Replicant,
         };
     }
     if let Some(v) = &args.cluster_bind {
@@ -461,8 +503,13 @@ fn apply_cluster_overrides(
         config.cluster.multi_raft_ds_shards = v;
     }
     apply_cluster_tls_overrides(config, args)?;
-    if let Some(v) = &args.shared_strategy {
-        config.cluster.shared_dispatch_strategy = v.clone();
+    if let Some(strategy) = args.shared_strategy {
+        config.cluster.shared_dispatch_strategy =
+            strategy.to_possible_value().unwrap().get_name().to_owned();
+    }
+    // Explicit --cluster=false also wins over implicit enablement by discovery flags.
+    if let Some(enabled) = args.cluster {
+        config.cluster.enabled = enabled;
     }
     Ok(())
 }
@@ -535,7 +582,9 @@ fn apply_broker_overrides(config: &mut BrokerConfig, args: &Args) {
     }
     if let Some(v) = args.force_shutdown_max_mailbox {
         config.force_shutdown.max_mailbox_size = v;
-        config.force_shutdown.enable = v > 0;
+        if v > 0 {
+            config.force_shutdown.enable = true;
+        }
     }
     if let Some(v) = args.graceful_shutdown_timeout {
         config.graceful_shutdown_timeout_secs = v;
@@ -589,6 +638,126 @@ pub(crate) fn run_healthcheck(url: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn version_flags_report_compiled_capabilities() {
+        let features = relayx_mgmt::compiled_features();
+        let names = if features.is_empty() {
+            "none".into()
+        } else {
+            features.join(", ")
+        };
+        let expected = format!(
+            "relayx {} (profile={}, features={names})",
+            env!("CARGO_PKG_VERSION"),
+            relayx_mgmt::compiled_profile()
+        );
+        for flag in ["--version", "-V"] {
+            let version = Args::try_parse_from(["relayx", flag]).unwrap_err();
+            assert_eq!(version.kind(), clap::error::ErrorKind::DisplayVersion);
+            assert_eq!(version.exit_code(), 0);
+            assert_eq!(version.to_string().trim(), expected);
+        }
+    }
+
+    #[test]
+    fn reject_unknown_role_and_strategy() {
+        for (flag, value) in [("--role", "replica"), ("--shared-strategy", "typo")] {
+            let err = Args::try_parse_from(["relayx", flag, value]).unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::InvalidValue);
+        }
+    }
+
+    #[test]
+    fn shared_strategy_aliases_use_broker_names() {
+        for (name, canonical) in [
+            ("round-robin", "round_robin"),
+            ("round-robin-per-group", "round_robin_per_group"),
+            ("hash-clientid", "hash_clientid"),
+            ("hash_client_id", "hash_clientid"),
+            ("hash-topic", "hash_topic"),
+            ("sticky", "sticky"),
+            ("random", "random"),
+            ("local", "local"),
+        ] {
+            for input in [name, canonical] {
+                let args = Args::try_parse_from([
+                    "relayx",
+                    "--role",
+                    "replicant",
+                    "--shared-strategy",
+                    input,
+                ])
+                .unwrap();
+                let (config, _) = args.into_broker_config().unwrap();
+                assert_eq!(config.cluster.role, NodeRole::Replicant);
+                assert_eq!(config.cluster.shared_dispatch_strategy, canonical);
+            }
+        }
+    }
+
+    #[test]
+    fn zero_mailbox_limit_preserves_heap_protection() {
+        let args = Args::try_parse_from(["relayx", "--force-shutdown-max-mailbox", "0"]).unwrap();
+        let (config, _) = args.into_broker_config().unwrap();
+        assert_eq!(config.force_shutdown.max_mailbox_size, 0);
+        assert!(config.force_shutdown.enable);
+        assert!(config.force_shutdown.max_heap_size > 0);
+    }
+
+    fn config_from_file(
+        name: &str,
+        toml: &str,
+        flags: &[&str],
+    ) -> Result<BrokerConfig, Box<dyn std::error::Error>> {
+        let path = std::env::temp_dir().join(format!("relayx-{name}-{}.toml", std::process::id()));
+        let args = Args::try_parse_from(
+            ["relayx", "--config", path.to_str().unwrap()]
+                .into_iter()
+                .chain(flags.iter().copied()),
+        )
+        .unwrap();
+        std::fs::write(&path, toml).unwrap();
+        let result = args.into_broker_config();
+        std::fs::remove_file(path).unwrap();
+        result.map(|(config, _)| config)
+    }
+
+    #[test]
+    fn boolean_flags_override_toml_in_both_directions() {
+        for (initial, flags, expected) in [
+            (false, &["--cluster", "--proxy-protocol"][..], true),
+            (false, &["--cluster=true", "--proxy-protocol=true"], true),
+            (true, &["--cluster=false", "--proxy-protocol=false"], false),
+            (true, &[], true),
+        ] {
+            let toml = format!("proxy_protocol = {initial}\n[cluster]\nenabled = {initial}\n");
+            let config = config_from_file("booleans", &toml, flags).unwrap();
+            assert_eq!(config.cluster.enabled, expected);
+            assert_eq!(config.proxy_protocol, expected);
+        }
+    }
+
+    #[test]
+    fn invalid_file_and_cli_limits_fail_before_startup() {
+        let err = config_from_file("keepalive", "keepalive_multiplier = 0.0", &[]).unwrap_err();
+        assert!(err
+            .to_string()
+            .starts_with("invalid configuration: keepalive_multiplier"));
+        let args = Args::try_parse_from(["relayx", "--max-inflight", "0"]).unwrap();
+        let err = args.into_broker_config().unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "invalid configuration: max_inflight must be at least 1"
+        );
+    }
+
+    #[test]
+    fn log_level_only_overrides_environment_when_explicit() {
+        assert_eq!(Args::try_parse_from(["relayx"]).unwrap().log_level, None);
+        let args = Args::try_parse_from(["relayx", "--log-level", "relayx=trace"]).unwrap();
+        assert_eq!(args.log_level.as_deref(), Some("relayx=trace"));
+    }
 
     #[test]
     fn explicit_sync_mode_overrides_legacy_boolean() {

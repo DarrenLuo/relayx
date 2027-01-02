@@ -34,7 +34,7 @@ pub async fn readyz(State(state): State<Arc<MgmtState>>) -> impl IntoResponse {
     let accepting = broker.is_accepting();
     let evicting = broker.cluster.eviction.is_evicting();
     let overloaded = broker.security.overload.is_overloaded();
-    let ready = broker.is_ready() && !draining && !evicting;
+    let ready = broker.is_ready() && !draining;
 
     if !ready {
         let reason = if draining || shutting_down {
@@ -82,6 +82,8 @@ pub async fn get_status(State(state): State<Arc<MgmtState>>) -> Json<Value> {
         "node": broker.cluster.config.node_id,
         "role": broker.cluster.config.role.as_str(),
         "version": env!("CARGO_PKG_VERSION"),
+        "profile": crate::compiled_profile(),
+        "features": crate::compiled_features(),
         "status": "running",
         "uptime_secs": broker.uptime_secs(),
         "cluster_peers": broker.cluster.connected_peer_count(),
@@ -89,7 +91,7 @@ pub async fn get_status(State(state): State<Arc<MgmtState>>) -> Json<Value> {
         "sso_enabled": state.sso.config_view().enabled,
         "saml_enabled": state.saml.is_enabled(),
         "ldap_sso_enabled": state.ldap_sso.is_enabled(),
-        "ready": broker.is_ready() && !state.is_draining() && !broker.cluster.eviction.is_evicting(),
+        "ready": broker.is_ready() && !state.is_draining(),
     }))
 }
 

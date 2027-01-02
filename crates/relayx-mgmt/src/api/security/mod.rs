@@ -7,7 +7,7 @@ mod rules;
 
 pub use authn::{
     create_acl_rule, create_banned, create_user, delete_acl_rule, delete_banned, delete_user,
-    list_acl_rules, list_banned, list_users, CreateBannedReq, CreateUserReq,
+    list_acl_rules, list_banned, list_users, replace_acl_rules, CreateBannedReq, CreateUserReq,
 };
 pub use chains::{
     create_authn_source, create_authz_source, delete_authn_source, delete_authz_source,
@@ -26,9 +26,7 @@ pub use rules::{
 };
 
 use axum::{http::StatusCode, Json};
-use relayx_cluster::ReplicatedUser;
 use relayx_security::SecurityAdminError;
-use relayx_storage::StoredUser;
 use serde_json::Value;
 
 pub(super) fn admin_error(err: SecurityAdminError) -> (StatusCode, Json<Value>) {
@@ -41,14 +39,5 @@ pub(super) fn admin_error(err: SecurityAdminError) -> (StatusCode, Json<Value>) 
             "STORAGE_ERROR",
             err.to_string(),
         ),
-    }
-}
-
-pub(super) fn replicated_user(user: StoredUser) -> ReplicatedUser {
-    ReplicatedUser {
-        username: user.username,
-        password_hash: user.password_hash,
-        salt: user.salt,
-        is_superuser: user.is_superuser,
     }
 }

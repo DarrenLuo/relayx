@@ -30,6 +30,29 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
+/// Sorted capabilities compiled into the broker and management API.
+pub fn compiled_features() -> Vec<&'static str> {
+    let mut features = relayx_core::compiled_features();
+    features.extend_from_slice(relayx_storage::compiled_features());
+    features.extend_from_slice(relayx_cluster::compiled_features());
+    #[cfg(feature = "sso")]
+    features.push("sso");
+    features.sort_unstable();
+    features.dedup();
+    features
+}
+
+/// Build profile determined by the effective Cargo feature set.
+pub fn compiled_profile() -> &'static str {
+    match compiled_features().as_slice() {
+        [] => "lean-edge",
+        ["bridges", "grpc", "ocpp", "otel", "quic", "schemas", "security-backends", "sso", "wasm"] => {
+            "full"
+        }
+        _ => "custom",
+    }
+}
+
 /// Build the full EMQX v5 Management API + Embedded Dashboard router using default (non-breaking) auth config.
 pub fn build_router(broker: Arc<Broker>) -> Router {
     let state = MgmtState::new(broker, MgmtAuthConfig::default());
