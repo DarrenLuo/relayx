@@ -27,8 +27,14 @@ pub mod session;
 pub mod tls;
 pub mod trace;
 
-pub use broker::{Broker, MgmtAuthSyncHook, SubscriptionView};
-pub use config::{BrokerConfig, ForceShutdownConfig};
+pub use broker::{
+    BackupImportCounts, BackupImportError, BackupRetainedItem, Broker, BrokerBackupBundle,
+    MgmtAuthSyncHook, SubscriptionView, BACKUP_BUNDLE_FORMAT,
+};
+pub use config::{
+    is_node_local_config_key, BrokerConfig, ForceShutdownConfig, HOT_RELOADABLE_CONFIG_KEYS,
+    NODE_LOCAL_CONFIG_KEYS,
+};
 pub use delayed::{DelayedManager, DelayedMessageView};
 pub use exclusive::ExclusiveRegistry;
 pub use file_transfer::{
@@ -43,3 +49,27 @@ pub use otel::{OtelConfig, OtelStats, OtelTracer, TraceParent};
 pub use retainer::RetainedMessageView;
 pub use tls::ReloadableTlsAcceptor;
 pub use trace::{TraceEvent, TraceFilterType, TraceManager, TraceSessionInfo};
+
+/// Compiled broker capabilities, including unified bridge and storage features.
+pub fn compiled_features() -> Vec<&'static str> {
+    let full = cfg!(feature = "full");
+    let mut features = Vec::from(relayx_bridges::compiled_features());
+    features.extend_from_slice(relayx_cluster::compiled_features());
+    features.extend_from_slice(relayx_storage::compiled_features());
+    for (name, enabled) in [
+        ("grpc", full || cfg!(feature = "grpc")),
+        ("ocpp", full || cfg!(feature = "ocpp")),
+        ("otel", cfg!(feature = "otel")),
+        ("quic", full || cfg!(feature = "quic")),
+        ("schemas", full || cfg!(feature = "schemas")),
+        ("security-backends", full || cfg!(feature = "security-full")),
+        ("wasm", full || cfg!(feature = "wasm")),
+    ] {
+        if enabled {
+            features.push(name);
+        }
+    }
+    features.sort_unstable();
+    features.dedup();
+    features
+}

@@ -8,6 +8,7 @@
 
 use super::cluster_cb::forwarded_to_msg;
 use super::{Broker, PublishOrigin, RuleEvalPolicy};
+use crate::config::{is_node_local_config_key, HOT_RELOADABLE_CONFIG_KEYS};
 use crate::otel::{OtelConfig, OtelStats};
 use relayx_cluster::{
     ClusterError, ClusterLinkCallback, ClusterLinkConfig, ClusterLinkMetricsView, ClusterLinkView,
@@ -139,8 +140,33 @@ impl Broker {
         &self,
         patch: BTreeMap<String, String>,
     ) -> Result<u64, ClusterError> {
-        let index = self.cluster.replicate_cluster_config(patch.clone()).await?;
-        self.apply_cluster_config_patch(&patch);
+        let current = serde_json::to_value(&*self.config_snapshot())
+            .map_err(|err| ClusterError::InvalidConfig(err.to_string()))?;
+        let mut hot = serde_json::Map::new();
+        for (key, raw) in &patch {
+            if is_node_local_config_key(key) {
+                return Err(ClusterError::InvalidConfig(format!("{key} is node-local")));
+            }
+            if HOT_RELOADABLE_CONFIG_KEYS.contains(&key.as_str()) {
+                let value = serde_json::from_str(raw)
+                    .map_err(|err| ClusterError::InvalidConfig(format!("{key}: {err}")))?;
+                hot.insert(key.clone(), value);
+            } else if current.get(key).is_some() {
+                return Err(ClusterError::InvalidConfig(format!(
+                    "changing {key} requires a restart"
+                )));
+            }
+        }
+        let apply_local = !self.cluster.config.enabled && !hot.is_empty();
+        let hot = serde_json::Value::Object(hot);
+        self.validate_config_patch(&hot)
+            .map_err(ClusterError::InvalidConfig)?;
+        let index = self.cluster.replicate_cluster_config(patch).await?;
+        // Clustered nodes receive the committed patch in Raft order via the callback.
+        if apply_local {
+            self.update_config(hot)
+                .map_err(ClusterError::InvalidConfig)?;
+        }
         Ok(index)
     }
 
@@ -153,18 +179,17 @@ impl Broker {
     ///
     /// Ignore unrelated cluster settings and options requiring restart.
     pub fn apply_cluster_config_patch(&self, patch: &BTreeMap<String, String>) {
-        let hot: serde_json::Map<_, _> = patch
-            .iter()
-            .filter(|(key, _)| crate::config::HOT_RELOADABLE_CONFIG_KEYS.contains(&key.as_str()))
-            .map(|(key, raw)| {
-                let value = serde_json::from_str(raw)
-                    .unwrap_or_else(|_| serde_json::Value::String(raw.clone()));
-                (key.clone(), value)
-            })
-            .collect();
-        if !hot.is_empty() {
-            if let Err(err) = self.update_config(serde_json::Value::Object(hot)) {
-                tracing::warn!(%err, "Ignoring invalid cluster configuration patch");
+        for (key, raw) in patch {
+            if is_node_local_config_key(key) || !HOT_RELOADABLE_CONFIG_KEYS.contains(&key.as_str())
+            {
+                continue;
+            }
+            // A corrupt historical value must not suppress other settings on snapshot replay.
+            let result = serde_json::from_str::<serde_json::Value>(raw)
+                .map_err(|err| err.to_string())
+                .and_then(|value| self.update_config(serde_json::json!({(key): value})));
+            if let Err(err) = result {
+                tracing::warn!(%key, %err, "Ignoring invalid cluster configuration value");
             }
         }
     }

@@ -284,10 +284,34 @@ impl BrokerConfig {
         }
     }
 
+    /// Validate the runtime limits used by new connections.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.max_packet_size < 256 {
+            return Err("max_packet_size must be at least 256".into());
+        }
+        if !self.keepalive_multiplier.is_finite() || self.keepalive_multiplier <= 0.0 {
+            return Err("keepalive_multiplier must be finite and positive".into());
+        }
+        for (name, zero) in [
+            ("receive_maximum", self.receive_maximum == 0),
+            ("max_inflight", self.max_inflight == 0),
+            ("max_mqueue_len", self.max_mqueue_len == 0),
+            ("retry_interval_secs", self.retry_interval_secs == 0),
+            ("handshake_timeout_secs", self.handshake_timeout_secs == 0),
+            ("channel_capacity", self.channel_capacity == 0),
+        ] {
+            if zero {
+                return Err(format!("{name} must be at least 1"));
+            }
+        }
+        Ok(())
+    }
+
     /// Load and parse a [`BrokerConfig`] from a TOML file on disk.
     pub fn from_toml_file(path: &str) -> Result<Self, Box<dyn std::error::Error>> {
         let content = std::fs::read_to_string(path)?;
         let cfg: Self = toml::from_str(&content)?;
+        cfg.validate()?;
         Ok(cfg)
     }
 }
@@ -301,7 +325,7 @@ fn default_max_subscriptions_per_packet() -> usize {
 }
 
 /// Broker options that may be changed without rebuilding subsystems.
-pub(crate) const HOT_RELOADABLE_CONFIG_KEYS: &[&str] = &[
+pub const HOT_RELOADABLE_CONFIG_KEYS: &[&str] = &[
     "max_packet_size",
     "receive_maximum",
     "max_inflight",
@@ -324,26 +348,25 @@ pub(crate) const HOT_RELOADABLE_CONFIG_KEYS: &[&str] = &[
     "tls_ca_cert_path",
 ];
 
-/// Validate the runtime limits used by new connections.
-pub(crate) fn validate_hot_config(cfg: &BrokerConfig) -> Result<(), String> {
-    if cfg.max_packet_size < 256 {
-        return Err("max_packet_size must be at least 256".into());
-    }
-    if !cfg.keepalive_multiplier.is_finite() || cfg.keepalive_multiplier <= 0.0 {
-        return Err("keepalive_multiplier must be finite and positive".into());
-    }
-    for (name, zero) in [
-        ("receive_maximum", cfg.receive_maximum == 0),
-        ("max_inflight", cfg.max_inflight == 0),
-        ("retry_interval_secs", cfg.retry_interval_secs == 0),
-        ("handshake_timeout_secs", cfg.handshake_timeout_secs == 0),
-        ("channel_capacity", cfg.channel_capacity == 0),
-    ] {
-        if zero {
-            return Err(format!("{name} must be at least 1"));
-        }
-    }
-    Ok(())
+/// Node-specific settings that must never be copied to peers via Raft.
+pub const NODE_LOCAL_CONFIG_KEYS: &[&str] = &[
+    "listen_addr",
+    "tls_listen_addr",
+    "tls_cert_path",
+    "tls_key_path",
+    "tls_ca_cert_path",
+    "ws_listen_addr",
+    "wss_listen_addr",
+    "stats_addr",
+    "data_dir",
+    "cluster",
+    "storage",
+    "gateways",
+];
+
+/// Whether this broker setting only applies to the current node.
+pub fn is_node_local_config_key(key: &str) -> bool {
+    NODE_LOCAL_CONFIG_KEYS.contains(&key)
 }
 
 impl Default for BrokerConfig {

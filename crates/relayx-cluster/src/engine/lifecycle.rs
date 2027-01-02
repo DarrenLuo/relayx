@@ -31,9 +31,13 @@ impl ClusterEngine {
         let listener = TcpListener::bind(&self.config.bind_addr).await?;
         let local_addr = listener.local_addr()?;
 
-        self.start_openraft(shutdown_rx.clone()).await?;
         #[cfg(feature = "multi-raft-ds")]
-        self.start_multi_raft_ds().await?;
+        self.start_multi_raft_ds().await.map_err(|err| match err {
+            ClusterError::InvalidConfig(_) => io::Error::new(io::ErrorKind::InvalidInput, err),
+            ClusterError::Io(err) => err,
+            other => io::Error::other(other),
+        })?;
+        self.start_openraft(shutdown_rx.clone()).await?;
 
         tracing::info!(
             "Cluster engine started: node={} role={} bind={} advertise={} data_channels={} tls={}",
@@ -135,10 +139,18 @@ impl ClusterEngine {
     }
 
     #[cfg(feature = "multi-raft-ds")]
-    async fn start_multi_raft_ds(&self) -> io::Result<()> {
+    async fn start_multi_raft_ds(&self) -> Result<(), ClusterError> {
         let Some(ref dir) = self.options.multi_raft_ds_dir else {
             return Ok(());
         };
+        if self.config.role != NodeRole::Core
+            || self.options.core_voters.len() > 1
+            || !self.config.seeds.is_empty()
+        {
+            return Err(ClusterError::InvalidConfig(
+                "multi_raft_ds_dir is limited to single-Core local testing until cross-node Multi-Raft transport is wired".into(),
+            ));
+        }
         let shard_count = self.options.multi_raft_ds_shards;
         if shard_count == 0 || self.multi_raft_ds.read().is_some() {
             return Ok(());
@@ -149,11 +161,7 @@ impl ClusterEngine {
             dir,
             self.options.raft_fsync,
         )
-        .await
-        .map_err(|e| match e {
-            ClusterError::Io(err) => err,
-            other => io::Error::other(other),
-        })?;
+        .await?;
         *self.multi_raft_ds.write() = Some(engine);
         Ok(())
     }

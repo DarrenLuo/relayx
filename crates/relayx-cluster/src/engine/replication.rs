@@ -359,7 +359,15 @@ impl ClusterEngine {
             CapabilityFlags::ALL_CURRENT,
             true,
         );
+        let previous = self.mq.list_queues();
         self.mq.hydrate_from_state(&sm.queues, &sm.ds);
+        if let Some(cb) = self.get_callbacks() {
+            for queue in previous {
+                if !sm.queues.contains_key(&queue.config.name) {
+                    cb.on_remote_queue_deleted(&queue.config.name);
+                }
+            }
+        }
         self.streams.hydrate_from_state(&sm.streams, &sm.ds);
         self.core_clients.clear();
         for (cid, owner) in &sm.clients {
@@ -617,7 +625,12 @@ impl ClusterEngine {
                 }
             }
             RlogEntry::QueuePut(cfg) => self.mq.apply_replicated_upsert(cfg.clone()),
-            RlogEntry::QueueDel(name) => self.mq.apply_replicated_delete(name),
+            RlogEntry::QueueDel(name) => {
+                self.mq.apply_replicated_delete(name);
+                if let Some(c) = cb {
+                    c.on_remote_queue_deleted(name);
+                }
+            }
             RlogEntry::StreamPut(cfg) => self.streams.apply_replicated_upsert(cfg.clone()),
             RlogEntry::StreamDel(name) => self.streams.apply_replicated_delete(name),
             _ => {}
@@ -760,6 +773,9 @@ impl ClusterEngine {
             for q in self.mq.list_queues() {
                 if !names.contains(&q.config.name) {
                     self.mq.apply_replicated_delete(&q.config.name);
+                    if let Some(cb) = self.get_callbacks() {
+                        cb.on_remote_queue_deleted(&q.config.name);
+                    }
                 }
             }
             for q in &snap.queues {

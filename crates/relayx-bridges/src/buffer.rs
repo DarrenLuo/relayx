@@ -207,6 +207,7 @@ impl BufferInner {
 pub struct HybridBuffer {
     config: BufferConfig,
     inner: Arc<Mutex<BufferInner>>,
+    // Dropping the last sender requests a flush on the spill thread without waiting for I/O.
     worker: Option<mpsc::Sender<Command>>,
     notify: Notify,
 }
@@ -569,24 +570,42 @@ impl HybridBuffer {
         rx.recv().map_err(|_| BridgeError::Stopped)?
     }
 
-    pub(crate) fn stop(&self) {
-        {
-            let mut state = self.inner.lock();
-            if state.stopped {
-                return;
-            }
-            state.stopped = true;
+    fn request_stop(&self, reply: Reply<()>) -> bool {
+        let mut state = self.inner.lock();
+        if state.stopped {
+            return false;
         }
-        if self.worker.is_some() {
-            let (tx, rx) = mpsc::channel();
-            let result = self
-                .send(Command::Stop(tx))
-                .and_then(|()| rx.recv().map_err(|_| BridgeError::Stopped)?);
-            if let Err(err) = result {
-                tracing::error!(%err,"failed to flush spill queue on shutdown");
+        state.stopped = true;
+        if self.worker.is_none() {
+            state.release();
+            return false;
+        }
+        if let Err(err) = self.send(Command::Stop(reply)) {
+            tracing::error!(%err, "spill worker stopped before flushing");
+            state.release();
+            return false;
+        }
+        true
+    }
+
+    /// Fence new writes and wait for the spill worker to flush and close the files.
+    pub fn stop(&self) {
+        let (tx, rx) = mpsc::channel();
+        if self.request_stop(Reply::Sync(tx)) {
+            if let Err(err) = rx.recv().unwrap_or(Err(BridgeError::Stopped)) {
+                tracing::error!(%err, "failed to flush spill queue on shutdown");
             }
         }
-        self.inner.lock().release();
+    }
+
+    /// Flush and close the spill queue without blocking the async executor.
+    pub async fn stop_async(&self) {
+        let (tx, rx) = oneshot::channel();
+        if self.request_stop(Reply::Async(tx)) {
+            if let Err(err) = rx.await.unwrap_or(Err(BridgeError::Stopped)) {
+                tracing::error!(%err, "failed to flush spill queue on shutdown");
+            }
+        }
     }
 
     /// Configured disk spillover directory path, if enabled.
@@ -605,12 +624,6 @@ impl HybridBuffer {
             }
             notified.await;
         }
-    }
-}
-
-impl Drop for HybridBuffer {
-    fn drop(&mut self) {
-        self.stop();
     }
 }
 
@@ -783,6 +796,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn drop_does_not_wait_for_paused_spill_worker() {
+        let dir = std::env::temp_dir().join(format!(
+            "relayx-spill-drop-{}",
+            BridgeMessage::new("x", vec![]).id
+        ));
+        let buffer = HybridBuffer::new(BufferConfig {
+            disk_dir: Some(dir.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        let (entered, paused) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
+        buffer.send(Command::Pause(entered, wait)).unwrap();
+        paused.recv().unwrap();
+        let (finished, rx) = mpsc::channel();
+        let dropper = std::thread::spawn(move || {
+            drop(buffer);
+            finished.send(()).unwrap();
+        });
+        let result = rx.recv_timeout(Duration::from_secs(2));
+        resume.send(()).unwrap();
+        dropper.join().unwrap();
+        result.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn pending_spill_is_accounted_and_publish_does_not_wait_for_io() {
         let msg = BridgeMessage::new("x", vec![1; 256]);
         let dir = std::env::temp_dir().join(format!("relayx-paused-spill-{}", msg.id));
@@ -824,7 +864,7 @@ mod tests {
         assert_eq!(buffer.memory_bytes(), size);
         assert_eq!(buffer.pop_batch(2).len(), 2);
         assert_eq!(buffer.memory_bytes(), 0);
-        drop(buffer);
+        buffer.stop();
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -879,7 +919,7 @@ mod tests {
             (buffer.len(), buffer.disk_bytes(), buffer.memory_bytes()),
             (0, 0, 0)
         );
-        drop(buffer);
+        buffer.stop_async().await;
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -950,7 +990,7 @@ mod tests {
         buffer.flush_disk().unwrap();
         assert!(buffer.is_empty());
         assert_eq!(buffer.memory_bytes(), 0);
-        drop(buffer);
+        buffer.stop_async().await;
         std::fs::remove_dir_all(dir).unwrap();
     }
 

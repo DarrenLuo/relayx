@@ -520,6 +520,17 @@ async fn test_phase5_cluster_config_and_file_transfer_sys_hook() {
     patch.insert("max_packet_size".to_string(), "131072".to_string());
     patch.insert("sys_interval_secs".to_string(), "15".to_string());
     patch.insert("custom.cluster.flag".to_string(), "enabled".to_string());
+    // A restart-only broker key rejects the complete proposal before it reaches Raft.
+    assert!(matches!(
+        broker.update_cluster_config(patch.clone()).await,
+        Err(relayx_cluster::ClusterError::InvalidConfig(_))
+    ));
+    assert!(broker.cluster_config().is_empty());
+    assert_eq!(
+        broker.config_snapshot().max_packet_size,
+        startup.max_packet_size
+    );
+    patch.remove("sys_interval_secs");
     let _idx = broker
         .update_cluster_config(patch)
         .await
@@ -535,7 +546,7 @@ async fn test_phase5_cluster_config_and_file_transfer_sys_hook() {
     );
     let runtime = broker.get_config();
     assert_eq!(runtime.max_packet_size, 131_072);
-    assert_eq!(stored["sys_interval_secs"], "15");
+    assert!(!stored.contains_key("sys_interval_secs"));
     assert_eq!(runtime.sys_interval_secs, startup.sys_interval_secs);
 
     // 2. Completing a `$file/` upload emits `$SYS/brokers/{node}/file_transfer/completed`.

@@ -697,19 +697,31 @@ async fn test_hot_tls_cert_reload_zero_downtime_and_rollback() {
         Some(Packet::SubAck(_))
     ));
 
-    std::fs::write(&cert_path, "NOT A VALID PEM").unwrap();
+    let next_cert = dir.join("server-v2.crt");
+    let next_key = dir.join("server-v2.key");
+    std::fs::write(&next_cert, "NOT A VALID PEM").unwrap();
+    std::fs::write(&next_key, cert_v2.key_pair.serialize_pem()).unwrap();
+    broker
+        .update_config(serde_json::json!({
+            "tls_cert_path": next_cert,
+            "tls_key_path": next_key,
+        }))
+        .unwrap();
     assert!(broker.reload_tls_certs().is_err());
+    let active = broker.get_tls_acceptor().unwrap();
+    assert_eq!(active.cert_path().as_deref(), cert_path.to_str());
+    assert_eq!(active.reload_count(), 0);
     let (_tls_still_v1, seen_after_failed) =
         connect_and_read_server_cert(&connector, tls_addr, "broker-v1.local").await;
     assert_eq!(seen_after_failed, der_v1);
 
-    std::fs::write(&cert_path, cert_v2.cert.pem()).unwrap();
-    std::fs::write(&key_path, cert_v2.key_pair.serialize_pem()).unwrap();
+    std::fs::write(&next_cert, cert_v2.cert.pem()).unwrap();
     assert_eq!(
         broker.reload_tls_certs().expect("valid cert V2 hot reload"),
         1
     );
 
+    assert_eq!(active.cert_path().as_deref(), next_cert.to_str());
     let (tls2, seen_der_2) =
         connect_and_read_server_cert(&connector, tls_addr, "broker-v2.local").await;
     assert_eq!(seen_der_2, der_v2);
