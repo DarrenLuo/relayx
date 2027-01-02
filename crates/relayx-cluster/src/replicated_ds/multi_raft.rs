@@ -767,11 +767,37 @@ mod tests {
 
     #[tokio::test]
     async fn replicated_ds_rejects_peers_and_replicants() {
+        use crate::discovery::{DiscoveryStrategy, DnsRecordType};
         use crate::{ClusterConfig, ClusterEngine, ClusterOptions, NodeRole};
-        for (role, seeds, voters) in [
-            (NodeRole::Replicant, vec![], vec![]),
-            (NodeRole::Core, vec!["127.0.0.1:1234".into()], vec![]),
-            (NodeRole::Core, vec![], vec!["one".into(), "two".into()]),
+        for (role, seeds, voters, discovery) in [
+            (NodeRole::Replicant, vec![], vec![], None),
+            (NodeRole::Core, vec!["127.0.0.1:1234".into()], vec![], None),
+            (
+                NodeRole::Core,
+                vec![],
+                vec!["one".into(), "two".into()],
+                None,
+            ),
+            (NodeRole::Core, vec![], vec!["other-core".into()], None),
+            (
+                NodeRole::Core,
+                vec![],
+                vec![],
+                Some(DiscoveryStrategy::Dns {
+                    name: "relayx-headless.default.svc.cluster.local".into(),
+                    port: 5369,
+                    record_type: DnsRecordType::A,
+                    dns_server: None,
+                }),
+            ),
+            (
+                NodeRole::Core,
+                vec![],
+                vec![],
+                Some(DiscoveryStrategy::Static {
+                    seeds: vec!["127.0.0.1:5370".into()],
+                }),
+            ),
         ] {
             let eng = ClusterEngine::open_with_options(
                 ClusterConfig {
@@ -783,6 +809,7 @@ mod tests {
                 },
                 ClusterOptions {
                     core_voters: voters,
+                    discovery,
                     multi_raft_ds_dir: Some(fresh_dir("invalid-peers")),
                     ..Default::default()
                 },
@@ -794,6 +821,26 @@ mod tests {
             assert!(err.to_string().contains("single-Core local testing"));
             assert!(eng.multi_raft_ds().is_none());
         }
+
+        // Explicitly setting shards = 0 disables Multi-Raft DS even on a Replicant.
+        let disabled = ClusterEngine::open_with_options(
+            ClusterConfig {
+                enabled: true,
+                bind_addr: "127.0.0.1:0".into(),
+                role: NodeRole::Replicant,
+                ..Default::default()
+            },
+            ClusterOptions {
+                multi_raft_ds_dir: Some(fresh_dir("disabled-shards")),
+                multi_raft_ds_shards: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let _ = disabled.start(rx).await.unwrap();
+        assert!(disabled.multi_raft_ds().is_none());
+        let _ = tx.send(true);
     }
 
     #[tokio::test]

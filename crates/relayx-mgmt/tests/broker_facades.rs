@@ -39,12 +39,19 @@ async fn redacted_config_round_trip_preserves_credentials_and_rejects_startup_ed
             "redis_auth": {"password": "secret-redis"},
             "pg_auth": {"password": "secret-postgres"},
             "mysql_auth": {"password": "secret-mysql"},
-            "ldap_auth": {"bind_password": "secret-ldap"}
+            "ldap_auth": {
+                "bind_password": "secret-ldap",
+                "tls": {"client_key_pem": "-----BEGIN PRIVATE KEY-----\nsecret-pem\n-----END PRIVATE KEY-----"}
+            }
         },
         "cluster": {"links": [{
             "name": "remote", "remote_addr": "127.0.0.1:1883",
             "client_id": "relay", "password": "secret-link", "topics": ["work/#"]
         }]},
+        "gateways": {"exproto": {
+            "bind_addr": "127.0.0.1:7993",
+            "handler_headers": {"X-Handler-Key": "secret-exproto"}
+        }},
         "otel": {"headers": {"Authorization": "Bearer secret-auth", "x-collector": "secret-header"}}
     }))
     .unwrap();
@@ -60,12 +67,16 @@ async fn redacted_config_round_trip_preserves_credentials_and_rejects_startup_ed
         "/security/pg_auth/password",
         "/security/mysql_auth/password",
         "/security/ldap_auth/bind_password",
+        "/security/ldap_auth/tls/client_key_pem",
         "/cluster/links/0/password",
+        "/gateways/exproto/handler_headers/X-Handler-Key",
         "/otel/headers/Authorization",
         "/otel/headers/x-collector",
     ] {
         assert_eq!(view.pointer(path).unwrap(), "******", "{path}");
     }
+    // Simulate JavaScript JSON.stringify normalizing `1.0` -> `1` on startup-only `otel.sample_ratio`.
+    view["otel"]["sample_ratio"] = json!(1);
     view["max_inflight"] = json!(723);
     view["tls_cert_path"] = json!("local.crt");
     let mut updated = response(http.put(&url).json(&view), 200).await;

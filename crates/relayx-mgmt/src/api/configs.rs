@@ -8,7 +8,7 @@ use axum::response::IntoResponse;
 use axum::Json;
 use relayx_cluster::ClusterError;
 use relayx_common::redact::{redacted_config, SECRET_MASK};
-use relayx_core::{is_node_local_config_key, HOT_RELOADABLE_CONFIG_KEYS};
+use relayx_core::{is_node_local_config_key, json_values_equivalent, HOT_RELOADABLE_CONFIG_KEYS};
 use relayx_security::SlowSubsConfig;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -24,12 +24,11 @@ fn redacted_broker_config(config: &Value) -> Value {
             view["security"][key] = json!(SECRET_MASK);
         }
     }
-    if let Some(headers) = view
-        .pointer_mut("/otel/headers")
-        .and_then(Value::as_object_mut)
-    {
-        for value in headers.values_mut() {
-            *value = json!(SECRET_MASK);
+    for ptr in ["/otel/headers", "/gateways/exproto/handler_headers"] {
+        if let Some(headers) = view.pointer_mut(ptr).and_then(Value::as_object_mut) {
+            for value in headers.values_mut() {
+                *value = json!(SECRET_MASK);
+            }
         }
     }
     view
@@ -147,9 +146,12 @@ fn collect_cluster_patch(
     let redacted_current = redacted_broker_config(current);
     broker.retain(|key, value| {
         if !HOT_RELOADABLE_CONFIG_KEYS.contains(&key.as_str()) {
-            // Dashboard JSON mode echoes read-only fields, including masked secrets.
-            // Leave actual edits in the patch so validation reports the restart.
-            return redacted_current.get(key) != Some(value);
+            // Dashboard JSON mode echoes read-only fields, including masked secrets and
+            // JS-normalized numbers (e.g. `1.0` -> `1`). Leave actual edits in the patch
+            // so validation reports the restart requirement.
+            return !redacted_current
+                .get(key)
+                .is_some_and(|prev| json_values_equivalent(prev, value));
         }
         if let (Some(Value::Object(previous)), Value::Object(fields)) =
             (current.get(key), &mut *value)
@@ -158,7 +160,10 @@ fn collect_cluster_patch(
                 fields.entry(field).or_insert_with(|| old.clone());
             }
         }
-        if current.get(key) == Some(value) {
+        if current
+            .get(key)
+            .is_some_and(|prev| json_values_equivalent(prev, value))
+        {
             return false;
         }
         if !is_node_local_config_key(key) {
@@ -176,6 +181,7 @@ fn map_cluster_config_error(err: ClusterError) -> (StatusCode, Json<Value>) {
             "NOT_LEADER",
             format!("Node is not the Raft leader (hint: {:?})", leader_hint),
         ),
+        ClusterError::InvalidConfig(msg) => api_error(StatusCode::BAD_REQUEST, "BAD_CONFIG", msg),
         ClusterError::Timeout(_) => {
             api_error(StatusCode::GATEWAY_TIMEOUT, "TIMEOUT", err.to_string())
         }

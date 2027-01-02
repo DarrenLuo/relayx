@@ -20,6 +20,7 @@ pub fn is_secret_field(key: &str) -> bool {
             | "api_secret"
             | "private_key"
             | "private_key_pem"
+            | "client_key_pem"
             | "passphrase"
             | "token"
             | "access_token"
@@ -193,6 +194,7 @@ mod tests {
     fn normalizes_credential_names() {
         assert!(is_secret_field("X-API-Key"));
         assert!(is_secret_field("SECRET_ACCESS_KEY"));
+        assert!(is_secret_field("client_key_pem"));
         assert!(!is_secret_field("token_endpoint"));
     }
 

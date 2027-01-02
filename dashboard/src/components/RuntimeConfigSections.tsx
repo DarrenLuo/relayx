@@ -24,10 +24,10 @@ const MQTT_NUM_FIELDS: Array<{
   max?: number;
   step?: string;
 }> = [
-  { key: 'max_packet_size', labelKey: 'maxPacketSize', withBytes: true, min: 64 },
+  { key: 'max_packet_size', labelKey: 'maxPacketSize', withBytes: true, min: 256 },
   { key: 'receive_maximum', labelKey: 'receiveMax', min: 1, max: 65535 },
   { key: 'max_inflight', labelKey: 'maxInflight', min: 1, max: 65535 },
-  { key: 'max_mqueue_len', labelKey: 'maxMqueueLen', min: 0 },
+  { key: 'max_mqueue_len', labelKey: 'maxMqueueLen', min: 1 },
   { key: 'topic_alias_maximum', labelKey: 'topicAliasMax', min: 0, max: 65535 },
   { key: 'keepalive_multiplier', labelKey: 'keepaliveMul', min: 1, step: '0.1' },
   { key: 'retry_interval_secs', labelKey: 'retryInterval', min: 1 },
@@ -192,7 +192,7 @@ export function RuntimeConfigSections({ draft, onChange }: SectionProps) {
       </div>
 
       <div className="pt-5 border-t border-line">
-        <h3 className="t-body font-semibold text-ink-1">{t.configs.secNetTitle}</h3>
+        <h3 className="t-body font-semibold text-ink-1 mb-3">{t.configs.secNetTitle}</h3>
         <ToggleSwitch
           label="TCP_NODELAY"
           description={t.configs.tcpNodelayDesc}
@@ -225,7 +225,17 @@ export function RuntimeConfigSections({ draft, onChange }: SectionProps) {
         <p className="t-sm text-ink-2 mt-0.5 mb-3">{t.configs.secKvSub}</p>
         <div className="grid grid-cols-1 sm:grid-cols-[1fr_1fr_auto] gap-2.5 items-end mb-3">
           <Field label={t.configs.configKey}>
-            <input className="font-mono" value={kvKey} onChange={(e) => setKvKey(e.target.value)} placeholder="max_inflight" />
+            <input
+              className="font-mono"
+              value={kvKey}
+              autoCorrect="off"
+              autoCapitalize="none"
+              spellCheck={false}
+              aria-invalid={startupOverride || undefined}
+              aria-describedby={startupOverride ? 'startup-kv-hint' : undefined}
+              onChange={(e) => setKvKey(e.target.value)}
+              placeholder="max_inflight"
+            />
           </Field>
           <Field label={t.configs.configValue}>
             <input className="font-mono" value={kvVal} onChange={(e) => setKvVal(e.target.value)} placeholder="64" />
@@ -234,7 +244,7 @@ export function RuntimeConfigSections({ draft, onChange }: SectionProps) {
             {t.configs.addOverride}
           </button>
         </div>
-        {startupOverride && <p role="status" className="t-sm text-warn mb-3">{t.configs.secStartupSub}</p>}
+        {startupOverride && <p id="startup-kv-hint" role="status" className="t-sm text-warn mb-3">{t.configs.secStartupSub}</p>}
         {kvEntries.length ? (
           <div className="overflow-x-auto">
             <table className="data-table">

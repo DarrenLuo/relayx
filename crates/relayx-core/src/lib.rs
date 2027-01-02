@@ -32,8 +32,8 @@ pub use broker::{
     MgmtAuthSyncHook, SubscriptionView, BACKUP_BUNDLE_FORMAT,
 };
 pub use config::{
-    is_node_local_config_key, BrokerConfig, ForceShutdownConfig, HOT_RELOADABLE_CONFIG_KEYS,
-    NODE_LOCAL_CONFIG_KEYS,
+    is_node_local_config_key, json_values_equivalent, BrokerConfig, ForceShutdownConfig,
+    HOT_RELOADABLE_CONFIG_KEYS, NODE_LOCAL_CONFIG_KEYS,
 };
 pub use delayed::{DelayedManager, DelayedMessageView};
 pub use exclusive::ExclusiveRegistry;

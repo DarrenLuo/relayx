@@ -47,7 +47,7 @@ export function RuntimeConfigEditor({ serverConfig, onReload, onUpdated }: Runti
     const overrides = raw.cluster_config ?? {};
     for (const key of STARTUP_KEYS) {
       if (key in raw || Object.hasOwn(overrides, key)) {
-        throw new Error(`${key} — ${t.configs.secStartupSub}`);
+        throw new Error(`${key}: ${t.configs.secStartupSub}`);
       }
     }
     return raw;

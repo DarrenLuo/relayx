@@ -384,7 +384,7 @@ impl Broker {
             let prev = current
                 .get_mut(key)
                 .ok_or_else(|| format!("unknown config key: {key}"))?;
-            if prev != value {
+            if !crate::config::json_values_equivalent(prev, value) {
                 if !HOT_RELOADABLE_CONFIG_KEYS.contains(&key.as_str()) {
                     return Err(format!("changing {key} requires a restart"));
                 }

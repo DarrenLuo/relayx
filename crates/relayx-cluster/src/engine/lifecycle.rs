@@ -143,17 +143,27 @@ impl ClusterEngine {
         let Some(ref dir) = self.options.multi_raft_ds_dir else {
             return Ok(());
         };
+        let shard_count = self.options.multi_raft_ds_shards;
+        if shard_count == 0 || self.multi_raft_ds.read().is_some() {
+            return Ok(());
+        }
+        let has_peer_discovery = match &self.options.discovery {
+            Some(crate::DiscoveryStrategy::Dns { .. }) => true,
+            Some(crate::DiscoveryStrategy::Static { seeds }) => !seeds.is_empty(),
+            Some(crate::DiscoveryStrategy::Manual) | None => false,
+        };
         if self.config.role != NodeRole::Core
-            || self.options.core_voters.len() > 1
             || !self.config.seeds.is_empty()
+            || has_peer_discovery
+            || self
+                .options
+                .core_voters
+                .iter()
+                .any(|v| v != &self.config.node_id)
         {
             return Err(ClusterError::InvalidConfig(
                 "multi_raft_ds_dir is limited to single-Core local testing until cross-node Multi-Raft transport is wired".into(),
             ));
-        }
-        let shard_count = self.options.multi_raft_ds_shards;
-        if shard_count == 0 || self.multi_raft_ds.read().is_some() {
-            return Ok(());
         }
         let engine = MultiRaftDsEngine::open_with_sync(
             self.config.node_id.clone(),

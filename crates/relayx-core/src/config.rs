@@ -369,6 +369,73 @@ pub fn is_node_local_config_key(key: &str) -> bool {
     NODE_LOCAL_CONFIG_KEYS.contains(&key)
 }
 
+/// Compare two JSON values with RFC 8259 numeric equivalence (`1 == 1.0`) without
+/// losing precision on 64-bit integers larger than 2^53.
+pub fn json_values_equivalent(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => json_numbers_equivalent(x, y),
+        (Value::Array(xs), Value::Array(ys)) => {
+            xs.len() == ys.len()
+                && xs
+                    .iter()
+                    .zip(ys.iter())
+                    .all(|(x, y)| json_values_equivalent(x, y))
+        }
+        (Value::Object(xm), Value::Object(ym)) => {
+            xm.len() == ym.len()
+                && xm
+                    .iter()
+                    .all(|(k, xv)| ym.get(k).is_some_and(|yv| json_values_equivalent(xv, yv)))
+        }
+        _ => a == b,
+    }
+}
+
+fn json_numbers_equivalent(x: &serde_json::Number, y: &serde_json::Number) -> bool {
+    if x == y {
+        return true;
+    }
+    if let (Some(xi), Some(yi)) = (x.as_i64(), y.as_i64()) {
+        return xi == yi;
+    }
+    if let (Some(xu), Some(yu)) = (x.as_u64(), y.as_u64()) {
+        return xu == yu;
+    }
+    if x.as_i64().is_some() || y.as_i64().is_some() {
+        return int_eq_number(x, y);
+    }
+    if x.as_u64().is_some() || y.as_u64().is_some() {
+        return uint_eq_number(x, y);
+    }
+    matches!((x.as_f64(), y.as_f64()), (Some(xf), Some(yf)) if xf.is_finite() && yf.is_finite() && xf == yf)
+}
+
+fn int_eq_number(x: &serde_json::Number, y: &serde_json::Number) -> bool {
+    let (xi, other) = match (x.as_i64(), y.as_i64()) {
+        (Some(xi), None) => (xi, y),
+        (None, Some(yi)) => (yi, x),
+        _ => return false,
+    };
+    if let Some(ou) = other.as_u64() {
+        return xi >= 0 && xi as u64 == ou;
+    }
+    other.as_f64().is_some_and(|of| {
+        of.is_finite() && of.fract() == 0.0 && (xi as f64) == of && (of as i64) == xi
+    })
+}
+
+fn uint_eq_number(x: &serde_json::Number, y: &serde_json::Number) -> bool {
+    let (xu, other) = match (x.as_u64(), y.as_u64()) {
+        (Some(xu), None) => (xu, y),
+        (None, Some(yu)) => (yu, x),
+        _ => return false,
+    };
+    other.as_f64().is_some_and(|of| {
+        of.is_finite() && of >= 0.0 && of.fract() == 0.0 && (xu as f64) == of && (of as u64) == xu
+    })
+}
+
 impl Default for BrokerConfig {
     fn default() -> Self {
         Self {
