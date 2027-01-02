@@ -2,16 +2,17 @@
 //! (`/api/v5/sso/*`).
 
 use crate::api::{api_error, session_response};
+use crate::rbac::RbacRole;
 use crate::sso::{
     LdapLoginReq, LdapSsoConfig, LdapSsoError, OidcCallbackReq, OidcError, OidcIdentity,
-    OidcSsoConfig, SamlAcsReq, SamlError, SamlSsoConfig, SsoExchangeStore,
+    OidcSsoConfig, SamlAcsReq, SamlError, SamlSsoConfig, SsoExchange,
 };
 use crate::state::MgmtState;
 use axum::body::Bytes;
 use axum::extract::{rejection::QueryRejection, FromRequest, Query, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::{Extension, Form, Json};
+use axum::{Form, Json};
 use relayx_common::url::{percent_decode, percent_encode_segment};
 use serde::Deserialize;
 use serde_json::json;
@@ -61,19 +62,32 @@ pub(crate) struct ExchangeRequest {
 
 /// Redeem a browser handoff once, without requiring a prior dashboard session.
 pub(crate) async fn exchange(
-    Extension(store): Extension<Arc<SsoExchangeStore>>,
+    State(state): State<Arc<MgmtState>>,
     headers: HeaderMap,
     Json(request): Json<ExchangeRequest>,
 ) -> Response {
-    match store.consume(&request.code) {
-        Some(session) => session_response(&headers, &session.token, &session),
-        None => api_error(
+    let Some((session, role)) = SsoExchange::consume(&state.auth, &request.code) else {
+        return api_error(
             StatusCode::UNAUTHORIZED,
             "INVALID_SSO_CODE",
             "Invalid or expired sign-in code",
         )
-        .into_response(),
-    }
+        .into_response();
+    };
+    let Some(token) = state.auth.mint_sso_token(&session.username, role) else {
+        return token_failure();
+    };
+    session_response(
+        &headers,
+        &token,
+        json!({
+            "username": session.username,
+            "role": session.role,
+            "provider": session.provider,
+            "subject": session.subject,
+            "version": env!("CARGO_PKG_VERSION"),
+        }),
+    )
 }
 
 fn login_error(message: &str) -> Response {
@@ -81,23 +95,58 @@ fn login_error(message: &str) -> Response {
     Redirect::to(&location).into_response()
 }
 
-fn handoff(
-    store: &SsoExchangeStore,
-    token: String,
+fn sso_login_response(
+    state: &MgmtState,
+    browser: bool,
     username: String,
-    role: String,
+    role: RbacRole,
     provider: &'static str,
     subject: String,
 ) -> Response {
-    let Some(code) = store.issue(token, username, role, provider, subject) else {
-        return login_error("Unable to complete sign-in. Please try again.");
+    let role_name = role.as_str();
+    let subject_field = if provider == "saml" {
+        "name_id"
+    } else {
+        "subject"
     };
-    let location = format!("/#sso-callback?code={code}&provider={provider}");
-    (
-        [(header::CACHE_CONTROL, "no-store")],
-        Redirect::to(&location),
-    )
+    let details = json!({ (subject_field): subject, "role": role_name });
+    let response = if browser {
+        let code =
+            match SsoExchange::issue(&state.auth, username.clone(), role_name, provider, subject) {
+                Ok(code) => code,
+                Err(err) => {
+                    tracing::error!(%err, "Failed to seal SSO exchange code");
+                    return login_error("Unable to complete sign-in. Please try again.");
+                }
+            };
+        let location = format!("/#sso-callback?code={code}&provider={provider}");
+        (
+            [(header::CACHE_CONTROL, "no-store")],
+            Redirect::to(&location),
+        )
+            .into_response()
+    } else {
+        let Some(token) = state.auth.mint_sso_token(&username, role) else {
+            return token_failure();
+        };
+        Json(json!({
+            "token": token,
+            "username": username,
+            (subject_field): subject,
+            "role": role_name,
+            "provider": provider,
+            "version": env!("CARGO_PKG_VERSION"),
+        }))
         .into_response()
+    };
+    state.record_audit_as(
+        &username,
+        format!("sso.{provider}.login"),
+        &username,
+        "ok",
+        details,
+    );
+    response
 }
 
 fn is_form_post(headers: &HeaderMap) -> bool {
@@ -164,7 +213,6 @@ fn provider_error(req: &OidcBrowserCallback) -> Option<OidcError> {
 /// The GET binding accepts authorization codes only, never ID tokens in the URL.
 pub(crate) async fn oidc_redirect(
     State(state): State<Arc<MgmtState>>,
-    Extension(store): Extension<Arc<SsoExchangeStore>>,
     query: Result<Query<OidcBrowserCallback>, QueryRejection>,
 ) -> Response {
     let verified = match query {
@@ -181,13 +229,12 @@ pub(crate) async fn oidc_redirect(
         }
         Err(_) => Err(OidcError::ExchangeFailed("malformed OIDC query".into())),
     };
-    finish_oidc(&state, Some(&store), verified)
+    finish_oidc(&state, true, verified)
 }
 
 /// Retain Axum's JSON extraction and rejection behavior for API clients.
 pub(crate) async fn oidc_callback(
     State(state): State<Arc<MgmtState>>,
-    Extension(store): Extension<Arc<SsoExchangeStore>>,
     request: Request,
 ) -> Response {
     if !is_form_post(request.headers()) {
@@ -198,7 +245,7 @@ pub(crate) async fn oidc_callback(
                 return err.into_response();
             }
         };
-        return finish_oidc(&state, None, state.sso.verify_callback(&req).await);
+        return finish_oidc(&state, false, state.sso.verify_callback(&req).await);
     }
 
     let browser = accepts_html(request.headers(), true);
@@ -225,12 +272,12 @@ pub(crate) async fn oidc_callback(
         }
         Err(_) => Err(OidcError::ExchangeFailed("malformed OIDC form".into())),
     };
-    finish_oidc(&state, browser.then_some(store.as_ref()), verified)
+    finish_oidc(&state, browser, verified)
 }
 
 fn finish_oidc(
     state: &MgmtState,
-    browser: Option<&SsoExchangeStore>,
+    browser: bool,
     verified: Result<OidcIdentity, OidcError>,
 ) -> Response {
     let identity = match verified {
@@ -241,7 +288,7 @@ fn finish_oidc(
                 OidcError::ExchangeFailed(reason) => record_oidc_denial(state, reason),
                 _ => record_oidc_denial(state, &message),
             }
-            if browser.is_some() {
+            if browser {
                 return login_error("OIDC sign-in failed. Please try again.");
             }
             if err == OidcError::Disabled {
@@ -251,45 +298,17 @@ fn finish_oidc(
         }
     };
 
-    let Some(token) = state
-        .auth
-        .mint_sso_token(&identity.username, identity.role.clone())
-    else {
-        return token_failure(browser.is_some());
-    };
-    let role_name = identity.role.as_str();
-    state.record_audit_as(
-        &identity.username,
-        "sso.oidc.login",
-        &identity.username,
-        "ok",
-        json!({ "subject": identity.subject, "role": role_name }),
-    );
-    if let Some(store) = browser {
-        return handoff(
-            store,
-            token,
-            identity.username,
-            role_name,
-            "oidc",
-            identity.subject,
-        );
-    }
-    Json(json!({
-        "token": token,
-        "username": identity.username,
-        "subject": identity.subject,
-        "role": role_name,
-        "provider": "oidc",
-        "version": env!("CARGO_PKG_VERSION"),
-    }))
-    .into_response()
+    sso_login_response(
+        state,
+        browser,
+        identity.username,
+        identity.role,
+        "oidc",
+        identity.subject,
+    )
 }
 
-fn token_failure(browser: bool) -> Response {
-    if browser {
-        return login_error("Could not create a dashboard session.");
-    }
+fn token_failure() -> Response {
     api_error(
         StatusCode::INTERNAL_SERVER_ERROR,
         "TOKEN_SIGN_FAILED",
@@ -364,7 +383,6 @@ pub async fn saml_login(State(state): State<Arc<MgmtState>>) -> impl IntoRespons
 /// and minting an RBAC-scoped Dashboard HS256 JWT.
 pub(crate) async fn saml_acs(
     State(state): State<Arc<MgmtState>>,
-    Extension(store): Extension<Arc<SsoExchangeStore>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -409,43 +427,14 @@ pub(crate) async fn saml_acs(
         }
     };
 
-    let Some(token) = state
-        .auth
-        .mint_sso_token(&identity.username, identity.role.clone())
-    else {
-        return token_failure(browser);
-    };
-
-    let role_name = identity.role.as_str();
-    state.record_audit_as(
-        &identity.username,
-        "sso.saml.login",
-        &identity.username,
-        "ok",
-        json!({ "name_id": identity.name_id, "role": role_name }),
-    );
-    if browser {
-        return handoff(
-            &store,
-            token,
-            identity.username,
-            role_name,
-            "saml",
-            identity.name_id,
-        );
-    }
-    (
-        StatusCode::OK,
-        Json(json!({
-            "token": token,
-            "username": identity.username,
-            "name_id": identity.name_id,
-            "role": role_name,
-            "provider": "saml",
-            "version": env!("CARGO_PKG_VERSION"),
-        })),
+    sso_login_response(
+        &state,
+        browser,
+        identity.username,
+        identity.role,
+        "saml",
+        identity.name_id,
     )
-        .into_response()
 }
 
 fn parse_saml_acs_body(headers: &HeaderMap, body: &Bytes) -> Result<SamlAcsReq, String> {
@@ -575,7 +564,7 @@ pub async fn ldap_sso_login(
         .auth
         .mint_sso_token(&identity.username, identity.role.clone())
     else {
-        return token_failure(false);
+        return token_failure();
     };
 
     let role_name = identity.role.as_str();

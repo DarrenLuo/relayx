@@ -2,7 +2,7 @@
 
 use crate::api::api_error;
 use crate::state::MgmtState;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
@@ -43,6 +43,22 @@ pub async fn get_configs(State(state): State<Arc<MgmtState>>) -> Json<Value> {
     Json(cfg)
 }
 
+/// Remove a cluster override and return the effective configuration.
+pub async fn delete_cluster_config_key(
+    State(state): State<Arc<MgmtState>>,
+    Path(key): Path<String>,
+) -> impl IntoResponse {
+    let key = key.trim().to_owned();
+    if key.is_empty() {
+        return api_error(StatusCode::BAD_REQUEST, "BAD_CONFIG", "empty config key");
+    }
+    if let Err(err) = state.broker.unset_cluster_config(vec![key.clone()]).await {
+        return map_cluster_config_error(err);
+    }
+    state.record_audit("configs.cluster_unset", &key, "ok", json!({"keys": [&key]}));
+    (StatusCode::OK, get_configs(State(state)).await)
+}
+
 #[derive(Deserialize)]
 struct DashboardPatch {
     enforce_auth: Option<bool>,
@@ -77,18 +93,39 @@ pub async fn update_configs(
         Err(err) => return api_error(StatusCode::BAD_REQUEST, "BAD_CONFIG", err.to_string()),
     };
     let current = json!(state.broker.get_config());
-    let cluster_patch = collect_cluster_patch(
+    let (cluster_patch, unsets) = collect_cluster_patch(
         &mut request.broker,
         &current,
         request.cluster_config,
         &state.broker.cluster_config(),
     );
+    for key in &unsets {
+        if key.is_empty() || is_node_local_config_key(key) {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "BAD_CONFIG",
+                format!("cannot unset cluster key '{key}'"),
+            );
+        }
+        if request.broker.contains_key(key) || cluster_patch.contains_key(key) {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "BAD_CONFIG",
+                format!("cannot set and unset '{key}' together"),
+            );
+        }
+    }
     let mut patch = Value::Object(request.broker);
     if let Err(err) = state.broker.validate_config_patch(&patch) {
         return api_error(StatusCode::BAD_REQUEST, "BAD_CONFIG", err);
     }
     if !cluster_patch.is_empty() {
         if let Err(err) = state.broker.update_cluster_config(cluster_patch).await {
+            return map_cluster_config_error(err);
+        }
+    }
+    if !unsets.is_empty() {
+        if let Err(err) = state.broker.unset_cluster_config(unsets).await {
             return map_cluster_config_error(err);
         }
     }
@@ -123,9 +160,14 @@ fn collect_cluster_patch(
     current: &Value,
     explicit: Map<String, Value>,
     existing: &BTreeMap<String, String>,
-) -> BTreeMap<String, String> {
+) -> (BTreeMap<String, String>, Vec<String>) {
     let mut patch = BTreeMap::new();
+    let mut unsets = Vec::new();
     for (key, value) in explicit {
+        if value.is_null() {
+            unsets.push(key.trim().to_owned());
+            continue;
+        }
         // Broker settings also arrive as JSON-encoded cluster values. Subject them
         // to the same validation as top-level fields before submitting to Raft.
         if current.get(&key).is_some() {
@@ -171,7 +213,7 @@ fn collect_cluster_patch(
         }
         true
     });
-    patch
+    (patch, unsets)
 }
 
 fn map_cluster_config_error(err: ClusterError) -> (StatusCode, Json<Value>) {

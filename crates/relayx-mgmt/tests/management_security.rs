@@ -1,5 +1,7 @@
 //! Management mutation, persistence, import and request attribution regressions.
 
+use relayx_cluster::{ClusterCallbacks, ReplicatedApiKey, ReplicatedDashboardUser};
+use relayx_common::{jwt::sign_hs256, time::now_epoch_secs};
 use relayx_core::{Broker, BrokerConfig};
 use relayx_mgmt::{serve_mgmt_with_state, ApiKeyRole, MgmtAuthConfig, MgmtState};
 use relayx_security::SecurityEngine;
@@ -217,7 +219,108 @@ async fn wal_failures_do_not_publish_mutations_or_audit_success() {
         .cluster
         .list_replicated_dashboard_users()
         .is_empty());
-    assert_eq!(state.broker.cluster.list_replicated_api_keys().len(), 1);
+    assert!(state.broker.cluster.list_replicated_api_keys().is_empty());
+    assert_eq!(wal.load_snapshot().unwrap().api_keys.len(), 1);
+}
+
+#[tokio::test]
+async fn sso_claims_fail_closed_on_wal_error_and_survive_restart() {
+    let wal = Arc::new(TestWal::default());
+    let state = state_with_wal(&wal);
+    let cfg = relayx_mgmt::OidcSsoConfig {
+        enabled: true,
+        issuer: "https://idp.example".into(),
+        client_id: "relayx".into(),
+        hs256_secret: Some("idp-test-secret".into()),
+        ..Default::default()
+    };
+    state.sso.update_config(cfg.clone()).unwrap();
+    let issuer = state_with_wal(&Arc::default());
+    issuer.sso.update_config(cfg.clone()).unwrap();
+    let start = issuer.sso.start_login().unwrap();
+    drop(issuer);
+    let req = relayx_mgmt::OidcCallbackReq {
+        state: start.state,
+        id_token: sign_hs256(
+            &json!({
+                "iss":"https://idp.example", "aud":"relayx", "sub":"alice",
+                "nonce":start.nonce, "exp":now_epoch_secs() + 300
+            }),
+            b"idp-test-secret",
+        )
+        .unwrap(),
+    };
+    wal.fail.store(true, Ordering::Relaxed);
+    assert_eq!(
+        state.sso.verify_callback(&req).await.unwrap_err(),
+        relayx_mgmt::OidcError::InvalidState
+    );
+    assert!(wal.load_snapshot().unwrap().revoked_jtis.is_empty());
+    wal.fail.store(false, Ordering::Relaxed);
+    assert_eq!(
+        state.sso.verify_callback(&req).await.unwrap().subject,
+        "alice"
+    );
+    drop(state);
+    let restored = state_with_wal(&wal);
+    restored.sso.update_config(cfg).unwrap();
+    assert_eq!(
+        restored.sso.verify_callback(&req).await.unwrap_err(),
+        relayx_mgmt::OidcError::InvalidState
+    );
+}
+
+#[test]
+fn remote_wal_failure_preserves_live_users_and_keys() {
+    let wal = Arc::new(TestWal::default());
+    let state = state_with_wal(&wal);
+    let key = state
+        .auth
+        .create_api_key(
+            "ops".into(),
+            ApiKeyRole::Operator,
+            true,
+            None,
+            String::new(),
+        )
+        .unwrap();
+    wal.fail.store(true, Ordering::Relaxed);
+    state
+        .broker
+        .on_remote_dashboard_user_put(ReplicatedDashboardUser {
+            username: "admin".into(),
+            password_hash: "hash".into(),
+            salt: "salt".into(),
+            role: "viewer".into(),
+            description: String::new(),
+            password_version: 2,
+        });
+    state.broker.on_remote_dashboard_user_del("admin");
+    assert!(state.auth.login("admin", "initial").is_some());
+    let mut remote = ReplicatedApiKey {
+        name: "ops".into(),
+        app_id: key.app_id.clone(),
+        secret_hash: "hash".into(),
+        salt: "salt".into(),
+        rbac_role: "viewer".into(),
+        permissions_json: "[]".into(),
+        enable: true,
+        expired_at: None,
+        desc: String::new(),
+        created_at: 1,
+    };
+    state.broker.on_remote_api_key_put(remote.clone());
+    state.broker.on_remote_api_key_del(&key.app_id);
+    assert!(state
+        .auth
+        .verify_api_key(&key.app_id, &key.secret_key)
+        .is_some());
+    remote.permissions_json = "{".into();
+    state.broker.on_remote_api_key_put(remote);
+    assert!(state
+        .auth
+        .verify_api_key(&key.app_id, &key.secret_key)
+        .is_none());
 }
 
 #[tokio::test]
@@ -481,8 +584,12 @@ async fn file_reload_results_and_errors_reach_http_handlers() {
 
 #[tokio::test]
 async fn credentials_hydrate_from_cluster_and_older_versions_cannot_overwrite_them() {
-    use relayx_cluster::ClusterCallbacks;
-    let broker = Broker::new(BrokerConfig::default());
+    let mut cfg = BrokerConfig::default();
+    cfg.cluster.enabled = true;
+    cfg.cluster.bind_addr = "127.0.0.1:0".into();
+    let broker = Broker::new(cfg);
+    let (_shutdown, rx) = watch::channel(false);
+    broker.cluster.start(rx).await.unwrap();
     let config = MgmtAuthConfig {
         admin_username: "root".into(),
         admin_password: "original".into(),
@@ -493,11 +600,16 @@ async fn credentials_hydrate_from_cluster_and_older_versions_cannot_overwrite_th
         .auth
         .change_password("root", "original", "first")
         .unwrap();
-    let older = broker
-        .cluster
-        .list_replicated_dashboard_users()
-        .pop()
-        .unwrap();
+    let older = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Some(user) = broker.cluster.list_replicated_dashboard_users().pop() {
+                break user;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
     state
         .auth
         .change_password("root", "first", "second")
@@ -514,7 +626,16 @@ async fn credentials_hydrate_from_cluster_and_older_versions_cannot_overwrite_th
             String::new(),
         )
         .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while broker.cluster.list_replicated_api_keys().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let weak = Arc::downgrade(&state.auth);
     drop(state);
+    assert!(weak.upgrade().is_none());
     let restored = MgmtState::new(broker.clone(), config);
     broker.on_remote_dashboard_user_put(older);
     assert!(restored.auth.login("root", "first").is_none());
@@ -527,6 +648,207 @@ async fn credentials_hydrate_from_cluster_and_older_versions_cannot_overwrite_th
         .is_some());
     broker.on_remote_dashboard_user_del("root");
     assert!(restored.auth.login("root", "second").is_none());
+}
+
+#[test]
+fn stale_remote_password_cannot_rollback_the_wal() {
+    let root = std::env::temp_dir().join(format!("relayx-remote-user-{}", std::process::id()));
+    let cfg = BrokerConfig {
+        data_dir: Some(root.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
+    let auth = MgmtAuthConfig {
+        admin_username: "admin".into(),
+        admin_password: "original".into(),
+        ..Default::default()
+    };
+    let state = MgmtState::new(Broker::try_new(cfg.clone()).unwrap(), auth.clone());
+    state
+        .auth
+        .change_password("admin", "original", "updated")
+        .unwrap();
+    state
+        .broker
+        .on_remote_dashboard_user_put(ReplicatedDashboardUser {
+            username: "admin".into(),
+            password_hash: "old".into(),
+            salt: "salt".into(),
+            role: "administrator".into(),
+            description: String::new(),
+            password_version: 1,
+        });
+    assert!(state.auth.login("admin", "updated").is_some());
+    drop(state);
+    let restored = MgmtState::new(Broker::try_new(cfg).unwrap(), auth);
+    assert!(restored.auth.login("admin", "updated").is_some());
+    assert!(restored.auth.login("admin", "original").is_none());
+    drop(restored);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn invalid_remote_api_keys_never_reach_the_wal() {
+    let root = std::env::temp_dir().join(format!("relayx-remote-keys-{}", std::process::id()));
+    let cfg = BrokerConfig {
+        data_dir: Some(root.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
+    let state = MgmtState::new(
+        Broker::try_new(cfg.clone()).unwrap(),
+        MgmtAuthConfig::default(),
+    );
+    let key = state
+        .auth
+        .create_api_key(
+            "ops".into(),
+            ApiKeyRole::Operator,
+            true,
+            None,
+            String::new(),
+        )
+        .unwrap();
+    for (id, role, permissions) in [
+        (key.app_id.as_str(), "bogus", "[]"),
+        ("unknown", "operator", "{"),
+    ] {
+        state.broker.on_remote_api_key_put(ReplicatedApiKey {
+            name: "ops".into(),
+            app_id: id.into(),
+            secret_hash: "hash".into(),
+            salt: "salt".into(),
+            rbac_role: role.into(),
+            permissions_json: permissions.into(),
+            enable: true,
+            expired_at: None,
+            desc: String::new(),
+            created_at: 1,
+        });
+        assert!(state.auth.get_api_key("ops").is_none());
+    }
+    drop(state);
+    let restored = MgmtState::new(Broker::try_new(cfg).unwrap(), MgmtAuthConfig::default());
+    assert!(restored.auth.get_api_key("ops").is_none());
+    drop(restored);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn delete_cluster_override_requires_admin_and_restores_startup_config() {
+    let state = state_with_wal(&Arc::default());
+    let (http, base, _tx) = serve(&state).await;
+    state.auth.set_enforced(true);
+    let startup = state.broker.get_config().max_packet_size;
+    let url = format!("{base}/configs");
+    let (admin, _) = state.auth.login("admin", "initial").unwrap();
+    http.put(&url)
+        .bearer_auth(&admin)
+        .json(&json!({"max_packet_size":65536,"cluster_config":{"custom":"foo"}}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(state.broker.get_config().max_packet_size, 65536);
+    let delete = |key: &str| http.delete(format!("{url}/cluster/{key}"));
+    for role in [
+        ApiKeyRole::Operator,
+        ApiKeyRole::ReadOnly,
+        ApiKeyRole::Auditor,
+    ] {
+        let key = state
+            .auth
+            .create_api_key(role.as_str().into(), role, true, None, String::new())
+            .unwrap();
+        let response = delete("max_packet_size")
+            .basic_auth(key.app_id, Some(key.secret_key))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 403);
+    }
+    for local in ["data_dir", "%20"] {
+        let response = delete(local).bearer_auth(&admin).send().await.unwrap();
+        assert_eq!(response.status(), 400);
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["code"],
+            "BAD_CONFIG"
+        );
+    }
+    assert_eq!(state.broker.get_config().max_packet_size, 65536);
+    for key in ["max_packet_size", "custom"] {
+        let response = delete(key).bearer_auth(&admin).send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        let config: Value = response.json().await.unwrap();
+        assert_eq!(config["max_packet_size"], startup);
+        assert!(config["cluster_config"].get(key).is_none());
+        let event = &state.broker.security.audit.recent(1)[0];
+        assert_eq!(event.action, "configs.cluster_unset");
+        assert_eq!(event.resource, key);
+        assert_eq!(event.details["keys"], json!([key]));
+    }
+    assert!(state.broker.cluster_config().is_empty());
+}
+
+#[tokio::test]
+async fn null_cluster_values_unset_after_echo_filtering_and_validate_before_writes() {
+    let state = state_with_wal(&Arc::default());
+    let (http, base, _tx) = serve(&state).await;
+    let startup = state.broker.get_config().max_packet_size;
+    let url = format!("{base}/configs");
+    let mut echoed: Value = http
+        .put(&url)
+        .json(&json!({"max_packet_size":65536}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(echoed["max_packet_size"], 65536);
+    for invalid in [
+        json!({"max_packet_size":32768,"cluster_config":{"max_packet_size":null,"custom":"no"}}),
+        json!({"max_packet_size":32768,"cluster_config":{"data_dir":null,"custom":"no"}}),
+    ] {
+        let response = http.put(&url).json(&invalid).send().await.unwrap();
+        assert_eq!(response.status(), 400);
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["code"],
+            "BAD_CONFIG"
+        );
+        assert_eq!(state.broker.get_config().max_packet_size, 65536);
+        assert_eq!(
+            json!(state.broker.cluster_config()),
+            echoed["cluster_config"]
+        );
+    }
+    echoed["cluster_config"] = json!({"max_packet_size":null,"custom":"ok"});
+    let result: Value = http
+        .put(&url)
+        .json(&echoed)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(result["max_packet_size"], startup);
+    assert_eq!(result["cluster_config"], json!({"custom":"ok"}));
+    let result: Value = http
+        .put(&url)
+        .json(&json!({"cluster_config":{"custom":null}}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(result["cluster_config"], json!({}));
 }
 
 #[tokio::test]

@@ -98,9 +98,6 @@ fn sso_routes() -> Router<Arc<MgmtState>> {
             get(api::sso::get_ldap_sso_config).put(api::sso::update_ldap_sso_config),
         )
         .route("/api/v5/sso/ldap/login", post(api::sso::ldap_sso_login))
-        .layer(axum::Extension(Arc::new(
-            crate::sso::SsoExchangeStore::default(),
-        )))
 }
 
 fn core_routes() -> Router<Arc<MgmtState>> {
@@ -335,6 +332,10 @@ fn platform_routes() -> Router<Arc<MgmtState>> {
         .route(
             "/api/v5/configs",
             get(api::configs::get_configs).put(api::configs::update_configs),
+        )
+        .route(
+            "/api/v5/configs/cluster/{key}",
+            delete(api::configs::delete_cluster_config_key),
         )
 }
 

@@ -1,13 +1,15 @@
 //! Dashboard user records, salted password verification, and HS256 JWT issuance/validation.
 
+use super::sync::storage_error;
 use super::AuthError;
 use super::{
     generate_hex_token, now_secs, sha256_salted, ApiKeyRole, AuthPrincipal, MgmtAuthManager,
 };
 use crate::rbac::{RbacRole, RbacRule};
 use axum::http::StatusCode;
+use dashmap::mapref::entry::Entry;
 use relayx_common::jwt::{sign_hs256, verify_hs_jwt, JwtAlg};
-use relayx_storage::{StoredDashboardUser, WalOp};
+use relayx_storage::StoredDashboardUser;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
@@ -57,11 +59,12 @@ impl MgmtAuthManager {
         if !self.dashboard_users.contains_key(username) {
             return Ok(false);
         }
-        self.persist(WalOp::DelDashboardUser(username.to_owned()))?;
-        self.dashboard_users.remove(username);
-        if let Some(cluster) = &self.cluster {
-            cluster.replicate_dashboard_user_del(username);
+        if let Some(broker) = self.broker() {
+            broker
+                .delete_dashboard_user_replicated(username)
+                .map_err(storage_error)?;
         }
+        self.dashboard_users.remove(username);
         Ok(true)
     }
 
@@ -137,22 +140,16 @@ impl MgmtAuthManager {
         let Some((_, jti, exp)) = self.verify_session(token) else {
             return Ok(());
         };
-        self.persist(WalOp::RevokeJwtJti {
-            jti: jti.clone(),
-            expires_at_secs: exp,
-        })?;
-        self.revoke(&jti, exp);
-        if let Some(cluster) = &self.cluster {
-            cluster.replicate_jwt_revoke(jti, exp);
+        if let Some(broker) = self.broker() {
+            broker
+                .revoke_jwt_jti_replicated(&jti, exp)
+                .map_err(storage_error)?;
         }
+        self.revoke(&jti, exp);
         Ok(())
     }
 
-    pub(super) fn revoke(&self, jti: &str, exp: u64) {
-        let now = now_secs();
-        if exp <= now {
-            return;
-        }
+    fn prune_revocations(&self, now: u64) {
         let last = self.last_prune_secs.load(Ordering::Relaxed);
         if now.saturating_sub(last) >= 60
             && self
@@ -162,10 +159,44 @@ impl MgmtAuthManager {
         {
             self.revoked_tokens.retain(|_, expires| *expires > now);
         }
+    }
+
+    pub(super) fn revoke(&self, jti: &str, exp: u64) {
+        let now = now_secs();
+        if exp <= now {
+            return;
+        }
+        self.prune_revocations(now);
         self.revoked_tokens
             .entry(jti.to_owned())
             .and_modify(|until| *until = (*until).max(exp))
             .or_insert(exp);
+    }
+
+    pub(crate) fn derive_ephemeral_key(&self, domain: &str) -> [u8; 32] {
+        relayx_common::token::derive_aead_key(self.jwt_secret.read().as_bytes(), domain)
+    }
+
+    pub(crate) fn consume_ephemeral_jti(&self, key: &str, expires_at_secs: u64) -> bool {
+        let now = now_secs();
+        if expires_at_secs <= now {
+            return false;
+        }
+        self.prune_revocations(now);
+        // Keep the entry until the WAL accepts the claim. A rollback must never
+        // erase a remote revocation that arrived during a failed write.
+        let claim = match self.revoked_tokens.entry(key.to_owned()) {
+            Entry::Occupied(entry) if *entry.get() > now => return false,
+            entry => entry.insert_entry(expires_at_secs),
+        };
+        if let Some(broker) = self.broker() {
+            if let Err(err) = broker.revoke_jwt_jti_replicated(key, expires_at_secs) {
+                tracing::error!(%err, "Failed to persist single-use SSO token consumption");
+                claim.remove();
+                return false;
+            }
+        }
+        true
     }
 
     /// Mint a signed Dashboard HS256 JWT for an externally authenticated OIDC SSO principal.

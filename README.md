@@ -15,12 +15,12 @@
 
 ---
 
-**RelayX** is an enterprise-grade, distributed IoT messaging platform engineered in **100% pure Rust** with **zero OpenSSL / C dependencies** (powered by `rustls`, `ring`, `tokio`, `openraft`, `tonic`, `wasmtime`, and `quinn`). Built around the **Core + Replicant** (Mria-style) clustered architecture, RelayX delivers **EMQX v5 compatible REST APIs, CLI workflows, SQL Rule Engine, Multi-Protocol Gateways, Enterprise Data Bridges, and an embedded React Web Dashboard** while achieving order-of-magnitude higher throughput, sub-millisecond tail latency, and **< 1 MiB idle memory footprint**.
+**RelayX** is an enterprise-grade, distributed IoT messaging platform engineered in **100% pure Rust** with **zero OpenSSL / C dependencies** (powered by `rustls`, `ring`, `tokio`, `openraft`, `tonic`, `wasmtime`, and `quinn`). Built around the **Core + Replicant** (Mria-style) clustered architecture, RelayX delivers **EMQX v5 compatible REST APIs, CLI workflows, SQL Rule Engine, Multi-Protocol Gateways, Enterprise Data Bridges, and an embedded React Web Dashboard**. In Docker, warm idle `RssAnon` measured **2.91 MiB for Full** and **1.50 MiB for Lean Edge**.
 
 ## Key Highlights
 
 - **Pure-Rust, Zero C/OpenSSL Stack**: Memory-safe, GC-free async runtime (`tokio`) with `rustls 0.23` (`ring`), `openraft 0.9`, optional `fjall 2` LSM storage, `sqlparser 0.55`, `tonic 0.12`, `quinn 0.11`, and `wasmtime 29`. Builds reproducibly offline without system OpenSSL or `protoc`.
-- **Extreme Performance & Tiny Footprint**: Up to **7.19M msg/s** QoS 0 (1:1), **11.31M recv/s** QoS 0 fan-out, **2.91M msg/s** QoS 1 on 4 vCPU Docker — with **0.86 MiB idle memory** and **168 µs p50 / 372 µs p99** controlled E2E latency (see [Benchmarks](#benchmarks-vs-emqx)).
+- **Docker performance** on 4 vCPU peaked at **8,185,394 recv/s** for QoS 0 (1:1), **12,224,272 recv/s** for QoS 0 fan-out and **2,978,151 recv/s** for QoS 1 (1:1) with Full. At 10k msg/s QoS 1, p99 latency was **343 µs** for Full and **336 µs** for Lean Edge. See [benchmarks](#benchmarks-vs-emqx).
 - **Core + Replicant Horizontal Clustering**: Odd-node **OpenRaft 0.9** Core consensus layer with crash-safe CRC32 WAL/Snapshot + dynamic Raft §6 membership, stateless horizontally auto-scaling Replicants, incremental `rlog` + zlib compressed sync, `bpapi` rolling-upgrade negotiation, 4-channel sharded per-topic FIFO data plane, two-phase cross-node Session Takeover (`0x8E`), 7 shared-subscription dispatch strategies, Multi-Cluster WAN Links, Auto Rebalance, and graceful Eviction (`0x9D`).
 - **Full MQTT 3.1 / 3.1.1 / 5.0 & Enterprise Messaging**: All 15 control packets, all 27 MQTT 5.0 properties, SWAR wildcard engine, hybrid DashMap + Trie router, Retained, `$delayed/`, `$exclusive/`, `$share/`, `$SYS`, chunked `$file/` SHA-256 transfer, Durable Queues (`$q/` with visibility leases & DLQ), Append-Only Streams (`$s/` with cursor/offset/timestamp replay), MQTT 5.0 Enhanced Auth (`PLAIN`, `JWT`, `CHALLENGE-PLAIN`, `SCRAM-SHA-256`), Proxy Protocol v1/v2, and zero-downtime hot TLS reload.
 - **Defense-in-Depth Security & Multi-Tenancy**: 10 AuthN providers (ClientInfo, Built-in DB + CSV bulk import, JWT/JWKS RS256 auto-rotation, Redis, PostgreSQL Wire v3, MySQL 4.1 Wire, MongoDB, LDAP/LDAPS/StartTLS + RFC 2696 paging, HTTP Webhook, External gRPC Plugin), X.509 mTLS + CRL/OCSP revocation, Multi-Source AuthZ + LRU cache, Hard Multi-Tenant Namespaces, Token-Bucket Rate Limiter, Flapping Detection, Overload Hysteresis, Slow Subscriptions, KMS Secret Vault (Local AES-256-GCM / HashiCorp Vault / AWS KMS), Dashboard RBAC + Scoped API Keys + Enterprise SSO (OIDC, SAML 2.0 XMLDSig, Direct LDAP v3), and SIEM Audit Export (RFC 5424 Syslog + Webhook).
@@ -32,34 +32,54 @@
 
 ## Benchmarks vs EMQX
 
-Measured on identical Docker resource limits using `relayx-bench` (reproducible on Linux via [`scripts/bench_docker.sh`](scripts/bench_docker.sh) / [`scripts/bench_cluster_3node.sh`](scripts/bench_cluster_3node.sh) or on Windows via [`scripts/bench_docker.ps1`](scripts/bench_docker.ps1) / [`scripts/bench_cluster_3node.ps1`](scripts/bench_cluster_3node.ps1); full raw JSON results are committed in the repository and analyzed in [docs/deployment-and-benchmarks.md](docs/deployment-and-benchmarks.md)).
+These AC-powered Docker runs used RelayX commit `1b80360` and the existing `emqx/emqx:latest` baseline. Throughput counts messages received per second. In the workload labels, **p** means publishers and **s** means subscribers. A dash marks an unreported result.
+
+### Build and footprint (Linux amd64 Docker release)
+
+| Metric | RelayX Full | RelayX Lean Edge | EMQX |
+|---|---:|---:|---:|
+| Stripped `/usr/local/bin/relayx` | 50.11 MiB | **25.37 MiB** (−49.4% vs Full) | — |
+| Docker image | 142.90 MB | **110.72 MB** (−58.7% vs EMQX) | 268 MB |
+| Warm idle memory (`/proc/1/status` · `RssAnon`) | 2.91 MiB | **1.50 MiB** | — |
+| Warm idle memory (`docker stats`) | 3.91 MiB | **2.11 MiB** | 396.4 MiB |
+
+The separate `relayx-ctl` binary measured 4.50 MiB.
 
 ### Single-Node Docker (4 vCPU, 2 GiB RAM)
 
-| Scenario | RelayX | EMQX (`emqx/emqx:latest`) | Ratio / Delta |
-|---|---:|---:|---:|
-| Cold Startup Time | **1.12 s** | 9.03 s | **8.1x faster** |
-| Idle Memory | **0.86 MiB** | 396.4 MiB | **460x lower** |
-| Memory @ 2,000 Connections | **18.88 MiB** | 399.9 MiB | **21.2x lower** |
-| QoS 0 1:1 Peak (50p/50s, 64 B) | **7,189,234 recv/s** | 478,863 recv/s | **15.0x throughput** |
-| QoS 1 1:1 Peak (50p/50s, 64 B) | **2,914,473 recv/s** | 114,777 recv/s | **25.4x throughput** |
-| QoS 0 Fan-Out (1p → 50s, 64 B) | **11,312,519 recv/s** | 978,900 recv/s | **11.6x throughput** |
-| Wildcard `+/+` QoS 1 (50p/50s, 64 B) | **2,332,685 recv/s** | 115,661 recv/s | **20.2x throughput** |
-| MQTT 5.0 Shared Sub QoS 1 (20p/20s) | **2,012,137 recv/s** | 112,409 recv/s | **17.9x throughput** |
-| Controlled Latency (10k msg/s QoS 1, 256 B, v5) | **p50 168 µs / p99 372 µs** (23.1% CPU, 12.7 MiB) | p50 271 µs / p99 652 µs (75.2% CPU, 387.5 MiB) | **1.8x lower p99, 30.5x less RAM** |
+| Scenario | RelayX Full | RelayX Lean Edge | EMQX | vs EMQX |
+|---|---:|---:|---:|---:|
+| Cold startup | 1.29 s | 1.26 s | 9.03 s | — |
+| QoS 0 1:1 peak (50p/50s, 64 B) | **8,185,394 recv/s** | 8,017,128 recv/s | 478,863 recv/s | Full 17.1× |
+| QoS 1 1:1 peak (50p/50s, 64 B) | **2,978,151 recv/s** | 2,788,888 recv/s | 114,777 recv/s | Full 25.9× |
+| QoS 0 fan-out (1p → 50s, 64 B) | **12,224,272 recv/s** | 11,678,333 recv/s | 978,900 recv/s | Full 12.5× |
+| Wildcard `+/+` QoS 1 (50p/50s, 64 B) | **2,526,321 recv/s** | 2,334,409 recv/s | 115,661 recv/s | Full 21.8× |
+| MQTT 5.0 shared subscription QoS 1 (20p/20s) | 1,612,925 recv/s | **2,048,742 recv/s** | 112,409 recv/s | Edge 18.2× |
+| Controlled latency (10k msg/s QoS 1, 256 B, v5) | p50 140 µs / p99 343 µs (29.8% CPU) | p50 127 µs / p99 336 µs (26.0% CPU) | p50 271 µs / p99 652 µs (75.2% CPU) | — |
 
-### 3-Node Docker Cluster (2 vCPU, 1.5 GiB RAM per Node)
+### 3-Node Docker Cluster (2 vCPU, 1.5 GiB RAM per node)
 
-> RelayX runs **1 Core + 2 Replicants**; EMQX OSS runs **3 Core** nodes (EMQX OSS restricts the Replicant role to Enterprise).
+RelayX used **1 Core + 2 Replicants**. EMQX OSS used **3 Core** nodes.
 
-| Scenario | RelayX (3 Nodes) | EMQX (3 Nodes) | Ratio / Delta |
-|---|---:|---:|---:|
-| Cluster Ready Time | **4.79 s** | 10.39 s | **2.2x faster** |
-| Idle Total Memory (3 Nodes) | **3.58 MiB** | 673.4 MiB | **188x lower** |
-| 3-Node Balanced Mesh QoS 1 (60p/60s, v5) | **3,010,164 recv/s** (34.6 MiB) | 125,867 recv/s (802.8 MiB) | **23.9x throughput** |
-| 100% Cross-Node QoS 0 (30p@rep1 → 30s@rep2) | **1,328,904 recv/s** (49.8 MiB) | 93,535 recv/s (964.8 MiB) | **14.2x throughput** |
-| 100% Cross-Node QoS 1 (30p@rep1 → 30s@rep2) | **786,194 recv/s** (38.9 MiB) | 59,518 recv/s (811.9 MiB) | **13.2x throughput** |
-| 100% Cross-Node Latency (6k msg/s QoS 1, 256 B, v5) | **p50 249 µs / p99 547 µs** (33.6 MiB) | p50 535 µs / p99 1,600 µs (778.9 MiB) | **2.9x lower p99, 23.2x less RAM** |
+| Scenario | RelayX Full | RelayX Lean Edge | EMQX | vs EMQX |
+|---|---:|---:|---:|---:|
+| Cluster ready time | 5.35 s | 5.40 s | 10.39 s | — |
+| Idle memory (3 nodes total) | — | **8.63 MiB** (~2.88 MiB/node) | 673.4 MiB | Edge 78× lower |
+| 100% cross-node QoS 0 (30p@rep1 → 30s@rep2) | **2,122,803 recv/s** | 2,115,256 recv/s | 93,535 recv/s | Full 22.7× |
+| 100% cross-node QoS 1 (30p@rep1 → 30s@rep2) | **1,311,397 recv/s** (p99 2.05 ms) | 1,303,970 recv/s (p99 2.19 ms) | 59,518 recv/s | Full 22.0× |
+| Balanced mesh QoS 1 (60p/60s, v5) | **1,430,438 recv/s** | 1,331,194 recv/s | 125,867 recv/s | Full 11.4× |
+| 100% cross-node latency (6k msg/s QoS 1, 256 B, v5) | p50 202 µs / p99 475 µs | p50 235 µs / p99 495 µs | p50 535 µs / p99 1,600 µs | Full 3.4× lower p99 |
+
+### 60-second MQTT 5.0 churn soak
+
+Both profiles ran with 2,000 connections, 5,000 msg/s and 1,000 reconnects. Lean Edge finished with 17.1% lower RSS than Full.
+
+| Build | Delivered | Drops / errors | RSS | Latency | Verdict |
+|---|---:|---:|---:|---:|---|
+| Full | 300,000 / 300,000 | 0 / 0 | 39.44 → 43.77 MiB | p50 225 µs / p99 660 µs | pass |
+| Lean Edge | 300,000 / 300,000 | 0 / 0 | 33.56 → 36.30 MiB | p50 254 µs / p99 691 µs / max 1.59 ms | pass |
+
+Run `relayx-bench` with the [single-node](scripts/bench_docker.sh) and [cluster](scripts/bench_cluster_3node.sh) scripts on Linux, or the [single-node](scripts/bench_docker.ps1) and [cluster](scripts/bench_cluster_3node.ps1) scripts on Windows.
 
 ---
 

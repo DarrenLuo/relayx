@@ -12,20 +12,18 @@ use relayx_proto::{MqttStr, PublishProperties, QoS};
 use relayx_storage::{StoredUser, WalOp};
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Instant;
 
 impl Broker {
-    fn persist_mgmt_auth(
-        &self,
-        op: impl FnOnce() -> WalOp,
-    ) -> Option<Arc<dyn super::MgmtAuthSyncHook>> {
-        if let Some(storage) = &self.storage {
-            if let Err(err) = storage.append(&op()) {
-                tracing::error!(%err, "Failed to persist replicated management credentials");
-            }
+    fn mgmt_auth_hook(&self) -> Option<Arc<dyn super::MgmtAuthSyncHook>> {
+        self.mgmt_auth_hook.read().as_ref().and_then(Weak::upgrade)
+    }
+
+    fn persist_headless_mgmt_auth(&self, op: WalOp) {
+        if let Err(err) = self.persist_mgmt_auth_wal(&op) {
+            tracing::error!(%err, "Failed to persist replicated management credentials");
         }
-        self.mgmt_auth_hook.read().clone()
     }
 }
 
@@ -108,41 +106,49 @@ impl ClusterCallbacks for Broker {
     }
 
     fn on_remote_dashboard_user_put(&self, user: ReplicatedDashboardUser) {
-        let hook = self.persist_mgmt_auth(|| {
-            WalOp::PutDashboardUser(Self::stored_dashboard_user_from_replicated(user.clone()))
-        });
-        if let Some(hook) = hook {
+        if let Some(hook) = self.mgmt_auth_hook() {
             hook.on_dashboard_user_put(user);
+        } else {
+            self.persist_headless_mgmt_auth(WalOp::PutDashboardUser(
+                Self::stored_dashboard_user_from_replicated(user),
+            ));
         }
     }
 
     fn on_remote_dashboard_user_del(&self, username: &str) {
-        if let Some(hook) = self.persist_mgmt_auth(|| WalOp::DelDashboardUser(username.into())) {
+        if let Some(hook) = self.mgmt_auth_hook() {
             hook.on_dashboard_user_del(username);
+        } else {
+            self.persist_headless_mgmt_auth(WalOp::DelDashboardUser(username.into()));
         }
     }
 
     fn on_remote_jwt_revoke(&self, jti: &str, expires_at_secs: u64) {
-        if let Some(hook) = self.persist_mgmt_auth(|| WalOp::RevokeJwtJti {
-            jti: jti.into(),
-            expires_at_secs,
-        }) {
+        if let Some(hook) = self.mgmt_auth_hook() {
             hook.on_jwt_revoke(jti, expires_at_secs);
+        } else {
+            self.persist_headless_mgmt_auth(WalOp::RevokeJwtJti {
+                jti: jti.into(),
+                expires_at_secs,
+            });
         }
     }
 
     fn on_remote_api_key_put(&self, key: ReplicatedApiKey) {
-        let hook = self.persist_mgmt_auth(|| {
-            WalOp::PutApiKey(Self::stored_api_key_from_replicated(key.clone()))
-        });
-        if let Some(hook) = hook {
+        if let Some(hook) = self.mgmt_auth_hook() {
             hook.on_api_key_put(key);
+        } else {
+            self.persist_headless_mgmt_auth(WalOp::PutApiKey(
+                Self::stored_api_key_from_replicated(key),
+            ));
         }
     }
 
     fn on_remote_api_key_del(&self, app_id: &str) {
-        if let Some(hook) = self.persist_mgmt_auth(|| WalOp::DelApiKey(app_id.into())) {
+        if let Some(hook) = self.mgmt_auth_hook() {
             hook.on_api_key_del(app_id);
+        } else {
+            self.persist_headless_mgmt_auth(WalOp::DelApiKey(app_id.into()));
         }
     }
 
@@ -394,7 +400,7 @@ mod tests {
     }
 
     #[test]
-    fn replicated_credentials_reach_the_hook_and_survive_wal_reopen() {
+    fn replicated_credentials_use_the_hook_or_headless_wal() {
         let root = std::env::temp_dir().join(format!(
             "relayx-auth-sync-{}-{}",
             std::process::id(),
@@ -406,16 +412,15 @@ mod tests {
         };
         let hook = Arc::new(AuthEvents::default());
         let broker = Broker::try_new(cfg.clone()).unwrap();
-        broker.set_mgmt_auth_sync_hook(hook.clone());
-        broker.on_remote_dashboard_user_put(ReplicatedDashboardUser {
+        let user = ReplicatedDashboardUser {
             username: "admin".into(),
             password_hash: "hash".into(),
             salt: "salt".into(),
             role: "admin".into(),
             description: "test".into(),
             password_version: 2,
-        });
-        broker.on_remote_api_key_put(ReplicatedApiKey {
+        };
+        let key = ReplicatedApiKey {
             name: "dashboard".into(),
             app_id: "app".into(),
             secret_hash: "keyhash".into(),
@@ -426,7 +431,9 @@ mod tests {
             expired_at: None,
             desc: "test".into(),
             created_at: 10,
-        });
+        };
+        broker.on_remote_dashboard_user_put(user.clone());
+        broker.on_remote_api_key_put(key.clone());
         broker.on_remote_jwt_revoke("token", 9_999_999_999);
         drop(broker);
         let broker = Broker::try_new(cfg.clone()).unwrap();
@@ -434,7 +441,10 @@ mod tests {
         assert_eq!(snap.dashboard_users["admin"].password_hash, "hash");
         assert_eq!(snap.api_keys["app"].secret_hash, "keyhash");
         assert_eq!(snap.revoked_jtis["token"], 9_999_999_999);
-        broker.set_mgmt_auth_sync_hook(hook.clone());
+        broker.set_mgmt_auth_sync_hook(Arc::downgrade(&hook) as Weak<dyn MgmtAuthSyncHook>);
+        broker.on_remote_dashboard_user_put(user);
+        broker.on_remote_api_key_put(key);
+        broker.on_remote_jwt_revoke("token", 9_999_999_999);
         broker.on_remote_dashboard_user_del("admin");
         broker.on_remote_api_key_del("app");
         assert_eq!(
@@ -447,6 +457,12 @@ mod tests {
                 "del app"
             ]
         );
+        let snap = broker.storage.as_ref().unwrap().load_snapshot().unwrap();
+        assert!(snap.dashboard_users.contains_key("admin"));
+        assert!(snap.api_keys.contains_key("app"));
+        drop(hook);
+        broker.on_remote_dashboard_user_del("admin");
+        broker.on_remote_api_key_del("app");
         drop(broker);
         let broker = Broker::try_new(cfg).unwrap();
         let snap = broker.storage.as_ref().unwrap().load_snapshot().unwrap();
