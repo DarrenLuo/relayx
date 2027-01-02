@@ -6,7 +6,6 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
-use relayx_cluster::ReplicatedRule;
 use relayx_rule_engine::{RuleEngine, RuleEvent};
 use relayx_storage::StoredRule;
 use serde::Deserialize;
@@ -48,34 +47,14 @@ pub async fn get_rule(
     }
 }
 
-fn replicate_rule_if_clustered(state: &MgmtState, rule: &StoredRule) {
-    if state.broker.cluster.config.enabled {
-        let actions_json: Vec<String> = rule
-            .actions
-            .iter()
-            .filter_map(|v| serde_json::to_string(v).ok())
-            .collect();
-        state.broker.cluster.replicate_rule_put(ReplicatedRule {
-            id: rule.id.clone(),
-            name: rule.name.clone(),
-            sql: rule.sql.clone(),
-            actions_json,
-            enable: rule.enable,
-            description: rule.description.clone(),
-        });
-    }
-}
-
 /// Create or update an EMQX SQL rule (`POST /api/v5/rules`).
 pub async fn create_rule(
     State(state): State<Arc<MgmtState>>,
     Json(rule): Json<StoredRule>,
 ) -> impl IntoResponse {
-    let id = rule.id.clone();
-    match state.broker.rules.create_or_update_rule(rule.clone()) {
+    match state.broker.upsert_rule_replicated(rule) {
         Ok(view) => {
-            replicate_rule_if_clustered(&state, &rule);
-            state.record_audit("rule.upsert", &id, "ok", json!({}));
+            state.record_audit("rule.upsert", &view.id, "ok", json!({}));
             (StatusCode::CREATED, Json(json!(view)))
         }
         Err(msg) => api_error(StatusCode::BAD_REQUEST, "BAD_SQL", msg),
@@ -89,9 +68,8 @@ pub async fn update_rule(
     Json(mut rule): Json<StoredRule>,
 ) -> impl IntoResponse {
     rule.id = percent_decode(&id);
-    match state.broker.rules.create_or_update_rule(rule.clone()) {
+    match state.broker.upsert_rule_replicated(rule) {
         Ok(view) => {
-            replicate_rule_if_clustered(&state, &rule);
             state.record_audit("rule.update", &view.id, "ok", json!({}));
             (StatusCode::OK, Json(json!(view)))
         }
@@ -105,10 +83,7 @@ pub async fn delete_rule(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let id = percent_decode(&id);
-    if state.broker.rules.delete_rule(&id) {
-        if state.broker.cluster.config.enabled {
-            state.broker.cluster.replicate_rule_del(id.clone());
-        }
+    if state.broker.delete_rule_replicated(&id) {
         state.record_audit("rule.delete", &id, "ok", json!({}));
         (StatusCode::NO_CONTENT, Json(json!({})))
     } else {

@@ -325,7 +325,7 @@ pub async fn delete_queue(
     Path(name): Path<String>,
 ) -> impl IntoResponse {
     let name = percent_decode(&name);
-    match state.broker.cluster.mq.delete_queue(&name) {
+    match state.broker.delete_queue(&name).await {
         Ok(true) => {
             state.record_audit("queue.delete", &name, "ok", json!({}));
             (StatusCode::NO_CONTENT, Json(json!({})))

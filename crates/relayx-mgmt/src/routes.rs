@@ -170,6 +170,10 @@ fn messaging_routes() -> Router<Arc<MgmtState>> {
         .route("/api/v5/publish", post(api::core::http_publish))
         .route("/api/v5/publish/bulk", post(api::core::http_publish_bulk))
         .route(
+            "/api/v5/publish/delayed",
+            post(api::core::create_delayed_message),
+        )
+        .route(
             "/api/v5/retainer/messages",
             get(api::core::list_retained_messages),
         )
@@ -231,7 +235,9 @@ fn security_routes() -> Router<Arc<MgmtState>> {
         )
         .route(
             "/api/v5/authorization/rules",
-            get(api::security::list_acl_rules).post(api::security::create_acl_rule),
+            get(api::security::list_acl_rules)
+                .post(api::security::create_acl_rule)
+                .put(api::security::replace_acl_rules),
         )
         .route(
             "/api/v5/authorization/rules/{id}",

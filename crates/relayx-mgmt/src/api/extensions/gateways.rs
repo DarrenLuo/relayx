@@ -6,11 +6,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
-use relayx_gateway::{
-    CoapConfig, ExProtoConfig, GatewayInfo, GatewayStatus, GatewayType, Gbt32960Config,
-    Jt808Config, LwM2mConfig, MqttSnConfig, NatsGatewayConfig, OcppConfig, PskGatewayConfig,
-    QuicConfig, StompConfig,
-};
+use relayx_gateway::{GatewayError, GatewayInfo, GatewayStatus, GatewayType};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -131,98 +127,9 @@ pub async fn list_gateway_clients(
 pub struct UpdateGatewayReq {
     /// Start (`Some(true)`) or stop (`Some(false)`) the gateway.
     pub enable: Option<bool>,
-    /// Optional bind address override (`host:port`).
-    pub listen_addr: Option<String>,
-}
-
-async fn start_gateway_inner(
-    state: &MgmtState,
-    gw: GatewayType,
-    listen_addr: Option<String>,
-) -> Result<GatewayInfo, String> {
-    let gws = &state.broker.gateways;
-    let res = match gw {
-        GatewayType::Quic => {
-            let mut cfg = QuicConfig::default();
-            if let Some(a) = listen_addr {
-                cfg.listen_addr = a;
-            }
-            gws.start_quic(cfg).await.map(|(addr, _)| addr)
-        }
-        GatewayType::MqttSn => {
-            let mut cfg = MqttSnConfig::default();
-            if let Some(a) = listen_addr {
-                cfg.listen_addr = a;
-            }
-            gws.start_mqttsn(cfg).await
-        }
-        GatewayType::Coap => {
-            let mut cfg = CoapConfig::default();
-            if let Some(a) = listen_addr {
-                cfg.listen_addr = a;
-            }
-            gws.start_coap(cfg).await
-        }
-        GatewayType::Stomp => {
-            let mut cfg = StompConfig::default();
-            if let Some(a) = listen_addr {
-                cfg.listen_addr = a;
-            }
-            gws.start_stomp(cfg).await
-        }
-        GatewayType::Jt808 => {
-            let mut cfg = Jt808Config::default();
-            if let Some(a) = listen_addr {
-                cfg.listen_addr = a;
-            }
-            gws.start_jt808(cfg).await
-        }
-        GatewayType::LwM2m => {
-            let mut cfg = LwM2mConfig::default();
-            if let Some(a) = listen_addr {
-                cfg.listen_addr = a;
-            }
-            gws.start_lwm2m(cfg).await
-        }
-        GatewayType::ExProto => {
-            let mut cfg = ExProtoConfig::default();
-            if let Some(a) = listen_addr {
-                cfg.listen_addr = a;
-            }
-            gws.start_exproto(cfg).await
-        }
-        GatewayType::Gbt32960 => {
-            let mut cfg = Gbt32960Config::default();
-            if let Some(a) = listen_addr {
-                cfg.listen_addr = a;
-            }
-            gws.start_gbt32960(cfg).await
-        }
-        GatewayType::Ocpp => {
-            let mut cfg = OcppConfig::default();
-            if let Some(a) = listen_addr {
-                cfg.listen_addr = a;
-            }
-            gws.start_ocpp(cfg).await
-        }
-        GatewayType::Nats => {
-            let mut cfg = NatsGatewayConfig::default();
-            if let Some(a) = listen_addr {
-                cfg.listen_addr = a;
-            }
-            gws.start_nats(cfg).await
-        }
-        GatewayType::Psk => {
-            let mut cfg = PskGatewayConfig::default();
-            if let Some(a) = listen_addr {
-                cfg.listen_addr = a;
-            }
-            gws.start_psk(cfg).await
-        }
-    };
-    res.map_err(|e| e.to_string())?;
-    gws.get_gateway(gw.as_str())
-        .ok_or_else(|| "gateway info unavailable".to_string())
+    /// Protocol-specific overrides, including the optional `listen_addr`.
+    #[serde(flatten)]
+    pub config: serde_json::Map<String, Value>,
 }
 
 /// Enable, disable, or reconfigure a multi-protocol gateway (`PUT /api/v5/gateways/{name}`).
@@ -240,35 +147,46 @@ pub async fn update_gateway(
         );
     };
 
-    match req.enable {
-        Some(true) => {
-            let _ = state.broker.gateways.stop(gw);
-            match start_gateway_inner(&state, gw, req.listen_addr).await {
-                Ok(info) => {
-                    state.record_audit(
-                        "gateway.enable",
-                        gw.as_str(),
-                        "ok",
-                        json!({ "listen_addr": info.listen_addr }),
-                    );
-                    (StatusCode::OK, Json(gateway_info_to_json(info)))
-                }
-                Err(msg) => api_error(StatusCode::BAD_REQUEST, "GATEWAY_START_FAILED", msg),
+    if let Some(enable) = req.enable {
+        // Restarting and disabling an already stopped gateway are both valid.
+        match state.broker.stop_gateway(gw) {
+            Ok(()) | Err(GatewayError::NotRunning(_)) => {}
+            Err(err) => {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "GATEWAY_STOP_FAILED",
+                    err.to_string(),
+                )
             }
         }
-        Some(false) => {
-            let _ = state.broker.gateways.stop(gw);
-            state.record_audit("gateway.disable", gw.as_str(), "ok", json!({}));
-            match state.broker.gateways.get_gateway(gw.as_str()) {
-                Some(info) => (StatusCode::OK, Json(gateway_info_to_json(info))),
-                None => api_error(StatusCode::NOT_FOUND, "NOT_FOUND", "gateway not found"),
+        if enable {
+            if let Err(err) = state
+                .broker
+                .start_gateway_from_config(gw, Value::Object(req.config))
+                .await
+            {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "GATEWAY_START_FAILED",
+                    err.to_string(),
+                );
             }
         }
-        None => match state.broker.gateways.get_gateway(gw.as_str()) {
-            Some(info) => (StatusCode::OK, Json(gateway_info_to_json(info))),
-            None => api_error(StatusCode::NOT_FOUND, "NOT_FOUND", "gateway not found"),
-        },
     }
+    let Some(info) = state.broker.gateways.get_gateway(gw.as_str()) else {
+        return api_error(StatusCode::NOT_FOUND, "NOT_FOUND", "gateway not found");
+    };
+    match req.enable {
+        Some(true) => state.record_audit(
+            "gateway.enable",
+            gw.as_str(),
+            "ok",
+            json!({ "listen_addr": info.listen_addr }),
+        ),
+        Some(false) => state.record_audit("gateway.disable", gw.as_str(), "ok", json!({})),
+        None => {}
+    }
+    (StatusCode::OK, Json(gateway_info_to_json(info)))
 }
 
 /// Start a protocol gateway (`POST /api/v5/gateways/{name}/enable`).
@@ -283,7 +201,7 @@ pub async fn enable_gateway(
         Path(name),
         Json(UpdateGatewayReq {
             enable: Some(true),
-            listen_addr: req.listen_addr,
+            ..req
         }),
     )
     .await
@@ -299,7 +217,7 @@ pub async fn disable_gateway(
         Path(name),
         Json(UpdateGatewayReq {
             enable: Some(false),
-            listen_addr: None,
+            ..Default::default()
         }),
     )
     .await

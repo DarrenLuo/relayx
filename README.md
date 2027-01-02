@@ -164,6 +164,19 @@ On `x86_64-pc-windows-msvc` with Cargo 1.101.0, `cargo tree -p relayx --edges no
 
 **Opt-in storage.** Core Raft replicated storage is available in both profiles. Even `full` leaves `lsm` and `multi-raft-ds` off. The `lsm` feature exposes `LsmDurableStore` for library users. To run local Multi-Raft shards, build with `cargo build -p relayx --release --features multi-raft-ds`, enable clustering and set `cluster.multi_raft_ds_dir`. Setting `data_dir` alone opens neither store.
 
+#### Build and inspect an edge image
+
+The Docker `edge` target packages just the broker. Set `RELAYX_NO_DEFAULT_FEATURES=true` for a lean build and use `RELAYX_FEATURES` to add selected capabilities.
+
+```bash
+docker build --target edge --build-arg RELAYX_NO_DEFAULT_FEATURES=true -t relayx:edge .
+docker build --target edge --build-arg RELAYX_NO_DEFAULT_FEATURES=true \
+  --build-arg RELAYX_FEATURES=quic,otel,sso -t relayx:custom .
+docker run --rm relayx:edge --version
+```
+
+Run `relayx --version` (or `-V`) to check a local binary. For a running node, `GET /api/v5/status` and `relayx-ctl status` report the same `profile` and `features`. The default set is `full`. An empty set is `lean-edge` (`features=none` on the CLI and `[]` in JSON). Other combinations, including `full` with opt-in storage, are `custom`.
+
 ### 2. Run a Single Node
 
 ```bash
@@ -180,6 +193,8 @@ cp relayx.toml.example relayx.toml
   --storage-sync-mode always \
   --sys-interval 10
 ```
+
+Set `RUST_LOG=info,relayx_core=debug` to enable debug logs for the broker core. An explicit `--log-level` overrides `RUST_LOG`. Logging defaults to `info` when neither is set.
 
 Open **`http://127.0.0.1:18083/`** in your browser to access the embedded **RelayX Web Dashboard** (including the built-in MQTT WebSocket client, SQL Rule Studio, and Cluster Topology view).
 

@@ -7,48 +7,40 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
 use relayx_cluster::ClusterError;
-use relayx_common::redact::redacted_config;
+use relayx_common::redact::{redacted_config, SECRET_MASK};
+use relayx_core::{is_node_local_config_key, HOT_RELOADABLE_CONFIG_KEYS};
 use relayx_security::SlowSubsConfig;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// Node-local [`relayx_core::BrokerConfig`] fields that must never be broadcast across heterogeneous cluster nodes.
-const NODE_LOCAL_KEYS: &[&str] = &[
-    "listen_addr",
-    "tls_listen_addr",
-    "tls_cert_path",
-    "tls_key_path",
-    "tls_ca_cert_path",
-    "ws_listen_addr",
-    "wss_listen_addr",
-    "stats_addr",
-    "data_dir",
-    "cluster",
-    "storage",
-    "gateways",
-];
+// The shared redactor handles passwords and URL credentials, but the broker
+// also accepts JWT secrets and arbitrary collector header names.
+fn redacted_broker_config(config: &Value) -> Value {
+    let mut view = redacted_config(config);
+    for key in ["jwt_secret", "redis_auth_url"] {
+        if view["security"][key].is_string() {
+            view["security"][key] = json!(SECRET_MASK);
+        }
+    }
+    if let Some(headers) = view
+        .pointer_mut("/otel/headers")
+        .and_then(Value::as_object_mut)
+    {
+        for value in headers.values_mut() {
+            *value = json!(SECRET_MASK);
+        }
+    }
+    view
+}
 
 /// `GET /api/v5/configs`: return live broker, dashboard auth, slow-subscription, and Raft cluster config.
 pub async fn get_configs(State(state): State<Arc<MgmtState>>) -> Json<Value> {
-    let mut cfg = json!(state.broker.get_config());
-    if let Some(obj) = cfg.as_object_mut() {
-        obj.insert(
-            "dashboard".to_string(),
-            json!({
-                "enforce_auth": state.auth.is_enforced(),
-            }),
-        );
-        obj.insert(
-            "slow_subscriptions".to_string(),
-            json!(state.broker.security.slow_subs.config_snapshot()),
-        );
-        obj.insert(
-            "cluster_config".to_string(),
-            json!(state.broker.cluster_config()),
-        );
-    }
+    let mut cfg = redacted_broker_config(&json!(state.broker.get_config()));
+    cfg["dashboard"] = json!({ "enforce_auth": state.auth.is_enforced() });
+    cfg["slow_subscriptions"] = json!(state.broker.security.slow_subs.config_snapshot());
+    cfg["cluster_config"] = json!(state.broker.cluster_config());
     Json(cfg)
 }
 
@@ -80,7 +72,7 @@ pub async fn update_configs(
         );
     };
     let changed_keys: Vec<_> = obj.keys().cloned().collect();
-    let audit_patch = redacted_config(&raw);
+    let audit_patch = redacted_broker_config(&raw);
     let mut request = match serde_json::from_value::<ConfigPatch>(raw) {
         Ok(request) => request,
         Err(err) => return api_error(StatusCode::BAD_REQUEST, "BAD_CONFIG", err.to_string()),
@@ -92,8 +84,7 @@ pub async fn update_configs(
         request.cluster_config,
         &state.broker.cluster_config(),
     );
-    let has_broker_patch = !request.broker.is_empty();
-    let patch = Value::Object(request.broker);
+    let mut patch = Value::Object(request.broker);
     if let Err(err) = state.broker.validate_config_patch(&patch) {
         return api_error(StatusCode::BAD_REQUEST, "BAD_CONFIG", err);
     }
@@ -103,7 +94,11 @@ pub async fn update_configs(
         }
     }
 
-    if has_broker_patch {
+    // Raft applies committed changes through the broker callback. Standalone
+    // brokers apply them inside update_cluster_config as well.
+    let local = patch.as_object_mut().unwrap();
+    local.retain(|key, _| is_node_local_config_key(key));
+    if !local.is_empty() {
         if let Err(err) = state.broker.update_config(patch) {
             return api_error(StatusCode::BAD_REQUEST, "BAD_CONFIG", err);
         }
@@ -113,7 +108,7 @@ pub async fn update_configs(
         state.auth.set_enforced(enforce);
     }
     if let Some(slow) = request.slow_subscriptions {
-        state.broker.security.slow_subs.update_config(&slow);
+        state.broker.sync_slow_subs_config(&slow);
     }
     state.record_audit(
         "configs.hot_update",
@@ -149,7 +144,13 @@ fn collect_cluster_patch(
             }
         }
     }
-    for (key, value) in broker {
+    let redacted_current = redacted_broker_config(current);
+    broker.retain(|key, value| {
+        if !HOT_RELOADABLE_CONFIG_KEYS.contains(&key.as_str()) {
+            // Dashboard JSON mode echoes read-only fields, including masked secrets.
+            // Leave actual edits in the patch so validation reports the restart.
+            return redacted_current.get(key) != Some(value);
+        }
         if let (Some(Value::Object(previous)), Value::Object(fields)) =
             (current.get(key), &mut *value)
         {
@@ -157,10 +158,14 @@ fn collect_cluster_patch(
                 fields.entry(field).or_insert_with(|| old.clone());
             }
         }
-        if !NODE_LOCAL_KEYS.contains(&key.as_str()) && current.get(key) != Some(value) {
+        if current.get(key) == Some(value) {
+            return false;
+        }
+        if !is_node_local_config_key(key) {
             patch.insert(key.clone(), value.to_string());
         }
-    }
+        true
+    });
     patch
 }
 

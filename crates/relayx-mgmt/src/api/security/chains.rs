@@ -347,23 +347,10 @@ pub async fn import_users_csv(
         );
     }
 
-    let (report, users) = match state
-        .broker
-        .security
-        .import_users_csv_with_users_async(csv)
-        .await
-    {
-        Ok(result) => result,
+    let report = match state.broker.import_users_csv_replicated(csv).await {
+        Ok(report) => report,
         Err(err) => return super::admin_error(err),
     };
-    if state.broker.cluster.config.enabled {
-        for user in users {
-            state
-                .broker
-                .cluster
-                .replicate_user_put(super::replicated_user(user));
-        }
-    }
     let outcome = if report.failed == 0 {
         "ok"
     } else if report.imported > 0 {

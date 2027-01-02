@@ -236,7 +236,7 @@ pub async fn update_slow_sub_settings(
     if let Some(exp) = req.expire_interval_secs {
         cfg.expire_interval_secs = exp;
     }
-    state.broker.security.slow_subs.update_config(&cfg);
+    state.broker.sync_slow_subs_config(&cfg);
     state.record_audit("slow_subs.update_settings", "settings", "ok", json!(cfg));
     get_slow_sub_settings(State(state)).await
 }
