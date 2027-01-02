@@ -61,6 +61,8 @@ impl CapabilityFlags {
     pub const CLUSTER_CONFIG_UNSET: Self = Self(1 << 10);
     /// Sharded Multi-Raft LSM Durable Storage cross-node consensus (`ShardRaftRpcReq`/`Resp`).
     pub const MULTI_RAFT_DS: Self = Self(1 << 11);
+    /// Shard-aware single-hop Multi-Raft DS data RPCs (`ShardDsWriteReq`/`ShardDsReadReq`).
+    pub const SHARD_DS_RPC: Self = Self(1 << 12);
 
     /// Full capability set supported by the current RelayX release.
     pub const ALL_CURRENT: Self = Self(
@@ -75,6 +77,7 @@ impl CapabilityFlags {
             | Self::CHUNKED_SNAPSHOT.0
             | Self::MGMT_AUTH_SYNC.0
             | Self::CLUSTER_CONFIG_UNSET.0
+            | Self::SHARD_DS_RPC.0
             | {
                 #[cfg(feature = "multi-raft-ds")]
                 {
@@ -140,7 +143,7 @@ impl CapabilityFlags {
 
     /// Return canonical human-readable names for every set capability flag.
     pub fn names(self) -> Vec<&'static str> {
-        const TABLE: [(CapabilityFlags, &str); 12] = [
+        const TABLE: [(CapabilityFlags, &str); 13] = [
             (CapabilityFlags::OPENRAFT_V2, "OPENRAFT_V2"),
             (CapabilityFlags::MQ_QUEUES, "MQ_QUEUES"),
             (CapabilityFlags::STREAMS, "STREAMS"),
@@ -156,6 +159,7 @@ impl CapabilityFlags {
                 "CLUSTER_CONFIG_UNSET",
             ),
             (CapabilityFlags::MULTI_RAFT_DS, "MULTI_RAFT_DS"),
+            (CapabilityFlags::SHARD_DS_RPC, "SHARD_DS_RPC"),
         ];
         TABLE
             .iter()
@@ -337,6 +341,10 @@ pub fn required_capability_for_frame(frame: &ClusterFrame) -> CapabilityFlags {
         ClusterFrame::ShardRaftRpcReq { .. } | ClusterFrame::ShardRaftRpcResp { .. } => {
             CapabilityFlags::MULTI_RAFT_DS
         }
+        ClusterFrame::ShardDsWriteReq { .. }
+        | ClusterFrame::ShardDsWriteResp { .. }
+        | ClusterFrame::ShardDsReadReq { .. }
+        | ClusterFrame::ShardDsReadResp { .. } => CapabilityFlags::SHARD_DS_RPC,
         ClusterFrame::DsAppendReq { .. }
         | ClusterFrame::DsAckReq { .. }
         | ClusterFrame::DsWriteResp { .. }
@@ -450,15 +458,20 @@ mod tests {
 
         #[cfg(feature = "multi-raft-ds")]
         {
-            assert_eq!(CapabilityFlags::ALL_CURRENT.bits(), (1 << 12) - 1);
-            assert_eq!(CapabilityFlags::ALL_CURRENT.names().len(), 12);
+            assert_eq!(CapabilityFlags::ALL_CURRENT.bits(), (1 << 13) - 1);
+            assert_eq!(CapabilityFlags::ALL_CURRENT.names().len(), 13);
             assert!(CapabilityFlags::ALL_CURRENT.contains(CapabilityFlags::MULTI_RAFT_DS));
+            assert!(CapabilityFlags::ALL_CURRENT.contains(CapabilityFlags::SHARD_DS_RPC));
         }
         #[cfg(not(feature = "multi-raft-ds"))]
         {
-            assert_eq!(CapabilityFlags::ALL_CURRENT.bits(), (1 << 11) - 1);
-            assert_eq!(CapabilityFlags::ALL_CURRENT.names().len(), 11);
+            assert_eq!(
+                CapabilityFlags::ALL_CURRENT.bits(),
+                ((1 << 11) - 1) | (1 << 12)
+            );
+            assert_eq!(CapabilityFlags::ALL_CURRENT.names().len(), 12);
             assert!(!CapabilityFlags::ALL_CURRENT.contains(CapabilityFlags::MULTI_RAFT_DS));
+            assert!(CapabilityFlags::ALL_CURRENT.contains(CapabilityFlags::SHARD_DS_RPC));
         }
     }
 

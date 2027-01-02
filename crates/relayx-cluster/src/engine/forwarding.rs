@@ -22,6 +22,8 @@ impl RpcResponseKind {
             ClusterFrame::EvictSessionReq { .. } => Self::EvictSession,
             ClusterFrame::RaftRpcReq { .. } => Self::Raft,
             ClusterFrame::ShardRaftRpcReq { shard_id, .. } => Self::ShardRaft(*shard_id),
+            ClusterFrame::ShardDsWriteReq { .. } => Self::ShardDsWrite,
+            ClusterFrame::ShardDsReadReq { .. } => Self::ShardDsRead,
             ClusterFrame::DsAppendReq { .. } | ClusterFrame::DsAckReq { .. } => Self::DsWrite,
             ClusterFrame::DsReadReq { .. } | ClusterFrame::DsTimeRangeReq { .. } => Self::DsRead,
             ClusterFrame::ConfigPatchReq { .. } | ClusterFrame::ConfigUnsetReq { .. } => {
@@ -38,6 +40,8 @@ impl RpcResponseKind {
             | (Self::KickClient, ClusterFrame::KickClientResp { .. })
             | (Self::EvictSession, ClusterFrame::EvictSessionResp { .. })
             | (Self::Raft, ClusterFrame::RaftRpcResp { .. })
+            | (Self::ShardDsWrite, ClusterFrame::ShardDsWriteResp { .. })
+            | (Self::ShardDsRead, ClusterFrame::ShardDsReadResp { .. })
             | (Self::DsWrite, ClusterFrame::DsWriteResp { .. })
             | (Self::DsRead, ClusterFrame::DsReadResp { .. })
             | (Self::ConfigPatch, ClusterFrame::ConfigPatchResp { .. }) => true,

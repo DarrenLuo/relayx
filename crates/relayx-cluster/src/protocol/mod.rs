@@ -12,7 +12,9 @@ pub use types::{
 };
 
 use crate::bpapi::{default_protocol_max, default_protocol_min, CapabilityFlags};
-use crate::replicated_ds::{DsInputRecord, DsRecord};
+use crate::replicated_ds::{
+    DsInputRecord, DsRecord, ShardDsCommand, ShardDsOutcome, ShardDsQuery, ShardDsReadResult,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -449,6 +451,60 @@ pub enum ClusterFrame {
         /// Bincode-serialized `ShardRaftRpcRespPayload` bytes (empty when `error.is_some()`).
         payload: Vec<u8>,
         /// Remote transport, feature, or availability error.
+        error: Option<String>,
+    },
+    /// Shard-aware single-hop Multi-Raft DS write request routed to the owning shard leader.
+    ShardDsWriteReq {
+        /// Correlation ID for `ShardDsWriteResp` reply matching.
+        req_id: u64,
+        /// Single-hop loop guard (`true` when already forwarded by a non-leader Core).
+        forwarded: bool,
+        /// Durable shard command whose `stream_id()` determines the owning shard.
+        cmd: ShardDsCommand,
+    },
+    /// Correlated response to `ShardDsWriteReq`, carrying authoritative shard topology hints.
+    ShardDsWriteResp {
+        /// Correlation ID matching the originating `ShardDsWriteReq`.
+        req_id: u64,
+        /// `true` when committed on the owning shard's Raft quorum.
+        ok: bool,
+        /// Authoritative cluster DS shard count (`0` if unavailable).
+        shard_count: u16,
+        /// Owning shard index computed on the Core.
+        shard_id: u16,
+        /// Deterministic apply outcome when `ok == true`.
+        outcome: Option<ShardDsOutcome>,
+        /// Current recognized leader node ID for `shard_id` (updates caller routing cache).
+        leader_hint: Option<String>,
+        /// Error detail when `ok == false`.
+        error: Option<String>,
+    },
+    /// Shard-aware single-hop Multi-Raft DS read query routed to the owning shard leader.
+    ShardDsReadReq {
+        /// Correlation ID for `ShardDsReadResp` reply matching.
+        req_id: u64,
+        /// Single-hop loop guard (`true` when already forwarded by a non-leader Core).
+        forwarded: bool,
+        /// Enforce `ensure_linearizable()` quorum read barrier on the shard leader.
+        linearizable: bool,
+        /// Read query whose `stream_id()` determines the owning shard.
+        query: ShardDsQuery,
+    },
+    /// Correlated response to `ShardDsReadReq`, carrying authoritative shard topology hints.
+    ShardDsReadResp {
+        /// Correlation ID matching the originating `ShardDsReadReq`.
+        req_id: u64,
+        /// `true` when executed successfully on the owning shard.
+        ok: bool,
+        /// Authoritative cluster DS shard count (`0` if unavailable).
+        shard_count: u16,
+        /// Owning shard index computed on the Core.
+        shard_id: u16,
+        /// Read result payload when `ok == true`.
+        result: Option<ShardDsReadResult>,
+        /// Current recognized leader node ID for `shard_id` (updates caller routing cache).
+        leader_hint: Option<String>,
+        /// Error detail when `ok == false`.
         error: Option<String>,
     },
 }

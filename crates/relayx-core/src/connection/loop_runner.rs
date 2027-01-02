@@ -11,7 +11,8 @@ use super::backpressure::{
 use super::control::{control_exit, encode_and_flush_disconnect, handle_control_signal, LoopExit};
 use super::dispatch::{
     handle_auth_step_to_buf, handle_publish_async_to_buf, handle_subscribe_async_to_buf,
-    observe_outbound_delivery, process_read_buffer, pump_replays, LoopControl, PendingReplay,
+    observe_outbound_delivery, process_read_buffer, pump_replays, pump_replays_async, LoopControl,
+    PendingReplay,
 };
 use super::handshake::HandshakeSession;
 use super::MAX_OUTBOUND_BATCH;
@@ -128,13 +129,7 @@ pub(super) async fn run_connection_loop<T: ConnTransport>(
     read_buf: &mut BytesMut,
     write_buf: &mut BytesMut,
 ) -> LoopExit {
-    let (mut state, retry_interval) = {
-        let cfg = broker.config_snapshot();
-        (
-            LoopState::new(&cfg),
-            Duration::from_secs(cfg.retry_interval_secs.max(1)),
-        )
-    };
+    let (mut state, retry_interval) = LoopState::from_broker(broker);
     if let Err(exit) = Box::pin(flush_initial_and_prefetched(
         broker,
         &mut transport,
@@ -160,13 +155,13 @@ pub(super) async fn run_connection_loop<T: ConnTransport>(
             .pending_replays
             .front()
             .is_some_and(|p| p.can_send(&hs.session));
-        let deadline = state.next_deadline(hs, retry_interval, can_pull);
-        if let Some(next) = deadline {
-            if armed_deadline.is_none_or(|old| next < old) {
-                sleep.as_mut().reset(next.into());
-                armed_deadline = Some(next);
-            }
-        }
+        state.arm_deadline(
+            sleep.as_mut(),
+            &mut armed_deadline,
+            hs,
+            retry_interval,
+            can_pull,
+        );
 
         let step = tokio::select! {
             event = transport.next_io_event(want_write, read_buf, &broker.metrics) => {
@@ -185,7 +180,13 @@ pub(super) async fn run_connection_loop<T: ConnTransport>(
             _ = std::future::ready(()), if can_pull && (drain || replay) => {
                 tokio::task::yield_now().await;
                 hs.session.drain_mqueue(hs.version, hs.client_max_packet_size, write_buf, &broker.metrics);
-                let count = pump_replays(broker, hs, &mut state.pending_replays, write_buf);
+                let count = if !replay {
+                    0
+                } else if broker.cluster.is_multi_raft_ds_active() {
+                    Box::pin(pump_replays_async(broker, hs, &mut state.pending_replays, write_buf)).await
+                } else {
+                    pump_replays(broker, hs, &mut state.pending_replays, write_buf)
+                };
                 state.write_buf_msgs += count;
                 try_flush_outbound(broker, &mut transport, hs, write_buf, &mut state, count)
             }
@@ -199,12 +200,10 @@ pub(super) async fn run_connection_loop<T: ConnTransport>(
             OutboundSyncStep::Close => break,
             OutboundSyncStep::KeepAliveTimeout => {
                 if hs.version.is_v5() {
-                    Box::pin(encode_and_flush_disconnect(
+                    Box::pin(send_keepalive_timeout(
                         broker,
                         &mut transport,
-                        hs.version,
-                        relayx_proto::ReasonCode::KeepAliveTimeout,
-                        None,
+                        hs,
                         write_buf,
                     ))
                     .await;
@@ -230,7 +229,48 @@ pub(super) async fn run_connection_loop<T: ConnTransport>(
     close_exit(&state)
 }
 
+async fn send_keepalive_timeout<T: ConnTransport>(
+    broker: &Broker,
+    transport: &mut T,
+    hs: &HandshakeSession,
+    write_buf: &mut BytesMut,
+) {
+    encode_and_flush_disconnect(
+        broker,
+        transport,
+        hs.version,
+        relayx_proto::ReasonCode::KeepAliveTimeout,
+        None,
+        write_buf,
+    )
+    .await;
+}
+
 impl LoopState {
+    fn from_broker(broker: &Broker) -> (Self, Duration) {
+        let cfg = broker.config_snapshot();
+        (
+            Self::new(&cfg),
+            Duration::from_secs(cfg.retry_interval_secs.max(1)),
+        )
+    }
+
+    fn arm_deadline(
+        &mut self,
+        sleep: Pin<&mut tokio::time::Sleep>,
+        armed: &mut Option<Instant>,
+        hs: &HandshakeSession,
+        retry_interval: Duration,
+        can_pull: bool,
+    ) {
+        if let Some(next) = self.next_deadline(hs, retry_interval, can_pull) {
+            if armed.is_none_or(|old| next < old) {
+                sleep.reset(next.into());
+                *armed = Some(next);
+            }
+        }
+    }
+
     fn new(cfg: &crate::BrokerConfig) -> Self {
         Self {
             inbound_topic_aliases: AHashMap::new(),

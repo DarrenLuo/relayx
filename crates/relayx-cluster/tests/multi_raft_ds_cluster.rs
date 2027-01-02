@@ -6,8 +6,9 @@
 //! 4. Mixed-capability rolling upgrade isolation (Core without `MULTI_RAFT_DS` does not block metadata Raft).
 
 use relayx_cluster::{
-    BpapiConfig, CapabilityFlags, ClusterConfig, ClusterEngine, ClusterError, ClusterOptions,
-    NodeRole, RaftConfig,
+    ds_shard_for_stream, stream_ds_stream_id, BpapiConfig, CapabilityFlags, ClusterConfig,
+    ClusterEngine, ClusterError, ClusterOptions, DsInputRecord, NodeRole, QueueConfig, RaftConfig,
+    ReplayCursor, StreamConfig,
 };
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -696,4 +697,467 @@ async fn removing_active_shard_leader_core_and_self_removal_converge_cleanly() {
     nodes.push(victim);
     nodes.push(self_rm);
     shutdown_and_clean(nodes, dirs).await;
+}
+
+async fn boot_replicant(node_id: &str, seeds: Vec<String>) -> TestCore {
+    let addr = reserve_addr().to_string();
+    let engine = ClusterEngine::open_with_options(
+        ClusterConfig {
+            enabled: true,
+            node_id: node_id.to_string(),
+            role: NodeRole::Replicant,
+            bind_addr: addr.clone(),
+            advertise_addr: addr.clone(),
+            mqtt_addr: "127.0.0.1:1883".into(),
+            seeds,
+            heartbeat_interval_secs: 1,
+            peer_timeout_secs: 6,
+        },
+        ClusterOptions::default(),
+    )
+    .unwrap();
+    let (shutdown, rx) = watch::channel(false);
+    engine.start(rx).await.unwrap();
+    TestCore {
+        node_id: node_id.to_string(),
+        addr,
+        dir: PathBuf::new(),
+        engine,
+        shutdown,
+    }
+}
+
+fn ds_in(topic: &str, payload: &[u8], ts: u64) -> DsInputRecord {
+    DsInputRecord {
+        topic: topic.into(),
+        payload: payload.to_vec(),
+        qos: 1,
+        retain: false,
+        timestamp_ms: ts,
+        expiry_interval_secs: None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn three_core_plus_replicant_single_hop_shard_routing_and_failover() {
+    let addrs: Vec<String> = (0..3).map(|_| reserve_addr().to_string()).collect();
+    let voters: Vec<String> = ["p1", "p2", "p3"].into_iter().map(String::from).collect();
+    let dirs: Vec<PathBuf> = (1..=3).map(|i| fresh_dir(&format!("rep-p{i}"))).collect();
+    let mut cores = boot_core_cluster(&voters, &addrs, &dirs, 4, &fast_raft_cfg(500)).await;
+    let rep = boot_replicant("rep1", addrs.clone()).await;
+
+    wait_for("cores + replicant ready", Duration::from_secs(12), || {
+        (0..4).all(|sid| find_shard_leader(&cores, sid).is_some())
+            && rep.engine.connected_peer_count() == 3
+            && rep.engine.is_multi_raft_ds_active()
+    })
+    .await;
+
+    // 1. Replicant writes to all 4 shards via ReplicatedDsStore and self-learns shard_count=4.
+    let rep_ds = rep.engine.replicated_ds();
+    let mut streams = Vec::new();
+    for sid in 0..4u16 {
+        let s = find_stream_for_shard(&cores[0].engine, sid);
+        let (first, last) = rep_ds
+            .append_batch(
+                s.clone(),
+                vec![ds_in("t/a", b"m1", 1_000), ds_in("t/b", b"m2", 2_000)],
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!((first, last), (1, 2));
+        streams.push(s);
+    }
+    assert_eq!(rep.engine.effective_ds_shard_count(), 4);
+
+    // 2. Non-leader Core writes & linearizably reads shard 0 (Core-to-Core 1-hop forwarding).
+    let leader0_id = find_shard_leader(&cores, 0).unwrap().node_id.clone();
+    let follower0 = cores.iter().find(|n| n.node_id != leader0_id).unwrap();
+    let f_ds = follower0.engine.replicated_ds();
+    assert_eq!(
+        f_ds.append_batch(streams[0].clone(), vec![ds_in("t/c", b"m3", 3_000)], None)
+            .await
+            .unwrap(),
+        (3, 3)
+    );
+    assert_eq!(
+        f_ds.ack_cursor(&streams[0], "cg", 2, false).await.unwrap(),
+        2
+    );
+    assert_eq!(
+        rep_ds.read_after(&streams[0], 0, 10).await.unwrap().len(),
+        3
+    );
+    assert_eq!(
+        rep_ds.latest_records(&streams[0], 2).await.unwrap()[0].seq,
+        2
+    );
+    assert_eq!(
+        rep_ds
+            .query_by_time_range(&streams[0], 2_000, 3_000, 10)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(rep_ds.cursor_opt(&streams[0], "cg").await.unwrap(), Some(2));
+    assert_eq!(rep_ds.list_cursors(&streams[0]).await.unwrap()["cg"], 2);
+    assert_eq!(
+        rep_ds
+            .stream_summary(&streams[0])
+            .await
+            .unwrap()
+            .record_count,
+        3
+    );
+    // Metadata Raft CoreStateMachine.ds MUST remain empty (zero DS data leakage!).
+    assert_eq!(
+        cores[0].engine.replicated_ds().local_stats().total_records,
+        0
+    );
+
+    // 3. Kill shard 0 leader -> Replicant refreshes leader_hint transparently and continues.
+    let killed_idx = cores.iter().position(|n| n.node_id == leader0_id).unwrap();
+    let killed = cores.remove(killed_idx);
+    let _ = killed.engine.leave().await;
+    shutdown_core(&killed).await;
+    drop(killed);
+    wait_for("new shard 0 leader", Duration::from_secs(10), || {
+        find_shard_leader(&cores, 0).is_some()
+    })
+    .await;
+    assert_eq!(
+        rep_ds
+            .append_batch(streams[0].clone(), vec![ds_in("t/d", b"m4", 4_000)], None)
+            .await
+            .unwrap(),
+        (4, 4)
+    );
+    assert_eq!(
+        rep_ds.read_after(&streams[0], 0, 10).await.unwrap().len(),
+        4
+    );
+
+    let _ = rep.shutdown.send(true);
+    shutdown_and_clean(cores, dirs).await;
+}
+
+async fn verify_stream_cutover(cores: &[TestCore], rep: &TestCore) {
+    let scfg = StreamConfig {
+        name: "events".into(),
+        topic_filter: "ev/#".into(),
+        retention_secs: 0,
+        max_bytes: 0,
+        max_records: 5,
+    };
+    cores[0].engine.streams.create_stream(scfg).unwrap();
+    wait_for("stream config on replicant", Duration::from_secs(5), || {
+        rep.engine.streams.get_stream("events").is_some()
+    })
+    .await;
+
+    for i in 1..=7u64 {
+        let out = rep
+            .engine
+            .streams
+            .append_for_topic_async("ev/1", format!("v{i}").into_bytes(), 1, 10_000 + i * 100)
+            .await
+            .unwrap();
+        assert_eq!(out, vec![("events".into(), i)]);
+    }
+    let earliest = rep
+        .engine
+        .streams
+        .replay_async("events", ReplayCursor::Earliest, 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        earliest.iter().map(|r| r.offset).collect::<Vec<_>>(),
+        vec![3, 4, 5, 6, 7]
+    );
+    assert_eq!(
+        rep.engine
+            .streams
+            .replay_async("events", ReplayCursor::Latest, 2)
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.offset)
+            .collect::<Vec<_>>(),
+        vec![6, 7]
+    );
+    assert_eq!(
+        cores[1]
+            .engine
+            .streams
+            .replay_async("events", ReplayCursor::TimestampMs(10_500), 10)
+            .await
+            .unwrap()
+            .len(),
+        3
+    );
+    rep.engine
+        .streams
+        .commit_group_offset_async("events", "grp-a", 6)
+        .await
+        .unwrap();
+    assert_eq!(
+        cores[2]
+            .engine
+            .streams
+            .get_group_offset_async("events", "grp-a")
+            .await
+            .unwrap(),
+        Some(6)
+    );
+    let view = rep.engine.streams.get_stream_async("events").await.unwrap();
+    assert_eq!(view.metrics.record_count, 5);
+    assert_eq!(
+        view.metrics.shard_id,
+        ds_shard_for_stream(&stream_ds_stream_id("events"), 4)
+    );
+    assert!(rep
+        .engine
+        .streams
+        .delete_stream_async("events")
+        .await
+        .unwrap());
+    assert!(rep
+        .engine
+        .replicated_ds()
+        .read_after(&stream_ds_stream_id("events"), 0, 10)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+async fn verify_queue_cutover(cores: &[TestCore], rep: &TestCore) {
+    cores[0]
+        .engine
+        .mq
+        .create_queue(QueueConfig {
+            name: "jobs".into(),
+            topic_filter: "job/#".into(),
+            max_retries: 0,
+            dlq_topic: Some("dlq/jobs".into()),
+            ..QueueConfig::default()
+        })
+        .unwrap();
+    wait_for("queue replicated", Duration::from_secs(5), || {
+        cores
+            .iter()
+            .all(|c| c.engine.mq.get_queue("jobs").is_some())
+            && rep.engine.mq.get_queue("jobs").is_some()
+    })
+    .await;
+    for i in 1..=3 {
+        cores[0].engine.mq.enqueue_for_topic(
+            "job/1",
+            format!("j{i}").into_bytes(),
+            1,
+            Default::default(),
+        );
+    }
+    let l1 = cores[0]
+        .engine
+        .mq
+        .poll_lease("jobs", "worker-1", 30_000)
+        .unwrap()
+        .unwrap();
+    assert!(cores[0].engine.mq.ack("jobs", l1.msg_id).unwrap());
+    let l2 = cores[0]
+        .engine
+        .mq
+        .poll_lease("jobs", "worker-1", 30_000)
+        .unwrap()
+        .unwrap();
+    let _ = cores[0].engine.mq.nack("jobs", l2.msg_id).unwrap();
+
+    wait_for("dlq replicated to shard", Duration::from_secs(5), || {
+        let dlq_ok = cores[0]
+            .engine
+            .multi_raft_ds()
+            .unwrap()
+            .query_offset_range("$dlq:jobs", 1, 10)
+            .unwrap()
+            .len()
+            == 1;
+        let q_recs = cores[0]
+            .engine
+            .multi_raft_ds()
+            .unwrap()
+            .query_offset_range("$q:jobs", 1, 10)
+            .unwrap();
+        dlq_ok && q_recs.len() == 1 && q_recs[0].seq == 3
+    })
+    .await;
+    let rep_dlq = rep.engine.mq.list_dlq_async("jobs", 10).await.unwrap();
+    assert_eq!(rep_dlq.len(), 1);
+    assert_eq!(rep_dlq[0].payload, b"j2");
+    assert_eq!(
+        cores[0].engine.replicated_ds().local_stats().total_records,
+        0
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn streams_and_queues_cutover_end_to_end_across_cores_and_replicant() {
+    let addrs: Vec<String> = (0..3).map(|_| reserve_addr().to_string()).collect();
+    let voters: Vec<String> = ["q1", "q2", "q3"].into_iter().map(String::from).collect();
+    let dirs: Vec<PathBuf> = (1..=3).map(|i| fresh_dir(&format!("mqs-q{i}"))).collect();
+    let mut cores = boot_core_cluster(&voters, &addrs, &dirs, 4, &fast_raft_cfg(500)).await;
+    let rep = boot_replicant("rep-mqs", addrs.clone()).await;
+
+    wait_for("cluster + replicant ready", Duration::from_secs(12), || {
+        cores.iter().any(|n| n.engine.is_raft_leader())
+            && (0..4).all(|sid| find_shard_leader(&cores, sid).is_some())
+            && rep.engine.connected_peer_count() == 3
+            && rep.engine.is_multi_raft_ds_active()
+    })
+    .await;
+
+    verify_stream_cutover(&cores, &rep).await;
+    verify_queue_cutover(&cores, &rep).await;
+
+    // Restart Core q3 and verify hydrate_from_multi_raft_ds recovers pending job #3 + dlq_count.
+    let q3 = cores.pop().unwrap();
+    let (q3_addr, q3_dir) = (q3.addr.clone(), q3.dir.clone());
+    shutdown_core(&q3).await;
+    drop(q3);
+    let restarted_q3 = boot_core(
+        "q3",
+        q3_addr,
+        vec![addrs[0].clone(), addrs[1].clone()],
+        voters,
+        q3_dir,
+        4,
+        fast_raft_cfg(500),
+        BpapiConfig::default(),
+    )
+    .await;
+    let hydrated = restarted_q3
+        .engine
+        .mq
+        .poll_lease("jobs", "after-restart", 30_000)
+        .unwrap()
+        .expect("pending job #3 hydrated from Multi-Raft DS shard");
+    assert_eq!(hydrated.message.payload, b"j3");
+    assert_eq!(
+        restarted_q3
+            .engine
+            .mq
+            .queue_metrics("jobs")
+            .unwrap()
+            .dlq_count,
+        1
+    );
+
+    let _ = rep.shutdown.send(true);
+    cores.push(restarted_q3);
+    shutdown_and_clean(cores, dirs).await;
+}
+
+async fn boot_single_s3_core(addr: String, dir: PathBuf) -> TestCore {
+    boot_core(
+        "sq1",
+        addr,
+        Vec::new(),
+        vec!["sq1".into()],
+        dir,
+        2,
+        fast_raft_cfg(5),
+        BpapiConfig::default(),
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stage3_large_queue_hydration_u64_max_read_and_snapshot_preservation() {
+    let (addr, dir) = (reserve_addr().to_string(), fresh_dir("s3-large-q"));
+    let c1 = boot_single_s3_core(addr.clone(), dir.clone()).await;
+    wait_for(
+        "single core + 2 shards ready",
+        Duration::from_secs(10),
+        || {
+            c1.engine.is_raft_leader()
+                && (0..2).all(|sid| c1.engine.multi_raft_ds().unwrap().is_shard_leader(sid))
+        },
+    )
+    .await;
+
+    // B5: ReadAfter with u64::MAX must return empty Vec cleanly (no wrap-around).
+    assert!(c1
+        .engine
+        .replicated_ds()
+        .read_after("edge-stream", u64::MAX, 10)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // B1-B: Enqueue > 1,000 messages into $q/bigq and confirm full hydration after restart.
+    c1.engine
+        .mq
+        .create_queue(QueueConfig {
+            name: "bigq".into(),
+            topic_filter: "big/#".into(),
+            max_len: 2_000,
+            ..QueueConfig::default()
+        })
+        .unwrap();
+    for i in 0..1_050u32 {
+        c1.engine.mq.enqueue_for_topic(
+            "big/1",
+            format!("v{i}").into_bytes(),
+            1,
+            Default::default(),
+        );
+    }
+    wait_for(
+        "all 1,050 queue records persisted",
+        Duration::from_secs(10),
+        || {
+            c1.engine
+                .multi_raft_ds()
+                .unwrap()
+                .query_offset_range("$q:bigq", 1045, 1055)
+                .unwrap()
+                .last()
+                .is_some_and(|r| r.seq == 1_050)
+        },
+    )
+    .await;
+
+    shutdown_core(&c1).await;
+    drop(c1);
+
+    let c2 = boot_single_s3_core(addr, dir.clone()).await;
+    assert_eq!(c2.engine.mq.queue_metrics("bigq").unwrap().pending, 1_050);
+
+    // B1-A: Live inflight lease + ready messages survive metadata snapshot compaction/sync.
+    let leased = c2
+        .engine
+        .mq
+        .poll_lease("bigq", "c1", 30_000)
+        .unwrap()
+        .unwrap();
+    assert_eq!(leased.msg_id, 1);
+    for i in 0..10 {
+        c2.engine
+            .replicate_cluster_config([(format!("snap.k{i}"), "1".into())].into())
+            .await
+            .unwrap();
+    }
+    wait_for("metadata snapshot taken", Duration::from_secs(5), || {
+        c2.engine
+            .raft_status()
+            .is_some_and(|st| st.snapshot_index > 0)
+    })
+    .await;
+    let m = c2.engine.mq.queue_metrics("bigq").unwrap();
+    assert_eq!((m.pending, m.inflight), (1_049, 1));
+
+    shutdown_core(&c2).await;
+    drop(c2);
+    let _ = std::fs::remove_dir_all(dir);
 }

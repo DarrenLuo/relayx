@@ -25,7 +25,9 @@ pub use types::{
 use crate::engine::ClusterEngine;
 use crate::error::ClusterError;
 use crate::protocol::RlogEntry;
-use crate::replicated_ds::{DsInputRecord, DsState, DEFAULT_DS_MAX_READ_LIMIT};
+use crate::replicated_ds::{
+    DsInputRecord, DsState, DEFAULT_DS_MAX_READ_LIMIT, DEFAULT_DS_MAX_RECORDS_PER_STREAM,
+};
 use bucket::{ActiveLease, QueueBucket};
 use parking_lot::RwLock;
 use relayx_common::time::now_epoch_ms;
@@ -140,6 +142,14 @@ impl MessageQueueManager {
             bucket.enforce_max_len();
             config
         };
+        if let Some(cluster) = self.cluster_engine() {
+            cluster.replicate_ds_prune_retention(
+                queue_ds_stream_id(name),
+                None,
+                Some(updated.max_len),
+                None,
+            );
+        }
         self.replicate_meta(RlogEntry::QueuePut(updated.clone()));
         Ok(updated)
     }
@@ -158,6 +168,10 @@ impl MessageQueueManager {
             existed
         };
         if removed {
+            if let Some(cluster) = self.cluster_engine() {
+                cluster.replicate_ds_delete_stream(queue_ds_stream_id(name));
+                cluster.replicate_ds_delete_stream(queue_dlq_stream_id(name));
+            }
             self.replicate_meta(RlogEntry::QueueDel(name.to_string()));
         }
         Ok(removed)
@@ -166,21 +180,21 @@ impl MessageQueueManager {
     /// Return all registered queues (sorted by name) together with live metrics.
     pub fn list_queues(&self) -> Vec<QueueView> {
         let guard = self.state.read();
-        let shards = guard.ds.shard_count();
+        let shards = self.effective_shard_count(guard.ds.shard_count());
         guard.queues.values().map(|b| b.view(shards)).collect()
     }
 
     /// Look up a single queue configuration and live metrics by name.
     pub fn get_queue(&self, name: &str) -> Option<QueueView> {
         let guard = self.state.read();
-        let shards = guard.ds.shard_count();
+        let shards = self.effective_shard_count(guard.ds.shard_count());
         guard.queues.get(name).map(|b| b.view(shards))
     }
 
     /// Return live metrics for a single queue by name.
     pub fn queue_metrics(&self, name: &str) -> Option<QueueMetrics> {
         let guard = self.state.read();
-        let shards = guard.ds.shard_count();
+        let shards = self.effective_shard_count(guard.ds.shard_count());
         guard.queues.get(name).map(|b| b.metrics(shards))
     }
 
@@ -407,7 +421,7 @@ impl MessageQueueManager {
         msg_id: u64,
         consumer_id: Option<&str>,
     ) -> Result<NackOutcome, ClusterError> {
-        let (outcome, dlq_event, watermark_update) = {
+        let (outcome, dlq_event, dlq_repl, watermark_update) = {
             let mut guard = self.state.write();
             let Some(bucket) = guard.queues.get_mut(queue) else {
                 return Err(ClusterError::QueueNotFound(queue.to_string()));
@@ -434,12 +448,12 @@ impl MessageQueueManager {
                 bucket.ready.push_front(msg);
                 bucket.counters.redelivered_total =
                     bucket.counters.redelivered_total.saturating_add(1);
-                (NackOutcome::Requeued { msg_id, retries }, None, None)
+                (NackOutcome::Requeued { msg_id, retries }, None, None, None)
             } else {
                 let dlq_topic = bucket.config.dlq_topic.clone();
                 bucket.counters.dlq_count = bucket.counters.dlq_count.saturating_add(1);
                 let ds_id = queue_ds_stream_id(queue);
-                Self::record_dlq_in_ds(&mut guard.ds, queue, &msg);
+                let dlq_input = Self::record_dlq_in_ds(&mut guard.ds, queue, &msg);
                 let wm = Self::advance_ds_watermark(&mut guard, queue, &ds_id);
                 let ev = dlq_topic.clone().map(|t| (t, msg.clone()));
                 (
@@ -449,6 +463,7 @@ impl MessageQueueManager {
                         message: msg,
                     },
                     ev,
+                    Some((queue_dlq_stream_id(queue), dlq_input)),
                     wm.map(|seq| (ds_id, seq)),
                 )
             }
@@ -457,8 +472,15 @@ impl MessageQueueManager {
         if let Some((dlq_topic, msg)) = dlq_event {
             self.fire_dlq_callback(&dlq_topic, &msg);
         }
-        if let Some((ds_id, seq)) = watermark_update {
-            if let Some(cluster) = self.cluster_engine() {
+        if let Some(cluster) = self.cluster_engine() {
+            if let Some((dlq_id, dlq_input)) = dlq_repl {
+                cluster.replicate_ds_append(
+                    dlq_id,
+                    vec![dlq_input],
+                    Some(DEFAULT_DS_MAX_RECORDS_PER_STREAM),
+                );
+            }
+            if let Some((ds_id, seq)) = watermark_update {
                 cluster.replicate_ds_ack(ds_id, MQ_WATERMARK_CONSUMER.to_string(), seq, true);
             }
         }
@@ -473,6 +495,7 @@ impl MessageQueueManager {
         }
         let mut report = ReclaimReport::default();
         let mut dlq_events: Vec<(String, QueueMessage)> = Vec::new();
+        let mut dlq_repl: Vec<(String, DsInputRecord)> = Vec::new();
         let mut watermarks: Vec<(String, u64)> = Vec::new();
 
         {
@@ -484,7 +507,8 @@ impl MessageQueueManager {
                     None => continue,
                 };
                 for msg in dlq_msgs {
-                    Self::record_dlq_in_ds(&mut guard.ds, &qname, &msg);
+                    let dlq_input = Self::record_dlq_in_ds(&mut guard.ds, &qname, &msg);
+                    dlq_repl.push((queue_dlq_stream_id(&qname), dlq_input));
                 }
                 if touched_wm {
                     let ds_id = queue_ds_stream_id(&qname);
@@ -499,6 +523,13 @@ impl MessageQueueManager {
             self.fire_dlq_callback(&topic, &msg);
         }
         if let Some(cluster) = self.cluster_engine() {
+            for (dlq_id, dlq_input) in dlq_repl {
+                cluster.replicate_ds_append(
+                    dlq_id,
+                    vec![dlq_input],
+                    Some(DEFAULT_DS_MAX_RECORDS_PER_STREAM),
+                );
+            }
             for (ds_id, wm) in watermarks {
                 cluster.replicate_ds_ack(ds_id, MQ_WATERMARK_CONSUMER.to_string(), wm, true);
             }
@@ -528,6 +559,48 @@ impl MessageQueueManager {
                 retries: 0,
             })
             .collect())
+    }
+
+    /// Async variant of [`Self::list_dlq`] querying the owning Multi-Raft DS shard when active.
+    pub async fn list_dlq_async(
+        &self,
+        queue: &str,
+        limit: usize,
+    ) -> Result<Vec<QueueMessage>, ClusterError> {
+        let Some(cluster) = self
+            .cluster_engine()
+            .filter(|c| c.is_multi_raft_ds_active())
+        else {
+            return self.list_dlq(queue, limit);
+        };
+        if !self.state.read().queues.contains_key(queue) {
+            return Err(ClusterError::QueueNotFound(queue.to_string()));
+        }
+        let dlq_id = queue_dlq_stream_id(queue);
+        let bounded = limit.min(DEFAULT_DS_MAX_READ_LIMIT);
+        let recs = cluster
+            .replicated_ds()
+            .read_after(&dlq_id, 0, bounded)
+            .await?;
+        Ok(recs
+            .into_iter()
+            .map(|r| QueueMessage {
+                msg_id: r.seq,
+                queue: queue.to_string(),
+                topic: r.topic,
+                payload: r.payload,
+                qos: r.qos,
+                props: BTreeMap::new(),
+                enqueued_at_ms: r.timestamp_ms,
+                retries: 0,
+            })
+            .collect())
+    }
+
+    fn effective_shard_count(&self, fallback: u16) -> u16 {
+        self.cluster_engine()
+            .map(|c| c.effective_ds_shard_count())
+            .unwrap_or(fallback)
     }
 
     fn fire_dlq_callback(&self, dlq_topic: &str, msg: &QueueMessage) {

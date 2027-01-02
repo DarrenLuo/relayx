@@ -6,9 +6,12 @@
 //! transport via isolated `ShardRaftRpcReq`/`ShardRaftRpcResp` frames.
 
 use super::lsm_store::{
-    validate_stream_id, ShardDsCommand, ShardDsOutcome, ShardInstallSnapshotErr, ShardLsmLogStore,
-    ShardLsmPartitions, ShardLsmStateMachine, ShardRaftRpcReqPayload, ShardRaftRpcRespPayload,
-    ShardRaftTypeConfig,
+    ShardInstallSnapshotErr, ShardLsmLogStore, ShardLsmPartitions, ShardLsmStateMachine,
+    ShardRaftRpcReqPayload, ShardRaftRpcRespPayload, ShardRaftTypeConfig,
+};
+use super::shard_rpc::{
+    validate_stream_id, ShardDsCommand, ShardDsOutcome, ShardDsQuery, ShardDsReadResult,
+    ShardDsStreamSummary,
 };
 use super::types::{ds_shard_for_stream, DsInputRecord, DsRecord, DEFAULT_DS_MAX_BATCH_RECORDS};
 use crate::engine::{ClusterEngine, MAX_CLUSTER_FRAME_SIZE};
@@ -16,8 +19,8 @@ use crate::error::ClusterError;
 use crate::raft::{raft_node_id, EmqxRaftNode, RaftConfig};
 use bincode::Options;
 use openraft::error::{
-    ChangeMembershipError, ClientWriteError, InstallSnapshotError, NetworkError, RPCError,
-    RaftError, RemoteError, Unreachable,
+    ChangeMembershipError, CheckIsLeaderError, ClientWriteError, InstallSnapshotError,
+    NetworkError, RPCError, RaftError, RemoteError, Unreachable,
 };
 use openraft::network::{Backoff, RPCOption, RaftNetwork, RaftNetworkFactory};
 use openraft::raft::{
@@ -760,22 +763,131 @@ impl MultiRaftDsEngine {
         .await
     }
 
+    /// Enforce OpenRaft quorum linearizability on `shard_id` before serving a leader read.
+    pub async fn ensure_shard_linearizable(
+        &self,
+        shard_id: u16,
+        timeout: Duration,
+    ) -> Result<(), ClusterError> {
+        let shard = self
+            .shards
+            .get(usize::from(shard_id))
+            .ok_or_else(|| ClusterError::Storage(format!("shard {shard_id} out of bounds")))?;
+        let res = tokio::time::timeout(timeout, shard.raft.ensure_linearizable())
+            .await
+            .map_err(|_| {
+                ClusterError::Timeout(format!("shard {shard_id} linearizable read timed out"))
+            })?;
+        match res {
+            Ok(_) => Ok(()),
+            Err(RaftError::APIError(CheckIsLeaderError::ForwardToLeader(fwd))) => {
+                Err(ClusterError::NotLeader {
+                    leader_hint: fwd.leader_node.map(|n| n.node_id),
+                })
+            }
+            Err(RaftError::APIError(CheckIsLeaderError::QuorumNotEnough(q))) => Err(
+                ClusterError::Operation(format!("shard {shard_id} quorum unavailable: {q}")),
+            ),
+            Err(RaftError::Fatal(fatal)) => Err(ClusterError::Operation(format!(
+                "Multi-Raft DS fatal: {fatal}"
+            ))),
+        }
+    }
+
+    /// Execute any [`ShardDsCommand`] on its owning shard's OpenRaft consensus group.
+    pub async fn execute_command(
+        &self,
+        cmd: ShardDsCommand,
+        timeout: Duration,
+    ) -> Result<ShardDsOutcome, ClusterError> {
+        validate_stream_id(cmd.stream_id())?;
+        if let ShardDsCommand::AppendBatch { ref records, .. } = cmd {
+            if records.is_empty() {
+                return Ok(ShardDsOutcome::NoOp);
+            }
+            if records.len() > DEFAULT_DS_MAX_BATCH_RECORDS {
+                return Err(ClusterError::InvalidConfig(format!(
+                    "Multi-Raft DS batch size {} exceeds max {DEFAULT_DS_MAX_BATCH_RECORDS}",
+                    records.len()
+                )));
+            }
+        }
+        let shard = self.shard_ref(cmd.stream_id())?;
+        commit_shard_command_with_timeout(&shard.raft, cmd, timeout).await
+    }
+
+    /// Execute any [`ShardDsQuery`] on its owning shard, optionally enforcing Raft linearizability
+    /// and offloading the `fjall` MVCC disk scan onto `tokio::task::spawn_blocking`.
+    pub async fn execute_query(
+        &self,
+        query: ShardDsQuery,
+        linearizable: bool,
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> Result<ShardDsReadResult, ClusterError> {
+        validate_stream_id(query.stream_id())?;
+        let shard = self.shard_ref(query.stream_id())?;
+        if linearizable {
+            self.ensure_shard_linearizable(shard.shard_id, timeout)
+                .await?;
+        }
+        let parts = shard.parts.clone();
+        tokio::task::spawn_blocking(move || match query {
+            ShardDsQuery::ReadAfter {
+                stream_id,
+                after_seq,
+                limit,
+            } => match after_seq.checked_add(1) {
+                Some(start) => parts
+                    .query_offset_range_bounded(&stream_id, start, limit, max_bytes)
+                    .map(ShardDsReadResult::Records),
+                None => Ok(ShardDsReadResult::Records(Vec::new())),
+            },
+            ShardDsQuery::Latest { stream_id, limit } => parts
+                .query_latest_bounded(&stream_id, limit, max_bytes)
+                .map(ShardDsReadResult::Records),
+            ShardDsQuery::TimeRange {
+                stream_id,
+                start_ms,
+                end_ms,
+                limit,
+            } => parts
+                .query_time_range_bounded(&stream_id, start_ms, end_ms, limit, max_bytes)
+                .map(ShardDsReadResult::Records),
+            ShardDsQuery::ReadCursor {
+                stream_id,
+                consumer_id,
+            } => parts
+                .read_cursor_opt(&stream_id, &consumer_id)
+                .map(ShardDsReadResult::Cursor),
+            ShardDsQuery::ListCursors { stream_id } => parts
+                .list_cursors(&stream_id)
+                .map(ShardDsReadResult::Cursors),
+            ShardDsQuery::StreamSummary { stream_id } => parts
+                .stream_summary(&stream_id)
+                .map(ShardDsReadResult::Summary),
+        })
+        .await
+        .map_err(|e| ClusterError::Storage(format!("shard query join failed: {e}")))?
+    }
+
     /// Durably append a full [`DsInputRecord`] through `stream_id`'s owning OpenRaft shard.
     pub async fn append_record(
         &self,
         stream_id: &str,
         record: DsInputRecord,
     ) -> Result<u64, ClusterError> {
-        validate_stream_id(stream_id)?;
-        let shard = self.shard_ref(stream_id)?;
-        let outcome = commit_shard_command(
-            &shard.raft,
-            ShardDsCommand::Append {
-                stream_id: stream_id.to_string(),
-                record,
-            },
-        )
-        .await?;
+        let outcome = self
+            .execute_command(
+                ShardDsCommand::Append {
+                    stream_id: stream_id.to_string(),
+                    record,
+                    max_records: None,
+                    max_bytes: None,
+                },
+                SHARD_COMMIT_TIMEOUT,
+            )
+            .await?;
         match outcome {
             ShardDsOutcome::Appended { last_offset, .. } => Ok(last_offset),
             other => Err(ClusterError::Operation(format!(
@@ -794,21 +906,17 @@ impl MultiRaftDsEngine {
         if records.is_empty() {
             return Ok((0, 0));
         }
-        if records.len() > DEFAULT_DS_MAX_BATCH_RECORDS {
-            return Err(ClusterError::InvalidConfig(format!(
-                "Multi-Raft DS batch size {} exceeds max {DEFAULT_DS_MAX_BATCH_RECORDS}",
-                records.len()
-            )));
-        }
-        let shard = self.shard_ref(stream_id)?;
-        let outcome = commit_shard_command(
-            &shard.raft,
-            ShardDsCommand::AppendBatch {
-                stream_id: stream_id.to_string(),
-                records,
-            },
-        )
-        .await?;
+        let outcome = self
+            .execute_command(
+                ShardDsCommand::AppendBatch {
+                    stream_id: stream_id.to_string(),
+                    records,
+                    max_records: None,
+                    max_bytes: None,
+                },
+                SHARD_COMMIT_TIMEOUT,
+            )
+            .await?;
         match outcome {
             ShardDsOutcome::Appended {
                 first_offset,
@@ -852,20 +960,64 @@ impl MultiRaftDsEngine {
         stream_id: &str,
         cutoff_ms: u64,
     ) -> Result<usize, ClusterError> {
-        validate_stream_id(stream_id)?;
-        let shard = self.shard_ref(stream_id)?;
-        let outcome = commit_shard_command(
-            &shard.raft,
-            ShardDsCommand::PruneBefore {
-                stream_id: stream_id.to_string(),
-                cutoff_ms,
-            },
-        )
-        .await?;
+        let outcome = self
+            .execute_command(
+                ShardDsCommand::PruneBefore {
+                    stream_id: stream_id.to_string(),
+                    cutoff_ms,
+                },
+                SHARD_COMMIT_TIMEOUT,
+            )
+            .await?;
         match outcome {
             ShardDsOutcome::Pruned { removed } => Ok(removed),
             other => Err(ClusterError::Operation(format!(
                 "unexpected Multi-Raft outcome for PruneBefore: {other:?}"
+            ))),
+        }
+    }
+
+    /// Durably enforce combined time/count/byte retention caps on `stream_id`.
+    pub async fn prune_retention(
+        &self,
+        stream_id: &str,
+        cutoff_ms: Option<u64>,
+        max_records: Option<usize>,
+        max_bytes: Option<usize>,
+    ) -> Result<usize, ClusterError> {
+        let outcome = self
+            .execute_command(
+                ShardDsCommand::PruneRetention {
+                    stream_id: stream_id.to_string(),
+                    cutoff_ms,
+                    max_records,
+                    max_bytes,
+                },
+                SHARD_COMMIT_TIMEOUT,
+            )
+            .await?;
+        match outcome {
+            ShardDsOutcome::Pruned { removed } => Ok(removed),
+            other => Err(ClusterError::Operation(format!(
+                "unexpected Multi-Raft outcome for PruneRetention: {other:?}"
+            ))),
+        }
+    }
+
+    /// Atomically delete all persisted records and metadata for `stream_id` on its owning shard.
+    pub async fn delete_stream(&self, stream_id: &str) -> Result<usize, ClusterError> {
+        let outcome = self
+            .execute_command(
+                ShardDsCommand::DeleteStream {
+                    stream_id: stream_id.to_string(),
+                },
+                SHARD_COMMIT_TIMEOUT,
+            )
+            .await?;
+        match outcome {
+            ShardDsOutcome::StreamDeleted { removed } => Ok(removed),
+            other => Err(ClusterError::Operation(format!(
+                "unexpected Multi-Raft outcome for DeleteStream: {other:?}"
             ))),
         }
     }
@@ -877,17 +1029,17 @@ impl MultiRaftDsEngine {
         consumer_id: &str,
         ack_seq: u64,
     ) -> Result<u64, ClusterError> {
-        validate_stream_id(stream_id)?;
-        let shard = self.shard_ref(stream_id)?;
-        let outcome = commit_shard_command(
-            &shard.raft,
-            ShardDsCommand::AckCursor {
-                stream_id: stream_id.to_string(),
-                consumer_id: consumer_id.to_string(),
-                ack_seq,
-            },
-        )
-        .await?;
+        let outcome = self
+            .execute_command(
+                ShardDsCommand::AckCursor {
+                    stream_id: stream_id.to_string(),
+                    consumer_id: consumer_id.to_string(),
+                    ack_seq,
+                    prune_acked: false,
+                },
+                SHARD_COMMIT_TIMEOUT,
+            )
+            .await?;
         match outcome {
             ShardDsOutcome::CursorAcked { ack_seq } => Ok(ack_seq),
             other => Err(ClusterError::Operation(format!(
@@ -901,6 +1053,37 @@ impl MultiRaftDsEngine {
         self.shard_ref(stream_id)?
             .parts
             .read_cursor(stream_id, consumer_id)
+    }
+
+    /// Paginated `spawn_blocking` read of unacked queue records + DLQ count for restart hydration.
+    pub(crate) async fn hydrate_queue_snapshot(
+        &self,
+        ds_id: String,
+        dlq_id: String,
+        watermark_consumer: &'static str,
+        max_len: usize,
+    ) -> Result<(u64, Vec<DsRecord>, u64), ClusterError> {
+        let q_parts = self.shard_ref(&ds_id)?.parts.clone();
+        let dlq_parts = self.shard_ref(&dlq_id)?.parts.clone();
+        tokio::task::spawn_blocking(move || {
+            let watermark = q_parts.read_cursor(&ds_id, watermark_consumer).unwrap_or(0);
+            let recs = match watermark.checked_add(1) {
+                Some(start) => q_parts.query_offset_range_all(&ds_id, start, max_len)?,
+                None => Vec::new(),
+            };
+            let dlq_count = dlq_parts
+                .stream_summary(&dlq_id)
+                .map(|s| s.next_seq.saturating_sub(1))
+                .unwrap_or(0);
+            Ok((watermark, recs, dlq_count))
+        })
+        .await
+        .map_err(|e| ClusterError::Storage(format!("queue hydration join failed: {e}")))?
+    }
+
+    /// Fetch an atomic MVCC per-stream summary directly from the local shard disk partitions.
+    pub fn stream_summary(&self, stream_id: &str) -> Result<ShardDsStreamSummary, ClusterError> {
+        self.shard_ref(stream_id)?.parts.stream_summary(stream_id)
     }
 
     /// Collect OpenRaft consensus and `fjall` storage metrics across every shard (`0..shard_count`).
@@ -1062,11 +1245,12 @@ async fn bootstrap_shard_raft(
     Ok(())
 }
 
-async fn commit_shard_command(
+async fn commit_shard_command_with_timeout(
     raft: &Raft<ShardRaftTypeConfig>,
     cmd: ShardDsCommand,
+    timeout: Duration,
 ) -> Result<ShardDsOutcome, ClusterError> {
-    let resp = tokio::time::timeout(SHARD_COMMIT_TIMEOUT, raft.client_write(cmd))
+    let resp = tokio::time::timeout(timeout, raft.client_write(cmd))
         .await
         .map_err(|_| ClusterError::Timeout("Multi-Raft DS shard commit timed out".into()))?
         .map_err(map_shard_write_error)?;

@@ -78,6 +78,10 @@ impl ClusterEngine {
             | ClusterFrame::DsReadReq { .. }
             | ClusterFrame::DsTimeRangeReq { .. }
             | ClusterFrame::DsReadResp { .. }
+            | ClusterFrame::ShardDsWriteReq { .. }
+            | ClusterFrame::ShardDsWriteResp { .. }
+            | ClusterFrame::ShardDsReadReq { .. }
+            | ClusterFrame::ShardDsReadResp { .. }
             | ClusterFrame::ConfigPatchReq { .. }
             | ClusterFrame::ConfigUnsetReq { .. }
             | ClusterFrame::ConfigPatchResp { .. } => self.handle_ds_rpc_frame(link, frame),
@@ -495,6 +499,7 @@ impl ClusterEngine {
             .remove_if(dead_id, |_, v| v.link_id == expected_link_id)
         {
             old_link.close();
+            self.clear_shard_leader_hints_for_peer(dead_id);
             tracing::warn!("Cluster peer disconnected: {}", dead_id);
             let purge = RlogEntry::PurgeNode(dead_id.to_string());
             if self.config.role == NodeRole::Core {

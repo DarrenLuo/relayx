@@ -21,6 +21,7 @@ mod metadata;
 mod peer;
 mod replication;
 pub mod route_sync;
+mod shard_ds_rpc;
 #[cfg(test)]
 mod tests;
 
@@ -48,7 +49,7 @@ use dashmap::DashMap;
 use relayx_common::time::now_epoch_ms;
 use std::collections::BTreeMap;
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 use tokio::sync::{mpsc, oneshot, watch, Semaphore};
@@ -67,6 +68,8 @@ enum RpcResponseKind {
     EvictSession,
     Raft,
     ShardRaft(u16),
+    ShardDsWrite,
+    ShardDsRead,
     DsWrite,
     DsRead,
     ConfigPatch,
@@ -189,6 +192,16 @@ pub struct ClusterEngine {
     /// Wakes the per-Core shard voter reconciler after metadata membership changes.
     #[cfg(feature = "multi-raft-ds")]
     pub(super) shard_reconcile_notify: tokio::sync::Notify,
+    #[cfg(feature = "multi-raft-ds")]
+    pub(super) shutdown_rx: parking_lot::Mutex<Option<watch::Receiver<bool>>>,
+    /// Learned Core Multi-Raft DS shard count cached on Replicants (`0` = unknown).
+    pub(super) remote_ds_shard_count: AtomicU16,
+    /// Replicant / non-leader cache of recognized shard leaders (`shard_id -> Core node_id`).
+    pub(super) shard_leaders: DashMap<u16, String, RandomState>,
+    /// Per-shard parallel fire-and-forget async DS write queues (used when Multi-Raft DS is active).
+    pub(super) shard_ds_write_txs:
+        parking_lot::RwLock<Vec<mpsc::Sender<crate::replicated_ds::ShardDsCommand>>>,
+    pub(super) shard_ds_write_dropped: AtomicU64,
     /// Deferred initialization error surfaced by `start()`.
     pub(super) init_error: parking_lot::Mutex<Option<io::Error>>,
     pub(super) callbacks: parking_lot::RwLock<Option<Weak<dyn ClusterCallbacks>>>,
@@ -461,6 +474,12 @@ impl ClusterEngine {
             multi_raft_ds: parking_lot::RwLock::new(None),
             #[cfg(feature = "multi-raft-ds")]
             shard_reconcile_notify: tokio::sync::Notify::new(),
+            #[cfg(feature = "multi-raft-ds")]
+            shutdown_rx: parking_lot::Mutex::new(None),
+            remote_ds_shard_count: AtomicU16::new(0),
+            shard_leaders: DashMap::with_hasher(RandomState::new()),
+            shard_ds_write_txs: parking_lot::RwLock::new(Vec::new()),
+            shard_ds_write_dropped: AtomicU64::new(0),
             init_error: parking_lot::Mutex::new(None),
             callbacks: parking_lot::RwLock::new(None),
         })

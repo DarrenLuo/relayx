@@ -430,3 +430,59 @@ fn ready_check_tracks_leases_and_requeues() {
     mq.nack_for_consumer("jobs", id, "a").unwrap();
     assert!(mq.has_ready_messages("jobs"));
 }
+
+#[cfg(feature = "multi-raft-ds")]
+#[tokio::test]
+async fn hydrate_from_empty_meta_snapshot_preserves_live_multi_raft_queues() {
+    let dir = temp_dir("mr-snap-keep");
+    let addr = reserve_port();
+    let cfg = ClusterConfig {
+        enabled: true,
+        node_id: "mr-c1".into(),
+        role: NodeRole::Core,
+        bind_addr: addr.to_string(),
+        advertise_addr: addr.to_string(),
+        mqtt_addr: "127.0.0.1:28899".into(),
+        seeds: Vec::new(),
+        heartbeat_interval_secs: 1,
+        peer_timeout_secs: 5,
+    };
+    let opts = ClusterOptions {
+        core_voters: vec!["mr-c1".into()],
+        multi_raft_ds_dir: Some(dir.join("ds")),
+        multi_raft_ds_shards: 2,
+        raft_fsync: false,
+        ..ClusterOptions::default()
+    };
+    let eng = ClusterEngine::open_with_options(cfg, opts).unwrap();
+    let (sd_tx, sd_rx) = watch::channel(false);
+    let _ = eng.start(sd_rx).await.unwrap();
+    assert!(eng.is_multi_raft_ds_active());
+
+    let keep_cfg = test_queue_cfg("keep", "k/#");
+    let drop_cfg = test_queue_cfg("drop", "d/#");
+    eng.mq.create_queue(keep_cfg.clone()).unwrap();
+    eng.mq.create_queue(drop_cfg).unwrap();
+    eng.mq
+        .enqueue_for_topic("k/1", b"a".to_vec(), 1, BTreeMap::new());
+    eng.mq
+        .enqueue_for_topic("k/2", b"b".to_vec(), 1, BTreeMap::new());
+    let leased = eng.mq.poll_lease("keep", "c1", 30_000).unwrap().unwrap();
+    assert_eq!(leased.msg_id, 1);
+
+    // Simulate metadata Raft InstallSnapshot carrying empty CoreStateMachine.ds.
+    let snap_configs = BTreeMap::from([("keep".to_owned(), keep_cfg)]);
+    eng.mq
+        .hydrate_from_state(&snap_configs, &DsState::default());
+
+    let m = eng.mq.queue_metrics("keep").unwrap();
+    assert_eq!((m.pending, m.inflight), (1, 1));
+    assert!(eng.mq.get_queue("drop").is_none());
+
+    let _ = sd_tx.send(true);
+    if let Some(ds) = eng.multi_raft_ds() {
+        ds.shutdown().await;
+    }
+    drop(eng);
+    let _ = std::fs::remove_dir_all(&dir);
+}

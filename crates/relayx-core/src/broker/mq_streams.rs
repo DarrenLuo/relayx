@@ -469,6 +469,19 @@ impl Broker {
         if parsed.live_only {
             return None;
         }
+        if self.cluster.is_multi_raft_ds_active() {
+            self.cluster.streams.get_stream(stream)?;
+            return Some(StreamReplay {
+                stream: stream.to_owned(),
+                group: parsed.group,
+                opts,
+                explicit_cursor: parsed.explicit_cursor,
+                next: parsed.explicit_cursor.unwrap_or(ReplayCursor::Earliest),
+                end: None,
+                remaining: parsed.limit,
+                page: Vec::new().into_iter(),
+            });
+        }
         let cursor = match parsed.explicit_cursor {
             Some(c) => c,
             None => match parsed.group.as_deref() {
@@ -487,8 +500,9 @@ impl Broker {
             stream: stream.to_owned(),
             group: parsed.group,
             opts,
+            explicit_cursor: parsed.explicit_cursor,
             next: cursor,
-            end,
+            end: Some(end),
             remaining: parsed.limit,
             page: Vec::new().into_iter(),
         })
@@ -636,14 +650,39 @@ pub(crate) struct StreamReplay {
     stream: String,
     group: Option<String>,
     pub(crate) opts: SubOptions,
+    explicit_cursor: Option<ReplayCursor>,
     next: ReplayCursor,
-    end: u64,
+    end: Option<u64>,
     remaining: usize,
     page: std::vec::IntoIter<StreamRecord>,
 }
 
 impl StreamReplay {
     pub(crate) fn next_delivery(&mut self, broker: &Broker) -> Option<SessionDelivery> {
+        let end = match self.end {
+            Some(end) => end,
+            None => {
+                if self.explicit_cursor.is_none() {
+                    if let Some(group) = self.group.as_deref() {
+                        let committed = broker
+                            .cluster
+                            .streams
+                            .get_group_offset(&self.stream, group)
+                            .ok()?;
+                        if let Some(committed) = committed {
+                            self.next = ReplayCursor::Offset(committed.saturating_add(1));
+                        }
+                    }
+                }
+                let latest = broker.cluster.streams.latest_offset(&self.stream).ok()?;
+                if latest == 0 {
+                    self.remaining = 0;
+                    return None;
+                }
+                self.end = Some(latest);
+                latest
+            }
+        };
         if self.page.len() == 0 && self.remaining > 0 {
             let limit = self.remaining.min(64);
             let records = broker
@@ -651,17 +690,70 @@ impl StreamReplay {
                 .streams
                 .replay(&self.stream, self.next, limit)
                 .ok()?;
-            let last = records.last()?.offset;
-            self.next = ReplayCursor::Offset(last.saturating_add(1));
-            self.remaining = if last >= self.end || records.len() < limit {
-                0
-            } else {
-                self.remaining - records.len()
-            };
-            self.page = records.into_iter();
+            self.load_page(records, limit, end)?;
         }
+        self.pop_page(end)
+    }
+
+    pub(crate) async fn next_delivery_async(&mut self, broker: &Broker) -> Option<SessionDelivery> {
+        let end = match self.end {
+            Some(end) => end,
+            None => {
+                if self.explicit_cursor.is_none() {
+                    if let Some(group) = self.group.as_deref() {
+                        let committed = broker
+                            .cluster
+                            .streams
+                            .get_group_offset_async(&self.stream, group)
+                            .await
+                            .ok()?;
+                        if let Some(committed) = committed {
+                            self.next = ReplayCursor::Offset(committed.saturating_add(1));
+                        }
+                    }
+                }
+                let latest = broker
+                    .cluster
+                    .streams
+                    .latest_offset_async(&self.stream)
+                    .await
+                    .ok()?;
+                if latest == 0 {
+                    self.remaining = 0;
+                    return None;
+                }
+                self.end = Some(latest);
+                latest
+            }
+        };
+        if self.page.len() == 0 && self.remaining > 0 {
+            let limit = self.remaining.min(64);
+            let records = broker
+                .cluster
+                .streams
+                .replay_async(&self.stream, self.next, limit)
+                .await
+                .ok()?;
+            self.load_page(records, limit, end)?;
+        }
+        self.pop_page(end)
+    }
+
+    fn load_page(&mut self, records: Vec<StreamRecord>, limit: usize, end: u64) -> Option<()> {
+        let last = records.last()?.offset;
+        self.next = ReplayCursor::Offset(last.saturating_add(1));
+        self.remaining = if last >= end || records.len() < limit {
+            0
+        } else {
+            self.remaining - records.len()
+        };
+        self.page = records.into_iter();
+        Some(())
+    }
+
+    fn pop_page(&mut self, end: u64) -> Option<SessionDelivery> {
         let rec = self.page.next()?;
-        if rec.offset > self.end {
+        if rec.offset > end {
             return None;
         }
         let replay = self.group.as_ref().map(|group| {

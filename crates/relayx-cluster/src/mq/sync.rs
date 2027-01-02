@@ -85,9 +85,27 @@ impl MessageQueueManager {
     }
 
     pub(crate) fn hydrate_from_state(&self, configs: &BTreeMap<String, QueueConfig>, ds: &DsState) {
+        let multi_raft = self
+            .cluster_engine()
+            .is_some_and(|c| c.is_multi_raft_ds_active());
         let mut guard = self.state.write();
         let MqState { queues, ds: mirror } = &mut *guard;
         queues.retain(|name, _| configs.contains_key(name));
+        if multi_raft {
+            // In Multi-Raft DS mode, metadata Raft's CoreStateMachine.ds is intentionally empty.
+            // Reconcile only queue definitions here so live ready/inflight leases are never wiped
+            // by a metadata Raft InstallSnapshot; disk recovery runs via hydrate_from_multi_raft_ds.
+            for (name, cfg) in configs {
+                let bucket = queues
+                    .entry(name.clone())
+                    .or_insert_with(|| QueueBucket::new(cfg.clone()));
+                bucket.config = cfg.clone();
+                bucket.enforce_max_len();
+            }
+            self.queue_count
+                .store(guard.queues.len(), Ordering::Release);
+            return;
+        }
         *mirror = DsState {
             retention: ds.retention,
             ..Default::default()
@@ -194,7 +212,64 @@ impl MessageQueueManager {
         Some((seq, ds_id, input, max_len))
     }
 
-    pub(super) fn record_dlq_in_ds(ds: &mut DsState, queue: &str, msg: &QueueMessage) {
+    #[cfg(feature = "multi-raft-ds")]
+    pub(crate) async fn hydrate_from_multi_raft_ds(
+        &self,
+        ds: &crate::replicated_ds::MultiRaftDsEngine,
+    ) {
+        let names: Vec<(String, usize)> = self
+            .state
+            .read()
+            .queues
+            .iter()
+            .map(|(n, b)| (n.clone(), b.config.max_len))
+            .collect();
+        for (name, max_len) in names {
+            let ds_id = queue_ds_stream_id(&name);
+            let dlq_id = queue_dlq_stream_id(&name);
+            let Ok((watermark, recs, dlq_count)) = ds
+                .hydrate_queue_snapshot(ds_id.clone(), dlq_id, MQ_WATERMARK_CONSUMER, max_len)
+                .await
+            else {
+                continue;
+            };
+            let mut guard = self.state.write();
+            if !guard.queues.contains_key(&name) {
+                continue;
+            }
+            let added = guard.ds.ingest_replicated(&ds_id, &recs, max_len);
+            if watermark > 0 {
+                guard
+                    .ds
+                    .ack_cursor(&ds_id, MQ_WATERMARK_CONSUMER, watermark, true);
+            }
+            if let Some(bucket) = guard.queues.get_mut(&name) {
+                bucket.counters.dlq_count = bucket.counters.dlq_count.max(dlq_count);
+                for rec in added {
+                    if bucket.inflight.contains_key(&rec.seq) {
+                        continue;
+                    }
+                    bucket.ready.push_back(QueueMessage {
+                        msg_id: rec.seq,
+                        queue: name.clone(),
+                        topic: rec.topic,
+                        payload: rec.payload,
+                        qos: rec.qos,
+                        props: BTreeMap::new(),
+                        enqueued_at_ms: rec.timestamp_ms,
+                        retries: 0,
+                    });
+                }
+                bucket.enforce_max_len();
+            }
+        }
+    }
+
+    pub(super) fn record_dlq_in_ds(
+        ds: &mut DsState,
+        queue: &str,
+        msg: &QueueMessage,
+    ) -> DsInputRecord {
         let dlq_id = queue_dlq_stream_id(queue);
         let input = DsInputRecord {
             topic: msg.topic.clone(),
@@ -204,7 +279,8 @@ impl MessageQueueManager {
             timestamp_ms: msg.enqueued_at_ms,
             expiry_interval_secs: None,
         };
-        ds.append_batch(&dlq_id, &[input], None);
+        ds.append_batch(&dlq_id, std::slice::from_ref(&input), None);
+        input
     }
 
     pub(super) fn advance_ds_watermark(

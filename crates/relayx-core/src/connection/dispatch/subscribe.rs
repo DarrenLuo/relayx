@@ -340,6 +340,13 @@ impl PendingReplay {
         }
     }
 
+    async fn next_async(&mut self, broker: &Broker) -> Option<SessionDelivery> {
+        match self {
+            Self::Stream(cursor) => cursor.next_delivery_async(broker).await,
+            Self::Retained { .. } => self.next(broker),
+        }
+    }
+
     fn done(&self) -> bool {
         match self {
             Self::Retained { messages, .. } => {
@@ -366,6 +373,39 @@ pub(in crate::connection) fn pump_replays(
             break;
         }
         let Some(item) = cursor.next(broker) else {
+            pending.pop_front();
+            continue;
+        };
+        hs.session.send_subscription_delivery(
+            item,
+            hs.version,
+            hs.client_max_packet_size,
+            write_buf,
+            broker,
+        );
+        count += 1;
+        if cursor.done() {
+            pending.pop_front();
+        }
+    }
+    count
+}
+
+pub(in crate::connection) async fn pump_replays_async(
+    broker: &Broker,
+    hs: &mut HandshakeSession,
+    pending: &mut VecDeque<PendingReplay>,
+    write_buf: &mut BytesMut,
+) -> u64 {
+    let mut count = 0;
+    for _ in 0..64 {
+        let Some(cursor) = pending.front_mut() else {
+            break;
+        };
+        if write_buf.len() >= hs.session.drain_byte_cap || !cursor.can_send(&hs.session) {
+            break;
+        }
+        let Some(item) = cursor.next_async(broker).await else {
             pending.pop_front();
             continue;
         };

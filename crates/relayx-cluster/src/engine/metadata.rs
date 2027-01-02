@@ -7,8 +7,9 @@ use crate::protocol::{
     ReplicatedBanned, ReplicatedDashboardUser, ReplicatedRule, ReplicatedUser, RlogEntry,
 };
 use crate::raft::RaftCommand;
-use crate::replicated_ds::DsInputRecord;
+use crate::replicated_ds::{DsInputRecord, ShardDsCommand};
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 impl ClusterEngine {
     /// Replicate a retained message update across the cluster.
@@ -145,19 +146,38 @@ impl ClusterEngine {
     }
 
     pub(crate) fn replicate_ds_append(
-        &self,
+        self: &Arc<Self>,
         stream_id: String,
         records: Vec<DsInputRecord>,
         max_retention: Option<usize>,
     ) {
+        self.replicate_ds_append_with_bytes(stream_id, records, max_retention, None);
+    }
+
+    pub(crate) fn replicate_ds_append_with_bytes(
+        self: &Arc<Self>,
+        stream_id: String,
+        records: Vec<DsInputRecord>,
+        max_records: Option<usize>,
+        max_bytes: Option<usize>,
+    ) {
         if !self.config.enabled || records.is_empty() {
+            return;
+        }
+        if self.is_multi_raft_ds_active() {
+            self.enqueue_shard_ds_write(ShardDsCommand::AppendBatch {
+                stream_id,
+                records,
+                max_records,
+                max_bytes,
+            });
             return;
         }
         if self.config.role == NodeRole::Core {
             self.enqueue_raft_write(RaftCommand::DsAppendBatch {
                 stream_id,
                 records,
-                max_retention,
+                max_retention: max_records,
             });
         } else if let Some(core) = self.pick_core_link() {
             if core
@@ -170,20 +190,29 @@ impl ClusterEngine {
                     req_id,
                     stream_id,
                     records,
-                    max_retention,
+                    max_retention: max_records,
                 });
             }
         }
     }
 
     pub(crate) fn replicate_ds_ack(
-        &self,
+        self: &Arc<Self>,
         stream_id: String,
         consumer_id: String,
         ack_seq: u64,
         prune_acked: bool,
     ) {
         if !self.config.enabled {
+            return;
+        }
+        if self.is_multi_raft_ds_active() {
+            self.enqueue_shard_ds_write(ShardDsCommand::AckCursor {
+                stream_id,
+                consumer_id,
+                ack_seq,
+                prune_acked,
+            });
             return;
         }
         if self.config.role == NodeRole::Core {
@@ -209,5 +238,30 @@ impl ClusterEngine {
                 });
             }
         }
+    }
+
+    pub(crate) fn replicate_ds_prune_retention(
+        self: &Arc<Self>,
+        stream_id: String,
+        cutoff_ms: Option<u64>,
+        max_records: Option<usize>,
+        max_bytes: Option<usize>,
+    ) {
+        if !self.config.enabled || !self.is_multi_raft_ds_active() {
+            return;
+        }
+        self.enqueue_shard_ds_write(ShardDsCommand::PruneRetention {
+            stream_id,
+            cutoff_ms,
+            max_records,
+            max_bytes,
+        });
+    }
+
+    pub(crate) fn replicate_ds_delete_stream(self: &Arc<Self>, stream_id: String) {
+        if !self.config.enabled || !self.is_multi_raft_ds_active() {
+            return;
+        }
+        self.enqueue_shard_ds_write(ShardDsCommand::DeleteStream { stream_id });
     }
 }

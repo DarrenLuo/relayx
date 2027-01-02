@@ -2802,3 +2802,82 @@ async fn shard_raft_channel_saturation_isolates_ctrl_and_validates_shard_id() {
         } if payload == vec![42]
     ));
 }
+
+#[tokio::test]
+async fn shard_ds_rpc_bincode_tags_and_unavailable_reply() {
+    use crate::bpapi::{required_capability_for_frame, CapabilityFlags};
+    use crate::replicated_ds::{ShardDsCommand, ShardDsOutcome, ShardDsQuery, ShardDsReadResult};
+
+    let wreq = ClusterFrame::ShardDsWriteReq {
+        req_id: 501,
+        forwarded: false,
+        cmd: ShardDsCommand::DeleteStream {
+            stream_id: "$s:demo".into(),
+        },
+    };
+    let wresp = ClusterFrame::ShardDsWriteResp {
+        req_id: 501,
+        ok: true,
+        shard_count: 4,
+        shard_id: 2,
+        outcome: Some(ShardDsOutcome::StreamDeleted { removed: 3 }),
+        leader_hint: Some("c1".into()),
+        error: None,
+    };
+    let rreq = ClusterFrame::ShardDsReadReq {
+        req_id: 502,
+        forwarded: true,
+        linearizable: true,
+        query: ShardDsQuery::ListCursors {
+            stream_id: "$s:demo".into(),
+        },
+    };
+    let rresp = ClusterFrame::ShardDsReadResp {
+        req_id: 502,
+        ok: true,
+        shard_count: 4,
+        shard_id: 2,
+        result: Some(ShardDsReadResult::Cursors([("g1".into(), 9)].into())),
+        leader_hint: Some("c1".into()),
+        error: None,
+    };
+
+    for f in [&wreq, &wresp, &rreq, &rresp] {
+        assert_eq!(
+            required_capability_for_frame(f),
+            CapabilityFlags::SHARD_DS_RPC
+        );
+        let bytes = bincode::serialize(f).unwrap();
+        let decoded: ClusterFrame = bincode::deserialize(&bytes).unwrap();
+        assert_eq!(bincode::serialize(&decoded).unwrap(), bytes);
+    }
+
+    // Core without Multi-Raft DS enabled replies immediately with explicit error instead of dropping.
+    let engine = ClusterEngine::new(ClusterConfig {
+        enabled: true,
+        node_id: "core-no-ds".into(),
+        role: NodeRole::Core,
+        ..ClusterConfig::default()
+    });
+    let (link, mut ctrl_rx) = add_core_link(&engine, "rep-1", CapabilityFlags::ALL_CURRENT);
+    engine.handle_ds_rpc_frame(&link, wreq);
+    assert!(matches!(
+        ctrl_rx.try_recv(),
+        Ok(ClusterFrame::ShardDsWriteResp {
+            req_id: 501,
+            ok: false,
+            error: Some(_),
+            ..
+        })
+    ));
+    engine.handle_ds_rpc_frame(&link, rreq);
+    assert!(matches!(
+        ctrl_rx.try_recv(),
+        Ok(ClusterFrame::ShardDsReadResp {
+            req_id: 502,
+            ok: false,
+            error: Some(_),
+            ..
+        })
+    ));
+}

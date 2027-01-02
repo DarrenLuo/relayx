@@ -8,17 +8,18 @@
 //!   [`SnapshotCursor`] (`MAX_SNAPSHOT_BYTES = 256 MiB`) eliminate 4x RAM spikes and OOM hazards.
 
 use super::{
-    decode_stream_prefix, decode_trailing_u64, encode_cursor_key, encode_record_key,
-    encode_seq_key, encode_time_index_key, read_bincode, read_snapshot_bincode,
-    read_snapshot_u64_be, read_u64_be, run_blocking, sm_io_err, snap_io_err, BoxStorageError,
-    ShardDsCommand, ShardDsOutcome, ShardLsmPartitions, ShardRaftTypeConfig, META_KEY_LAST_APPLIED,
-    META_KEY_LAST_MEMBERSHIP, META_KEY_RECORD_COUNT, META_KEY_SNAPSHOT, META_KEY_SNAPSHOT_DATA,
-    META_KEY_SNAPSHOT_META,
+    decode_stream_prefix, decode_trailing_u64, decode_u64_key, encode_bytes_key, encode_count_key,
+    encode_cursor_key, encode_cursor_prefix, encode_record_key, encode_seq_key,
+    encode_time_index_key, read_bincode, read_snapshot_bincode, read_snapshot_u64_be, read_u64_be,
+    record_byte_size, run_blocking, sm_io_err, snap_io_err, BoxStorageError, ShardLsmPartitions,
+    ShardRaftTypeConfig, META_KEY_LAST_APPLIED, META_KEY_LAST_MEMBERSHIP, META_KEY_RECORD_COUNT,
+    META_KEY_SNAPSHOT, META_KEY_SNAPSHOT_DATA, META_KEY_SNAPSHOT_META,
 };
 use crate::raft::types::SnapshotCursor;
 use crate::raft::EmqxRaftNode;
 use crate::raft_storage::MAX_SNAPSHOT_BYTES;
-use crate::replicated_ds::types::{DsInputRecord, DsRecord};
+use crate::replicated_ds::shard_rpc::{ShardDsCommand, ShardDsOutcome};
+use crate::replicated_ds::types::{DsInputRecord, DsRecord, DEFAULT_DS_MAX_CONSUMERS_PER_STREAM};
 use bincode::Options;
 use openraft::storage::RaftStateMachine;
 use openraft::{
@@ -48,60 +49,224 @@ struct LegacyShardSnapshotPayload {
     record_count: u64,
 }
 
+struct StagedRec {
+    ts: u64,
+    bytes: u64,
+    encoded: Vec<u8>,
+}
+
 // fjall reads do not see a pending Batch. Resolve command ordering here,
 // then emit each disk key at most once.
 #[derive(Default)]
 struct StagedStream {
+    deleted_stream: bool,
+    disk_cleared_count: u64,
+    live_counts: Option<(u64, u64)>,
     next_seq: Option<u64>,
-    // Sorted by time so the first and last keys are the current timestamp bounds.
-    appended: BTreeMap<(u64, u64), Vec<u8>>,
-    deleted: BTreeSet<(u64, u64)>,
+    appended: BTreeMap<u64, StagedRec>,
+    deleted_disk: BTreeMap<u64, u64>,
     cursors: BTreeMap<String, u64>,
+    dirty_cursors: BTreeSet<String>,
+    cursors_loaded: bool,
+    evicted_cursors: BTreeSet<String>,
 }
 
 impl StagedStream {
-    fn prune_appends(&mut self, cutoff: u64) -> usize {
-        let Some((&(min_ts, _), _)) = self.appended.first_key_value() else {
-            return 0;
+    fn ensure_counts(
+        &mut self,
+        parts: &ShardLsmPartitions,
+        stream_id: &str,
+    ) -> Result<(u64, u64), BoxStorageError> {
+        if let Some(pair) = self.live_counts {
+            return Ok(pair);
+        }
+        if self.deleted_stream {
+            self.live_counts = Some((0, 0));
+            return Ok((0, 0));
+        }
+        let disk_cnt =
+            read_u64_be(&parts.stream_meta, &encode_count_key(stream_id)).map_err(read_error)?;
+        let disk_bytes =
+            read_u64_be(&parts.stream_meta, &encode_bytes_key(stream_id)).map_err(read_error)?;
+        let pair = match (disk_cnt, disk_bytes) {
+            (Some(c), Some(b)) => (c, b),
+            _ => scan_disk_stream_counts(parts, stream_id)?,
         };
-        if min_ts >= cutoff {
-            return 0;
-        }
-        let before = self.appended.len();
-        if self
-            .appended
-            .last_key_value()
-            .is_some_and(|(&(max_ts, _), _)| max_ts < cutoff)
-        {
-            self.appended.clear();
-        } else {
-            self.appended = self.appended.split_off(&(cutoff, 0));
-        }
-        before - self.appended.len()
+        self.live_counts = Some(pair);
+        Ok(pair)
     }
 
-    fn write(self, id: &str, parts: &ShardLsmPartitions, batch: &mut fjall::Batch) -> i64 {
-        let delta = self.appended.len() as i64 - self.deleted.len() as i64;
-        for ((ts, seq), value) in self.appended {
-            batch.insert(&parts.records, encode_record_key(id, seq), value);
-            batch.insert(&parts.time_index, encode_time_index_key(id, ts, seq), []);
+    fn ensure_cursors(
+        &mut self,
+        parts: &ShardLsmPartitions,
+        stream_id: &str,
+    ) -> Result<(), BoxStorageError> {
+        if self.cursors_loaded || self.deleted_stream {
+            self.cursors_loaded = true;
+            return Ok(());
         }
-        for (ts, seq) in self.deleted {
-            batch.remove(&parts.records, encode_record_key(id, seq));
-            batch.remove(&parts.time_index, encode_time_index_key(id, ts, seq));
+        let prefix = encode_cursor_prefix(stream_id);
+        for item in parts.stream_meta.prefix(&prefix) {
+            let (k, v) = item.map_err(|e| sm_io_err(ErrorVerb::Read, e))?;
+            if let (Ok(cid), Some(seq)) =
+                (std::str::from_utf8(&k[prefix.len()..]), decode_u64_key(&v))
+            {
+                if !self.evicted_cursors.contains(cid) {
+                    self.cursors.entry(cid.to_string()).or_insert(seq);
+                }
+            }
+        }
+        self.cursors_loaded = true;
+        Ok(())
+    }
+
+    fn sub_live(&mut self, count: u64, bytes: u64) {
+        if let Some((c, b)) = self.live_counts.as_mut() {
+            *c = c.saturating_sub(count);
+            *b = b.saturating_sub(bytes);
+        }
+    }
+
+    fn add_live(&mut self, count: u64, bytes: u64) {
+        if let Some((c, b)) = self.live_counts.as_mut() {
+            *c = c.saturating_add(count);
+            *b = b.saturating_add(bytes);
+        }
+    }
+
+    fn prune_staged_by_time(&mut self, cutoff_ms: u64, inclusive: bool) -> usize {
+        let mut to_remove = Vec::new();
+        for (&seq, rec) in &self.appended {
+            let hit = if inclusive {
+                rec.ts <= cutoff_ms
+            } else {
+                rec.ts < cutoff_ms
+            };
+            if hit {
+                to_remove.push(seq);
+            }
+        }
+        for seq in &to_remove {
+            if let Some(rec) = self.appended.remove(seq) {
+                self.sub_live(1, rec.bytes);
+            }
+        }
+        to_remove.len()
+    }
+
+    fn prune_staged_upto_seq(&mut self, max_seq: u64) -> usize {
+        let mut removed = 0usize;
+        while let Some((&seq, _)) = self.appended.first_key_value() {
+            if seq > max_seq {
+                break;
+            }
+            if let Some(rec) = self.appended.remove(&seq) {
+                self.sub_live(1, rec.bytes);
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    fn write(
+        self,
+        id: &str,
+        parts: &ShardLsmPartitions,
+        batch: &mut fjall::Batch,
+    ) -> Result<i64, BoxStorageError> {
+        let delta = if self.deleted_stream {
+            clear_single_stream_disk(parts, id, batch)?;
+            self.appended.len() as i64 - self.disk_cleared_count as i64
+        } else {
+            for (seq, ts) in &self.deleted_disk {
+                batch.remove(&parts.records, encode_record_key(id, *seq));
+                batch.remove(&parts.time_index, encode_time_index_key(id, *ts, *seq));
+            }
+            for cid in &self.evicted_cursors {
+                batch.remove(&parts.stream_meta, encode_cursor_key(id, cid));
+            }
+            self.appended.len() as i64 - self.deleted_disk.len() as i64
+        };
+        for (seq, rec) in self.appended {
+            batch.insert(&parts.records, encode_record_key(id, seq), rec.encoded);
+            batch.insert(
+                &parts.time_index,
+                encode_time_index_key(id, rec.ts, seq),
+                [],
+            );
         }
         if let Some(next) = self.next_seq {
             batch.insert(&parts.stream_meta, encode_seq_key(id), next.to_be_bytes());
         }
-        for (consumer, ack) in self.cursors {
-            batch.insert(
-                &parts.stream_meta,
-                encode_cursor_key(id, &consumer),
-                ack.to_be_bytes(),
-            );
+        for consumer in self.dirty_cursors {
+            if let Some(&ack) = self.cursors.get(&consumer) {
+                batch.insert(
+                    &parts.stream_meta,
+                    encode_cursor_key(id, &consumer),
+                    ack.to_be_bytes(),
+                );
+            }
         }
-        delta
+        if let Some((cnt, bytes)) = self.live_counts {
+            if self.deleted_stream && cnt == 0 && self.next_seq.is_none() {
+                batch.remove(&parts.stream_meta, encode_count_key(id));
+                batch.remove(&parts.stream_meta, encode_bytes_key(id));
+            } else {
+                batch.insert(&parts.stream_meta, encode_count_key(id), cnt.to_be_bytes());
+                batch.insert(
+                    &parts.stream_meta,
+                    encode_bytes_key(id),
+                    bytes.to_be_bytes(),
+                );
+            }
+        }
+        Ok(delta)
     }
+}
+
+fn scan_disk_stream_counts(
+    parts: &ShardLsmPartitions,
+    stream_id: &str,
+) -> Result<(u64, u64), BoxStorageError> {
+    let lo = encode_record_key(stream_id, 0);
+    let hi = encode_record_key(stream_id, u64::MAX);
+    let mut cnt = 0u64;
+    let mut bytes = 0u64;
+    for item in parts.records.range(lo..=hi) {
+        let (_k, v) = item.map_err(|e| sm_io_err(ErrorVerb::Read, e))?;
+        let rec: DsRecord = bincode::deserialize(&v).map_err(|e| sm_io_err(ErrorVerb::Read, e))?;
+        cnt = cnt.saturating_add(1);
+        bytes = bytes.saturating_add(record_byte_size(rec.topic.len(), rec.payload.len()));
+    }
+    Ok((cnt, bytes))
+}
+
+fn clear_single_stream_disk(
+    parts: &ShardLsmPartitions,
+    stream_id: &str,
+    batch: &mut fjall::Batch,
+) -> Result<(), BoxStorageError> {
+    let rlo = encode_record_key(stream_id, 0);
+    let rhi = encode_record_key(stream_id, u64::MAX);
+    for item in parts.records.range(rlo..=rhi) {
+        let (k, _) = item.map_err(|e| sm_io_err(ErrorVerb::Delete, e))?;
+        batch.remove(&parts.records, k);
+    }
+    let tlo = encode_time_index_key(stream_id, 0, 0);
+    let thi = encode_time_index_key(stream_id, u64::MAX, u64::MAX);
+    for item in parts.time_index.range(tlo..=thi) {
+        let (k, _) = item.map_err(|e| sm_io_err(ErrorVerb::Delete, e))?;
+        batch.remove(&parts.time_index, k);
+    }
+    let cprefix = encode_cursor_prefix(stream_id);
+    for item in parts.stream_meta.prefix(&cprefix) {
+        let (k, _) = item.map_err(|e| sm_io_err(ErrorVerb::Delete, e))?;
+        batch.remove(&parts.stream_meta, k);
+    }
+    batch.remove(&parts.stream_meta, encode_seq_key(stream_id));
+    batch.remove(&parts.stream_meta, encode_count_key(stream_id));
+    batch.remove(&parts.stream_meta, encode_bytes_key(stream_id));
+    Ok(())
 }
 
 fn read_error(e: std::io::Error) -> BoxStorageError {
@@ -130,36 +295,45 @@ fn apply_normal_command(
     cmd: &ShardDsCommand,
     streams: &mut BTreeMap<String, StagedStream>,
 ) -> Result<ShardDsOutcome, BoxStorageError> {
-    let id = match cmd {
-        ShardDsCommand::Append { stream_id, .. }
-        | ShardDsCommand::AppendBatch { stream_id, .. }
-        | ShardDsCommand::PruneBefore { stream_id, .. }
-        | ShardDsCommand::AckCursor { stream_id, .. } => stream_id,
-    };
-    let stream = streams.entry(id.clone()).or_default();
+    let id = cmd.stream_id();
+    let stream = streams.entry(id.to_string()).or_default();
     match cmd {
-        ShardDsCommand::Append { record, .. } => {
-            apply_records(parts, id, std::slice::from_ref(record), stream)
-        }
-        ShardDsCommand::AppendBatch { records, .. } => apply_records(parts, id, records, stream),
+        ShardDsCommand::Append {
+            record,
+            max_records,
+            max_bytes,
+            ..
+        } => apply_records(
+            parts,
+            id,
+            std::slice::from_ref(record),
+            *max_records,
+            *max_bytes,
+            stream,
+        ),
+        ShardDsCommand::AppendBatch {
+            records,
+            max_records,
+            max_bytes,
+            ..
+        } => apply_records(parts, id, records, *max_records, *max_bytes, stream),
         ShardDsCommand::PruneBefore { cutoff_ms, .. } => {
-            apply_prune_before(parts, id, *cutoff_ms, stream)
+            apply_prune_time(parts, id, *cutoff_ms, false, stream)
+                .map(|removed| ShardDsOutcome::Pruned { removed })
         }
         ShardDsCommand::AckCursor {
             consumer_id,
             ack_seq,
+            prune_acked,
             ..
-        } => {
-            let prev = match stream.cursors.get(consumer_id) {
-                Some(&ack) => ack,
-                None => read_u64_be(&parts.stream_meta, &encode_cursor_key(id, consumer_id))
-                    .map_err(read_error)?
-                    .unwrap_or(0),
-            };
-            let updated = prev.max(*ack_seq);
-            stream.cursors.insert(consumer_id.clone(), updated);
-            Ok(ShardDsOutcome::CursorAcked { ack_seq: updated })
-        }
+        } => apply_ack_cursor(parts, id, consumer_id, *ack_seq, *prune_acked, stream),
+        ShardDsCommand::PruneRetention {
+            cutoff_ms,
+            max_records,
+            max_bytes,
+            ..
+        } => apply_prune_retention(parts, id, *cutoff_ms, *max_records, *max_bytes, stream),
+        ShardDsCommand::DeleteStream { .. } => apply_delete_stream(parts, id, stream),
     }
 }
 
@@ -167,13 +341,17 @@ fn apply_records(
     parts: &ShardLsmPartitions,
     stream_id: &str,
     records: &[DsInputRecord],
+    max_records: Option<usize>,
+    max_bytes: Option<usize>,
     stream: &mut StagedStream,
 ) -> Result<ShardDsOutcome, BoxStorageError> {
     if records.is_empty() {
         return Ok(ShardDsOutcome::NoOp);
     }
+    stream.ensure_counts(parts, stream_id)?;
     let mut next_seq = match stream.next_seq {
         Some(v) => v,
+        None if stream.deleted_stream => 1,
         None => read_u64_be(&parts.stream_meta, &encode_seq_key(stream_id))
             .map_err(read_error)?
             .unwrap_or(1),
@@ -185,6 +363,7 @@ fn apply_records(
             .checked_add(1)
             .filter(|_| offset != 0)
             .ok_or_else(|| sm_io_err(ErrorVerb::Write, "invalid or exhausted stream sequence"))?;
+        let bytes = record_byte_size(input.topic.len(), input.payload.len());
         let rec = DsRecord {
             seq: offset,
             topic: input.topic.clone(),
@@ -194,35 +373,230 @@ fn apply_records(
             timestamp_ms: input.timestamp_ms,
             expiry_interval_secs: input.expiry_interval_secs,
         };
-        let val = bincode::serialize(&rec).map_err(|e| sm_io_err(ErrorVerb::Write, e))?;
-        stream.appended.insert((input.timestamp_ms, offset), val);
+        let encoded = bincode::serialize(&rec).map_err(|e| sm_io_err(ErrorVerb::Write, e))?;
+        stream.appended.insert(
+            offset,
+            StagedRec {
+                ts: input.timestamp_ms,
+                bytes,
+                encoded,
+            },
+        );
+        stream.add_live(1, bytes);
     }
     stream.next_seq = Some(next_seq);
+    if max_records.is_some() || max_bytes.is_some() {
+        let clamped_records = max_records.map(|v| v.max(1));
+        let _ = apply_prune_limits(parts, stream_id, clamped_records, max_bytes, stream)?;
+    }
     Ok(ShardDsOutcome::Appended {
         first_offset,
         last_offset: next_seq - 1,
     })
 }
 
-fn apply_prune_before(
+fn read_disk_record_bytes(
+    parts: &ShardLsmPartitions,
+    stream_id: &str,
+    seq: u64,
+) -> Result<u64, BoxStorageError> {
+    let Some(raw) = parts
+        .records
+        .get(encode_record_key(stream_id, seq))
+        .map_err(|e| sm_io_err(ErrorVerb::Read, e))?
+    else {
+        return Ok(0);
+    };
+    let rec: DsRecord = bincode::deserialize(&raw).map_err(|e| sm_io_err(ErrorVerb::Read, e))?;
+    Ok(record_byte_size(rec.topic.len(), rec.payload.len()))
+}
+
+fn apply_prune_time(
     parts: &ShardLsmPartitions,
     stream_id: &str,
     cutoff_ms: u64,
+    inclusive: bool,
     stream: &mut StagedStream,
-) -> Result<ShardDsOutcome, BoxStorageError> {
+) -> Result<usize, BoxStorageError> {
+    stream.ensure_counts(parts, stream_id)?;
+    let mut removed = stream.prune_staged_by_time(cutoff_ms, inclusive);
+    if stream.deleted_stream {
+        return Ok(removed);
+    }
     let lo = encode_time_index_key(stream_id, 0, 0);
-    let hi = encode_time_index_key(stream_id, cutoff_ms, 0);
-    let mut removed = stream.prune_appends(cutoff_ms);
-    for item in parts.time_index.range(lo..hi) {
+    let hi = if inclusive {
+        std::ops::Bound::Included(encode_time_index_key(stream_id, cutoff_ms, u64::MAX))
+    } else {
+        std::ops::Bound::Excluded(encode_time_index_key(stream_id, cutoff_ms, 0))
+    };
+    for item in parts.time_index.range((std::ops::Bound::Included(lo), hi)) {
         let (key, _) = item.map_err(|e| sm_io_err(ErrorVerb::Read, e))?;
         if key.len() != stream_id.len() + 17 {
             return Err(sm_io_err(ErrorVerb::Read, "invalid time index key"));
         }
         let ts = decode_trailing_u64(&key[..key.len() - 8]).expect("validated timestamp length");
         let seq = decode_trailing_u64(&key).expect("validated offset length");
-        removed += usize::from(stream.deleted.insert((ts, seq)));
+        if stream.deleted_disk.contains_key(&seq) {
+            continue;
+        }
+        let bytes = read_disk_record_bytes(parts, stream_id, seq)?;
+        stream.deleted_disk.insert(seq, ts);
+        stream.sub_live(1, bytes);
+        removed += 1;
     }
+    Ok(removed)
+}
+
+fn apply_prune_limits(
+    parts: &ShardLsmPartitions,
+    stream_id: &str,
+    max_records: Option<usize>,
+    max_bytes: Option<usize>,
+    stream: &mut StagedStream,
+) -> Result<usize, BoxStorageError> {
+    let cap_rec = max_records.map(|v| v as u64);
+    let cap_bytes = max_bytes.filter(|&v| v > 0).map(|v| v as u64);
+    if cap_rec.is_none() && cap_bytes.is_none() {
+        return Ok(0);
+    }
+    stream.ensure_counts(parts, stream_id)?;
+    let needs_evict = |s: &StagedStream| {
+        let (c, b) = s.live_counts.unwrap_or((0, 0));
+        cap_rec.is_some_and(|m| c > m) || cap_bytes.is_some_and(|m| b > m)
+    };
+    let mut removed = 0usize;
+    if !needs_evict(stream) {
+        return Ok(0);
+    }
+    if !stream.deleted_stream {
+        let lo = encode_record_key(stream_id, 0);
+        let hi = encode_record_key(stream_id, u64::MAX);
+        for item in parts.records.range(lo..=hi) {
+            if !needs_evict(stream) {
+                break;
+            }
+            let (k, v) = item.map_err(|e| sm_io_err(ErrorVerb::Read, e))?;
+            let Some(seq) = decode_trailing_u64(&k) else {
+                return Err(sm_io_err(ErrorVerb::Read, "invalid record key"));
+            };
+            if stream.deleted_disk.contains_key(&seq) {
+                continue;
+            }
+            let rec: DsRecord =
+                bincode::deserialize(&v).map_err(|e| sm_io_err(ErrorVerb::Read, e))?;
+            let bytes = record_byte_size(rec.topic.len(), rec.payload.len());
+            stream.deleted_disk.insert(seq, rec.timestamp_ms);
+            stream.sub_live(1, bytes);
+            removed += 1;
+        }
+    }
+    while needs_evict(stream) {
+        let Some((&seq, _)) = stream.appended.first_key_value() else {
+            break;
+        };
+        if let Some(rec) = stream.appended.remove(&seq) {
+            stream.sub_live(1, rec.bytes);
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+fn apply_prune_retention(
+    parts: &ShardLsmPartitions,
+    stream_id: &str,
+    cutoff_ms: Option<u64>,
+    max_records: Option<usize>,
+    max_bytes: Option<usize>,
+    stream: &mut StagedStream,
+) -> Result<ShardDsOutcome, BoxStorageError> {
+    let mut removed = 0usize;
+    if let Some(cutoff) = cutoff_ms {
+        removed += apply_prune_time(parts, stream_id, cutoff, true, stream)?;
+    }
+    removed += apply_prune_limits(parts, stream_id, max_records, max_bytes, stream)?;
     Ok(ShardDsOutcome::Pruned { removed })
+}
+
+fn apply_ack_cursor(
+    parts: &ShardLsmPartitions,
+    stream_id: &str,
+    consumer_id: &str,
+    ack_seq: u64,
+    prune_acked: bool,
+    stream: &mut StagedStream,
+) -> Result<ShardDsOutcome, BoxStorageError> {
+    stream.ensure_cursors(parts, stream_id)?;
+    if !stream.cursors.contains_key(consumer_id)
+        && stream.cursors.len() >= DEFAULT_DS_MAX_CONSUMERS_PER_STREAM
+    {
+        if let Some(evict_id) = stream
+            .cursors
+            .iter()
+            .min_by_key(|(id, seq)| (**seq, id.as_str()))
+            .map(|(id, _)| id.clone())
+        {
+            stream.cursors.remove(&evict_id);
+            stream.evicted_cursors.insert(evict_id);
+        }
+    }
+    let prev = stream.cursors.get(consumer_id).copied().unwrap_or(0);
+    let updated = prev.max(ack_seq);
+    stream.cursors.insert(consumer_id.to_string(), updated);
+    stream.dirty_cursors.insert(consumer_id.to_string());
+    stream.evicted_cursors.remove(consumer_id);
+
+    if prune_acked {
+        if let Some(&min_cursor) = stream.cursors.values().min() {
+            stream.ensure_counts(parts, stream_id)?;
+            if !stream.deleted_stream {
+                let lo = encode_record_key(stream_id, 0);
+                let hi = encode_record_key(stream_id, min_cursor);
+                for item in parts.records.range(lo..=hi) {
+                    let (k, v) = item.map_err(|e| sm_io_err(ErrorVerb::Read, e))?;
+                    let Some(seq) = decode_trailing_u64(&k) else {
+                        return Err(sm_io_err(ErrorVerb::Read, "invalid record key"));
+                    };
+                    if stream.deleted_disk.contains_key(&seq) {
+                        continue;
+                    }
+                    let rec: DsRecord =
+                        bincode::deserialize(&v).map_err(|e| sm_io_err(ErrorVerb::Read, e))?;
+                    let bytes = record_byte_size(rec.topic.len(), rec.payload.len());
+                    stream.deleted_disk.insert(seq, rec.timestamp_ms);
+                    stream.sub_live(1, bytes);
+                }
+            }
+            let _ = stream.prune_staged_upto_seq(min_cursor);
+        }
+    }
+    Ok(ShardDsOutcome::CursorAcked { ack_seq: updated })
+}
+
+fn apply_delete_stream(
+    parts: &ShardLsmPartitions,
+    stream_id: &str,
+    stream: &mut StagedStream,
+) -> Result<ShardDsOutcome, BoxStorageError> {
+    let (live_cnt, _) = stream.ensure_counts(parts, stream_id)?;
+    let removed = live_cnt as usize;
+    if !stream.deleted_stream {
+        let staged_len = stream.appended.len() as u64;
+        let deleted_len = stream.deleted_disk.len() as u64;
+        stream.disk_cleared_count = live_cnt
+            .saturating_sub(staged_len)
+            .saturating_add(deleted_len);
+        stream.deleted_stream = true;
+    }
+    stream.appended.clear();
+    stream.deleted_disk.clear();
+    stream.cursors.clear();
+    stream.dirty_cursors.clear();
+    stream.evicted_cursors.clear();
+    stream.cursors_loaded = true;
+    stream.next_seq = None;
+    stream.live_counts = Some((0, 0));
+    Ok(ShardDsOutcome::StreamDeleted { removed })
 }
 
 fn apply_entries_sync(
@@ -257,10 +631,10 @@ fn apply_entries_sync(
         batch.insert(&parts.raft_meta, META_KEY_LAST_MEMBERSHIP, bytes);
     }
 
-    let record_delta: i64 = streams
-        .into_iter()
-        .map(|(id, stream)| stream.write(&id, parts, &mut batch))
-        .sum();
+    let mut record_delta: i64 = 0;
+    for (id, stream) in streams {
+        record_delta += stream.write(&id, parts, &mut batch)?;
+    }
     let new_count = parts
         .record_count()
         .checked_add_signed(record_delta)
@@ -393,6 +767,7 @@ fn clear_data_partitions(
 fn insert_snapshot_record(
     parts: &ShardLsmPartitions,
     batch: &mut fjall::Batch,
+    stream_counts: &mut BTreeMap<String, (u64, u64)>,
     k: &[u8],
     v: &[u8],
 ) -> Result<(), BoxStorageError> {
@@ -403,6 +778,11 @@ fn insert_snapshot_record(
         .with_limit(MAX_SNAPSHOT_BYTES as u64)
         .deserialize(v)
         .map_err(|e| snap_io_err(ErrorVerb::Read, e))?;
+    let entry = stream_counts.entry(stream_id.to_string()).or_insert((0, 0));
+    entry.0 = entry.0.saturating_add(1);
+    entry.1 = entry
+        .1
+        .saturating_add(record_byte_size(rec.topic.len(), rec.payload.len()));
     batch.insert(&parts.records, k, v);
     batch.insert(
         &parts.time_index,
@@ -439,6 +819,7 @@ fn read_slice<'a>(
 fn decode_streaming_snapshot(
     parts: &ShardLsmPartitions,
     batch: &mut fjall::Batch,
+    stream_counts: &mut BTreeMap<String, (u64, u64)>,
     data: &[u8],
 ) -> Result<u64, BoxStorageError> {
     if data.len() < SNAP_MAGIC.len() + 8 + 1 {
@@ -466,9 +847,9 @@ fn decode_streaming_snapshot(
                 let vlen = read_u32_le(data, &mut pos)?;
                 let v = read_slice(data, &mut pos, vlen)?;
                 if tag == TAG_RECORD {
-                    insert_snapshot_record(parts, batch, k, v)?;
+                    insert_snapshot_record(parts, batch, stream_counts, k, v)?;
                     actual_records = actual_records.saturating_add(1);
-                } else {
+                } else if !k.starts_with(b"cnt\0") && !k.starts_with(b"bytes\0") {
                     batch.insert(&parts.stream_meta, k, v);
                 }
             }
@@ -510,9 +891,10 @@ fn install_snapshot_sync(
     }
     let mut batch = parts.keyspace.batch();
     clear_data_partitions(parts, &mut batch)?;
+    let mut stream_counts = BTreeMap::new();
 
     let record_count = if data.starts_with(SNAP_MAGIC) {
-        decode_streaming_snapshot(parts, &mut batch, &data)?
+        decode_streaming_snapshot(parts, &mut batch, &mut stream_counts, &data)?
     } else {
         let decoded: LegacyShardSnapshotPayload = bincode::DefaultOptions::new()
             .with_fixint_encoding()
@@ -530,13 +912,27 @@ fn install_snapshot_sync(
             ));
         }
         for (k, v) in &decoded.records {
-            insert_snapshot_record(parts, &mut batch, k, v)?;
+            insert_snapshot_record(parts, &mut batch, &mut stream_counts, k, v)?;
         }
         for (k, v) in &decoded.stream_meta {
-            batch.insert(&parts.stream_meta, k.as_slice(), v.as_slice());
+            if !k.starts_with(b"cnt\0") && !k.starts_with(b"bytes\0") {
+                batch.insert(&parts.stream_meta, k.as_slice(), v.as_slice());
+            }
         }
         decoded.record_count
     };
+    for (stream_id, (cnt, bytes)) in stream_counts {
+        batch.insert(
+            &parts.stream_meta,
+            encode_count_key(&stream_id),
+            cnt.to_be_bytes(),
+        );
+        batch.insert(
+            &parts.stream_meta,
+            encode_bytes_key(&stream_id),
+            bytes.to_be_bytes(),
+        );
+    }
 
     if let Some(la) = meta.last_log_id {
         let bytes = bincode::serialize(&la).map_err(|e| snap_io_err(ErrorVerb::Write, e))?;
@@ -716,6 +1112,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn test_input(topic: &str, payload: &[u8], ts: u64) -> DsInputRecord {
+        DsInputRecord {
+            topic: topic.into(),
+            payload: payload.to_vec(),
+            qos: 1,
+            retain: false,
+            timestamp_ms: ts,
+            expiry_interval_secs: None,
+        }
+    }
+
     #[tokio::test]
     async fn streaming_and_legacy_snapshot_round_trip() {
         let dir_src = fresh_dir("snap-src");
@@ -729,14 +1136,9 @@ mod tests {
                 log_id,
                 payload: EntryPayload::Normal(ShardDsCommand::Append {
                     stream_id: "orders".into(),
-                    record: DsInputRecord {
-                        topic: "orders/1".into(),
-                        payload: b"hello".to_vec(),
-                        qos: 1,
-                        retain: false,
-                        timestamp_ms: 42_000,
-                        expiry_interval_secs: None,
-                    },
+                    record: test_input("orders/1", b"hello", 42_000),
+                    max_records: None,
+                    max_bytes: None,
                 }),
             }])
             .await
@@ -847,6 +1249,8 @@ mod tests {
                                 timestamp_ms: 1_000 + idx,
                                 expiry_interval_secs: None,
                             },
+                            max_records: None,
+                            max_bytes: None,
                         }),
                     }])
                     .await
@@ -930,5 +1334,254 @@ mod tests {
 
         drop((sm, parts));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn append_batch_retention_and_ack_prune_acked_work() {
+        let dir = fresh_dir("p22-ack-prune");
+        let parts = ShardLsmPartitions::open(0, &dir, false).unwrap();
+        let mut sm = ShardLsmStateMachine::new(parts.clone());
+        let lid = |i| LogId::new(openraft::CommittedLeaderId::new(1, 1), i);
+
+        let out = sm
+            .apply([Entry {
+                log_id: lid(1),
+                payload: EntryPayload::Normal(ShardDsCommand::AppendBatch {
+                    stream_id: "s1".into(),
+                    records: vec![
+                        test_input("t", b"aaaa", 100),
+                        test_input("t", b"bbbb", 200),
+                        test_input("t", b"cccc", 300),
+                        test_input("t", b"dddd", 400),
+                    ],
+                    max_records: Some(3),
+                    max_bytes: None,
+                }),
+            }])
+            .await
+            .unwrap();
+        assert_eq!(
+            out,
+            vec![ShardDsOutcome::Appended {
+                first_offset: 1,
+                last_offset: 4
+            }]
+        );
+        let sum = parts.stream_summary("s1").unwrap();
+        assert_eq!(
+            (
+                sum.record_count,
+                sum.retained_bytes,
+                sum.first_offset,
+                sum.last_offset
+            ),
+            (3, 15, Some(2), Some(4))
+        );
+
+        sm.apply([
+            Entry {
+                log_id: lid(2),
+                payload: EntryPayload::Normal(ShardDsCommand::AckCursor {
+                    stream_id: "s1".into(),
+                    consumer_id: "c1".into(),
+                    ack_seq: 3,
+                    prune_acked: true,
+                }),
+            },
+            Entry {
+                log_id: lid(3),
+                payload: EntryPayload::Normal(ShardDsCommand::AckCursor {
+                    stream_id: "s1".into(),
+                    consumer_id: "c2".into(),
+                    ack_seq: 2,
+                    prune_acked: true,
+                }),
+            },
+        ])
+        .await
+        .unwrap();
+        let seqs: Vec<u64> = parts
+            .query_offset_range("s1", 1, 10)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.seq)
+            .collect();
+        assert_eq!(seqs, vec![4]);
+        assert_eq!(parts.list_cursors("s1").unwrap().len(), 2);
+
+        drop((sm, parts));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn same_batch_delete_recreate_and_prune_retention_work() {
+        let dir = fresh_dir("p22-del-prune");
+        let parts = ShardLsmPartitions::open(0, &dir, false).unwrap();
+        let mut sm = ShardLsmStateMachine::new(parts.clone());
+        let lid = |i| LogId::new(openraft::CommittedLeaderId::new(1, 1), i);
+
+        sm.apply([Entry {
+            log_id: lid(1),
+            payload: EntryPayload::Normal(ShardDsCommand::Append {
+                stream_id: "s1".into(),
+                record: test_input("t", b"old", 10),
+                max_records: None,
+                max_bytes: None,
+            }),
+        }])
+        .await
+        .unwrap();
+
+        sm.apply([
+            Entry {
+                log_id: lid(2),
+                payload: EntryPayload::Normal(ShardDsCommand::DeleteStream {
+                    stream_id: "s1".into(),
+                }),
+            },
+            Entry {
+                log_id: lid(3),
+                payload: EntryPayload::Normal(ShardDsCommand::Append {
+                    stream_id: "s1".into(),
+                    record: test_input("t", b"1234567890", 500),
+                    max_records: None,
+                    max_bytes: None,
+                }),
+            },
+            Entry {
+                log_id: lid(4),
+                payload: EntryPayload::Normal(ShardDsCommand::Append {
+                    stream_id: "s1".into(),
+                    record: test_input("t", b"abcdefghij", 600),
+                    max_records: None,
+                    max_bytes: Some(12),
+                }),
+            },
+        ])
+        .await
+        .unwrap();
+        let recs = parts.query_offset_range("s1", 1, 10).unwrap();
+        assert_eq!(
+            (recs.len(), recs[0].seq, recs[0].payload.as_slice()),
+            (1, 2, b"abcdefghij".as_slice())
+        );
+        assert!(parts.list_cursors("s1").unwrap().is_empty());
+        assert_eq!(
+            (
+                parts.record_count(),
+                parts.stream_summary("s1").unwrap().retained_bytes
+            ),
+            (1, 11)
+        );
+
+        let pruned = sm
+            .apply([Entry {
+                log_id: lid(5),
+                payload: EntryPayload::Normal(ShardDsCommand::PruneRetention {
+                    stream_id: "s1".into(),
+                    cutoff_ms: Some(600),
+                    max_records: None,
+                    max_bytes: None,
+                }),
+            }])
+            .await
+            .unwrap();
+        assert_eq!(pruned, vec![ShardDsOutcome::Pruned { removed: 1 }]);
+        assert_eq!(
+            (
+                parts.record_count(),
+                parts.stream_summary("s1").unwrap().first_offset
+            ),
+            (0, None)
+        );
+
+        drop((sm, parts));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stage3_snapshot_stale_counters_oversize_read_and_paginated_all() {
+        let dir1 = fresh_dir("p22-s3-src");
+        let dir2 = fresh_dir("p22-s3-dst");
+        let parts1 = ShardLsmPartitions::open(0, &dir1, false).unwrap();
+        let mut sm1 = ShardLsmStateMachine::new(parts1.clone());
+        let lid = |i| LogId::new(openraft::CommittedLeaderId::new(1, 1), i);
+
+        // Inject stale counter keys for an empty stream (B6) + write 1,050 records to another (B1-B).
+        parts1
+            .stream_meta
+            .insert(encode_count_key("ghost"), 99u64.to_be_bytes())
+            .unwrap();
+        parts1
+            .stream_meta
+            .insert(encode_bytes_key("ghost"), 9999u64.to_be_bytes())
+            .unwrap();
+        let batch_recs: Vec<DsInputRecord> = (0..1_050)
+            .map(|i| test_input("t", format!("m{i}").as_bytes(), 1_000 + i as u64))
+            .collect();
+        sm1.apply([Entry {
+            log_id: lid(1),
+            payload: EntryPayload::Normal(ShardDsCommand::AppendBatch {
+                stream_id: "bulk".into(),
+                records: batch_recs,
+                max_records: None,
+                max_bytes: None,
+            }),
+        }])
+        .await
+        .unwrap();
+        assert_eq!(
+            parts1
+                .query_offset_range_all("bulk", 1, 5_000)
+                .unwrap()
+                .len(),
+            1_050
+        );
+
+        // Snapshot install must ignore stale cnt/bytes keys and rebuild exact counts (B6).
+        let snap = sm1
+            .get_snapshot_builder()
+            .await
+            .build_snapshot()
+            .await
+            .unwrap();
+        let parts2 = ShardLsmPartitions::open(0, &dir2, false).unwrap();
+        let mut sm2 = ShardLsmStateMachine::new(parts2.clone());
+        sm2.install_snapshot(&snap.meta, snap.snapshot)
+            .await
+            .unwrap();
+        let ghost = parts2.stream_summary("ghost").unwrap();
+        assert_eq!(
+            (ghost.record_count, ghost.retained_bytes, ghost.first_offset),
+            (0, 0, None)
+        );
+        assert_eq!(
+            parts2
+                .query_offset_range_all("bulk", 1, 5_000)
+                .unwrap()
+                .len(),
+            1_050
+        );
+
+        // Single record exceeding max_bytes must return Err instead of unencodable frame (B4).
+        sm2.apply([Entry {
+            log_id: lid(2),
+            payload: EntryPayload::Normal(ShardDsCommand::Append {
+                stream_id: "big".into(),
+                record: test_input("t", &vec![b'x'; 256], 2_000),
+                max_records: None,
+                max_bytes: None,
+            }),
+        }])
+        .await
+        .unwrap();
+        assert!(parts2
+            .query_offset_range_bounded("big", 1, 10, 100)
+            .is_err());
+        assert!(parts2.query_latest_bounded("big", 10, 100).is_err());
+
+        drop((sm1, sm2, parts1, parts2));
+        let _ = std::fs::remove_dir_all(&dir1);
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 }

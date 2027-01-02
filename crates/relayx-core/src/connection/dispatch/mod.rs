@@ -12,7 +12,7 @@ pub(super) use publish::{
 };
 pub(super) use subscribe::{
     authorize_subscribe_async, handle_subscribe_async_to_buf, parse_filter_parts, pump_replays,
-    PendingReplay,
+    pump_replays_async, PendingReplay,
 };
 
 use super::handshake::HandshakeSession;

@@ -347,7 +347,7 @@ pub async fn list_queue_dlq(
 ) -> impl IntoResponse {
     let name = percent_decode(&name);
     let limit = q.limit.unwrap_or(100).clamp(1, 10_000);
-    match state.broker.cluster.mq.list_dlq(&name, limit) {
+    match state.broker.cluster.mq.list_dlq_async(&name, limit).await {
         Ok(messages) => {
             let items: Vec<Value> = messages.iter().map(queue_msg_json).collect();
             (StatusCode::OK, Json(paginated_json(items, q.page, q.limit)))
@@ -369,7 +369,8 @@ pub async fn list_streams(
         .broker
         .cluster
         .streams
-        .list_streams()
+        .list_streams_async()
+        .await
         .iter()
         .map(stream_view_json)
         .collect();
@@ -394,7 +395,8 @@ pub async fn create_stream(
                 .broker
                 .cluster
                 .streams
-                .get_stream(&name)
+                .get_stream_async(&name)
+                .await
                 .map(|v| stream_view_json(&v))
                 .unwrap_or_else(|| json!(created));
             (StatusCode::CREATED, Json(body))
@@ -409,7 +411,7 @@ pub async fn get_stream(
     Path(name): Path<String>,
 ) -> impl IntoResponse {
     let name = percent_decode(&name);
-    match state.broker.cluster.streams.get_stream(&name) {
+    match state.broker.cluster.streams.get_stream_async(&name).await {
         Some(view) => (StatusCode::OK, Json(stream_view_json(&view))),
         None => api_error(
             StatusCode::NOT_FOUND,
@@ -447,7 +449,8 @@ pub async fn update_stream(
                 .broker
                 .cluster
                 .streams
-                .get_stream(&name)
+                .get_stream_async(&name)
+                .await
                 .map(|v| stream_view_json(&v))
                 .unwrap_or_else(|| json!(updated));
             (StatusCode::OK, Json(body))
@@ -462,7 +465,13 @@ pub async fn delete_stream(
     Path(name): Path<String>,
 ) -> impl IntoResponse {
     let name = percent_decode(&name);
-    match state.broker.cluster.streams.delete_stream(&name) {
+    match state
+        .broker
+        .cluster
+        .streams
+        .delete_stream_async(&name)
+        .await
+    {
         Ok(true) => {
             state.record_audit("stream.delete", &name, "ok", json!({}));
             (StatusCode::NO_CONTENT, Json(json!({})))
@@ -488,7 +497,13 @@ pub async fn replay_stream(
         Err(err) => return err,
     };
     let limit = q.limit.unwrap_or(100).clamp(1, 10_000);
-    match state.broker.cluster.streams.replay(&name, cursor, limit) {
+    match state
+        .broker
+        .cluster
+        .streams
+        .replay_async(&name, cursor, limit)
+        .await
+    {
         Ok(records) => {
             let items: Vec<Value> = records.iter().map(stream_record_json).collect();
             let count = items.len();
@@ -514,7 +529,13 @@ pub async fn get_stream_group_offset(
 ) -> impl IntoResponse {
     let name = percent_decode(&name);
     let group = percent_decode(&group);
-    match state.broker.cluster.streams.get_group_offset(&name, &group) {
+    match state
+        .broker
+        .cluster
+        .streams
+        .get_group_offset_async(&name, &group)
+        .await
+    {
         Ok(offset) => (
             StatusCode::OK,
             Json(json!({ "stream": name, "group": group, "offset": offset })),
@@ -536,7 +557,8 @@ pub async fn commit_stream_group_offset(
         .broker
         .cluster
         .streams
-        .commit_group_offset(&name, &group, req.offset)
+        .commit_group_offset_async(&name, &group, req.offset)
+        .await
     {
         Ok(committed) => {
             state.record_audit(

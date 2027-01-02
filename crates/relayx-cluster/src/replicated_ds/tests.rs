@@ -644,6 +644,8 @@ async fn shard_batch_matches_serial_apply_and_empty_snapshot_clears_applied_id()
         ShardDsCommand::Append {
             stream_id: "s".into(),
             record,
+            max_records: None,
+            max_bytes: None,
         }
     };
     let prune = || ShardDsCommand::PruneBefore {
@@ -654,6 +656,7 @@ async fn shard_batch_matches_serial_apply_and_empty_snapshot_clears_applied_id()
         stream_id: "s".into(),
         consumer_id: "g".into(),
         ack_seq,
+        prune_acked: false,
     };
     let old = shard_entry(1, append(1));
     sm.apply([old.clone()]).await.unwrap();
@@ -723,6 +726,8 @@ async fn malformed_shard_integers_fail_instead_of_resetting_offsets() {
     let append = ShardDsCommand::Append {
         stream_id: "s".into(),
         record: ds_record("t", b"v", 1),
+        max_records: None,
+        max_bytes: None,
     };
     assert!(sm.apply([shard_entry(1, append)]).await.is_err());
     assert_eq!(parts.record_count(), 0);

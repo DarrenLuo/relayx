@@ -15,7 +15,8 @@ mod state_machine;
 pub use log_store::ShardLsmLogStore;
 pub use state_machine::ShardLsmStateMachine;
 
-use super::types::{DsInputRecord, DsRecord, DEFAULT_DS_MAX_READ_LIMIT};
+use super::shard_rpc::{validate_stream_id, ShardDsCommand, ShardDsOutcome, ShardDsStreamSummary};
+use super::types::{DsRecord, DEFAULT_DS_MAX_READ_LIMIT};
 use crate::error::ClusterError;
 use crate::raft::types::SnapshotCursor;
 use crate::raft::EmqxRaftNode;
@@ -29,6 +30,7 @@ use openraft::raft::{
 };
 use openraft::{ErrorSubject, ErrorVerb, LogId, StorageError};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -43,66 +45,6 @@ pub(super) const META_KEY_SNAPSHOT: &[u8] = b"snapshot";
 pub(super) const META_KEY_SNAPSHOT_META: &[u8] = b"snapshot_meta";
 pub(super) const META_KEY_SNAPSHOT_DATA: &[u8] = b"snapshot_data";
 pub(super) const META_KEY_RECORD_COUNT: &[u8] = b"record_count";
-
-/// Command committed through a single shard's independent OpenRaft consensus group.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ShardDsCommand {
-    /// Append a single durable record to `stream_id` within this shard.
-    Append {
-        /// Canonical stream identifier hashed onto this shard.
-        stream_id: String,
-        /// Input record payload and metadata.
-        record: DsInputRecord,
-    },
-    /// Atomically append a batch of durable records to `stream_id` within this shard.
-    AppendBatch {
-        /// Canonical stream identifier hashed onto this shard.
-        stream_id: String,
-        /// Ordered batch of input records.
-        records: Vec<DsInputRecord>,
-    },
-    /// Remove all records in `stream_id` with `timestamp_ms < cutoff_ms` from records & time index.
-    PruneBefore {
-        /// Canonical stream identifier.
-        stream_id: String,
-        /// Exclusive Unix epoch millisecond cutoff (`timestamp_ms < cutoff_ms` pruned).
-        cutoff_ms: u64,
-    },
-    /// Monotonically advance `consumer_id`'s durable offset cursor on `stream_id`.
-    AckCursor {
-        /// Canonical stream identifier.
-        stream_id: String,
-        /// Consumer or consumer-group identifier.
-        consumer_id: String,
-        /// Highest acknowledged offset.
-        ack_seq: u64,
-    },
-}
-
-/// Deterministic apply result returned by a shard's OpenRaft state machine.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ShardDsOutcome {
-    /// No-op or membership-only entry applied.
-    #[default]
-    NoOp,
-    /// One or more records appended with inclusive offset range `[first_offset..=last_offset]`.
-    Appended {
-        /// First assigned monotonic offset (`>= 1`).
-        first_offset: u64,
-        /// Last assigned monotonic offset (`>= first_offset`).
-        last_offset: u64,
-    },
-    /// Records strictly older than `cutoff_ms` pruned from disk.
-    Pruned {
-        /// Number of records deleted from both `records` and `time_index`.
-        removed: usize,
-    },
-    /// Consumer cursor updated monotonically.
-    CursorAcked {
-        /// Resulting durable cursor value.
-        ack_seq: u64,
-    },
-}
 
 openraft::declare_raft_types!(
     /// OpenRaft v0.9 type configuration dedicated to sharded Multi-Raft DS consensus groups.
@@ -242,6 +184,17 @@ impl ShardLsmPartitions {
         start_offset: u64,
         limit: usize,
     ) -> Result<Vec<DsRecord>, ClusterError> {
+        self.query_offset_range_bounded(stream_id, start_offset, limit, usize::MAX)
+    }
+
+    /// Bounded-byte variant of [`Self::query_offset_range`] safe for wire RPC frames.
+    pub(crate) fn query_offset_range_bounded(
+        &self,
+        stream_id: &str,
+        start_offset: u64,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<DsRecord>, ClusterError> {
         validate_stream_id(stream_id)?;
         let bounded = limit.min(DEFAULT_DS_MAX_READ_LIMIT);
         if bounded == 0 {
@@ -250,12 +203,92 @@ impl ShardLsmPartitions {
         let lo = encode_record_key(stream_id, start_offset);
         let hi = encode_record_key(stream_id, u64::MAX);
         let mut out = Vec::new();
+        let mut used = 0usize;
         for item in self.records.range(lo..=hi).take(bounded) {
             let (_k, v) = item.map_err(|e| ClusterError::Storage(format!("records range: {e}")))?;
+            let wire = v.len().saturating_add(16);
+            if used.saturating_add(wire) > max_bytes {
+                if out.is_empty() {
+                    return Err(ClusterError::InvalidConfig(
+                        "single DS record exceeds RPC frame budget".into(),
+                    ));
+                }
+                break;
+            }
             let rec: DsRecord =
                 bincode::deserialize(&v).map_err(|e| ClusterError::Serialization(e.to_string()))?;
+            used = used.saturating_add(wire);
             out.push(rec);
         }
+        Ok(out)
+    }
+
+    /// Paginated scan up to `max_records` (may exceed `DEFAULT_DS_MAX_READ_LIMIT`) for restart hydration.
+    pub(crate) fn query_offset_range_all(
+        &self,
+        stream_id: &str,
+        start_offset: u64,
+        max_records: usize,
+    ) -> Result<Vec<DsRecord>, ClusterError> {
+        validate_stream_id(stream_id)?;
+        if max_records == 0 {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        let mut cursor = start_offset;
+        while out.len() < max_records {
+            let page_limit = (max_records - out.len()).min(DEFAULT_DS_MAX_READ_LIMIT);
+            let page =
+                self.query_offset_range_bounded(stream_id, cursor, page_limit, usize::MAX)?;
+            let page_len = page.len();
+            let Some(last_seq) = page.last().map(|r| r.seq) else {
+                break;
+            };
+            out.extend(page);
+            if page_len < page_limit {
+                break;
+            }
+            let Some(next) = last_seq.checked_add(1) else {
+                break;
+            };
+            cursor = next;
+        }
+        Ok(out)
+    }
+
+    /// Reverse disk range scan returning up to `limit` newest records in ascending offset order.
+    pub(crate) fn query_latest_bounded(
+        &self,
+        stream_id: &str,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<DsRecord>, ClusterError> {
+        validate_stream_id(stream_id)?;
+        let bounded = limit.min(DEFAULT_DS_MAX_READ_LIMIT);
+        if bounded == 0 {
+            return Ok(Vec::new());
+        }
+        let lo = encode_record_key(stream_id, 0);
+        let hi = encode_record_key(stream_id, u64::MAX);
+        let mut out = Vec::new();
+        let mut used = 0usize;
+        for item in self.records.range(lo..=hi).rev().take(bounded) {
+            let (_k, v) = item.map_err(|e| ClusterError::Storage(format!("records rev: {e}")))?;
+            let wire = v.len().saturating_add(16);
+            if used.saturating_add(wire) > max_bytes {
+                if out.is_empty() {
+                    return Err(ClusterError::InvalidConfig(
+                        "single DS record exceeds RPC frame budget".into(),
+                    ));
+                }
+                break;
+            }
+            let rec: DsRecord =
+                bincode::deserialize(&v).map_err(|e| ClusterError::Serialization(e.to_string()))?;
+            used = used.saturating_add(wire);
+            out.push(rec);
+        }
+        out.reverse();
         Ok(out)
     }
 
@@ -266,6 +299,18 @@ impl ShardLsmPartitions {
         start_ms: u64,
         end_ms: u64,
         limit: usize,
+    ) -> Result<Vec<DsRecord>, ClusterError> {
+        self.query_time_range_bounded(stream_id, start_ms, end_ms, limit, usize::MAX)
+    }
+
+    /// Bounded-byte atomic MVCC time-range scan safe for wire RPC frames.
+    pub(crate) fn query_time_range_bounded(
+        &self,
+        stream_id: &str,
+        start_ms: u64,
+        end_ms: u64,
+        limit: usize,
+        max_bytes: usize,
     ) -> Result<Vec<DsRecord>, ClusterError> {
         validate_stream_id(stream_id)?;
         let bounded = limit.min(DEFAULT_DS_MAX_READ_LIMIT);
@@ -279,6 +324,7 @@ impl ShardLsmPartitions {
         let time_snap = self.time_index.snapshot_at(instant);
         let records_snap = self.records.snapshot_at(instant);
         let mut out = Vec::new();
+        let mut used = 0usize;
         for item in time_snap.range(lo..=hi).take(bounded) {
             let (k, _) =
                 item.map_err(|e| ClusterError::Storage(format!("time_index range: {e}")))?;
@@ -288,8 +334,18 @@ impl ShardLsmPartitions {
                     .get(rec_key)
                     .map_err(|e| ClusterError::Storage(format!("records get: {e}")))?
                 {
+                    let wire = raw.len().saturating_add(16);
+                    if used.saturating_add(wire) > max_bytes {
+                        if out.is_empty() {
+                            return Err(ClusterError::InvalidConfig(
+                                "single DS record exceeds RPC frame budget".into(),
+                            ));
+                        }
+                        break;
+                    }
                     let rec: DsRecord = bincode::deserialize(&raw)
                         .map_err(|e| ClusterError::Serialization(e.to_string()))?;
+                    used = used.saturating_add(wire);
                     out.push(rec);
                 }
             }
@@ -299,9 +355,89 @@ impl ShardLsmPartitions {
 
     /// Read the durable consumer offset cursor for `(stream_id, consumer_id)`.
     pub fn read_cursor(&self, stream_id: &str, consumer_id: &str) -> Result<u64, ClusterError> {
+        Ok(self.read_cursor_opt(stream_id, consumer_id)?.unwrap_or(0))
+    }
+
+    /// Read the durable consumer offset cursor for `(stream_id, consumer_id)` (`None` if unset).
+    pub(crate) fn read_cursor_opt(
+        &self,
+        stream_id: &str,
+        consumer_id: &str,
+    ) -> Result<Option<u64>, ClusterError> {
         validate_stream_id(stream_id)?;
         let key = encode_cursor_key(stream_id, consumer_id);
-        Ok(read_u64_be(&self.stream_meta, &key)?.unwrap_or(0))
+        Ok(read_u64_be(&self.stream_meta, &key)?)
+    }
+
+    /// List all committed consumer offset cursors stored for `stream_id`.
+    pub(crate) fn list_cursors(
+        &self,
+        stream_id: &str,
+    ) -> Result<BTreeMap<String, u64>, ClusterError> {
+        validate_stream_id(stream_id)?;
+        let prefix = encode_cursor_prefix(stream_id);
+        let mut out = BTreeMap::new();
+        for item in self.stream_meta.prefix(&prefix) {
+            let (k, v) = item.map_err(|e| ClusterError::Storage(format!("cursors prefix: {e}")))?;
+            if let (Ok(consumer), Some(seq)) =
+                (std::str::from_utf8(&k[prefix.len()..]), decode_u64_key(&v))
+            {
+                out.insert(consumer.to_string(), seq);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Compute an atomic MVCC summary (`count`, `bytes`, offset bounds, `next_seq`, cursor count).
+    pub(crate) fn stream_summary(
+        &self,
+        stream_id: &str,
+    ) -> Result<ShardDsStreamSummary, ClusterError> {
+        validate_stream_id(stream_id)?;
+        let instant = self.keyspace.instant();
+        let records_snap = self.records.snapshot_at(instant);
+        let meta_snap = self.stream_meta.snapshot_at(instant);
+
+        let lo = encode_record_key(stream_id, 0);
+        let hi = encode_record_key(stream_id, u64::MAX);
+        let first_offset = match records_snap.range(lo.clone()..=hi.clone()).next() {
+            Some(Ok((k, _))) => decode_trailing_u64(&k),
+            Some(Err(e)) => return Err(ClusterError::Storage(format!("first_offset: {e}"))),
+            None => None,
+        };
+        let last_offset = match records_snap.range(lo..=hi).next_back() {
+            Some(Ok((k, _))) => decode_trailing_u64(&k),
+            Some(Err(e)) => return Err(ClusterError::Storage(format!("last_offset: {e}"))),
+            None => None,
+        };
+        let next_seq = read_snapshot_u64_be(&meta_snap, &encode_seq_key(stream_id))?.unwrap_or(1);
+        let (record_count, retained_bytes) = if first_offset.is_none() {
+            (0, 0)
+        } else {
+            let cnt = read_snapshot_u64_be(&meta_snap, &encode_count_key(stream_id))?.unwrap_or(0);
+            let bytes =
+                read_snapshot_u64_be(&meta_snap, &encode_bytes_key(stream_id))?.unwrap_or(0);
+            if cnt == 0 {
+                let (c, b) = scan_stream_counts(&records_snap, stream_id)?;
+                (c as usize, b as usize)
+            } else {
+                (cnt as usize, bytes as usize)
+            }
+        };
+        let prefix = encode_cursor_prefix(stream_id);
+        let mut consumer_groups = 0usize;
+        for item in meta_snap.prefix(&prefix) {
+            item.map_err(|e| ClusterError::Storage(format!("cursor count: {e}")))?;
+            consumer_groups = consumer_groups.saturating_add(1);
+        }
+        Ok(ShardDsStreamSummary {
+            record_count,
+            retained_bytes,
+            first_offset,
+            last_offset,
+            next_seq,
+            consumer_groups,
+        })
     }
 
     /// Return the highest locally persisted committed log index available for startup WAL replay.
@@ -328,13 +464,26 @@ impl ShardLsmPartitions {
     }
 }
 
-pub(crate) fn validate_stream_id(stream_id: &str) -> Result<(), ClusterError> {
-    if stream_id.trim().is_empty() || stream_id.contains('\0') {
-        return Err(ClusterError::InvalidConfig(
-            "stream_id must be non-empty and cannot contain NUL bytes".into(),
-        ));
+pub(super) fn record_byte_size(topic_len: usize, payload_len: usize) -> u64 {
+    topic_len.saturating_add(payload_len) as u64
+}
+
+fn scan_stream_counts(
+    records_snap: &FjallSnapshot,
+    stream_id: &str,
+) -> Result<(u64, u64), ClusterError> {
+    let lo = encode_record_key(stream_id, 0);
+    let hi = encode_record_key(stream_id, u64::MAX);
+    let mut cnt = 0u64;
+    let mut bytes = 0u64;
+    for item in records_snap.range(lo..=hi) {
+        let (_k, v) = item.map_err(|e| ClusterError::Storage(format!("scan counts: {e}")))?;
+        let rec: DsRecord =
+            bincode::deserialize(&v).map_err(|e| ClusterError::Serialization(e.to_string()))?;
+        cnt = cnt.saturating_add(1);
+        bytes = bytes.saturating_add(record_byte_size(rec.topic.len(), rec.payload.len()));
     }
-    Ok(())
+    Ok((cnt, bytes))
 }
 
 pub(super) fn encode_record_key(stream_id: &str, offset: u64) -> Vec<u8> {
@@ -358,6 +507,28 @@ pub(super) fn encode_seq_key(stream_id: &str) -> Vec<u8> {
     let mut key = Vec::with_capacity(4 + stream_id.len());
     key.extend_from_slice(b"seq\0");
     key.extend_from_slice(stream_id.as_bytes());
+    key
+}
+
+pub(super) fn encode_count_key(stream_id: &str) -> Vec<u8> {
+    let mut key = Vec::with_capacity(4 + stream_id.len());
+    key.extend_from_slice(b"cnt\0");
+    key.extend_from_slice(stream_id.as_bytes());
+    key
+}
+
+pub(super) fn encode_bytes_key(stream_id: &str) -> Vec<u8> {
+    let mut key = Vec::with_capacity(6 + stream_id.len());
+    key.extend_from_slice(b"bytes\0");
+    key.extend_from_slice(stream_id.as_bytes());
+    key
+}
+
+pub(super) fn encode_cursor_prefix(stream_id: &str) -> Vec<u8> {
+    let mut key = Vec::with_capacity(5 + stream_id.len());
+    key.extend_from_slice(b"cur\0");
+    key.extend_from_slice(stream_id.as_bytes());
+    key.push(0);
     key
 }
 

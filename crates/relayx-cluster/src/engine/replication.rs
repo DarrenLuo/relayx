@@ -388,6 +388,16 @@ impl ClusterEngine {
         {
             self.send_full_snapshot(&mut state, &link);
         }
+        drop(state);
+        #[cfg(feature = "multi-raft-ds")]
+        if let Some(ds) = self.multi_raft_ds() {
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                let mq = Arc::clone(&self.mq);
+                rt.spawn(async move {
+                    mq.hydrate_from_multi_raft_ds(&ds).await;
+                });
+            }
+        }
     }
 
     fn mirror_ds_batch(&self, stream_id: &str, first_seq: u64, last_seq: u64) {

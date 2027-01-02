@@ -80,16 +80,16 @@ pub use rebalance::{
 };
 pub use replicated_ds::{
     ds_shard_for_stream, offline_session_stream_id, DsInputRecord, DsRecord, DsRetentionPolicy,
-    DsShardStatsView, DsState, DsStatsView, DsStreamState, ReplicatedDsStore,
+    DsShardStatsView, DsState, DsStatsView, DsStreamState, ReplicatedDsStore, ShardDsCommand,
+    ShardDsOutcome, ShardDsQuery, ShardDsReadResult, ShardDsStreamSummary,
     DEFAULT_DS_MAX_BATCH_RECORDS, DEFAULT_DS_MAX_CONSUMERS_PER_STREAM, DEFAULT_DS_MAX_READ_LIMIT,
     DEFAULT_DS_MAX_RECORDS_PER_STREAM, DEFAULT_DS_MAX_STREAMS, DEFAULT_DS_SHARDS,
     OFFLINE_SESSION_STREAM_PREFIX,
 };
 #[cfg(feature = "multi-raft-ds")]
 pub use replicated_ds::{
-    MultiRaftDsConfig, MultiRaftDsEngine, ShardDsCommand, ShardDsOutcome, ShardLsmLogStore,
-    ShardLsmPartitions, ShardLsmStateMachine, ShardRaftMetrics, ShardRaftTypeConfig,
-    MAX_MULTI_RAFT_SHARDS,
+    MultiRaftDsConfig, MultiRaftDsEngine, ShardLsmLogStore, ShardLsmPartitions,
+    ShardLsmStateMachine, ShardRaftMetrics, ShardRaftTypeConfig, MAX_MULTI_RAFT_SHARDS,
 };
 pub use route_table::{fnv1a_hash, ClusterRouteTable, RemoteRouteMatch};
 pub use streams::{

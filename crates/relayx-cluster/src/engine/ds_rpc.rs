@@ -28,9 +28,9 @@ use std::time::Duration;
 
 const DS_READ_RESP_MAX_BYTES: usize = 16 * 1024 * 1024;
 // Enum discriminant, request id, vector length and cursor.
-const DS_RECORD_BUDGET: usize = DS_READ_RESP_MAX_BYTES - (4 + 8 + 8 + 8);
+pub(super) const DS_RECORD_BUDGET: usize = DS_READ_RESP_MAX_BYTES - (4 + 8 + 8 + 8);
 
-const DS_RPC_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const DS_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const DS_LEADER_UNSUPPORTED: &str = "Raft leader did not negotiate REPLICATED_DS";
 
 impl ClusterEngine {
@@ -74,6 +74,12 @@ impl ClusterEngine {
         let prev = self.multi_raft_ds.write().replace(Arc::clone(&engine));
         if let Some(old) = prev {
             old.shutdown().await;
+        }
+        self.mq.hydrate_from_multi_raft_ds(&engine).await;
+        if self.shard_ds_write_txs.read().len() != usize::from(engine.shard_count()) {
+            if let Some(stop) = self.shutdown_rx.lock().clone() {
+                self.spawn_shard_ds_writers(stop);
+            }
         }
         self.shard_reconcile_notify.notify_one();
         Ok(engine)
@@ -378,12 +384,25 @@ impl ClusterEngine {
             ClusterFrame::DsReadReq { .. } | ClusterFrame::DsTimeRangeReq { .. } => {
                 self.handle_ds_read(link, frame)
             }
+            ClusterFrame::ShardDsWriteReq {
+                req_id,
+                forwarded,
+                cmd,
+            } => self.handle_shard_ds_write_req(link, req_id, forwarded, cmd),
+            ClusterFrame::ShardDsReadReq {
+                req_id,
+                forwarded,
+                linearizable,
+                query,
+            } => self.handle_shard_ds_read_req(link, req_id, forwarded, linearizable, query),
             ClusterFrame::ConfigPatchReq { req_id, .. }
             | ClusterFrame::ConfigUnsetReq { req_id, .. } => {
                 self.spawn_config_handler(link, req_id, frame);
             }
             ClusterFrame::DsWriteResp { req_id, .. }
             | ClusterFrame::DsReadResp { req_id, .. }
+            | ClusterFrame::ShardDsWriteResp { req_id, .. }
+            | ClusterFrame::ShardDsReadResp { req_id, .. }
             | ClusterFrame::ConfigPatchResp { req_id, .. } => link.complete_rpc(req_id, frame),
             _ => {}
         }

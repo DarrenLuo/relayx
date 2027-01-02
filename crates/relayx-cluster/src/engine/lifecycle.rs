@@ -60,12 +60,22 @@ impl ClusterEngine {
             self.tls.is_some()
         );
 
+        #[cfg(feature = "multi-raft-ds")]
+        {
+            *self.shutdown_rx.lock() = Some(shutdown_rx.clone());
+        }
         self.spawn_accept_loop(listener, shutdown_rx.clone());
         self.spawn_route_syncer_task(shutdown_rx.clone());
         self.spawn_raft_writer_task(shutdown_rx.clone());
+        self.spawn_shard_ds_writers(shutdown_rx.clone());
         self.spawn_mq_streams_maintenance_task(shutdown_rx.clone());
         #[cfg(feature = "multi-raft-ds")]
-        self.spawn_shard_voter_reconciler(shutdown_rx.clone());
+        {
+            if let Some(ds) = self.multi_raft_ds() {
+                self.mq.hydrate_from_multi_raft_ds(&ds).await;
+            }
+            self.spawn_shard_voter_reconciler(shutdown_rx.clone());
+        }
 
         let eng_hb = Arc::clone(self);
         tokio::spawn(async move {
