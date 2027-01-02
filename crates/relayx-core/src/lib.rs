@@ -53,10 +53,13 @@ pub use trace::{TraceEvent, TraceFilterType, TraceManager, TraceSessionInfo};
 /// Compiled broker capabilities, including unified bridge and storage features.
 pub fn compiled_features() -> Vec<&'static str> {
     let full = cfg!(feature = "full");
-    let mut features = Vec::from(relayx_bridges::compiled_features());
-    features.extend_from_slice(relayx_cluster::compiled_features());
+    let mut features = Vec::from(relayx_cluster::compiled_features());
     features.extend_from_slice(relayx_storage::compiled_features());
     for (name, enabled) in [
+        (
+            "bridges",
+            relayx_bridges::compiled_features().contains(&"bridges"),
+        ),
         ("grpc", full || cfg!(feature = "grpc")),
         ("ocpp", full || cfg!(feature = "ocpp")),
         ("otel", cfg!(feature = "otel")),

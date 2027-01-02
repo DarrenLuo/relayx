@@ -113,7 +113,7 @@ pub(super) async fn finish_loop_exit(broker: &Arc<Broker>, hs: HandshakeSession,
             }
             broker
                 .security
-                .on_client_disconnected_gen(&hs.sec_ctx.client_id, hs.conn_id);
+                .discard_client_security_state(&hs.sec_ctx.client_id, hs.conn_id);
             emit_handoff_disconnect(broker, &hs.sec_ctx, "evicted");
         }
     }

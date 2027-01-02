@@ -20,7 +20,12 @@ pub(crate) async fn start_listeners_and_gateways(
     }
 
     // 2. Start EMQX v5 Management REST API + Prometheus if configured
-    if let Some(mgmt_addr) = &cfg.stats_addr {
+    if let Some(mgmt_addr) = cfg
+        .stats_addr
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+    {
         let auth = MgmtAuthConfig::from_env_checked()?;
         serve_mgmt_with_config(Arc::clone(broker), auth, mgmt_addr, shutdown_rx.clone()).await?;
     }
@@ -273,10 +278,11 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn disabled_plaintext_listener_is_not_bound() {
+    async fn disabled_plaintext_and_management_listeners_are_not_bound() {
         for addr in ["", "   ", " NoNe "] {
             let broker = Broker::new(relayx_core::BrokerConfig {
                 listen_addr: addr.into(),
+                stats_addr: Some(addr.into()),
                 ..Default::default()
             });
             let (_stop, shutdown) = watch::channel(false);

@@ -9,9 +9,20 @@ use relayx_gateway::{
     a2a_presence_topic, AgentCard, GatewayBridge, GatewayClientInfo, GatewayType, StompConfig,
 };
 use relayx_proto::{QoS, SubOptions, MAX_DELAY_INTERVAL_SECS};
-use relayx_storage::StoredRule;
+use relayx_storage::{StorageBackend, StorageSnapshot, StoredRule, WalOp};
 use serde_json::{json, Value};
+use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
+
+#[test]
+fn library_toml_stats_default_is_disabled() {
+    let path = std::env::temp_dir().join(format!("relayx-stats-lib-{}.toml", std::process::id()));
+    std::fs::write(&path, "").unwrap();
+    let cfg = BrokerConfig::from_toml_file(path.to_str().unwrap()).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(cfg.stats_addr, None);
+}
 
 #[test]
 fn startup_rejects_invalid_limits_before_opening_storage() {
@@ -51,6 +62,9 @@ async fn invalid_cluster_patches_never_reach_the_log() {
     for (key, raw) in [
         ("tls_cert_path", "\"secret\""),
         ("storage", "{}"),
+        ("security.jwt_secret", "private"),
+        ("otel.headers", "private"),
+        ("gateways.stomp", "{}"),
         ("sys_interval_secs", "0"),
         ("keepalive_multiplier", "nan"),
         ("max_inflight", "0"),
@@ -94,6 +108,34 @@ async fn invalid_cluster_patches_never_reach_the_log() {
     assert!(!broker.is_ready());
     broker.cluster.eviction.reset();
     assert!(broker.is_ready());
+}
+
+#[test]
+fn failed_portable_retained_wal_write_does_not_publish_memory_or_metrics() {
+    struct FailedStorage;
+    impl StorageBackend for FailedStorage {
+        fn load_snapshot(&self) -> std::io::Result<StorageSnapshot> {
+            unreachable!()
+        }
+        fn compact(&self, _: &StorageSnapshot) -> std::io::Result<()> {
+            unreachable!()
+        }
+        fn append(&self, op: &WalOp) -> std::io::Result<()> {
+            assert!(matches!(op, WalOp::PutRetained(_)));
+            Err(std::io::Error::other("injected WAL failure"))
+        }
+    }
+    let mut broker = Arc::into_inner(Broker::new(Default::default())).unwrap();
+    broker.storage = Some(Arc::new(FailedStorage));
+    let err = broker
+        .import_backup_value(json!({
+            "retained": [{"topic": "restore/failure", "payload": "test"}]
+        }))
+        .unwrap_err();
+    assert_eq!(err.to_string(), "injected WAL failure");
+    assert!(broker.retainer.is_empty());
+    assert!(broker.retainer.get("restore/failure").is_none());
+    assert_eq!(broker.metrics.snapshot().retained_count, 0);
 }
 
 #[test]
@@ -252,6 +294,43 @@ async fn scheduled_ids_identify_the_exact_message_on_a_shared_topic() {
 }
 
 #[tokio::test]
+async fn gateway_stop_detaches_a_client_subscribed_before_manager_registration() {
+    let broker = Broker::new(Default::default());
+    let addr = broker
+        .gateways
+        .start_stomp(StompConfig {
+            listen_addr: "127.0.0.1:0".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    // A subscription created first has no session info, even after the STOMP handshake.
+    let (tx, _rx) = mpsc::channel(1);
+    GatewayBridge::subscribe(&*broker, "early/topic", QoS::AtMostOnce, "early", tx).unwrap();
+    let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+    client
+        .write_all(b"CONNECT\naccept-version:1.2\nclient-id:early\n\n\0")
+        .await
+        .unwrap();
+    let mut response = [0; 9];
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        client.read_exact(&mut response),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(&response, b"CONNECTED");
+    assert_eq!(
+        broker.gateways.list_clients(Some("stomp"))[0].client_id,
+        "early"
+    );
+    assert_eq!(broker.list_client_subscriptions("early").len(), 1);
+    broker.stop_gateway(GatewayType::Stomp).unwrap();
+    assert!(broker.list_client_subscriptions("early").is_empty());
+}
+
+#[tokio::test]
 async fn gateway_stop_detaches_only_matching_sessions_and_presence_is_retained() {
     let mut cfg = BrokerConfig::default();
     cfg.gateways.stomp = Some(StompConfig {
@@ -308,11 +387,13 @@ async fn gateway_stop_detaches_only_matching_sessions_and_presence_is_retained()
 #[test]
 fn compiled_capabilities_are_sorted_unique_and_include_storage() {
     let features = relayx_core::compiled_features();
+    if cfg!(feature = "bridges-full") {
+        assert!(features.contains(&"bridges"));
+    }
     assert!(features.windows(2).all(|pair| pair[0] < pair[1]));
     for leaf in [
         relayx_storage::compiled_features(),
         relayx_cluster::compiled_features(),
-        relayx_bridges::compiled_features(),
     ] {
         assert!(leaf.iter().all(|name| features.contains(name)));
     }
@@ -323,10 +404,7 @@ fn compiled_capabilities_are_sorted_unique_and_include_storage() {
             "security-backends",
             cfg!(any(feature = "full", feature = "security-full")),
         ),
-        (
-            "grpc",
-            relayx_bridges::compiled_features().contains(&"grpc"),
-        ),
+        ("grpc", cfg!(any(feature = "full", feature = "grpc"))),
         (
             "bridges",
             relayx_bridges::compiled_features().contains(&"bridges"),

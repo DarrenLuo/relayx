@@ -283,12 +283,15 @@ impl Args {
     pub(crate) fn into_broker_config(
         self,
     ) -> Result<(BrokerConfig, Option<usize>), Box<dyn std::error::Error>> {
+        const DEFAULT_STATS_ADDR: &str = "127.0.0.1:18083";
         let workers = self.workers;
         let mut config = match self.config.as_deref() {
-            Some(path) => BrokerConfig::from_toml_file(path)
-                .map_err(|e| format!("invalid configuration: {e}"))?,
+            Some(path) => {
+                BrokerConfig::from_toml_file_with_default_stats(path, Some(DEFAULT_STATS_ADDR))
+                    .map_err(|e| format!("invalid configuration: {e}"))?
+            }
             None => BrokerConfig {
-                stats_addr: Some("127.0.0.1:18083".to_string()),
+                stats_addr: Some(DEFAULT_STATS_ADDR.to_owned()),
                 ..BrokerConfig::default()
             },
         };
@@ -721,6 +724,29 @@ mod tests {
         let result = args.into_broker_config();
         std::fs::remove_file(path).unwrap();
         result.map(|(config, _)| config)
+    }
+
+    #[test]
+    fn stats_default_and_explicit_overrides_with_config_file() {
+        for (toml, flags, expected) in [
+            ("", &[][..], Some("127.0.0.1:18083")),
+            (r#"stats_addr = """#, &[], None),
+            (r#"stats_addr = "none""#, &[], None),
+            (r#"stats_addr = " NoNe ""#, &[], None),
+            (
+                r#"stats_addr = " 127.0.0.1:9300 ""#,
+                &[],
+                Some("127.0.0.1:9300"),
+            ),
+            (
+                r#"stats_addr = "127.0.0.1:9300""#,
+                &["--stats-addr", "none"],
+                None,
+            ),
+        ] {
+            let cfg = config_from_file("stats", toml, flags).unwrap();
+            assert_eq!(cfg.stats_addr.as_deref(), expected);
+        }
     }
 
     #[test]

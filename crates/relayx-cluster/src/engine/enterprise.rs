@@ -19,6 +19,16 @@ const VOTER_CHANGE_TIMEOUT: Duration = Duration::from_secs(5);
 const UNSET_UNSUPPORTED: &str = "peer does not support CLUSTER_CONFIG_UNSET";
 
 impl ClusterEngine {
+    /// Restore standalone overrides from disk. Clustered nodes recover through Raft.
+    pub fn hydrate_standalone_cluster_config(&self, entries: BTreeMap<String, String>) {
+        if self.config.enabled {
+            return;
+        }
+        for (key, value) in entries {
+            self.replicated_config.insert(key, value);
+        }
+    }
+
     /// Dynamically add a Core voting node via OpenRaft §6 (`add_learner` + `change_membership`).
     ///
     /// Rejects non-Core nodes ([`ClusterError::NotCoreNode`]), Follower Cores

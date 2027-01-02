@@ -14,6 +14,7 @@ use relayx_proto::{
     QoS, SubOptions,
 };
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::mpsc;
@@ -117,18 +118,24 @@ impl Broker {
 
     /// Stop the listener and detach its registered clients and subscriptions.
     pub fn stop_gateway(&self, gw_type: GatewayType) -> Result<(), GatewayError> {
-        self.gateways.stop(gw_type)?;
-        let clients: Vec<_> = self
-            .gateway_sessions
-            .iter()
-            .filter(|s| {
-                s.info
-                    .as_ref()
-                    .and_then(|info| GatewayType::parse(&info.protocol))
-                    == Some(gw_type)
-            })
-            .map(|s| s.key().clone())
+        let mut clients: BTreeSet<_> = self
+            .gateways
+            .list_clients(Some(gw_type.as_str()))
+            .into_iter()
+            .map(|info| info.client_id)
             .collect();
+        self.gateways.stop(gw_type)?;
+        clients.extend(
+            self.gateway_sessions
+                .iter()
+                .filter(|s| {
+                    s.info
+                        .as_ref()
+                        .and_then(|info| GatewayType::parse(&info.protocol))
+                        == Some(gw_type)
+                })
+                .map(|s| s.key().clone()),
+        );
         for client in clients {
             self.unregister_client(&client);
         }

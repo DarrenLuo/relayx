@@ -9,6 +9,7 @@ license.workspace = true
 default = ["full"]
 full = [
     "otel",
+    "dep:tonic",
     "relayx-bridges/full",
     "relayx-exhook/full",
     "relayx-gateway/full",
@@ -23,9 +24,9 @@ otel = [
 ]
 quic = ["relayx-gateway/quic"]
 wasm = ["relayx-exhook/wasm"]
-grpc = ["relayx-exhook/grpc", "relayx-bridges/grpc", "relayx-gateway/exproto"]
+grpc = ["dep:tonic", "relayx-exhook/grpc", "relayx-bridges/grpc", "relayx-gateway/exproto"]
 ocpp = ["relayx-gateway/ocpp"]
-bridges-full = ["relayx-bridges/full"]
+bridges-full = ["relayx-bridges/db", "relayx-bridges/mq"]
 security-full = ["relayx-security/full"]
 schemas = ["relayx-rule-engine/full"]
 
@@ -59,13 +60,14 @@ thiserror.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
 tokio-tungstenite.workspace = true
+tonic = { workspace = true, optional = true }
 toml.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
 rcgen.workspace = true
 rustls.workspace = true
-tonic.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true
